@@ -532,7 +532,8 @@ export class VsmReceiverDemandPass {
       const eligible = state !== undefined && view !== undefined && !input.accumulate &&
         !this.demandDiagnostics && !input.resources.spatialUpdated(command) && !input.resources.spatialDelta(command);
       const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
-      const reusable = unchanged && knownPhase;
+      const minStaticPhases = useStridedDemand ? 4 : 2;
+      const reusable = unchanged && (knownPhase || priorDemand.phases.length >= minStaticPhases);
       input.resources.recordDemandReuse(command, reusable);
       if (reusable) {
         return;

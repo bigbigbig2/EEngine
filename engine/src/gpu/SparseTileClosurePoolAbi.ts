@@ -1576,7 +1576,6 @@ fn prepare_wave_clear_indirect() {
     wave_indirect[17u] = 0u;
     wave_indirect[18u] = 0u;
 
-
     atomicStore(&ctrl[8u], 0u);
     atomicStore(&ctrl[9u], 0u);
     atomicStore(&ctrl[13u], 0u);
@@ -1606,8 +1605,6 @@ fn prepare_wave_clear_indirect() {
   wave_indirect[16u] = 0u;
   wave_indirect[17u] = 0u;
   wave_indirect[18u] = 0u;
-
-
 
   atomicStore(&ctrl[8u], 0u);
   atomicStore(&ctrl[9u], 0u);

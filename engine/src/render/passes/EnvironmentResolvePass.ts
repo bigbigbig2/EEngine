@@ -551,20 +551,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (environment.aerial_disabled == 0u) {
       let cos_view_ap = max(linear_depth / max(opaque_ray_dist, 1e-4), 0.1);
       let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
-      let transport = atmosphere_aerial_lookup_offset(
-        uv,
-        atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
-        atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
-        aerial_start_km,
-        environment,
-        transmittance,
-        aerial_perspective,
-        lut_sampler
-      );
-      // AerialPerspective starts at aerial_start_distance_km / cos_view (= froxel_far / cos_view),
-      // so Froxel, Analytic Height Fog, and AerialPerspective never double-count even at FOV corners.
-      seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
-      seg_trans *= transport.transmittance;
+      if (opaque_ray_dist * environment.world_to_unit > aerial_start_km) {
+        let transport = atmosphere_aerial_lookup_offset(
+          uv,
+          atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
+          atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
+          aerial_start_km,
+          environment,
+          transmittance,
+          aerial_perspective,
+          lut_sampler
+        );
+        // AerialPerspective starts at aerial_start_distance_km / cos_view (= froxel_far / cos_view),
+        // so Froxel, Analytic Height Fog, and AerialPerspective never double-count even at FOV corners.
+        seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
+        seg_trans *= transport.transmittance;
+      }
     }
     optical_t = seg_trans;
     result = eengine_apply_optical_transport(color.rgb, seg_inscatter * exposure, seg_trans);

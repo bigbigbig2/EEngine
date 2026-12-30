@@ -705,11 +705,9 @@ function compileSceneGraph(
         graph,
         bind("vsm-receiver-job", (bindings) => ({
           viewIdentity: bindings.view,
-          viewState:
-            bindings.vsmAccumulateViews ||
-            bindings.runtime.nativeMaterials?.viewDependentCoverage
-              ? undefined
-              : [
+          viewState: bindings.vsmAccumulateViews
+            ? undefined
+            : [
                   ...bindings.camera.viewMatrix,
                   bindings.camera.fovRadians,
                   bindings.camera.aspect,
@@ -1033,6 +1031,7 @@ function compileSceneGraph(
             tanHalfFovY: f.localVsmCamera.tanHalfFovY,
             viewMatrix: f.camera.viewMatrix,
             projectionMatrix: f.camera.projectionMatrix,
+            hasMovingInstances: f.hasMovingInstances,
             streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
             demandFrameIndex: f.job.demandFrameIndex,
             sseThreshold: f.job.sseThreshold,
@@ -3533,6 +3532,7 @@ function compileSceneGraph(
             maxReceiverPixelsHint:boundGlassReceiverPixels(f.runtime,f.job.prepared.execution.graphics.gpu_scene_if_created,f.view.gpu_camera_state.viewProjectionMatrix,request.internalWidth,request.internalHeight,Boolean(request.hasGroundCover||request.hasImpostors||surfaceWeatherUniform!==undefined))??undefined,
             nestedColsMask: f.multiSlabRefractiveColsMask,
             hasMultipleRefractives: f.hasMultipleRefractives,
+            has3dRefractiveOverlap: f.has3dRefractiveOverlap,
             revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
             prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,

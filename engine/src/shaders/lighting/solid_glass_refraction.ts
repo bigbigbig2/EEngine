@@ -93,6 +93,7 @@ export interface SolidGlassParamsInput {
   readonly maxActiveTiles?: number;
   readonly nestedColsMask?: number;
   readonly hasMultipleRefractives?: boolean;
+  readonly has3dRefractiveOverlap?: boolean;
   readonly punctualLights?: readonly SolidGlassPunctualLightInput[];
   readonly revertDoubleFog?: boolean;
   readonly revertOffscreenSky?: boolean;
@@ -258,7 +259,7 @@ export function packSolidGlassParams(
   u32[112] = input.sliceGroupOrigin?.[0] ?? 0;
   u32[113] = input.sliceGroupOrigin?.[1] ?? 0;
   u32[114] = (input.nestedColsMask ?? 0xffffffff) >>> 0;
-  u32[115] = 0;
+  u32[115] = input.has3dRefractiveOverlap === false ? 0 : 1;
   return out;
 }
 
@@ -1702,8 +1703,8 @@ fn main(
           ray_o = p_entry - ng1 * 0.0006;
         }
 
-        let col_bit = 1u << min((pixel.x * 32u) / max(dims.x, 1u), 31u);
-        let col_nested = (params.slice_origin_counts.z & col_bit) != 0u;
+        let tile8x4_bit = 1u << ((min((pixel.y * 4u) / max(dims.y, 1u), 3u) << 3u) | min((pixel.x * 8u) / max(dims.x, 1u), 7u));
+        let col_nested = (params.slice_origin_counts.z & tile8x4_bit) != 0u;
         let multi_refr = (params.dims_flags.z & 1024u) != 0u;
         let is_zero_slab0 = is_thin_plane0 || open_delta_sheet;
         let can_multi = (params.dims_flags.z & 32u) == 0u && select(col_nested || multi_refr, col_nested, is_zero_slab0);
@@ -1728,7 +1729,7 @@ fn main(
           select(0u, 1u << 30u, ${compactRefl ? "false" : "need_world_refl"}) |
           select(0u, 1u << 31u, need_exact_sun);
         want_compact_refl = need_world_refl;
-        if (need_world_refl && is_zero_slab0) {
+        if (need_world_refl && !delta_glass) {
           want_quad_share = true;
           atomicMin(&wg_quad_leader[quad_id], lid);
         }
@@ -1747,10 +1748,11 @@ fn main(
     if (active_px && want_compact_refl) {
       if (want_quad_share) {
         let leader = atomicLoad(&wg_quad_leader[quad_id]);
+        let share_n_tol = select(0.985, 0.96, (primary_flags & 4096u) != 0u);
         if (leader == lid) {
           atomicOr(&wg_quad_share_mask[quad_id], 1u << qbit);
           emit_leader = true;
-        } else if (leader < 64u && dot(my_n1, wg_quad_n1[leader]) > 0.96) {
+        } else if (leader < 64u && dot(my_n1, wg_quad_n1[leader]) > share_n_tol) {
           atomicOr(&wg_quad_share_mask[quad_id], 1u << qbit);
         } else {
           emit_unshared = true;
@@ -1958,7 +1960,7 @@ fn main(
             if (did_hit) {
               let self_t = bitcast<f32>(compact_hit.x);
               let prev_ulp_t = select(q_t_min, bitcast<f32>(bitcast<u32>(self_t) - 1u), self_t > q_t_min);
-              let need_overlap_check = (primary_flags & 1024u) != 0u;
+              let need_overlap_check = ((params.slice_origin_counts.w & 1u) != 0u) && ((primary_flags & 1024u) != 0u);
               if (need_overlap_check && prev_ulp_t > q_t_min) {
                 saved_self_hit = compact_hit;
                 overlap_probe = true;
@@ -2181,7 +2183,7 @@ fn main(
               let refl_in = normalize(reflect(ray_d, n_in));
               // Principled BSDF dielectric internal TIR reflectance is uncolored (1.0); baseColor is applied strictly
               // once per refractive entry+exit pair (sqrt(baseColor) * 1^k * sqrt(baseColor) = baseColor).
-              let max_tir_bounces = select(5u, 8u, (primary_flags & 512u) != 0u);
+              let max_tir_bounces = select(3u, 8u, (primary_flags & 512u) != 0u);
               if (bounce_idx + 1u >= max_tir_bounces || rem_iters <= 1u + extra_aux) {
                 final_code=GLASS_UNRESOLVED;
                 if has_pending_refl {state_bits=(state_bits&~((1u<<30u)|(1u<<28u)|(3u<<22u)))|(2u<<22u);continue;}
@@ -3332,13 +3334,21 @@ fn main(
       let t_rf = max(length(p_refl_0 - refl_origin), 0.02);
       vm_refl_dist = t_rf;
       let p_rf = refl_origin + refl_dir * t_rf;
-      let pr_rf = glass_try_project_prefog(p_rf, rough, dims);
-      if (pr_rf.w > 0.5) {
-        refl_rad = pr_rf.rgb;
+      if (rough <= 0.04) {
+        refl_rad = textureLoad(pre_fog_hdr, spx, 0).rgb;
         refl_has_seg = true;
         refl_p0 = refl_origin;
         refl_p1 = p_rf;
         refl_resolved = true;
+      } else {
+        let pr_rf = glass_try_project_prefog(p_rf, rough, dims);
+        if (pr_rf.w > 0.5) {
+          refl_rad = pr_rf.rgb;
+          refl_has_seg = true;
+          refl_p0 = refl_origin;
+          refl_p1 = p_rf;
+          refl_resolved = true;
+        }
       }
     } else if (refl_code == GLASS_BLOCKED) {
       refl_resolved = true;
@@ -3455,8 +3465,12 @@ fn main(
         vm_refract_valid = true;
         final_hit_t = max(length(p_bg_f - ray_o_rec), 0.005);
         final_geom_n = -ray_d_rec;
-        let pr_s = glass_try_project_prefog(p_bg_f, cur_rough, dims);
-        bg_g = select(textureLoad(pre_fog_hdr, spx_f, 0).rgb, pr_s.rgb, pr_s.w > 0.5);
+        if (cur_rough <= 0.04) {
+          bg_g = textureLoad(pre_fog_hdr, spx_f, 0).rgb;
+        } else {
+          let pr_s = glass_try_project_prefog(p_bg_f, cur_rough, dims);
+          bg_g = select(textureLoad(pre_fog_hdr, spx_f, 0).rgb, pr_s.rgb, pr_s.w > 0.5);
+        }
         trans_has_seg = true;
         trans_p0 = p_exit_px;
         trans_p1 = p_bg_f;

@@ -79,6 +79,7 @@ export interface LocalVsmEncodeInputs {
   readonly tanHalfFovY: number;
   readonly viewMatrix?: ArrayLike<number>;
   readonly projectionMatrix?: ArrayLike<number>;
+  readonly hasMovingInstances?: boolean;
   readonly streamingContentRevision?: number;
   readonly dirtyPageBudget?: number;
   readonly demandFrameIndex?: number;
@@ -580,7 +581,9 @@ export class LocalVsmPass {
     const compPoolCount = revertDynamic ? 0 : localVsmCompositeSlotQuota(localSlotCount);
     this.constantsU32[30] = ((dirtyBudget & 0xffff) | ((compPoolCount & 0xffff) << 16)) >>> 0;
     const windEnabled = Boolean(inputs.runtime.nativeMaterials?.hasWindAnimated);
-    const demandKey = `${inputs.width}x${inputs.height}:${plan.lightCount}:${plan.faceCount}:${plan.staticSceneVersion}:${localSlotCount}`;
+    // Demand page set depends on camera/viewport/light/face/slot layout and moving instances — NOT on
+    // viewDependentCoverage casterRevision ticks (collectCasterDamages + invalidate still run when casters change).
+    const demandKey = `${inputs.width}x${inputs.height}:${plan.lightCount}:${plan.faceCount}:${localSlotCount}`;
     const viewMat = inputs.viewMatrix;
     let cameraUnchanged =
       viewMat !== undefined &&
@@ -601,6 +604,7 @@ export class LocalVsmPass {
       cameraUnchanged &&
       !needInitSnapshots &&
       !forceGlobalSceneInvalidate &&
+      !inputs.hasMovingInstances &&
       movedLightCount === 0 &&
       !plan.anyTransformChanged &&
       plan.lightCount > 0;

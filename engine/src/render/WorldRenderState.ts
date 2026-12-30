@@ -22,6 +22,7 @@ export class WorldRenderState {
   vsmWpoOrigin: readonly [number, number, number] | null = null;
   lastVsmWindRevision = -1;
   vsmInitialConverged = false;
+  lastViewCoverageCamera: Float64Array | null = null;
   runtime: GpuRenderWorldRuntime | null = null;
   lastFence: Promise<void> = Promise.resolve();
 

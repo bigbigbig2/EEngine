@@ -5966,9 +5966,37 @@ export class Renderer {
         batch.movingBounds.set(scene, hasMoved ? (patchResult?.movingWorldBounds ?? null) : null);
       }
       const hasCurrentWindConsumer=materialPublication.hasWindAnimated||scene.groundCoverSurface!==null&&scene.groundCoverLayers.some(l=>l.enabled);
+      // View-dependent alpha masks (cameraPosition/viewDirection inputs) only change coverage when the
+      // camera pose changes (or on first/multi-view frames); static camera frames retain valid VSM/HZB caches.
+      let viewDependentCoverageChanged = false;
+      if (materialPublication.viewDependentCoverage) {
+        const vm = camera.viewMatrix;
+        const pm = camera.projectionMatrix;
+        const prevCam = world.lastViewCoverageCamera;
+        let samePose = firstWorldView && batch.observations.length === 1 && prevCam !== null && !cameraCut && !cameraChanged;
+        if (samePose) {
+          for (let ci = 0; ci < 16; ci++) {
+            if (prevCam![ci] !== vm[ci] || prevCam![16 + ci] !== pm[ci]) {
+              samePose = false;
+              break;
+            }
+          }
+        }
+        viewDependentCoverageChanged = !samePose;
+        if (firstWorldView) {
+          const nextCam = new Float64Array(32);
+          for (let ci = 0; ci < 16; ci++) {
+            nextCam[ci] = vm[ci]!;
+            nextCam[16 + ci] = pm[ci]!;
+          }
+          batch.commits.push(() => {
+            world.lastViewCoverageCamera = batch.observations.length === 1 ? nextCam : null;
+          });
+        }
+      }
       if (
         coverageChanged ||
-        (firstWorldView && materialPublication.viewDependentCoverage) ||
+        (firstWorldView && viewDependentCoverageChanged) ||
         (patchResult !== null && patchResult.dirtyInstanceCount > 0)
       ) {
         const previousCasterRevision = world.casterRevision;
@@ -6491,7 +6519,7 @@ export class Renderer {
           sceneRevision: runtime.shadingPublication.revision,
           casterRevision: world.casterRevision,
           instanceRevision: effectiveInstanceRevision,
-          coverageChanged: coverageChanged || materialPublication.viewDependentCoverage,
+          coverageChanged: coverageChanged || viewDependentCoverageChanged,
           sourceRevision: vsmSourceRevision,
           sunDirection: vsmSunDirection,
           sunDirectionHysteresisRad: this._vsmSettings.sunDirectionHysteresisRad,
@@ -6723,13 +6751,31 @@ export class Renderer {
           readonly max: readonly [number, number, number];
         }> = [];
         const opaqueShadowBoxes: Array<readonly [number, number, number, number, number, number]> = [];
-        const visRefrScreenBoxes: Array<{ u0: number; u1: number; v0: number; v1: number; convex: boolean }> = [];
+        const visRefrScreenBoxes: Array<{
+          u0: number;
+          u1: number;
+          v0: number;
+          v1: number;
+          x0: number;
+          y0: number;
+          z0: number;
+          x1: number;
+          y1: number;
+          z1: number;
+          convex: boolean;
+        }> = [];
         let multiSlabColsMask = 0;
-        const markColsRange = (uLo: number, uHi: number): void => {
-          const c0 = Math.max(0, Math.min(31, Math.floor(Math.max(0, uLo) * 32)));
-          const c1 = Math.max(0, Math.min(31, Math.floor(Math.min(0.999999, uHi) * 32)));
-          for (let c = c0; c <= c1; c++) {
-            multiSlabColsMask = (multiSlabColsMask | (1 << c)) >>> 0;
+        let has3dRefractiveOverlap = false;
+        const markTiles2d = (uLo: number, vLo: number, uHi: number, vHi: number): void => {
+          const cx0 = Math.max(0, Math.min(7, Math.floor(Math.max(0, uLo) * 8)));
+          const cx1 = Math.max(0, Math.min(7, Math.floor(Math.min(0.999999, uHi) * 8)));
+          const cy0 = Math.max(0, Math.min(3, Math.floor(Math.max(0, vLo) * 4)));
+          const cy1 = Math.max(0, Math.min(3, Math.floor(Math.min(0.999999, vHi) * 4)));
+          for (let cy = cy0; cy <= cy1; cy++) {
+            const rowShift = cy * 8;
+            for (let cx = cx0; cx <= cx1; cx++) {
+              multiSlabColsMask = (multiSlabColsMask | (1 << (rowShift + cx))) >>> 0;
+            }
           }
         };
         const refractiveItems: Array<{
@@ -6759,6 +6805,7 @@ export class Renderer {
           if (!hasVp) {
             visibleRefractiveTileBudget = fullTiles;
             multiSlabColsMask = 0xffffffff;
+            has3dRefractiveOverlap = true;
             return;
           }
           let sxMin = Infinity;
@@ -6845,10 +6892,11 @@ export class Renderer {
                 );
               }
             }
-            if (!meshConvex) {
-              markColsRange(u0 - 0.03, u1 + 0.03);
+            const minDim3d = Math.min(x1 - x0, y1 - y0, z1 - z0);
+            if (!meshConvex && minDim3d > 0.08) {
+              markTiles2d(u0 - 0.03, v0 - 0.03, u1 + 0.03, v1 + 0.03);
             }
-            visRefrScreenBoxes.push({ u0, u1, v0, v1, convex: meshConvex });
+            visRefrScreenBoxes.push({ u0, u1, v0, v1, x0, y0, z0, x1, y1, z1, convex: meshConvex });
           }
         };
         let visitedRefractiveMeshes = 0;
@@ -7029,6 +7077,7 @@ export class Renderer {
             hasVisibleRefractiveSurface = true;
             visibleRefractiveTileBudget = fullTiles;
             multiSlabColsMask = 0xffffffff;
+            has3dRefractiveOverlap = true;
           }
         }
 
@@ -7102,20 +7151,32 @@ export class Renderer {
           maxX = allTransMaxX; maxY = allTransMaxY; maxZ = allTransMaxZ;
           foundTransCaster = true;
         }
-        if (multiSlabColsMask !== 0xffffffff && visRefrScreenBoxes.length > 1) {
-          // Pairwise screen-space overlap for thin parallel panes (straight rays can only intersect another glass
-          // pane overlapping in screen X and Y); thick/curved solids separately allow multi-slab across all columns
-          // via hasMultipleRefractives (dims_flags.z bit 10) to preserve lateral prism TIR into neighbors.
+        if (visRefrScreenBoxes.length > 1) {
+          // Pairwise 2D screen-space overlap (8x4 tile bitmask) for multi-slab routing, plus exact
+          // pairwise 3D AABB overlap so overlap_probe only runs when distinct refractive volumes penetrate.
           for (let i = 0; i < visRefrScreenBoxes.length; i++) {
             const a = visRefrScreenBoxes[i]!;
             for (let j = i + 1; j < visRefrScreenBoxes.length; j++) {
               const b = visRefrScreenBoxes[j]!;
-              const ox0 = Math.max(a.u0, b.u0);
-              const ox1 = Math.min(a.u1, b.u1);
-              const oy0 = Math.max(a.v0, b.v0);
-              const oy1 = Math.min(a.v1, b.v1);
-              if (ox0 <= ox1 + 0.02 && oy0 <= oy1 + 0.02) {
-                markColsRange(ox0 - 0.02, ox1 + 0.02);
+              if (multiSlabColsMask !== 0xffffffff) {
+                const ox0 = Math.max(a.u0, b.u0);
+                const ox1 = Math.min(a.u1, b.u1);
+                const oy0 = Math.max(a.v0, b.v0);
+                const oy1 = Math.min(a.v1, b.v1);
+                if (ox0 <= ox1 + 0.02 && oy0 <= oy1 + 0.02) {
+                  markTiles2d(ox0 - 0.02, oy0 - 0.02, ox1 + 0.02, oy1 + 0.02);
+                }
+              }
+              if (
+                !has3dRefractiveOverlap &&
+                a.x0 <= b.x1 + 0.02 &&
+                a.x1 >= b.x0 - 0.02 &&
+                a.y0 <= b.y1 + 0.02 &&
+                a.y1 >= b.y0 - 0.02 &&
+                a.z0 <= b.z1 + 0.02 &&
+                a.z1 >= b.z0 - 0.02
+              ) {
+                has3dRefractiveOverlap = true;
               }
             }
           }
@@ -7149,6 +7210,7 @@ export class Renderer {
           maxVisibleRefractiveTilesHint: hasVisibleRefractiveSurface ? Math.max(64, visibleRefractiveTileBudget) : 0,
           multiSlabRefractiveColsMask: multiSlabColsMask >>> 0,
           hasMultipleRefractives: visRefrScreenBoxes.length > 1,
+          has3dRefractiveOverlap,
           refractiveCasterBounds: foundRefractiveBounds
             ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
             : null,
@@ -7284,7 +7346,7 @@ export class Renderer {
         windOwner:view.globalWind,
         effectiveGeometryRevision:effectiveInstanceRevision,
         geometryCoverageRevision:materialPublication.revision,
-        staticHzbEligible:!hasImpostorsDynamic&&!hasGroundCoverDynamic&&(!hasWindMaterials||!isWindSnapshotActive(windSnapshot))&&!coverageChanged&&!materialPublication.viewDependentCoverage&&publishedGeometryPages===0,
+        staticHzbEligible:!hasImpostorsDynamic&&!hasGroundCoverDynamic&&(!hasWindMaterials||!isWindSnapshotActive(windSnapshot))&&!coverageChanged&&!viewDependentCoverageChanged&&publishedGeometryPages===0,
         temporalRevs: {
           buffer: state.seed.frame.instanceRevs,
           currBase: state.seed.frame.currRevBase,
@@ -7725,6 +7787,7 @@ export class Renderer {
         maxVisibleRefractiveTilesHint: viewVisibility.maxVisibleRefractiveTilesHint,
         multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,
         hasMultipleRefractives: viewVisibility.hasMultipleRefractives,
+        has3dRefractiveOverlap: viewVisibility.has3dRefractiveOverlap,
         refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
         refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
         preCulledCausticCasterCount: viewVisibility.preCulledCausticCasterCount,

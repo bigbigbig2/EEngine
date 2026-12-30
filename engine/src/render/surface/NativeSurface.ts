@@ -608,10 +608,35 @@ export class NativeSurface {
       Number(this.device.limits.maxStorageBufferBindingSize)
     );
     const denseClosure = this.graphics?.diagnosticExperiment.closurePoolDense === true;
+    // Capability-gated single-wave closure pool: when a lossless 100%-coverage pool fits comfortably within
+    // WebGPU storage-binding limits and VRAM headroom (<= 65% of maxStorageBytes, <= 35% of transient overlap,
+    // <= 4% of explicit VRAM budget, not under pressure), allocate maxWaves = 1 directly to eliminate both
+    // SparseClosureLocalWaves & SparseClosureWaveSpill indirect barrier loops and all Wave-1+ material replay.
+    // Higher resolutions (e.g. 4K > 128 MiB) and constrained devices automatically keep sparse multi-wave spill.
+    const tilesX = Math.ceil(width / 8);
+    const tilesY = Math.ceil(height / 8);
+    const fullPixels = tilesX * tilesY * 64;
+    const fullSingleWaveBytes =
+      SPARSE_CLOSURE_POOL_META_BYTES +
+      tilesX * tilesY * 32 +
+      (closureProfile.hasEon ? fullPixels : 0) +
+      (closureProfile.hasSlab1
+        ? fullPixels * (16 + (hasSlab2 ? 16 : 0) + (closureProfile.hasF90Tail ? 4 : 0))
+        : 0);
+    const governor = this.graphics?.vram_governor;
+    const transientCeiling = governor?.normalTransientOverlapBytes ?? 256 * 1024 * 1024;
+    const fullSingleWaveEligible =
+      denseClosure ||
+      (hasExtended &&
+        closureProfile.hasSlab1 &&
+        !governor?.underPressure &&
+        fullSingleWaveBytes <= Math.floor(maxStorageBytes * 0.65) &&
+        fullSingleWaveBytes <= Math.floor(transientCeiling * 0.35) &&
+        (governor?.budgetBytes == null || fullSingleWaveBytes <= Math.floor(governor.budgetBytes * 0.04)));
     const plan = planSparseTileClosurePool(width, height, hasExtended, hasSlab2, {
       maxStorageBytes,
       ...closureProfile,
-      ...(denseClosure ? { slab1Ratio: 1, slab2Ratio: hasSlab2 ? 1 : 0 } : {})
+      ...(fullSingleWaveEligible ? { slab1Ratio: 1, slab2Ratio: hasSlab2 ? 1 : 0 } : {})
     });
     const { closurePool, closureCtrl } = this.allocateClosureStorage(plan, maxStorageBytes);
     this.track(rt0, "texture", width * height * 4);
@@ -787,15 +812,20 @@ export class NativeSurface {
     const addHeadroom = (px: number) =>
       maxPixels >= 262144 ? Math.min(maxPixels, Math.ceil(px * 1.18) + 4096) : px;
     const obsS1 = addHeadroom(observation.slab1Pixels);
-    const snapFullS1 = !hasSlab2 && maxPixels >= 262144 && obsS1 >= Math.floor(maxPixels * 0.45) ? maxPixels : obsS1;
     const obsS2 = Math.min(obsS1, addHeadroom(observation.slab2Pixels ?? 0));
+    const snapFullS1 =
+      maxPixels >= 262144 &&
+      obsS1 >= Math.floor(maxPixels * 0.45) &&
+      (!hasSlab2 || (maxPixels + obsS2) * 16 <= maxStorageBytes * 0.5)
+        ? maxPixels
+        : obsS1;
     const next = planSparseTileClosurePool(slot.width, slot.height, true, hasSlab2, {
       maxStorageBytes,
       hasEon: previous.eonBytes > 0,
       hasSlab1: true,
       hasF90Tail: previous.f90TailWordBase > 0,
       ...(hasSlab2
-        ? { observedDualSlabPixels: [obsS1, obsS2] as const }
+        ? { observedDualSlabPixels: [snapFullS1, obsS2] as const }
         : { observedSingleSlabPixels: snapFullS1 })
     });
     this.closureCapacityObservation = null;
@@ -810,16 +840,10 @@ export class NativeSurface {
       return slot;
     }
 
-    // The existing frame-role allocation will rebuild its binding recipe. Count
-    // that full transient overlap plus both old/new closure pools before admitting
-    // the growth; keep the original hard/soft device envelope. Reuse the actual
-    // RT0..RT2 and lobe textures (no duplicate full-screen MRT allocation).
+    // replaceOwnedClosureStorage swaps ONLY closurePool + closureCtrl (zero duplicate RT0..RT2 / HDR / localDirect).
     const oldAllocation = this.state?.allocation;
     if (!oldAllocation || oldAllocation.deferredGbuf !== slot.gbuf) return slot;
-    const rebuiltBytes = oldAllocation.resources.reduce((total, resource) => total + resource.size, 0) +
-      (oldAllocation.ownedHdr ? slot.width * slot.height * 8 : 0) +
-      (oldAllocation.deferredLocalDirect ? slot.width * slot.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES : 0);
-    const newOverlap = next.totalBytes + next.ctrlBytes + rebuiltBytes;
+    const newOverlap = next.totalBytes + next.ctrlBytes;
     if (newOverlap > governor.normalTransientOverlapBytes) {
       return slot;
     }

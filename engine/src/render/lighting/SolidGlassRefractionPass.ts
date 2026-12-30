@@ -140,10 +140,12 @@ export interface SolidGlassRefractionEncodeInput {
   readonly maxActiveTilesHint?: number;
   /** Same-frame outward certified source-pixel union; not a previous GPU count. */
   readonly maxReceiverPixelsHint?: number;
-  /** 32-bit horizontal screen-column mask where >=2 refractive AABBs overlap or a non-convex mesh projects. */
+  /** 32-bit 8x4 screen-tile mask where >=2 refractive AABBs overlap or a non-convex thick mesh projects. */
   readonly nestedColsMask?: number;
   /** True when >=2 refractive objects are visible in the frustum (enables lateral prism TIR multi-slab on thick solids). */
   readonly hasMultipleRefractives?: boolean;
+  /** True when >=2 refractive AABBs overlap in 3D world space (gates secondary overlap_probe inside solid slabs). */
+  readonly has3dRefractiveOverlap?: boolean;
   readonly revertGlassImprovements?: boolean;
   /** Capture-only transmission delta buffer (`width * height * 8 B`); null/undefined in production. */
   readonly transmissionTermsBuffer?: GPUBuffer | null;
@@ -1181,6 +1183,7 @@ export class SolidGlassRefractionPass {
         maxActiveTiles: traceRec.maxTiles,
         nestedColsMask: input.nestedColsMask,
         hasMultipleRefractives: input.hasMultipleRefractives,
+        has3dRefractiveOverlap: input.has3dRefractiveOverlap,
         punctualLights: input.punctualLights,
         revertDoubleFog: revert,
         revertOffscreenSky: revert,
