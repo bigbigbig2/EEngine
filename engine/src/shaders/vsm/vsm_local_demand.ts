@@ -10,19 +10,25 @@ export const LOCAL_VSM_FOOTPRINT_SUPPORT_WGSL = /* wgsl */ `
 // vertices while w is positive. An interval that crosses w=0 cannot justify
 // a narrow footprint; use the full intersecting face, never clamp away support.
 struct DemandRect { lo: vec2f, hi: vec2f, valid: bool }
-fn demand_project_rect(proj: mat4x4f, center: vec3f, extent: vec3f) -> DemandRect {
-  let c = proj * vec4f(center, 1.0);
-  let e = abs(proj[0]) * extent.x + abs(proj[1]) * extent.y + abs(proj[2]) * extent.z;
-  let a = c - e; let b = c + e;
+fn demand_project_rect_from_clip(c: vec4f, e: vec4f) -> DemandRect {
+  let a = c - e;
+  let b = c + e;
   if b.w <= 1e-4 || a.x > b.w || b.x < -b.w || a.y > b.w || b.y < -b.w {
     return DemandRect(vec2f(0.0), vec2f(0.0), false);
   }
-  if a.w <= 1e-4 { return DemandRect(vec2f(0.0), vec2f(0.999999), true); }
+  if a.w <= 1e-4 {
+    return DemandRect(vec2f(0.0), vec2f(0.999999), true);
+  }
   let n0 = min(min(a.xy / a.w, a.xy / b.w), min(b.xy / a.w, b.xy / b.w));
   let n1 = max(max(a.xy / a.w, a.xy / b.w), max(b.xy / a.w, b.xy / b.w));
   let lo = clamp(vec2f(n0.x * 0.5 + 0.5, 0.5 - n1.y * 0.5), vec2f(0.0), vec2f(0.999999));
   let hi = clamp(vec2f(n1.x * 0.5 + 0.5, 0.5 - n0.y * 0.5), vec2f(0.0), vec2f(0.999999));
   return DemandRect(lo, hi, true);
+}
+fn demand_project_rect(proj: mat4x4f, center: vec3f, extent: vec3f) -> DemandRect {
+  let c = proj * vec4f(center, 1.0);
+  let e = abs(proj[0]) * extent.x + abs(proj[1]) * extent.y + abs(proj[2]) * extent.z;
+  return demand_project_rect_from_clip(c, e);
 }
 fn demand_mip(world_pixel: f32, base_texel: f32) -> u32 {
   return min(u32(floor(log2(max((1.5 * world_pixel) / max(base_texel,1e-6), 1.0)))), LOCAL_VSM_MIP_COUNT - 1u);
@@ -201,13 +207,15 @@ fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) ->
   let ee=abs(proj[0])*expanded.x+abs(proj[1])*expanded.y+abs(proj[2])*expanded.z;
   let ew=clip.w-ee.w;
   if ew<=1e-4 || abs(clip.x)+ee.x>=ew || abs(clip.y)+ee.y>=ew { return false; }
-  let rect=demand_project_rect(proj,center,expanded);
+  let rect=demand_project_rect_from_clip(clip,ee);
   if !rect.valid { return false; }
   let ax=f32(local_vsm_mip_axis(m0));
   let size=vec2u(rect.hi*ax)-vec2u(rect.lo*ax)+vec2u(1u);
   // This only selects work organization, not mip or physical tap coverage.
-  // For wide or seam-crossing tiles preserve actual per-receiver publication.
-  if size.x*size.y>4u { return false; }
+  // Continuous surface patches (extent <= 1.5 * support) safely cover up to 3x3 PCSS pages at the tile level;
+  // wide depth-discontinuity or seam-crossing tiles preserve per-receiver publication.
+  let max_env_pages = select(4u, 9u, dot(extent, extent) <= 2.25 * support * support);
+  if size.x*size.y>max_env_pages { return false; }
   demand_mark_rect(face,m0,rect);
   demand_root_prefetch(face,rect,m0,demand_light_moving(header,constants.partition_and_flags.w));
   return true;
@@ -315,15 +323,21 @@ fn main(
       let closest = clamp(light_pos_range.xyz, tile_min, tile_max);
       let delta = closest - light_pos_range.xyz;
       let range = light_pos_range.w;
-      if (dot(delta, delta) <= range * range && demand_tile_may_have_source(source_optics[lane*2u],source_optics[lane*2u+1u].xyz,header,tile_min,tile_max,light_pos_range.xyz)) {
-        if demand_try_envelope(header,tile_min,tile_max) {
-          if lane<32u { atomicOr(&wg_envelope_mask,1u<<lane); }
-          else { atomicOr(&wg_envelope_mask_hi,1u<<(lane-32u)); }
-        }
-        if (lane < 32u) {
-          atomicOr(&wg_light_mask_lo, 1u << lane);
+      let opt0 = source_optics[lane * 2u];
+      let opt1 = source_optics[lane * 2u + 1u];
+      if (dot(delta, delta) <= range * range && demand_tile_may_have_source(opt0, opt1.xyz, header, tile_min, tile_max, light_pos_range.xyz)) {
+        if demand_try_envelope(header, tile_min, tile_max) {
+          if lane < 32u {
+            atomicOr(&wg_envelope_mask, 1u << lane);
+          } else {
+            atomicOr(&wg_envelope_mask_hi, 1u << (lane - 32u));
+          }
         } else {
-          atomicOr(&wg_light_mask_hi, 1u << (lane - 32u));
+          if (lane < 32u) {
+            atomicOr(&wg_light_mask_lo, 1u << lane);
+          } else {
+            atomicOr(&wg_light_mask_hi, 1u << (lane - 32u));
+          }
         }
       }
     }
@@ -334,10 +348,13 @@ fn main(
     return;
   }
 
-  let cam_dist = max(length(world_pos - constants.camera_pos_fov.xyz), 0.15);
-  let world_pixel = cam_dist * max(constants.camera_pos_fov.w, 1e-5);
   let mask_lo = atomicLoad(&wg_light_mask_lo) & ~atomicLoad(&wg_envelope_mask);
   let mask_hi = atomicLoad(&wg_light_mask_hi) & ~atomicLoad(&wg_envelope_mask_hi);
+  if ((mask_lo | mask_hi) == 0u) {
+    return;
+  }
+  let cam_dist = max(length(world_pos - constants.camera_pos_fov.xyz), 0.15);
+  let world_pixel = cam_dist * max(constants.camera_pos_fov.w, 1e-5);
 
   for (var half = 0u; half < 2u; half++) {
     var mask = select(mask_hi, mask_lo, half == 0u);
@@ -351,11 +368,12 @@ fn main(
       if (face_count == 0u || first_face >= constants.viewport_and_lights.w) {
         continue;
       }
-      let light_pos = face_projections[first_face].light_pos_and_range.xyz;
-      let light_range = face_projections[first_face].light_pos_and_range.w;
+      let pos_range = face_projections[first_face].light_pos_and_range;
+      let light_pos = pos_range.xyz;
+      let light_range = pos_range.w;
       let to_receiver = world_pos - light_pos;
       let dist2 = dot(to_receiver, to_receiver);
-      if (dist2 > light_range * light_range || dist2 < 1e-8 || !demand_has_positive_source(source_optics[light_idx*2u],source_optics[light_idx*2u+1u].xyz,header,world_pos,light_pos)) {
+      if (dist2 > light_range * light_range || dist2 < 1e-8 || !demand_has_positive_source(source_optics[light_idx * 2u], source_optics[light_idx * 2u + 1u].xyz, header, world_pos, light_pos)) {
         continue;
       }
 
@@ -388,16 +406,34 @@ fn main(
       let pe=abs(proj.light_view_proj[0])*support+abs(proj.light_view_proj[1])*support+abs(proj.light_view_proj[2])*support;
       let inside=clip.w-pe.w>1e-4 && abs(clip.x)+pe.x<clip.w-pe.w && abs(clip.y)+pe.y<clip.w-pe.w;
       // The common non-seam pixel does not loop five irrelevant cube faces.
-      let first_j=select(0u,face_offset,inside);
-      let end_j=select(face_count,face_offset+1u,inside);
-      for(var j=first_j; j<end_j; j++) {
-        let qface=first_face+j;
-        if qface>=constants.viewport_and_lights.w { break; }
-        let qproj=face_projections[qface].light_view_proj;
-        let rect=demand_project_rect(qproj,world_pos,extent);
+      let first_j = select(0u, face_offset, inside);
+      let end_j = select(face_count, face_offset + 1u, inside);
+      let is_moving = demand_light_moving(header, ctrl_flags);
+      if (inside) {
+        let rect = demand_project_rect_from_clip(clip, pe);
+        if (rect.valid) {
+          demand_mark_rect(face_idx, mip, rect);
+          demand_root_prefetch(face_idx, rect, mip, is_moving);
+        }
+        continue;
+      }
+      for (var j = first_j; j < end_j; j++) {
+        if (face_count == 6u && j == (face_offset ^ 1u) && clip.w > support + 1e-3) {
+          continue;
+        }
+        let qface = first_face + j;
+        if qface >= constants.viewport_and_lights.w {
+          break;
+        }
+        var rect: DemandRect;
+        if (j == face_offset) {
+          rect = demand_project_rect_from_clip(clip, pe);
+        } else {
+          rect = demand_project_rect(face_projections[qface].light_view_proj, world_pos, extent);
+        }
         if rect.valid {
-          demand_mark_rect(qface,mip,rect);
-          demand_root_prefetch(qface,rect,mip,demand_light_moving(header,ctrl_flags));
+          demand_mark_rect(qface, mip, rect);
+          demand_root_prefetch(qface, rect, mip, is_moving);
         }
       }
     }

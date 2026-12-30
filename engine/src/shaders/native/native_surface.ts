@@ -2440,7 +2440,7 @@ ${microMaterial}
   var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   ${
     deferred
-      ? `if (route.w != 0u) {
+      ? `if (route.w == 1u) {
     let tiles_x = atomicLoad(&deferred_closure_pool[0u]);
     let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;
@@ -2524,8 +2524,13 @@ ${microMaterial}
     return;
   }
   let tile_broadcast = tb_mode == 1u;
-  if (route.w == 0u && !tile_broadcast && lane_active) {
-    lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+  if (route.w != 1u && !tile_broadcast && lane_active) {
+    let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+    lane_key = select(
+      raw_key,
+      vec2u(raw_key.x, raw_key.y & 0x7fffffffu),
+      route.w != 0u && !all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY)
+    );
   }`
       : `let record = (route.x + route.z) * 8u;
   pixel_count = native_tiles[record + 1u];
@@ -2569,7 +2574,7 @@ ${sharedCachePopulate}
   var in_bounds = all(pixel < settings.dimensions.xy);
   ${
     deferred
-      ? `if (route.w != 0u) {
+      ? `if (route.w == 1u) {
     let tiles_x = atomicLoad(&deferred_closure_pool[0u]);
     let wave_count = atomicLoad(&deferred_closure_ctrl[14u]);
     let linear_wg = group.y * 256u + group.x;

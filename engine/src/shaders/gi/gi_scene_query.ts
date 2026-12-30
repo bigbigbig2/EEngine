@@ -323,6 +323,53 @@ fn gi_spread30(input: u32) -> u32 {
 }
 `;
 
+export const GI_LBVH_BOUNDS_WGSL = /* wgsl */ `
+${GI_SCENE_LBVH_WGSL}
+@group(0) @binding(0) var<storage, read> gi_bounds: array<vec4f>;
+@group(0) @binding(1) var<storage, read> gi_source: array<EEngineInstanceRecord>;
+@group(0) @binding(2) var<storage, read> gi_transform: array<GeometryQueryInstance>;
+@group(0) @binding(3) var<storage, read_write> gi_scene_bounds: array<vec4f>;
+@group(0) @binding(4) var<uniform> gi_limits: vec4u;
+
+var<workgroup> wg_lbvh_bmin: array<vec3f, 256>;
+var<workgroup> wg_lbvh_bmax: array<vec3f, 256>;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_scene_bounds(@builtin(local_invocation_id) lid: vec3u) {
+  var bmin = vec3f(1.0e30);
+  var bmax = vec3f(-1.0e30);
+  let count = gi_limits.x;
+  for (var i = lid.x; i < count; i += 256u) {
+    if ((gi_source[i].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u &&
+        (gi_transform[i].shardGenerationMaskFlags[3] & 0x80000000u) == 0u &&
+        gi_transform[i].shardGenerationMaskFlags[2] != 0u) {
+      let lo = gi_bounds[i * 2u].xyz;
+      let hi = gi_bounds[i * 2u + 1u].xyz;
+      if (lo.x > -1.0e20 && hi.x < 1.0e20 && all(lo <= hi)) {
+        let c = lo * 0.5 + hi * 0.5;
+        bmin = min(bmin, c);
+        bmax = max(bmax, c);
+      }
+    }
+  }
+  wg_lbvh_bmin[lid.x] = bmin;
+  wg_lbvh_bmax[lid.x] = bmax;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (lid.x < s) {
+      wg_lbvh_bmin[lid.x] = min(wg_lbvh_bmin[lid.x], wg_lbvh_bmin[lid.x + s]);
+      wg_lbvh_bmax[lid.x] = max(wg_lbvh_bmax[lid.x], wg_lbvh_bmax[lid.x + s]);
+    }
+    workgroupBarrier();
+  }
+  if (lid.x == 0u) {
+    let valid = wg_lbvh_bmin[0].x <= wg_lbvh_bmax[0].x;
+    gi_scene_bounds[0] = vec4f(select(vec3f(-64.0), wg_lbvh_bmin[0], valid), 0.0);
+    gi_scene_bounds[1] = vec4f(select(vec3f(64.0), wg_lbvh_bmax[0], valid), 0.0);
+  }
+}
+`;
+
 export const GI_LBVH_MORTON_WGSL = /* wgsl */ `
 ${GI_SCENE_LBVH_WGSL}
 @group(0) @binding(0) var<storage, read> gi_bounds: array<vec4f>;
@@ -331,6 +378,7 @@ ${GI_SCENE_LBVH_WGSL}
 @group(0) @binding(3) var<storage, read_write> gi_keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> gi_vals: array<u32>;
 @group(0) @binding(5) var<uniform> gi_limits: vec4u;
+@group(0) @binding(6) var<storage, read> gi_scene_bounds: array<vec4f>;
 
 @compute @workgroup_size(256)
 fn gi_lbvh_morton(@builtin(global_invocation_id) id: vec3u) {
@@ -339,6 +387,9 @@ fn gi_lbvh_morton(@builtin(global_invocation_id) id: vec3u) {
   if index >= leafCount { return; }
   var key = 0xffffffffu;
   if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
+    let sceneMin = gi_scene_bounds[0].xyz;
+    let sceneMax = gi_scene_bounds[1].xyz;
+    let invSceneSpan = vec3f(1023.0) / max(sceneMax - sceneMin, vec3f(1.0e-3));
     var low = vec3f(-3.0e30);
     var high = vec3f(3.0e30);
     if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) == 0u &&
@@ -346,8 +397,9 @@ fn gi_lbvh_morton(@builtin(global_invocation_id) id: vec3u) {
       low = gi_bounds[index * 2u].xyz;
       high = gi_bounds[index * 2u + 1u].xyz;
     }
-    let center = clamp((low * 0.5 + high * 0.5 + 64.0) * (1023.0 / 128.0), vec3f(0.0), vec3f(1023.0));
-    let coord = vec3u(center);
+    let unbounded = low.x <= -1.0e20 || high.x >= 1.0e20;
+    let center = select(low * 0.5 + high * 0.5, (sceneMin + sceneMax) * 0.5, unbounded);
+    let coord = vec3u(clamp((center - sceneMin) * invSceneSpan, vec3f(0.0), vec3f(1023.0)));
     key = gi_spread30(coord.x) | (gi_spread30(coord.y) << 1u) | (gi_spread30(coord.z) << 2u);
   }
   gi_keys[index] = key;

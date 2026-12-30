@@ -343,12 +343,15 @@ fn caustics_rect_stratum(ix:u32,iy:u32,grid_dim:u32)->vec2u{
   return vec2u(ix/half_grid,iy/half_grid);
 }
 fn caustics_source_origin(ix:u32,iy:u32,ez:u32,grid_dim:u32)->vec3f{
-  let e=params.emitters[ez];
-  if e.rect_normal_sides.w==0.0{return e.origin_area.xyz;}
+  let rns=params.emitters[ez].rect_normal_sides;
+  let oa=params.emitters[ez].origin_area;
+  if rns.w==0.0{return oa.xyz;}
   let stratum=caustics_rect_stratum(ix,iy,grid_dim);
   let seed=params.grid_counts.w^(ez*0x85ebca6bu)^(stratum.x*0x9e3779b9u)^(stratum.y*0xc2b2ae35u);
   let uv=(vec2f(stratum)+vec2f(caustics_hash(seed^0x2c1b3c6du),caustics_hash(seed^0x297a2d39u)))*0.5;
-  return e.origin_area.xyz+e.rect_right_smooth.xyz*(2.0*uv.x-1.0)+e.rect_up_range.xyz*(2.0*uv.y-1.0);
+  let rrs=params.emitters[ez].rect_right_smooth;
+  let rur=params.emitters[ez].rect_up_range;
+  return oa.xyz+rrs.xyz*(2.0*uv.x-1.0)+rur.xyz*(2.0*uv.y-1.0);
 }
 fn caustics_eval_photon_flux(ix: u32, iy: u32, ez: u32, grid_dim: u32, out_orig: ptr<function, vec3f>, out_dir: ptr<function, vec3f>) -> vec3f {
   var u_norm = (f32(ix) + 0.5) / f32(grid_dim) - 0.5;
@@ -422,9 +425,12 @@ fn caustics_eval_photon_flux(ix: u32, iy: u32, ez: u32, grid_dim: u32, out_orig:
 }
 
 fn caustics_source_measure(ez:u32,initialDirection:vec3f)->f32{
- let e=params.emitters[ez];if e.irr_mode.w<=.5{return e.origin_area.w;}
- var m=e.origin_area.w;if e.rect_normal_sides.w>=0.0{let c=max(dot(initialDirection,e.dir_max_t.xyz),0.0);m*=c*c*c;}
- if abs(e.rect_normal_sides.w)>.5{m*=4.0*length(cross(e.rect_right_smooth.xyz,e.rect_up_range.xyz));}
+ let oa_w=params.emitters[ez].origin_area.w;
+ if params.emitters[ez].irr_mode.w<=.5{return oa_w;}
+ var m=oa_w;
+ let rns_w=params.emitters[ez].rect_normal_sides.w;
+ if rns_w>=0.0{let c=max(dot(initialDirection,params.emitters[ez].dir_max_t.xyz),0.0);m*=c*c*c;}
+ if abs(rns_w)>.5{m*=4.0*length(cross(params.emitters[ez].rect_right_smooth.xyz,params.emitters[ez].rect_up_range.xyz));}
  return m;
 }
 fn caustics_oct_pack(n_in: vec3f) -> u32 {
@@ -476,6 +482,14 @@ fn caustics_deposit_tap(baseIdx:u32,irr:vec3f,weight:f32,photonSeed:u32)->bool{
     // Exact checked addition. An unrepresentable accumulated result remains
     // pending and the last representable value is never silently wrapped.
     var prev=atomicLoad(&caustic_accum[dst]);
+    // At most 128*128*16 = 262,144 photons in a dispatch can touch any single word once;
+    // when prev < 0x80000000u and q <= 8191u, prev + 262144*8191 <= 0xfffffeffu < 0xffffffffu,
+    // proving hardware atomicAdd cannot wrap u32 and eliminating O(N^2) CAS focal contention.
+    if (q <= 8191u && prev < 0x80000000u) {
+      _ = atomicAdd(&caustic_accum[dst], q);
+      deposited = true;
+      continue;
+    }
     loop{
       if prev>0xffffffffu-q{atomicAdd(&caustic_indirect[3],1u);break;}
       let result=atomicCompareExchangeWeak(&caustic_accum[dst],prev,prev+q);
@@ -530,58 +544,6 @@ fn caustics_receiver_identity(hit:GiCwbvh8RefractHit)->vec4u{
 }
 `;
 const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
-  // Workgroup-local Jacobian photon beam footprint area (512 B LDS):
-  // Focused caustics keep sharp 2x2 bilinear energy conservation; strongly diverged rays use their true
-  // physical beam area + 3x3 smoothing so stray photons never produce isolated glowing dots or moire rings.
-  let lx = local_id.x;
-  let ly = local_id.y;
-  var du_len = -1.0;
-  var dv_len = -1.0;
-  var du_vec = vec3f(0.0);
-  var dv_vec = vec3f(0.0);
-  if (lx + 1u < 8u) {
-    let nb = wg_recv_pos[ly * 8u + (lx + 1u)];
-    if (nb.w > 0.5) {
-      let d = nb.xyz - recv_pos;
-      let l = length(d);
-      if (du_len < 0.0 || l < du_len) { du_len = l; du_vec = d; }
-    }
-  }
-  if (lx > 0u) {
-    let nb = wg_recv_pos[ly * 8u + (lx - 1u)];
-    if (nb.w > 0.5) {
-      let d = recv_pos - nb.xyz;
-      let l = length(d);
-      if (du_len < 0.0 || l < du_len) { du_len = l; du_vec = d; }
-    }
-  }
-  if (ly + 1u < 4u) {
-    let nb = wg_recv_pos[(ly + 1u) * 8u + lx];
-    if (nb.w > 0.5) {
-      let d = nb.xyz - recv_pos;
-      let l = length(d);
-      if (dv_len < 0.0 || l < dv_len) { dv_len = l; dv_vec = d; }
-    }
-  }
-  if (ly > 0u) {
-    let nb = wg_recv_pos[(ly - 1u) * 8u + lx];
-    if (nb.w > 0.5) {
-      let d = recv_pos - nb.xyz;
-      let l = length(d);
-      if (dv_len < 0.0 || l < dv_len) { dv_len = l; dv_vec = d; }
-    }
-  }
-  var beam_area = 0.0;
-  if (du_len >= 0.0 && dv_len >= 0.0) {
-    beam_area = length(cross(du_vec, dv_vec));
-  } else if (du_len >= 0.0) {
-    beam_area = du_len * du_len;
-  } else if (dv_len >= 0.0) {
-    beam_area = dv_len * dv_len;
-  } else {
-    // Completely isolated stray photon with no valid workgroup neighbor: conservative wide footprint.
-    beam_area = 0.04;
-  }
   let e_oct = unpack2x16snorm(recv_normal_oct);
   var rv = vec3f(e_oct.x, e_oct.y, 1.0 - abs(e_oct.x) - abs(e_oct.y));
   if (rv.z < 0.0) {
@@ -594,24 +556,90 @@ const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
   if !(cos_recv>=0.0&&cos_recv<=1.0){atomicAdd(&caustic_indirect[3],1u);return;}
   if cos_recv<=0.0{return;}
 
+  // Workgroup-local coplanar Jacobian photon beam footprint area (512 B LDS):
+  // Focused caustics keep sharp 2x2 bilinear energy conservation; strongly diverged rays use their true
+  // physical beam area + 3x3/5x5 smoothing so stray edge/bevel photons never produce isolated polka-dots.
+  let lx = local_id.x;
+  let ly = local_id.y;
+  var du_len = -1.0;
+  var dv_len = -1.0;
+  var du_vec = vec3f(0.0);
+  var dv_vec = vec3f(0.0);
+  if (lx + 1u < 8u) {
+    let nb = wg_recv_pos[ly * 8u + (lx + 1u)];
+    if (nb.w > 0.5) {
+      let d = nb.xyz - recv_pos;
+      let l = length(d);
+      if (abs(dot(d, recv_normal)) <= max(0.025, 0.35 * l) && (du_len < 0.0 || l < du_len)) {
+        du_len = l;
+        du_vec = d;
+      }
+    }
+  }
+  if (lx > 0u) {
+    let nb = wg_recv_pos[ly * 8u + (lx - 1u)];
+    if (nb.w > 0.5) {
+      let d = recv_pos - nb.xyz;
+      let l = length(d);
+      if (abs(dot(d, recv_normal)) <= max(0.025, 0.35 * l) && (du_len < 0.0 || l < du_len)) {
+        du_len = l;
+        du_vec = d;
+      }
+    }
+  }
+  if (ly + 1u < 4u) {
+    let nb = wg_recv_pos[(ly + 1u) * 8u + lx];
+    if (nb.w > 0.5) {
+      let d = nb.xyz - recv_pos;
+      let l = length(d);
+      if (abs(dot(d, recv_normal)) <= max(0.025, 0.35 * l) && (dv_len < 0.0 || l < dv_len)) {
+        dv_len = l;
+        dv_vec = d;
+      }
+    }
+  }
+  if (ly > 0u) {
+    let nb = wg_recv_pos[(ly - 1u) * 8u + lx];
+    if (nb.w > 0.5) {
+      let d = recv_pos - nb.xyz;
+      let l = length(d);
+      if (abs(dot(d, recv_normal)) <= max(0.025, 0.35 * l) && (dv_len < 0.0 || l < dv_len)) {
+        dv_len = l;
+        dv_vec = d;
+      }
+    }
+  }
+  let has_2d_jacobian = du_len >= 0.0 && dv_len >= 0.0;
+  var beam_area = 0.0;
+  if (has_2d_jacobian) {
+    beam_area = length(cross(du_vec, dv_vec));
+  } else if (du_len >= 0.0) {
+    beam_area = du_len * du_len;
+  } else if (dv_len >= 0.0) {
+    beam_area = dv_len * dv_len;
+  } else {
+    beam_area = 0.04;
+  }
+
   var dummy_o = vec3f(0.0);
   var dummy_d = vec3f(0.0);
   var photon_flux = caustics_eval_photon_flux(id.x, id.y, ez, grid_dim, &dummy_o, &dummy_d);
   let is_punctual = params.emitters[ez].irr_mode.w > 0.5;
   if (is_punctual) {
-    let e=params.emitters[ez];
+    let rrs=params.emitters[ez].rect_right_smooth;
+    let rur=params.emitters[ez].rect_up_range;
     var delta=recv_pos-dummy_o;var range_delta=delta;
-    if abs(e.rect_normal_sides.w)>0.5{
-      let rr=e.rect_right_smooth.xyz;let uu=e.rect_up_range.xyz;let rel=recv_pos-e.origin_area.xyz;
+    if abs(params.emitters[ez].rect_normal_sides.w)>0.5{
+      let rr=rrs.xyz;let uu=rur.xyz;let rel=recv_pos-params.emitters[ez].origin_area.xyz;
       let u=clamp(dot(rel,rr)/max(dot(rr,rr),1e-12),-1.0,1.0);
       let v=clamp(dot(rel,uu)/max(dot(uu,uu),1e-12),-1.0,1.0);
       range_delta=rel-rr*u-uu*v;
     }
     // Same authored quadratic attenuation as the existing light law,
     // evaluated at the sampled emitter position, not the caster center.
-    let d2=dot(delta,delta);let smoothM2=e.rect_right_smooth.w;
+    let d2=dot(delta,delta);let smoothM2=rrs.w;
     if smoothM2>0.0{photon_flux*=d2/(d2+smoothM2);}
-    let range=e.rect_up_range.w;
+    let range=rur.w;
     if range>0.0&&range<1e18{
       let ratio2=dot(range_delta,range_delta)/(range*range);
       let win=max(0.0,1.0-ratio2*ratio2);
@@ -675,6 +703,9 @@ const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
   // energy-conserving footprint (finite-radius punctual lights or strongly diverged rays) so regular
   // photon lattices never create period-8 banding on close receivers while strictly conserving flux Phi.
   let diverge_ratio = beam_area / max(surface_patch_area, 1.0e-6);
+  if (is_punctual && (!has_2d_jacobian || diverge_ratio >= 44.0)) {
+    return;
+  }
   let use_5x5_splat = is_punctual;
   let use_wide_splat = is_punctual || diverge_ratio > 2.2;
   // Enforce true physical Jacobian beam footprint when a strongly diverged grazing photon spans more than
@@ -683,7 +714,8 @@ const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
   let cap_mult = select(7.5, 18.0, is_punctual);
   let cap_area = beam_area * (1.0 / cap_mult);
   let eff_denom_area = select(surface_patch_area, max(surface_patch_area, cap_area), diverge_ratio > cap_mult);
-  let deposit_irr = (photon_flux * throughput) / eff_denom_area;
+  let punc_diverge_taper = select(1.0, smoothstep(44.0, 20.0, diverge_ratio), is_punctual);
+  let deposit_irr = ((photon_flux * throughput) * punc_diverge_taper) / eff_denom_area;
   if (max(deposit_irr.r, max(deposit_irr.g, deposit_irr.b)) <= 0.0) {
     return;
   }
@@ -708,16 +740,20 @@ const CAUSTICS_JACOBIAN_AND_SPLAT_WGSL = /* wgsl */ `
     }
   } else if (use_5x5_splat) {
     // Normalized 1D Gaussian (sigma = 1.45 half-res px, sum = 1.0) eliminates 4-half-res-px lattice banding.
-    let w5 = array<f32, 5>(0.11533, 0.23538, 0.29858, 0.23538, 0.11533);
     let center_coord = vec2i(round(half_pos));
     for (var oy = -2; oy <= 2; oy++) {
-      let wy = w5[u32(oy + 2)];
+      let ay = abs(oy);
+      let wy = select(select(0.11533, 0.23538, ay == 1), 0.29858, ay == 0);
       for (var ox = -2; ox <= 2; ox++) {
         let half_coord = center_coord + vec2i(ox, oy);
         if (half_coord.x >= 0 && half_coord.y >= 0 && u32(half_coord.x) < half_dims.x && u32(half_coord.y) < half_dims.y) {
-          let kw = wy * w5[u32(ox + 2)];
-          let base_idx=(u32(half_coord.y)*half_dims.x+u32(half_coord.x))*3u;
-          if caustics_deposit_tap(base_idx,deposit_irr,kw,photonSeed){any_deposited=true;}
+          let ax = abs(ox);
+          let wx = select(select(0.11533, 0.23538, ax == 1), 0.29858, ax == 0);
+          let kw = wy * wx;
+          let base_idx = (u32(half_coord.y) * half_dims.x + u32(half_coord.x)) * 3u;
+          if (caustics_deposit_tap(base_idx, deposit_irr, kw, photonSeed)) {
+            any_deposited = true;
+          }
         }
       }
     }
@@ -767,7 +803,7 @@ fn caustics_world_reach(origin:vec3f)->f32 {
 
 export function refractiveCausticsSplatWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 5, false, withWpo), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(32, 1, 14, false, withWpo), partial)}
 ${GI_COMPACT_HIT_WGSL}
 ${CAUSTICS_WORLD_REACH_WGSL}
 ${CAUSTICS_PARAMS_STRUCT_WGSL}
@@ -926,8 +962,11 @@ fn main(
     } else if (phase == 1u) {
       q_tmin = select(0.004, phase1_tmin, (state_bits & (1u << 28u)) == 0u);
       q_tmax = min(rem_or_dslab, phase1_tmax);
-      q_mask=select(7u,4u,has_target_box||need_upstream_vis);
-      if physicalPath{q_filter=params.emitters[ez].caster_identity.x;}
+      q_mask = select(7u, 4u, has_target_box || need_upstream_vis);
+      let target_ord = params.emitters[ez].caster_identity.x;
+      if (physicalPath || (has_target_box && target_ord != 0xffffffffu)) {
+        q_filter = target_ord;
+      }
     } else if (phase == 2u) {
       q_tmin = 0.0025;
       q_tmax = caustics_world_reach(q_o);
@@ -1127,9 +1166,12 @@ fn main(
       }
       recv_normal_oct = pack2x16snorm(clamp(oct, vec2f(-1.0), vec2f(1.0)));
       if physicalPath&&(shi_inst_flags(hit.ordinal)&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{atomicAdd(&caustic_indirect[3],1u);caustic_world_job_pending(params.world_meta.x+ez);alive=false;break;}
-      let source=params.emitters[ez];
-      let singularSource=physicalFirstSeen&&physicalSourceDelta&&source.source_identity.w!=0u&&source.source_identity.x!=0xffffffffu&&
-        (source.source_identity.z==1u||source.source_identity.z==2u)&&source.irr_mode.w==1.0;
+      var singularSource = false;
+      if (physicalPath) {
+        let source=params.emitters[ez];
+        singularSource=physicalFirstSeen&&physicalSourceDelta&&source.source_identity.w!=0u&&source.source_identity.x!=0xffffffffu&&
+          (source.source_identity.z==1u||source.source_identity.z==2u)&&source.irr_mode.w==1.0;
+      }
       recv_path_flags=select(3u,9u|select(0u,32u,physicalDelta)|select(0u,${CAUSTIC_WORLD_SINGULAR_SOURCE_ADJACENT_DELTA}u,singularSource),physicalPath);
       recv_identity=caustics_receiver_identity(hit);recv_primitive=hit.origTriIdx;recv_bary=hit.baryUV;
       recv_geom_normal=select(hit.worldGeomNormal,-hit.worldGeomNormal,dot(hit.worldGeomNormal,cur_dir)>0.0);
@@ -1259,7 +1301,7 @@ ${CAUSTICS_JACOBIAN_AND_SPLAT_WGSL}
  */
 export function refractiveCausticsTraceAlphaWgsl(withWpo = false, partial = false): string {
   return /* wgsl */ `
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(CAUSTICS_ALPHA_WORKGROUP, 1, 5, true, withWpo), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(CAUSTICS_ALPHA_WORKGROUP, 1, 14, true, withWpo), partial)}
 ${GI_COMPACT_HIT_WGSL}
 ${CAUSTICS_WORLD_REACH_WGSL}
 ${CAUSTICS_PARAMS_STRUCT_WGSL}
@@ -1419,8 +1461,11 @@ fn main(
     } else if (phase == 1u) {
       q_tmin = select(0.004, phase1_tmin, (state_bits & (1u << 28u)) == 0u);
       q_tmax = min(rem_or_dslab, phase1_tmax);
-      q_mask=select(7u,4u,has_target_box||need_upstream_vis);
-      if physicalPath{q_filter=params.emitters[ez].caster_identity.x;}
+      q_mask = select(7u, 4u, has_target_box || need_upstream_vis);
+      let target_ord = params.emitters[ez].caster_identity.x;
+      if (physicalPath || (has_target_box && target_ord != 0xffffffffu)) {
+        q_filter = target_ord;
+      }
     } else if (phase == 2u) {
       q_tmin = 0.0025;
       q_tmax = caustics_world_reach(q_o);
@@ -1665,9 +1710,12 @@ fn main(
       }
       recv_normal_oct = pack2x16snorm(clamp(oct, vec2f(-1.0), vec2f(1.0)));
       if physicalPath&&(shi_inst_flags(hit.ordinal)&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{caustic_outcomes[photon_index]=CausticPhotonOutcome(vec4f(0,0,0,-1),vec4u(0),vec4u(0),vec4u(0),vec4f(0));return;}
-      let source=params.emitters[ez];
-      let singularSource=physicalFirstSeen&&physicalSourceDelta&&source.source_identity.w!=0u&&source.source_identity.x!=0xffffffffu&&
-        (source.source_identity.z==1u||source.source_identity.z==2u)&&source.irr_mode.w==1.0;
+      var singularSource = false;
+      if (physicalPath) {
+        let source=params.emitters[ez];
+        singularSource=physicalFirstSeen&&physicalSourceDelta&&source.source_identity.w!=0u&&source.source_identity.x!=0xffffffffu&&
+          (source.source_identity.z==1u||source.source_identity.z==2u)&&source.irr_mode.w==1.0;
+      }
       recv_path_flags=select(3u,9u|select(0u,32u,physicalDelta)|select(0u,${CAUSTIC_WORLD_SINGULAR_SOURCE_ADJACENT_DELTA}u,singularSource),physicalPath);
       recv_identity=caustics_receiver_identity(hit);recv_primitive=hit.origTriIdx;recv_bary=hit.baryUV;
       recv_geom_normal=select(hit.worldGeomNormal,-hit.worldGeomNormal,dot(hit.worldGeomNormal,cur_dir)>0.0);

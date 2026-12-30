@@ -6,12 +6,8 @@
  */
 export const CAUSTIC_WORLD_EVENT_BYTES=96;
 export const CAUSTIC_WORLD_HEADER_BYTES=256;
-export const CAUSTIC_WORLD_PATH_SOLID_CHAIN=1;
-export const CAUSTIC_WORLD_ESTIMATOR_PROVISIONAL=2;
-export const CAUSTIC_WORLD_DIFFERENTIAL_VALID=4;
-export const CAUSTIC_WORLD_PHYSICAL_EVENT=8;
-export const CAUSTIC_WORLD_PUNCTUAL=16;
-export const CAUSTIC_WORLD_DELTA_CHAIN=32;
+export const CAUSTIC_WORLD_PATH_SOLID_CHAIN = 1;
+export const CAUSTIC_WORLD_PHYSICAL_EVENT = 8;
 /** Actual zero-radius point/spot and source-adjacent sampled Dirac interface. */
 export const CAUSTIC_WORLD_SINGULAR_SOURCE_ADJACENT_DELTA=64;
 export const CAUSTIC_WORLD_EVENT_WGSL=/* wgsl */`

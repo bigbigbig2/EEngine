@@ -2754,7 +2754,7 @@ export class GpuNativeMaterialScene {
             !this.surfaceWeather&&this.graphics.device.limits.maxColorAttachments>=2&&this.graphics.device.limits.maxColorAttachmentBytesPerSample>=32;
           const rasterOpticalSource=validOptics?giSecondaryOpticsWords(shadowOptics):undefined;
           if(rasterOpticalSource)rasterOpticalSource[7]=delta?7:6;
-          const rasterClosureCapable=this.graphics.device.limits.maxColorAttachments>=2&&this.graphics.device.limits.maxColorAttachmentBytesPerSample>=32;
+          const rasterClosureCapable=false;
           complete.push({
             ...source,
             shadowOptics,

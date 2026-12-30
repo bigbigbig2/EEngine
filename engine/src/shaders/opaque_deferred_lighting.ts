@@ -1,4 +1,3 @@
-import { giReceiverCurrentOnlyWgsl } from "./gi/gi_receiver_current.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./sssr/sssr_surface_lobes.js";
 /**
  * Wave 1 G-Buffer-First Compact Deferred Lighting Shaders.
@@ -14,9 +13,6 @@ import { SSSR_SURFACE_LOBES_WGSL } from "./sssr/sssr_surface_lobes.js";
  */
 import type { OpaqueDeferredLightingDescriptorProfile } from "../gpu/AppearanceProgramRegistry.js";
 import { NATIVE_SURFACE_DEBUG_MODE, nativeSurfaceRgbDebugModeWgsl } from "../debug/NativeSurfaceDebug.js";
-import { GPU_INSTANCE_FLAGS,GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import {VIEW_GEOMETRY_WGSL} from "../gpu/ViewGeometryAbi.js";
-import {GI_SURFACE_CACHE_LOOKUP_WGSL,GI_SURFACE_CACHE_PRIMARY_DIRECT_FEEDBACK_WGSL} from "./gi/gi_surface_cache.js";
 import {
   FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL,
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL
@@ -88,9 +84,6 @@ import {
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { vsmSamplingWgsl } from "./vsm/vsm_sampling.js";
 import { atmosphereRuntimeWgsl, atmosphereUniformSunWgsl } from "./atmosphere/runtime.js";
-import {FOG_CORE_TYPES_WGSL} from "./atmosphere/height_fog.js";
-import {FOG_ANALYTIC_EXTINCTION_WGSL,FOG_LIGHT_AIR_TRANSMITTANCE_WGSL} from "./atmosphere/fog_analytic_extinction.js";
-import {NATIVE_DIRECT_SOURCE_PIXEL_WGSL} from "./lighting/native_direct_source.js";
 import {
   LINEAR_REC2020_TO_REC709_WGSL,
   LINEAR_REC709_TO_REC2020_WGSL
@@ -2089,130 +2082,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  * Geomerics evaluation out of full-res Pass 2B into an ultra-lean ~32-VGPR half-res pass (1/4 pixels,
  * hardware `f16` SH-L1), writing albedo-free diffuse & specular GI irradiance + bilateral guide meta.
  */
-/** Half-res receiver gather shares immutable actual 241 records once per
- * logical 8x8 consumer workgroup. The original weighted C0/C1 reconstruction
- * remains exactly the same; only its texture reads change. */
-function halfGiReceiverResolvedGatherWgsl(source:string):string {
-  if (!source.includes("fn native_gi_sample(")) return source;
-  // One exact logical address per C0/C1 tap. Keep all physical pruning,
-  // weights and arithmetic (including raw1 before raw0) in the original gather.
-  const replacements=[
-    ["let logical = select(textureDimensions(native_gi_meta),(settings.dimensions.xy+vec2u(1u))/2u,gi_receiver_is_atlas(native_gi_sh0,native_gi_meta));","let receiverIsAtlas=gi_receiver_is_atlas(native_gi_sh0,native_gi_meta);\n  let receiverResolveOnce=receiverIsAtlas&&(gi_px_params.prevGrid.w&32u)==0u;\n  let logical=select(textureDimensions(native_gi_meta),(settings.dimensions.xy+vec2u(1u))/2u,receiverIsAtlas);",1],
-    ["let probe_meta = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);","let receiverAddress = gi_receiver_address(native_gi_sh0,native_gi_meta,logical,at);\n    let probe_meta = half_gi_receiver_meta(receiverAddress);",1],
-    ["let pm = gi_receiver_load_meta(native_gi_sh0,native_gi_meta,logical,at);","let receiverAddress = gi_receiver_address(native_gi_sh0,native_gi_meta,logical,at);\n      let pm = half_gi_receiver_meta(receiverAddress);",1],
-    ["gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at)","half_gi_receiver_sh1(logical,at,receiverAddress,receiverResolveOnce)",3],
-    ["gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at)","half_gi_receiver_sh0(logical,at,receiverAddress,receiverResolveOnce)",3],
-  ] as const;
-  for(const [before,after,count] of replacements){
-    if(source.split(before).length-1!==count)throw new Error("GI receiver gather source contract changed: "+before);
-    source=source.replaceAll(before,after);
-  }
-  return source;
-}
-
-const HALF_GI_RECEIVER_RESOLVED_WGSL=/* wgsl */ `
-fn half_gi_receiver_meta(addr:vec2u)->vec4f{
-  if addr.x==0u {return vec4f(0.0,0.0,1.0,-1.0);}
-  if addr.x==2u {return vec4f(0.0,0.0,1.0,-2.0);}
-  if addr.x==3u {return vec4f(0.0);}
-  return textureLoad(native_gi_meta,gi_receiver_coord(addr.y,textureDimensions(native_gi_meta).x),0);
-}
-fn half_gi_receiver_sh1(logical:vec2u,at:vec2i,addr:vec2u,resolveOnce:bool)->vec4u{
-  if !resolveOnce {
-    return gi_receiver_load_sh1(native_gi_sh0,native_gi_sh1,native_gi_meta,logical,at);
-  }
-  if addr.x!=1u{return vec4u(0u);}
-  return textureLoad(native_gi_sh1,gi_receiver_coord(addr.y,textureDimensions(native_gi_sh1).x),0);
-}
-fn half_gi_receiver_sh0(logical:vec2u,at:vec2i,addr:vec2u,resolveOnce:bool)->vec4u{
-  if !resolveOnce {
-    return gi_receiver_load_sh0(native_gi_sh0,native_gi_meta,logical,at);
-  }
-  if addr.x!=1u{return vec4u(0u);}
-  return textureLoad(native_gi_sh0,gi_receiver_coord(addr.y+gi_receiver_directory_texels(logical),textureDimensions(native_gi_sh0).x),0);
-}
-// The current-only spill owner has the status and provenance in the same
-// directory word. Never decode the address and then reload that same word.
-fn half_gi_receiver_spill_info(logical:vec2u,at:vec2u)->vec2u{
-  if (gi_px_params.prevGrid.w&32u)!=0u{return gi_receiver_spill_info(native_gi_sh0,native_gi_meta,logical,at);}
-  if !gi_receiver_is_atlas(native_gi_sh0,native_gi_meta)||any(at>=logical){return vec2u(0u);}
-  let child=(at.x&1u)+2u*(at.y&1u);
-  if child==0u{return vec2u(0u);}
-  let p=at>>vec2u(1u);let grid=gi_receiver_parent_grid(logical);
-  let word=textureLoad(native_gi_sh0,gi_receiver_coord(p.y*((grid.x+3u)/4u)+p.x/4u,textureDimensions(native_gi_sh0).x),0)[p.x&3u];
-  if ((word>>(17u+2u*(child-1u)))&3u)!=2u{return vec2u(0u);}
-  return vec2u(1u,(word>>(23u+(child-1u)*3u))&7u);
-}
-// R5.07 compact receiver execution order only. Four aligned parent rows
-// cover the exact 8x8 logical footprint; no extra global queue or output.
-// Grouping actual spill owners can delete complete physical wave work rather
-// than leave every mixed wave executing the dead ordinary representative path.
-var<workgroup> half_receiver_parent_words:array<vec4u,4>;
-var<workgroup> half_receiver_spill_rows:array<u32,4>;
-struct HalfGiReceiverLane {at:vec2u,spillInfo:vec2u,permuted:bool,groupHasSpills:bool}
-fn half_gi_select_receiver_bit(bits:u32,rankIn:u32)->u32{
-  var mask=bits;var rank=rankIn;var index=0u;
-  for(var span=16u;span>0u;span>>=1u){
-    let n=countOneBits(mask&((1u<<span)-1u));
-    let skip=select(0u,span,rank>=n);
-    rank-=select(0u,n,skip!=0u);mask>>=skip;index+=skip;
-  }
-  return index;
-}
-fn half_gi_receiver_lane(wg:vec2u,lid:u32,logical:vec2u)->HalfGiReceiverLane{
-  let origin=wg*8u;
-  // A and dense execution retain the original lane order and original reads.
-  let permute=(gi_px_params.prevGrid.w&16u)==0u&&(settings.source_payload.x&2u)!=0u&&gi_receiver_is_atlas(native_gi_sh0,native_gi_meta)&&all(gi_px_params.pixelGrid.xy==logical);
-  if !permute{return HalfGiReceiverLane(origin+vec2u(lid&7u,lid>>3u),vec2u(0u),false,false);}
-  let pg=gi_receiver_parent_grid(logical);
-  if lid<4u{
-    let parent=wg*4u+vec2u(0u,lid);
-    var words=vec4u(0u);var mask=0u;
-    if all(parent<pg){
-      let dir=parent.y*((pg.x+3u)/4u)+parent.x/4u;
-      words=textureLoad(native_gi_sh0,gi_receiver_coord(dir,textureDimensions(native_gi_sh0).x),0);
-      for(var p=0u;p<4u;p++){
-        for(var child=1u;child<4u;child++){
-          let x=2u*p+(child&1u);let y=child>>1u;
-          let at=origin+vec2u(x,2u*lid+y);
-          if all(at<logical)&&((words[p]>>(17u+2u*(child-1u)))&3u)==2u{mask|=1u<<(8u*y+x);}
-        }
-      }
-    }
-    half_receiver_parent_words[lid]=words;half_receiver_spill_rows[lid]=mask;
-  }
-  // All 64 lanes participate, including the odd-size partial boundary.
-  workgroupBarrier();
-  let spillsLo=half_receiver_spill_rows[0]|(half_receiver_spill_rows[1]<<16u);
-  let spillsHi=half_receiver_spill_rows[2]|(half_receiver_spill_rows[3]<<16u);
-  let ordinaryCount=64u-countOneBits(spillsLo)-countOneBits(spillsHi);
-  let spill=lid>=ordinaryCount;let rank=lid-select(0u,ordinaryCount,spill);
-  var lane=lid;
-  // The full compact pattern (exactly 48 spill children, all 16 parents
-  // retained) dominates actual native tiles. Derive its bijection directly.
-  if ordinaryCount==16u{
-    if spill{
-      let row=rank/12u;let slot=rank%12u;
-      lane=row*16u+select(2u*slot+1u,slot+4u,slot>=4u);
-    }else{lane=(lid>>2u)*16u+(lid&3u)*2u;}
-  }else if ordinaryCount!=64u{
-    let lo=select(~spillsLo,spillsLo,spill);let hi=select(~spillsHi,spillsHi,spill);
-    let countLo=countOneBits(lo);let upper=rank>=countLo;
-    lane=select(0u,32u,upper)+half_gi_select_receiver_bit(select(lo,hi,upper),rank-select(0u,countLo,upper));
-  }
-  let cell=vec2u(lane&7u,lane>>3u);let at=origin+cell;
-  var info=vec2u(0u);
-  if spill{
-    // Same chosen directory record, exact representative xy and dyn bit.
-    let word=half_receiver_parent_words[cell.y>>1u][cell.x>>1u];
-    let child=(cell.x&1u)+2u*(cell.y&1u);
-    info=vec2u(1u,(word>>(23u+(child-1u)*3u))&7u);
-  }
-  return HalfGiReceiverLane(at,info,true,ordinaryCount!=64u);
-}
-
-`;
-
 export function opaqueDeferredHalfResGiWgsl(
   giDiffuseWgsl: string,
   useF16 = false,
@@ -2259,9 +2128,7 @@ ${SSSR_SURFACE_LOBES_WGSL}
 @group(1) @binding(5) var environment_diffuse: texture_2d<f32>;
 @group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(15) var environment_sampler: sampler;
-${halfGiReceiverResolvedGatherWgsl(giDiffuseWgsl)}
-${giReceiverCurrentOnlyWgsl(true)}
-${HALF_GI_RECEIVER_RESOLVED_WGSL}
+${giDiffuseWgsl}
 
 fn half_gi_encode_scale() -> f32 {
   return clamp(settings.camera_position_exposure.w, 1.0e-4, 1.0e4);
@@ -2283,25 +2150,68 @@ fn half_gi_hemi_oct_encode(v: vec3f) -> vec2f {
 }
 
 // Directional support is discrete. Hardware filtering of -1 Unknown with
-// valid sky can return alpha >= 0 and fabricate support. Check each positive
-// contributing tap before evaluating exactly the existing filtered value.
-fn half_gi_supported_oct_sample(at: vec2i, oct_size_f: f32, sample_px: vec2f, inv_oct_dims: vec2f) -> vec4f {
+// valid sky can return alpha >= 0 and fabricate support. Evaluate exact
+// bilinear filtering directly from the 4 validated texels (0 extra sampler fetch).
+fn half_gi_supported_oct_sample(at: vec2i, oct_size_f: f32, sample_px: vec2f, _inv_oct_dims: vec2f) -> vec4f {
   let f = sample_px - vec2f(0.5);
   let floor_f = floor(f);
   let base = vec2i(floor_f);
   let frac = f - floor_f;
   let hi = vec2i(i32(oct_size_f) - 1);
   let tile = at * i32(oct_size_f);
-  for (var dy=0; dy<2; dy++) {
-    for (var dx=0; dx<2; dx++) {
-      let w = select(1.0-frac.x,frac.x,dx==1)*select(1.0-frac.y,frac.y,dy==1);
-      if w > 0.0 {
-        let tap = textureLoad(gi_oct_filtered, tile+clamp(base+vec2i(dx,dy),vec2i(0),hi),0);
-        if !(tap.a >= 0.0 && tap.a <= 1.0) { return vec4f(0.0,0.0,0.0,-1.0); }
-      }
-    }
+  let p00 = clamp(base, vec2i(0), hi);
+  let p11 = clamp(base + vec2i(1, 1), vec2i(0), hi);
+  let w00 = (1.0 - frac.x) * (1.0 - frac.y);
+  let w10 = frac.x * (1.0 - frac.y);
+  let w01 = (1.0 - frac.x) * frac.y;
+  let w11 = frac.x * frac.y;
+  let t00 = textureLoad(gi_oct_filtered, tile + p00, 0);
+  if (w00 > 0.0 && !(t00.a >= 0.0 && t00.a <= 1.0)) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
   }
-  return textureSampleLevel(gi_oct_filtered, gi_oct_sampler, (vec2f(tile)+sample_px)*inv_oct_dims,0.0);
+  let t10 = textureLoad(gi_oct_filtered, tile + vec2i(p11.x, p00.y), 0);
+  if (w10 > 0.0 && !(t10.a >= 0.0 && t10.a <= 1.0)) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  let t01 = textureLoad(gi_oct_filtered, tile + vec2i(p00.x, p11.y), 0);
+  if (w01 > 0.0 && !(t01.a >= 0.0 && t01.a <= 1.0)) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  let t11 = textureLoad(gi_oct_filtered, tile + p11, 0);
+  if (w11 > 0.0 && !(t11.a >= 0.0 && t11.a <= 1.0)) {
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+  return t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11;
+}
+
+var<workgroup> wg_half_probe_pos: array<vec4f, 9>;
+var<workgroup> wg_half_probe_nrm: array<vec4f, 9>;
+var<workgroup> wg_half_env_sh0: array<vec4u, 9>;
+var<workgroup> wg_half_env_sh1: array<vec4u, 9>;
+
+fn half_gi_cached_probe_geom(at: vec2i, wg_probe_base: vec2i, probe_dims: vec2u) -> HalfGiProbeGeom {
+  let rel = at - wg_probe_base;
+  if (all(rel >= vec2i(0)) && all(rel <= vec2i(2))) {
+    let idx = u32(rel.y * 3 + rel.x);
+    return HalfGiProbeGeom(wg_half_probe_pos[idx], wg_half_probe_nrm[idx]);
+  }
+  return gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+}
+
+fn half_gi_cached_env_sh0(at: vec2i, wg_probe_base: vec2i) -> vec4u {
+  let rel = at - wg_probe_base;
+  if (all(rel >= vec2i(0)) && all(rel <= vec2i(2))) {
+    return wg_half_env_sh0[u32(rel.y * 3 + rel.x)];
+  }
+  return textureLoad(gi_env_sh0, at, 0);
+}
+
+fn half_gi_cached_env_sh1(at: vec2i, wg_probe_base: vec2i) -> vec4u {
+  let rel = at - wg_probe_base;
+  if (all(rel >= vec2i(0)) && all(rel <= vec2i(2))) {
+    return wg_half_env_sh1[u32(rel.y * 3 + rel.x)];
+  }
+  return textureLoad(gi_env_sh1, at, 0);
 }
 
 fn half_gi_eval_probe_oct(
@@ -2410,7 +2320,8 @@ fn half_gi_sample_oct_cone(
   surface_normal: vec3f,
   spec_dir: vec3f,
   roughness: f32,
-  inv_scale: f32
+  inv_scale: f32,
+  wg_probe_base: vec2i
 ) -> vec4f {
   let dims = settings.dimensions.xy;
   let probe_dims = (dims + vec2u(15u)) / 16u;
@@ -2447,7 +2358,7 @@ fn half_gi_sample_oct_cone(
   for (var dy = 0; dy <= 1; dy++) {
     for (var dx = 0; dx <= 1; dx++) {
       let at = clamp(p0 + vec2i(dx, dy), vec2i(0), max_probe);
-      let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+      let geom = half_gi_cached_probe_geom(at, wg_probe_base, probe_dims);
       if geom.normalValid.w <= 0.5 {
         continue;
       }
@@ -2492,7 +2403,8 @@ fn half_gi_sample_env_sh(
   full_pixel: vec2u,
   world_pos: vec3f,
   view_depth: f32,
-  surface_normal: vec3f
+  surface_normal: vec3f,
+  wg_probe_base: vec2i
 ) -> NativeGiProbe {
   var result: NativeGiProbe;
   result.visibility = vec4f(0.0);
@@ -2526,7 +2438,7 @@ fn half_gi_sample_env_sh(
   for (var dy = 0; dy <= 1; dy++) {
     for (var dx = 0; dx <= 1; dx++) {
       let at = clamp(p0 + vec2i(dx, dy), vec2i(0), max_probe);
-      let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+      let geom = half_gi_cached_probe_geom(at, wg_probe_base, probe_dims);
       if geom.normalValid.w <= 0.5 {
         continue;
       }
@@ -2538,7 +2450,7 @@ fn half_gi_sample_env_sh(
       if n_dot < 0.52 || rel_d > rel_lim || plane_d > plane_tol {
         continue;
       }
-      let raw1 = textureLoad(gi_env_sh1, at, 0);
+      let raw1 = half_gi_cached_env_sh1(at, wg_probe_base);
       let sc = unpack2x16float(raw1.z);
       if sc.y <= 1.0e-4 {
         continue;
@@ -2554,7 +2466,7 @@ fn half_gi_sample_env_sh(
         continue;
       }
       if sc.x > 1.0e-4 {
-        let raw0 = textureLoad(gi_env_sh0, at, 0);
+        let raw0 = half_gi_cached_env_sh0(at, wg_probe_base);
         let er = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
         let eg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
         let eb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
@@ -2622,7 +2534,7 @@ fn half_gi_sample_env_sh(
     // pedestal, rib, and louver edges without the 9-tap loop's ~20-VGPR register spill (prevents probe_near_vis=1.0
     // uncompensated VBAO double-darkening on contact rims).
     let at = clamp(vec2i(round(p_grid)), vec2i(0), max_probe);
-    let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+    let geom = half_gi_cached_probe_geom(at, wg_probe_base, probe_dims);
     if geom.normalValid.w > 0.5 {
       let p_n = geom.normalValid.xyz;
       let n_dot = dot(p_n, surface_normal);
@@ -2630,11 +2542,11 @@ fn half_gi_sample_env_sh(
       let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
       let wide_plane_tol = select(max(0.12, view_depth * 0.025), max(0.45, view_depth * 0.08), revert_m3_ptol);
       if n_dot >= 0.25 && rel_d <= 0.35 && plane_d <= wide_plane_tol {
-        let raw1 = textureLoad(gi_env_sh1, at, 0);
+        let raw1 = half_gi_cached_env_sh1(at, wg_probe_base);
         let sc = unpack2x16float(raw1.z);
         if sc.y > 1.0e-4 {
           if sc.x > 1.0e-4 {
-            let raw0 = textureLoad(gi_env_sh0, at, 0);
+            let raw0 = half_gi_cached_env_sh0(at, wg_probe_base);
             let er = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
             let eg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
             let eb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
@@ -2769,14 +2681,46 @@ fn half_gi_eval_sh_spec(
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32) {
+fn main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
-  let receiverLane=half_gi_receiver_lane(wg.xy,lid,half_dims);
-  // Collective probe facts are read only for actual compact spill work.
-  // All lanes (also partial-edge and disabled lanes) reach the barrier.
-  gi_receiver_current_preload(wg.xy,lid,receiverLane.groupHasSpills);
-  let half_px = receiverLane.at;
+  let wg_probe_base = vec2i(wg_id.xy) - vec2i(1);
+  if ((settings.source_payload.x & 2u) != 0u && lid < 9u) {
+    let probe_dims = (dims + vec2u(15u)) / 16u;
+    let env_dims = textureDimensions(gi_env_sh0, 0);
+    let probe_count = probe_dims.x * probe_dims.y;
+    let pc = wg_probe_base + vec2i(i32(lid % 3u), i32(lid / 3u));
+    if (
+      probe_dims.x > 0u &&
+      probe_dims.y > 0u &&
+      arrayLength(&gi_probe_geom) >= probe_count &&
+      all(pc >= vec2i(0)) &&
+      all(pc < vec2i(probe_dims))
+    ) {
+      let g = gi_probe_geom[u32(pc.y) * probe_dims.x + u32(pc.x)];
+      wg_half_probe_pos[lid] = g.positionDepth;
+      wg_half_probe_nrm[lid] = g.normalValid;
+      if (env_dims.x >= probe_dims.x && env_dims.y >= probe_dims.y) {
+        wg_half_env_sh0[lid] = textureLoad(gi_env_sh0, pc, 0);
+        wg_half_env_sh1[lid] = textureLoad(gi_env_sh1, pc, 0);
+      } else {
+        wg_half_env_sh0[lid] = vec4u(0u);
+        wg_half_env_sh1[lid] = vec4u(0u);
+      }
+    } else {
+      wg_half_probe_pos[lid] = vec4f(0.0);
+      wg_half_probe_nrm[lid] = vec4f(0.0);
+      wg_half_env_sh0[lid] = vec4u(0u);
+      wg_half_env_sh1[lid] = vec4u(0u);
+    }
+  }
+  workgroupBarrier();
+
+  let half_px = gid.xy;
   if (any(half_px >= half_dims)) {
     return;
   }
@@ -2791,8 +2735,6 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   }
 
   let base = half_px * 2u;
-  var spillInfo=receiverLane.spillInfo;
-  if !receiverLane.permuted {spillInfo=half_gi_receiver_spill_info(half_dims,half_px);}
   let plane_up_on = (settings.source_payload.x & 128u) == 0u;
   var rep_pixel = min(base, dims - vec2u(1u));
   var rep_z = 0.0;
@@ -2800,11 +2742,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   var rep_geo_n = vec3f(0.0, 1.0, 0.0);
   var smooth_n_acc = vec3f(0.0);
   var found = false;
-  // An actual compact spill already carries the exact selected receiver.
-  // Repeating the ordinary representative search has no live result: the
-  // owner read below replaces every field (including found and smooth normal).
-  // Bit 16 is the capture-only R5.07 control and retains the original work.
-  if (spillInfo.x==0u || (gi_px_params.prevGrid.w&16u)!=0u) {
+  {
     // M3 Roofline: diagonal fast-path check on (0,0) and (1,1) matching 8-bit geometric normal & flags (rt2.y)
     // catches ~98% of flat walls AND smooth curved spheres without entering the 4-tap full G-Buffer loop.
     let p00 = base;
@@ -2868,21 +2806,6 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
       }
     }
   }
-
-  // The compact directory preserves the actual selected fine receiver. A
-  // capacity spill is still evaluated this frame, with explicit current-only
-  // history, not black and not a different receiver's coarse mean.
-  if spillInfo.x!=0u {
-    let owner=base+vec2u(spillInfo.y&1u,(spillInfo.y>>1u)&1u);
-    let ownerZ=textureLoad(scene_depth,vec2i(owner),0);
-    let ownerRt2=textureLoad(deferred_rt2,vec2i(owner),0).xy;
-    found=all(owner<dims)&&ownerZ>0.0&&ownerZ<=1.0&&deferred_is_valid_pixel(ownerRt2.y,shading_view.frame_index);
-    if found {
-      rep_pixel=owner;rep_z=ownerZ;rep_rt2=ownerRt2;
-      rep_geo_n=deferred_unpack_oct8((ownerRt2.y>>8u)&0xffffu);
-      smooth_n_acc=deferred_oct_decode(unpack2x16snorm(ownerRt2.x));
-    }
-  }
   if (!found) {
     textureStore(out_half_diff, hp, vec4f(0.0));
     textureStore(out_half_spec, hp, vec4f(0.0));
@@ -2903,17 +2826,8 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, smooth_normal);
   let reflection = reflect(-direction, smooth_normal);
 
-  var gi_probe: NativeGiProbe;
-  var direct_receiver = false;
-  if spillInfo.x!=0u {
-    let delta=gi_view_camera.view_matrix_inverse[3].xyz-position;
-    let n=select(geometry_normal,-geometry_normal,dot(delta,delta)>1e-8&&dot(geometry_normal,delta)<-.04*length(delta));
-    let spill=gi_receiver_current_only(rep_pixel,position,view_depth,n,(spillInfo.y&4u)!=0u);
-    gi_probe.sh_r=${H4}(spill.r);gi_probe.sh_g=${H4}(spill.g);gi_probe.sh_b=${H4}(spill.b);
-    gi_probe.visibility=spill.vis;gi_probe.valid=spill.valid;
-    direct_receiver=true;
-  }
-  if !direct_receiver { gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal); }
+  let gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal);
+  let direct_receiver = false;
   var gi_diff = vec3f(0.0);
   var gi_spec = vec3f(0.0);
   var gi_env_diff = vec3f(0.0);
@@ -2924,7 +2838,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
     // USGRF Pillar 2: evaluate temporally stabilized local bounce (gi_probe) and 0-frame directional
     // sky/cloud/lightning (env_probe / 128^2 SkyCloudIBL x V_oct_sky) separately and sum cleanly.
     let diff_local = half_gi_eval_diff_exact(gi_probe, smooth_normal, geometry_normal);
-    let env_probe = half_gi_sample_env_sh(rep_pixel, position, view_depth, geometry_normal);
+    let env_probe = half_gi_sample_env_sh(rep_pixel, position, view_depth, geometry_normal, wg_probe_base);
     if (env_probe.valid > 0.0) {
       probe_near_vis = saturate(env_probe.visibility.z);
     }
@@ -2986,7 +2900,7 @@ ${visibleMeta?`    let sl=vec4f(gi_probe.sh_r)*0.2126+vec4f(gi_probe.sh_g)*0.715
     }
     if (single_spec_half && eff_spec_r < 0.86) {
       let oct_eff_r = select(eff_spec_r, min(rep_r, 0.36), rep_has_coat && rep_r < 0.85 && revert_m3_half);
-      let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, oct_eff_r, inv_half_gi_scale);
+      let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, oct_eff_r, inv_half_gi_scale, wg_probe_base);
       if (oct_spec.a >= 0.0) {
         let p_dims_oct = max((settings.dimensions.xy + vec2u(15u)) / 16u, vec2u(1u));
         let is_4x4_oct = (textureDimensions(gi_oct_filtered, 0).x / p_dims_oct.x) <= 4u;
@@ -5068,137 +4982,3 @@ ${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, co
 /** Assemble current low-frequency source support from the already encoded
  * real GI half receiver and local light source integrals. No new ray, light
  * sample, material evaluation or camera outgoing radiance is consumed. */
-/** Sparse current primary surface radiation insertion, adapted to the
- * actual Brixelizer-GI primary radiance injection scheme (AMD FidelityFX
- * SDK v1.1.4, MIT, © Advanced Micro Devices, Inc.). EEngine reuses its
- * independently produced Native direct irradiance and actual source
- * identity, rather than camera outgoing RGB. One real source pixel per
- * 4x4 phase and one winner per existing oriented surface row. No new
- * screen-sized incident texture and no second indirect gather. */
-export function opaqueDeferredPrimaryDirectFeedbackWgsl(mega:boolean,physical:boolean,sunShadows:boolean,clouds:boolean):string{return /* wgsl */`
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${GPU_INSTANCE_RECORD_WGSL}
-${VIEW_GEOMETRY_WGSL}
-${physical?atmosphereRuntimeWgsl()+NATIVE_SURFACE_OCCLUSION_WGSL:""}
-${FOG_CORE_TYPES_WGSL}
-${FOG_ANALYTIC_EXTINCTION_WGSL}
-${physical&&mega?FOG_LIGHT_AIR_TRANSMITTANCE_WGSL:""}
-${NATIVE_DIRECT_SOURCE_PIXEL_WGSL}
-${GI_SURFACE_CACHE_LOOKUP_WGSL}
-${GI_SURFACE_CACHE_PRIMARY_DIRECT_FEEDBACK_WGSL}
-@group(0) @binding(0) var<uniform> settings:NativeSurfaceSettings;
-@group(0) @binding(1) var<uniform> shading_view:NativeShadingView;
-@group(0) @binding(2) var depth:texture_depth_2d;
-@group(0) @binding(3) var rt2:texture_2d<u32>;
-@group(0) @binding(4) var native_winner:texture_2d<u32>;
-@group(0) @binding(5) var<storage,read> source_instances:array<EEngineInstanceRecord>;
-@group(0) @binding(6) var<storage,read> source_ordinals:array<u32>;
-struct PrimaryDirectControl {flags:vec4u}
-@group(0) @binding(7) var<uniform> primary_control:PrimaryDirectControl;
-@group(0) @binding(8) var<storage,read_write> field_winners:array<atomic<u32>>;
-@group(0) @binding(15) var<uniform> primary_fog:FogParameters;
-${physical&&mega?`@group(0) @binding(16) var primary_air_trans:texture_2d<f32>;@group(0) @binding(17) var primary_air_sampler:sampler;`:""}
-${mega?`@group(0) @binding(10) var<storage,read> local_det:array<u32>;@group(0) @binding(11) var<storage,read> local_req:array<vec4u>;`:""}
-${physical?`@group(0) @binding(12) var<uniform> native_physical_sun:PhysicalEnvironmentParameters;@group(0) @binding(14) var visible_rt0:texture_2d<f32>;`:""}
-${physical&&sunShadows?`@group(0) @binding(13) var solar_mask:texture_2d<f32>;`:""}
-${physical&&clouds?cloudBindingsWgsl(2,21,true):""}
-struct PrimarySource {
- valid:bool, slot:u32, identity:vec4u, geometry:vec4u, p:vec3f, n:vec3f, mapped:vec3f, z:f32, pixel:vec2u,
-}
-fn primary_lum(e:vec3f)->f32{return dot(e,vec3f(.2126,.7152,.0722));}
-fn primary_e(w:u32)->vec3f{return deferred_unpack_rgb9e5(w)*16.0;}
-fn primary_valid(e:vec3f)->bool{return all(e>=vec3f(0.0))&&all(e<=vec3f(1046528.0));}
-fn primary_source(id:vec2u)->PrimarySource{
- var s:PrimarySource;
- let pixel=${mega?"native_direct_source_pixel(id,primary_control.flags.x,primary_control.flags.y!=0u)":"id*4u+vec2u(primary_control.flags.x&3u,(primary_control.flags.x>>2u)&3u)"};let dims=settings.dimensions.xy;
- if any(pixel>=dims){return s;}
- let at=vec2i(pixel);let z=textureLoad(depth,at,0);let rt=textureLoad(rt2,at,0);
- if !(z>0.0&&z<=1.0)||!deferred_is_valid_pixel(rt.y,shading_view.frame_index)||(rt.y&${OPAQUE_DEFERRED_FLAG_COAT|OPAQUE_DEFERRED_FLAG_TRANSLUCENT|OPAQUE_DEFERRED_FLAG_EMISSIVE|OPAQUE_DEFERRED_FLAG_CANOPY}u)!=0u{return s;}
- let key=view_geometry_key_decode(textureLoad(native_winner,at,0).xy);
- if !key.valid||key.instance_slot>=arrayLength(&source_instances)||key.instance_slot>=arrayLength(&source_ordinals){return s;}
- let instance=source_instances[key.instance_slot];let ordinal=source_ordinals[key.instance_slot];
- if ordinal==0xffffffffu||(instance.flags&${GPU_INSTANCE_FLAGS.Active}u)==0u||(instance.flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.Unlit|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.MotionInvalid}u)!=0u{return s;}
- let h=gi_clf_header();if h==0u{return s;}
- let n=deferred_unpack_oct8((rt.y>>8u)&0xffffu);let mapped=deferred_oct_decode(unpack2x16snorm(rt.x));
- if dot(n,mapped)<.98{return s;}
- let p=deferred_reconstruct_position(pixel,dims,z,settings.inverse_view_projection);
- let identity=vec4u(1u,ordinal,instance.material_handle,instance.flags);
- let geometry=vec4u(eengine_instance_product_table_slot(instance),eengine_instance_geometry_generation(instance),0u,0u);
- let slot=gi_surface_cache_primary_direct_slot(p,n,identity,geometry,gi_surface_cache_geometry[h+2u],gi_surface_cache_geometry[h+14u]);
- if slot>=arrayLength(&field_winners){return s;}
- return PrimarySource(true,slot,identity,geometry,p,n,mapped,z,pixel);
-}
-fn primary_winner(pixel:vec2u)->u32{return 0xffffffffu-(pixel.y*settings.dimensions.x+pixel.x);}
-struct PrimaryObservation {valid:bool,e:vec3f,m:vec3f}
-fn primary_observation(raw:vec4u,p:vec3f)->PrimaryObservation{
- var out:PrimaryObservation;if (raw.y&0x80000000u)==0u{return out;}
- let e=primary_e(raw.x);if !primary_valid(e){return out;}
- if !any(e>vec3f(0)){out.valid=true;return out;}
- let direction=deferred_oct_decode(bitcast<vec2f>(raw.zw));
- let distance=bitcast<f32>(raw.y&0x7fffffffu);
- let trans=${physical&&mega?"fog_light_source_transmittance(p,direction,distance,primary_fog,native_physical_sun,primary_air_trans,primary_air_sampler)":"fog_light_analytic_transmittance(p,direction,distance,false,primary_fog)"};
- if trans.w!=1.0{return out;}
- out.e=e*trans.rgb;out.m=direction*primary_lum(out.e);out.valid=primary_valid(out.e);
- return out;
-}
-@compute @workgroup_size(8,8) fn claim(@builtin(global_invocation_id) id:vec3u){
- let s=primary_source(id.xy);if s.valid{atomicMax(&field_winners[s.slot],primary_winner(s.pixel));}
-}
-@compute @workgroup_size(8,8) fn apply(@builtin(global_invocation_id) id:vec3u){
- let s=primary_source(id.xy);if !s.valid{return;}
- if atomicLoad(&field_winners[s.slot])!=primary_winner(s.pixel)||(primary_control.flags.w&4u)==0u{return;}
- let dims=settings.dimensions.xy;let p=vec2i(s.pixel);
- var le=vec3f(0.0);var lm=vec3f(0.0);var localOk=(primary_control.flags.w&2u)!=0u;
- ${mega?`
- let np=dims.x*dims.y;let detBase=2u*np+2u*((np+1u)>>1u)+((np+31u)>>5u);
- let tile=native_direct_source_tile_index(id.xy,dims.x);
- let at=detBase+4u*tile;
- var detOk=primary_control.flags.z==0u;var need=(primary_control.flags.w&1u)!=0u||primary_control.flags.z==0u;
- if primary_control.flags.z!=0u&&at+3u<arrayLength(&local_det){
-   let raw=vec4u(local_det[at],local_det[at+1u],local_det[at+2u],local_det[at+3u]);
-   let d=primary_observation(raw,s.p);if d.valid{le=d.e;lm=d.m;detOk=true;}
-   let idx=s.pixel.y*dims.x+s.pixel.x;let wi=2u*np+2u*((np+1u)>>1u)+(idx>>5u);
-   need=need||((local_det[wi]>>(idx&31u))&1u)!=0u;
- }
- if detOk&&!need{localOk=true;}
- if detOk&&need{
-   let compact=primary_control.flags.y!=0u;let sw=(dims.x+1u)>>1u;let sh=select(dims.y,(dims.y+1u)>>1u,compact);let nc=sw*sh;
-   let q=vec2u(s.pixel.x>>1u,select(s.pixel.y,s.pixel.y>>1u,compact));let ri=q.y*sw+q.x;
-   if nc+tile<arrayLength(&local_req)&&ri<nc{
-     let req=local_req[ri];
-     // The actual same-pixel stochastic proposal is complete or pending.
-     // No neighbouring positive-subset normalization or camera history.
-     if (req.y&(1u<<22u))==0u&&(req.y&(1u<<17u))!=0u&&(req.y&(1u<<16u))!=0u{
-       if req.x==0u{localOk=true;}else{
-         let d=primary_observation(local_req[nc+tile],s.p);
-         if d.valid{le+=d.e;lm+=d.m;localOk=true;}
-       }
-     }
-   }
- }
- `:""}
- if !localOk||!primary_valid(le){return;}
- var solar=vec3f(0.0);var solarOk=true;
- ${physical?`
- if native_physical_sun.moon_intensity>0.0&&native_physical_sun.moon_direction_world.y>-.15{solarOk=false;}
- if native_physical_sun.solar_disabled==0u&&any(native_physical_sun.sun_irradiance>vec3f(0.0))&&native_physical_sun.sun_direction_world.y>-.15{
-   var vis=vec3f(1.0);
-   let flags=textureLoad(rt2,p,0).y;
-   ${sunShadows?`if (flags&${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)!=0u{let sv=textureLoad(solar_mask,p,0);if sv.a>0.0{solarOk=false;}else{vis=clamp(sv.rgb,vec3f(0.0),vec3f(1.0));}}`:""}
-   let micro=native_micro_aperture(dot(s.mapped,normalize(native_physical_sun.sun_direction_world)),textureLoad(visible_rt0,p,0).a);
-   let gas=fog_light_solar_transmittance(s.p,normalize(native_physical_sun.sun_direction_world),primary_fog);
-   if gas.w!=1.0{solarOk=false;}else{
-     solar=atmosphere_sun_irradiance_uniform(s.p,native_physical_sun)*min(vis,vec3f(micro))*gas.rgb;
-   }
-   ${clouds?"solar*=cloud_solar_world(s.p);":""}
- }
- `:""}
- if !solarOk||!primary_valid(solar){return;}
- let h=gi_clf_header();if h==0u{return;}
- // Direct injection uses the actual selected source position/interval and
- // the shared physical gas/Air result. Unknown samples never commit a cell.
- let _committed=gi_surface_cache_primary_direct_apply(s.slot,s.p,s.n,s.identity,s.geometry,gi_surface_cache_geometry[h+2u],gi_surface_cache_geometry[h+14u],gi_surface_cache_geometry[h+3u],le,lm,solar,true,${physical?"true":"false"});
-}
-`;}

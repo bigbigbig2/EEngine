@@ -15,6 +15,7 @@ import { core8WindLayout } from "./Core8GeometryProfile.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
@@ -160,7 +161,8 @@ interface CausticsPipelines {
   readonly resolveLayout: GPUBindGroupLayout;
   readonly splatPipeline: GPUComputePipeline;
   readonly resolvePipeline: GPUComputePipeline;
-  readonly screenEventPipeline:GPUComputePipeline;readonly screenEventLayout:GPUBindGroupLayout;
+  readonly screenEventPipeline: GPUComputePipeline | null;
+  readonly screenEventLayout: GPUBindGroupLayout;
 }
 
 function buildLightBasis(
@@ -201,6 +203,7 @@ export function mergeOverlappingCasterBounds(
     max: [number, number, number];
     singleConvex: boolean;
     sunUnoccluded: boolean;
+    sourceIdentity?: readonly [number, number, number, number];
     opaqueBlockers?: readonly (readonly [number, number, number, number, number, number])[];
   }> = [];
   for (const c of rawCasters) {
@@ -210,6 +213,7 @@ export function mergeOverlappingCasterBounds(
         max: [c.max[0], c.max[1], c.max[2]],
         singleConvex: c.singleConvex === true,
         sunUnoccluded: c.sunUnoccluded === true,
+        ...(c.sourceIdentity !== undefined ? { sourceIdentity: c.sourceIdentity } : {}),
         opaqueBlockers: c.opaqueBlockers
       });
     }
@@ -237,6 +241,7 @@ export function mergeOverlappingCasterBounds(
           a.max[2] = Math.max(a.max[2], b.max[2]);
           a.singleConvex = false;
           a.sunUnoccluded = a.sunUnoccluded && b.sunUnoccluded;
+          delete a.sourceIdentity;
           valid.splice(j, 1);
           mergedAny = true;
           break;
@@ -336,7 +341,7 @@ export class RefractiveCausticsPass {
       { binding: 8, resource: { buffer: input.sourceAir?.parameters ?? this.zeroAir! } },
       {
         binding: 9,
-        resource: input.sourceAir?.luts.views.transmittance ?? this.zeroAirTexture!.createView()
+        resource: input.sourceAir?.luts.views.transmittance ?? createNativeTextureView(this.zeroAirTexture!)
       },
       { binding: 10, resource: input.sourceAir?.luts.sampler ?? this.zeroAirSampler! }
     ];
@@ -360,9 +365,18 @@ export class RefractiveCausticsPass {
       this.worldArena=this.device.createBuffer({label:"current world caustic photon events and support",size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
       this.track(this.worldArena,"buffer",bytes,this.worldArena.label);
     }
-    this.worldArenaCapacity=capacity;
-    const header=new Uint32Array(64);header[0]=lease>0?1:0;header[1]=header[2]=1;header[4]=capacity;header[8]=this.worldSupportSlots;header[9]=this.worldSupportCount;header[10]=omitted+(this.worldSupportCount===0?jobCount:0);
-    command.writeBuffer(this.worldArena,0,header.buffer,0,CAUSTIC_WORLD_HEADER_BYTES);
+    this.worldArenaCapacity = capacity;
+    if (lease > 0) {
+      const header = new Uint32Array(64);
+      header[0] = 1;
+      header[1] = 1;
+      header[2] = 1;
+      header[4] = capacity;
+      header[8] = this.worldSupportSlots;
+      header[9] = this.worldSupportCount;
+      header[10] = omitted + (this.worldSupportCount === 0 ? jobCount : 0);
+      command.writeBuffer(this.worldArena, 0, header.buffer, 0, CAUSTIC_WORLD_HEADER_BYTES);
+    }
     if(this.worldSupportCount>0){
       const support=new ArrayBuffer(supportBytes),u=new Uint32Array(support),f=new Float32Array(support);
       for(let i=0;i<jobCount;i++){
@@ -759,15 +773,36 @@ export class RefractiveCausticsPass {
         dependencies: [splatTracked.jobId]
       }
     );
-    const screenEventTracked=queue.runTracked(
-      ()=>this.device.createComputePipelineAsync({label:"Caustics/CurrentWorldEventsScreenSplat",
-        layout:this.device.createPipelineLayout({bindGroupLayouts:[screenEventLayout]}),
-        compute:{module:this.device.createShaderModule({code:CAUSTICS_SCREEN_EVENT_SPLAT_WGSL}),entryPoint:"main"}}),
-      {label:"Caustics/CurrentWorldEventsScreenSplat",caller:"RefractiveCausticsPass",phase:"glass-caustics",priority}
-    );
-    const ready = Promise.all([splatTracked.promise, resolveTracked.promise,screenEventTracked.promise])
-      .then(([splatPipeline, resolvePipeline,screenEventPipeline]) => {
-        this.pipelineStates.set(key, { splatG0Layout, splatG1Layout, resolveLayout, splatPipeline, resolvePipeline,screenEventPipeline,screenEventLayout });
+    const screenEventPromise: Promise<GPUComputePipeline | null> = physicalWorld
+      ? queue.runTracked(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "Caustics/CurrentWorldEventsScreenSplat",
+              layout: this.device.createPipelineLayout({ bindGroupLayouts: [screenEventLayout] }),
+              compute: {
+                module: this.device.createShaderModule({ code: CAUSTICS_SCREEN_EVENT_SPLAT_WGSL }),
+                entryPoint: "main"
+              }
+            }),
+          {
+            label: "Caustics/CurrentWorldEventsScreenSplat",
+            caller: "RefractiveCausticsPass",
+            phase: "glass-caustics",
+            priority
+          }
+        ).promise
+      : Promise.resolve(null);
+    const ready = Promise.all([splatTracked.promise, resolveTracked.promise, screenEventPromise])
+      .then(([splatPipeline, resolvePipeline, screenEventPipeline]) => {
+        this.pipelineStates.set(key, {
+          splatG0Layout,
+          splatG1Layout,
+          resolveLayout,
+          splatPipeline,
+          resolvePipeline,
+          screenEventPipeline,
+          screenEventLayout
+        });
       })
       .catch((error) => {
         this.pipelineReady.delete(key);
@@ -1027,7 +1062,7 @@ export class RefractiveCausticsPass {
 
     const baseGridDim =
       input.gridDim ??
-      (casters.length <= 2 ? REFRACTIVE_CAUSTICS_GRID_DIM : casters.length <= 5 ? 112 : 96);
+      (casters.length <= 2 ? REFRACTIVE_CAUSTICS_GRID_DIM : casters.length <= 4 ? 96 : 64);
     const gridDim = Math.max(16, baseGridDim >>> 0);
     const emitters: RefractiveCausticEmitterGpuJob[] = [];
 
@@ -1122,6 +1157,14 @@ export class RefractiveCausticsPass {
           if (!Number.isFinite(light.range) || light.range < 0) {
             thresholdCulledEmitterCount++;
             continue;
+          }
+          if (light.range > 0 && light.range < 1e18) {
+            const minDx = Math.max(0, box.min[0] - light.position[0], light.position[0] - box.max[0]);
+            const minDy = Math.max(0, box.min[1] - light.position[1], light.position[1] - box.max[1]);
+            const minDz = Math.max(0, box.min[2] - light.position[2], light.position[2] - box.max[2]);
+            if (Math.hypot(minDx, minDy, minDz) >= light.range) {
+              continue;
+            }
           }
           const authoredRadius=Math.max(0,light.radius??0);
           // The present tangent-plane photon producer samples a pinhole.
@@ -1232,8 +1275,26 @@ export class RefractiveCausticsPass {
         thresholdCulledEmitterCount++;continue;
       }
       const sourceCorners: [number,number,number][]=[];
-      for(const a of [-1,1])for(const b of [-1,1])sourceCorners.push([o[0]+a*rr[0]+b*uu[0],o[1]+a*rr[1]+b*uu[1],o[2]+a*rr[2]+b*uu[2]]);
+      let srcMinX = Infinity, srcMinY = Infinity, srcMinZ = Infinity;
+      let srcMaxX = -Infinity, srcMaxY = -Infinity, srcMaxZ = -Infinity;
+      for(const a of [-1,1])for(const b of [-1,1]){
+        const px = o[0]+a*rr[0]+b*uu[0];
+        const py = o[1]+a*rr[1]+b*uu[1];
+        const pz = o[2]+a*rr[2]+b*uu[2];
+        sourceCorners.push([px,py,pz]);
+        if (px < srcMinX) srcMinX = px; if (px > srcMaxX) srcMaxX = px;
+        if (py < srcMinY) srcMinY = py; if (py > srcMaxY) srcMaxY = py;
+        if (pz < srcMinZ) srcMinZ = pz; if (pz > srcMaxZ) srcMaxZ = pz;
+      }
       for(const box of casters){
+        if (light.range > 0 && light.range < 1e18) {
+          const minDx = Math.max(0, box.min[0] - srcMaxX, srcMinX - box.max[0]);
+          const minDy = Math.max(0, box.min[1] - srcMaxY, srcMinY - box.max[1]);
+          const minDz = Math.max(0, box.min[2] - srcMaxZ, srcMinZ - box.max[2]);
+          if (Math.hypot(minDx, minDy, minDz) >= light.range) {
+            continue;
+          }
+        }
         const center: [number,number,number]=[(box.min[0]+box.max[0])*0.5,(box.min[1]+box.max[1])*0.5,(box.min[2]+box.max[2])*0.5];
         const boxCorners: [number,number,number][]=[];
         for(let i=0;i<8;i++)boxCorners.push([i&1?box.max[0]:box.min[0],i&2?box.max[1]:box.min[1],i&4?box.max[2]:box.min[2]]);
@@ -1341,7 +1402,7 @@ export class RefractiveCausticsPass {
     const worldArena=this.ensureWorldArena(input.command,emitters,finalGridDim,sourceLease,input.worldPhotonBudgetBytes??0,thresholdCulledEmitterCount+culledIlluminatedCasterCount+(input.unsupportedWorldCasterCount??0));
     const mediumEntries=this.mediumBindings(input);
 
-    const sceneDepthView = input.sceneDepth.createView({ aspect: "depth-only" });
+    const sceneDepthView = createNativeTextureView(input.sceneDepth, { aspect: "depth-only" });
     const coverage = input.coverageMaterials ?? null;
     const hasMask = input.hasMaskedMaterials === true || coverage !== null;
     if (!hasMask) {
@@ -1366,6 +1427,9 @@ export class RefractiveCausticsPass {
       const chunkDispatches: Array<{ readonly group: GPUBindGroup; readonly count: number }> = [];
       for (let base = 0, chunkIdx = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS, chunkIdx++) {
         const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
+        const temporalCausticJitter = worldRequested || batch.some((emitter) => emitter.rectNormal !== undefined);
+        const sampleSeed =
+          ((temporalCausticJitter ? (input.receiverFrameIndex ?? 0) : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
         const packed = packRefractiveCausticsParams(
           {
             viewProjection: input.viewProjection,
@@ -1376,7 +1440,7 @@ export class RefractiveCausticsPass {
             height: input.height,
             gridDim: finalGridDim,
             flags: (hasNormalRt2 ? 1 : 0) | (worldRequested ? 2 : 0) | (((input.receiverFrameIndex ?? 0) & 127) << 16),
-            sampleSeed: ((commandId ?? 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0,
+            sampleSeed,
             sourceLease,
             sourceJobBase: base,
             sunTanRadius: input.sunTanRadius,
@@ -1425,6 +1489,9 @@ export class RefractiveCausticsPass {
     } else {
       for (let base = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
         const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
+        const temporalCausticJitter = worldRequested || batch.some((emitter) => emitter.rectNormal !== undefined);
+        const sampleSeed =
+          ((temporalCausticJitter ? (input.receiverFrameIndex ?? 0) : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
         const packed = packRefractiveCausticsParams(
           {
             viewProjection: input.viewProjection,
@@ -1435,7 +1502,7 @@ export class RefractiveCausticsPass {
             height: input.height,
             gridDim: finalGridDim,
             flags: (hasNormalRt2 ? 1 : 0) | (worldRequested ? 2 : 0) | (((input.receiverFrameIndex ?? 0) & 127) << 16),
-            sampleSeed: ((commandId ?? 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0,
+            sampleSeed,
             sourceLease,
             sourceJobBase: base,
             sunTanRadius: input.sunTanRadius,
@@ -1524,7 +1591,7 @@ export class RefractiveCausticsPass {
     const current=this.currentResolve;
     if(!current||current.command!==command||!this.paramsBuf||!this.accumBuf||!this.indirectBuf||!this.activeTilesView||!this.fallbackRt2Tex)return null;
     const pipelineState=current.pipeline,paramsBuf=this.paramsBuf,accumBuf=this.accumBuf,indirectBuf=this.indirectBuf,activeTilesView=this.activeTilesView,fallbackRt2Tex=this.fallbackRt2Tex;
-    const sceneDepthView=input.sceneDepth.createView();
+    const sceneDepthView = createNativeTextureView(input.sceneDepth);
     command.gpu_encoder.copyTextureToTexture({texture:input.hdrIn},{texture:input.hdrOut},[input.width,input.height,1]);
     const source=this.currentWorldPhotonProduct(command);
     if(source&&!source.hasSingularSource){this.currentResolve=null;return current.result;}
@@ -1532,7 +1599,7 @@ export class RefractiveCausticsPass {
       const pending=Object.freeze({...current.result,qualification:"pending" as const,reason:"current singular caustic Native receiver closure/identity unavailable"});
       this.lastEncodeResultValue=pending;this.currentResolve=null;return pending;
     }
-    if(source&&this.tileWordsBuf&&input.receiver&&input.deferredRt2){
+    if (source && this.tileWordsBuf && input.receiver && input.deferredRt2 && pipelineState.screenEventPipeline) {
       const receiver=input.receiver;
       if(!receiver.closurePool&&!this.zeroClosurePool){
         // Actual no-extended-material sparse pool marker, never a fake closure.
@@ -1543,8 +1610,8 @@ export class RefractiveCausticsPass {
         {binding:0,resource:{buffer:paramsBuf,offset:0,size:REFRACTIVE_CAUSTICS_PARAMS_BYTES}},{binding:1,resource:sceneDepthView},
         {binding:2,resource:{buffer:accumBuf}},{binding:3,resource:{buffer:this.tileWordsBuf}},
         {binding:4,resource:{buffer:indirectBuf}},{binding:5,resource:activeTilesView},{binding:6,resource:{buffer:source.events}},
-        {binding:7,resource:input.deferredRt0.createView()},{binding:8,resource:receiver.rt1.createView()},
-        {binding:9,resource:input.deferredRt2.createView()},{binding:10,resource:receiver.winner.createView()},
+        {binding:7,resource:createNativeTextureView(input.deferredRt0)},{binding:8,resource:createNativeTextureView(receiver.rt1)},
+        {binding:9,resource:createNativeTextureView(input.deferredRt2)},{binding:10,resource:createNativeTextureView(receiver.winner)},
         {binding:11,resource:{buffer:receiver.instances}},{binding:12,resource:{buffer:receiver.ordinals}},
         {binding:13,resource:{buffer:receiver.closurePool??this.zeroClosurePool!}}
       ]});
@@ -1563,14 +1630,14 @@ export class RefractiveCausticsPass {
             size: REFRACTIVE_CAUSTICS_PARAMS_BYTES
           }
         },
-        { binding: 1, resource: input.deferredRt0.createView() },
-        { binding: 2, resource: rt2Tex.createView() },
+        { binding: 1, resource: createNativeTextureView(input.deferredRt0) },
+        { binding: 2, resource: createNativeTextureView(rt2Tex) },
         { binding: 3, resource: sceneDepthView },
         { binding: 4, resource: { buffer: accumBuf } },
-        { binding: 5, resource: input.hdrIn.createView() },
-        { binding: 6, resource: input.hdrOut.createView() },
+        { binding: 5, resource: createNativeTextureView(input.hdrIn) },
+        { binding: 6, resource: createNativeTextureView(input.hdrOut) },
         { binding: 7, resource: activeTilesView },
-        {binding:8,resource:(input.receiver?.winner??fallbackRt2Tex).createView()}
+        { binding: 8, resource: createNativeTextureView(input.receiver?.winner ?? fallbackRt2Tex) }
       ]
     });
     const resolvePass = beginNativeComputePass(command.gpu_encoder, 385, {

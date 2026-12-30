@@ -118,7 +118,8 @@ fn shi_alpha_resolve_value(slot: u32) -> vec4f {
 export const GI_INLINE_SHADOW_ALPHA_RESET_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> args: array<u32>;
 @compute @workgroup_size(1)
-fn main() {
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x != 0u) { return; }
   args[0u] = 0u; args[1u] = 1u; args[2u] = 1u; args[3u] = 0u;
   args[4u] = 0u; args[5u] = 1u; args[6u] = 1u; args[7u] = 0u;
   args[8u] = 0u; args[9u] = 0u; args[10u] = 0u; args[11u] = 0u;
@@ -150,6 +151,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@buil
   let z=max(1u,(rows+y-1u)/y);
   let dst=i*${strideWords}u;
   commands[dst]=x;commands[dst+1u]=y;commands[dst+2u]=z;commands[dst+3u]=first;
+  ${strideWords >= 8 ? "commands[dst+4u]=select(0u,1u,groups>0u);commands[dst+5u]=1u;commands[dst+6u]=1u;commands[dst+7u]=0u;" : ""}
 }
 `;
 }

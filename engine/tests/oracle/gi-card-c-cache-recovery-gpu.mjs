@@ -26,16 +26,9 @@ import {
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../.test-dist/shaders/gi/gi_scene_query.js";
 import { GI_CORE8_ALPHA_INDIRECT_BYTES, GI_CORE8_ALPHA_STATE_BYTES } from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES, GI_CWBVH8_WORKGROUP } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
-import {encodeSecondaryExteriorVacuum,prepareSecondaryExteriorVacuum} from "../../.test-dist/render/gi/SecondaryMediumExterior.js";
-import {giForwardPathBytes,giForwardPathArenaBytes} from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
-import { SolidGlassAlphaContinuation } from "../../.test-dist/render/lighting/SolidGlassAlphaContinuation.js";
-import { GLASS_ALPHA_ARGS_BYTES } from "../../.test-dist/shaders/lighting/glass_alpha_resume.js";
-import { GLASS_TRACE_RECORD_BYTES, GLASS_TRACE_TILE_BYTES } from "../../.test-dist/shaders/lighting/glass_trace_record.js";
-import { SOLID_GLASS_ENV_CUBE_BYTES, SOLID_GLASS_PARAMS_BYTES } from "../../.test-dist/shaders/lighting/solid_glass_refraction.js";
 import { GiSceneQuery } from "../../.test-dist/render/gi/GiSceneQuery.js";
 import { GiExactTrace } from "../../.test-dist/render/gi/GiExactTrace.js";
-import { GI_FORWARD_PREPARE_WGSL } from "../../.test-dist/shaders/gi/gi_forward_incident.js";
 import { armCaptureOverrides,clearCaptureOverrides } from "../../.test-dist/devtools/CaptureOverrides.js";
 import { GiSceneMaterials } from "../../.test-dist/render/gi/GiSceneMaterials.js";
 import {
@@ -103,149 +96,19 @@ async function readBufferU32(device, src, bytes = src.size) {
   return copy;
 }
 
-async function checkGlassNativeAlphaConsumer(device, graphics, query, materials, buf, owned, measure) {
-  const uniform = GPUBufferUsage.UNIFORM;
-  const storage = GPUBufferUsage.STORAGE;
-  const layout = (format, usage, width = 1) => {
-    const texture = device.createTexture({ format, size: [width, 1], usage });
-    owned.push(texture);
-    return texture;
-  };
-  const depth = layout("depth32float", GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING);
-  const opaque = layout("depth32float", GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING);
-  const gbuf = layout("rgba32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
-  const tiles = layout("r32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING, 2);
-  // The synthetic thin entrance pane is outside the geometry fixture. Give
-  // it no physical ordinal so its exit ray does not exclude the first MASK panel.
-  // This explicitly synthetic 1 cm analytic pane has no world-space exit.
-  // Nonzero packed roughness retains the original 0.002 regularized slab path;
-  // a zero-roughness singular interface must instead query real exit geometry.
-  device.queue.writeTexture({ texture: gbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x01ffffff, 0xffff0000), {}, [1, 1]);
-  const singularGbuf = layout("rgba32uint", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING);
-  device.queue.writeTexture({ texture: singularGbuf }, Uint32Array.of(0x00007fff, 0x00007fff, 0x00ffffff, 0xffff0000), {}, [1, 1]);
-  // Replay the same coordinates as two different work records to exercise
-  // slice addressing separately from geometry and coverage.
-  device.queue.writeTexture({ texture: tiles }, Uint32Array.of(0, 0), {}, [2, 1]);
-  const paramsData = new ArrayBuffer(SOLID_GLASS_PARAMS_BYTES);
-  const f = new Float32Array(paramsData);
-  const u = new Uint32Array(paramsData);
-  f.set([0, 0.001, 0, 0, 0, 0, 0.001, 0, 1, 0, 0, 0, 0, 0.25, 0.5, 1], 0);
-  f.set([0, 0, 1, 0, 1000, 0, 0, 0, 0, 1000, 0, 0, -250, -500, 0, 1], 16);
-  f.set([-1, 0.25, 0.5, 1], 32);
-  u.set([1, 1, 0, 0], 44);
-  const upload = GPUBufferUsage.COPY_DST;
-  const params = buf("glass test parameters", SOLID_GLASS_PARAMS_BYTES, uniform | upload, u);
-  const env = buf("glass test environment", SOLID_GLASS_ENV_CUBE_BYTES, uniform);
-  const opticsData = new Float32Array(GI_CWBVH8_SHADOW_OPTICS_BYTES / 4);
-  const slab = 0.01;
-  opticsData[3] = 1.5;
-  opticsData[4] = slab;
-  opticsData[7] = 1.0;
-  const optics = buf("explicit 1 cm slab", opticsData.byteLength, storage | upload | GPUBufferUsage.COPY_SRC, opticsData);
-  const records = buf("glass test path records", 2 * GLASS_TRACE_TILE_BYTES, storage | GPUBufferUsage.COPY_SRC);
-  const first = buf("two active tiles", 16, storage | GPUBufferUsage.INDIRECT | upload, Uint32Array.of(2, 1, 1, 0));
-  const results = buf("glass native coverage results", 4 * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES),
-    upload | GPUBufferUsage.COPY_SRC);
-  const owner = await SolidGlassAlphaContinuation.create(device, 1, 19, 64 * 1024, query.geometryAttributeResources.bankCount);
-  const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  try {
-    for (const [texture, clear] of [[depth, 0.5], [opaque, 0.8]]) {
-      command.gpu_encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
-        view: texture.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: clear,
-      } }).end();
-    }
-    const globals = [{ buffer: params }, gbuf.createView(), depth.createView(), opaque.createView(), tiles.createView(),
-      { buffer: records }, { buffer: env }].map((resource, binding) => ({ binding, resource }));
-    const singularGlobals = globals.map(entry => entry.binding === 1
-      ? { binding: 1, resource: singularGbuf.createView() } : entry);
-    for (const [index, [rounds, tileBase]] of [[4, 0], [5, 0], [7, 1], [5, 0]].entries()) {
-      const remaining = owner.encodeSlice(command, query, materials, index === 3 ? singularGlobals : globals, first, tileBase, rounds,
-        { smoothNormals: false, optics, opticsEpoch: 1 });
-      assert.ok(remaining, "fixture must retain Core8 geometry through the optical waves");
-      const at = index * (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES);
-      command.copyBufferToBuffer(records, tileBase * GLASS_TRACE_TILE_BYTES, results, at, GLASS_TRACE_RECORD_BYTES);
-      command.copyBufferToBuffer(remaining.buffer, remaining.offset, results, at + GLASS_TRACE_RECORD_BYTES, GLASS_ALPHA_ARGS_BYTES);
-    }
-    command.finish();
-    await command.gpuDone;
-    const words = await readBufferU32(device, results);
-    const floats = new Float32Array(words.buffer);
-    const argsStart = GLASS_TRACE_RECORD_BYTES / 4;
-    const second = (GLASS_TRACE_RECORD_BYTES + GLASS_ALPHA_ARGS_BYTES) / 4;
-    assert.equal(words[argsStart + 3], 1, "four coverage waves must retain the fifth unresolved layer");
-    assert.equal(words[1], 0xfffffffc, "incomplete optical path remains unresolved");
-    assert.equal(words[second + argsStart + 3], 0, "five coverage waves must drain the stack");
-    assert.equal(words[second + argsStart + 7], 0, "one checkpoint per admitted pixel never overflows the slice");
-    assert.equal(words[second + 1], 0, "final glass path ends in a world hit");
-    assert.equal(words[second + 13], 5, "glass must reach the original opaque backing instance");
-    const distance = floats[second + 12];
-    const expectedDistance = 3.5 - (0.5 + slab + 0.0004);
-    assert.ok(Math.abs(distance - expectedDistance) < 1e-5, `glass backing distance ${distance} vs ${expectedDistance}`);
-    assert.deepEqual(words.subarray(second * 2, second * 3), words.subarray(second, second * 2),
-      "the second slice must write its own record and extra empty waves must preserve the result");
-    const singular = second * 3;
-    assert.notEqual(words[singular + 1], 0,
-      "synthetic singular interface without a world exit must not publish a valid world backing hit");
-    assert.notEqual(words[singular + 13], 5,
-      "missing singular exit geometry must not impersonate the analytic slab's opaque backing identity");
-    const timing = measure ? await checkGlassEmptyWaveCost(device, graphics, owner, query, materials,
-      globals, first, optics, records, words.subarray(second, second + argsStart), buf) : undefined;
-    return { rounds: 5, emptyWaves: 2, underBudgetPending: 1, remaining: 0, distance, ordinal: words[second + 13],
-      tilesInSeparateSlices: 2, singularAbsentExitCode: words[singular + 1], ...(timing === undefined ? {} : { timing }) };
-  } finally {
-    if (!command.closed) command.abort();
-    await owner.retire();
-  }
+const FUSED_PREPARE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> demand: array<vec4u>;
+@group(0) @binding(1) var<storage, read_write> outArgs: array<vec4u>;
+@group(0) @binding(2) var<uniform> wave: vec4u;
+@compute @workgroup_size(1)
+fn main() {
+  let total = min(demand[1].x, wave.y);
+  let n = select(0u, total - wave.x, total > wave.x);
+  outArgs[0] = vec4u((n + 63u) / 64u, 1u, 1u, n);
+  outArgs[1] = vec4u((n + 31u) / 32u, 1u, 1u, n);
+  outArgs[2] = vec4u(select(0u, 1u, n > 0u), 1u, 1u, n);
 }
-
-async function checkGlassEmptyWaveCost(device, graphics, owner, query, materials, globals, frameArgs,
-  optics, records, expected, buf) {
-  const legs = Array.from({ length: 3 }, () => [5, 19, 19, 5]).flat();
-  const stampBytes = legs.length * 16;
-  const queries = device.createQuerySet({ type: "timestamp", count: legs.length * 2 });
-  const resolved = buf("glass empty wave timestamps", stampBytes, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
-  const results = buf("glass empty wave outputs", legs.length * GLASS_TRACE_RECORD_BYTES,
-    GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
-  const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
-  const encodeMs = [];
-  try {
-    const shadow = { smoothNormals: false, optics };
-    assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, 5, shadow));
-    assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, 19, shadow));
-    for (const [index, waves] of legs.entries()) {
-      command.gpu_encoder.beginComputePass({ timestampWrites: {
-        querySet: queries, beginningOfPassWriteIndex: index * 2,
-      } }).end();
-      const start = performance.now();
-      assert.ok(owner.encodeSlice(command, query, materials, globals, frameArgs, 0, waves, shadow));
-      encodeMs.push(performance.now() - start);
-      command.gpu_encoder.beginComputePass({ timestampWrites: {
-        querySet: queries, endOfPassWriteIndex: index * 2 + 1,
-      } }).end();
-      command.copyBufferToBuffer(records, 0, results, index * GLASS_TRACE_RECORD_BYTES, GLASS_TRACE_RECORD_BYTES);
-    }
-    command.gpu_encoder.resolveQuerySet(queries, 0, legs.length * 2, resolved, 0);
-    command.finish();
-    await command.gpuDone;
-    const words = await readBufferU32(device, results);
-    const ticks = new BigUint64Array((await readBufferU32(device, resolved)).buffer);
-    const gpuMs = legs.map((_, i) => {
-      const legWords = GLASS_TRACE_RECORD_BYTES / 4;
-      assert.deepEqual(words.subarray(i * legWords, (i + 1) * legWords), expected, "padding must keep the optical result");
-      assert.ok(ticks[i * 2 + 1] > ticks[i * 2], "each timestamp interval must be positive");
-      return Number(ticks[i * 2 + 1] - ticks[i * 2]) / 1e6;
-    });
-    const groupedDifferences = (values) => Array.from({ length: legs.length / 4 }, (_, i) => {
-      const at = i * 4;
-      return (values[at + 1] + values[at + 2] - values[at] - values[at + 3]) * 0.5;
-    });
-    return { legs, gpuMs, encodeMs, extraEmptyWavesGpuMs: groupedDifferences(gpuMs),
-      extraEmptyWavesEncodeMs: groupedDifferences(encodeMs) };
-  } finally {
-    if (!command.closed) command.abort();
-    queries.destroy();
-  }
-}
+`;
 
 function cookPanel(masked = false, revision = 0) {
   const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
@@ -678,61 +541,6 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
       return { overlappingInstances: N, closestT: hits64kF32[8], domainBoundaryHit: true };
     }
     const overlap = core8Only ? {} : await checkOverlappingBounds();
-    // Six actual planes form a closed shell; one separate plane is open.
-    // Deliberately no CastsShadow, so a shadow-ray filter cannot pass this.
-    async function checkExteriorVacuum(){
-      const x=(v)=>[1,0,0,0,0,1,0,0,0,0,1,0,v,0,0,1];
-      const y=(v)=>[0,1,0,0,1,0,0,0,0,0,1,0,0,v,0,1];
-      const z=(v)=>[0,0,1,0,1,0,0,0,0,1,0,0,0,0,v,1];
-      const transforms=[x(0),x(1),y(0),y(1),z(0),z(1),x(3)];
-      const sourceBytes=new Uint8Array(transforms.length*GPU_INSTANCE_RECORD_STRIDE);
-      const ids=new Uint32Array(transforms.length*4);
-      for(const [i,m] of transforms.entries()){
-        const matrix=new Float32Array(m);
-        sourceBytes.set(packGpuInstanceRecord({geometryRecordIndex:leaseOpaque.assetReferenceBegin,
-          geometryGeneration:leaseOpaque.productGeneration,productTableSlot:leaseOpaque.productTableSlot,
-          instanceLifetimeGeneration:1,materialHandle:0,flags:GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry|GPU_INSTANCE_FLAGS.Transparent,
-          debugId:i+1,boundsSphere:[0,.5,.5,1],boundsMin:[0,0,0],boundsMax:[0,1,1],
-          currentObjectToWorld:matrix,previousObjectToWorld:matrix}),i*GPU_INSTANCE_RECORD_STRIDE);
-        ids.set([i+1,1,0,1],i*4);
-      }
-      const source={sourceSnapshot:buf("exterior source",sourceBytes.byteLength,storage|GPUBufferUsage.COPY_SRC,sourceBytes),
-        count:transforms.length,records:buf("exterior transform rows",transforms.length*128,storage|GPUBufferUsage.COPY_SRC),
-        bounds:buf("exterior world bounds",transforms.length*32,storage)};
-      const identity=buf("exterior identity",ids.byteLength,storage,ids);
-      const q=await GiSceneQuery.create(device,source,[leaseOpaque],4*1024*1024);
-      try{
-        const stride=giForwardPathBytes(true,false);
-        const origins=buf("actual initial origins",80,storage,new Float32Array([-.1,.37,.41,1,.4,.37,.41,1,3,.37,.41,1,2.9,.37,.41,1,-.1,.37,.41,0]));
-        const words=new Float32Array([0,0,0,0,-.2,-.2,-.2,0,1.2,1.2,1.2,0,2.8,-.2,-.2,0,3.2,1.2,1.2,0]);
-        new Uint32Array(words.buffer).set([2,1,7,0]);const bounds=buf("current complete solid bounds",80,storage,words);
-        const bad=new Float32Array(words);new Uint32Array(bad.buffer)[1]=0;
-        const incomplete=buf("incomplete solid bounds",80,storage,bad);
-        const args=buf("exterior actual args",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST,Uint32Array.of(1,1,1,5));
-        const wave=buf("exterior actual lease",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,5,7,0));
-        const paths=buf("ambiguous paths",giForwardPathArenaBytes(5,true,false),storage|GPUBufferUsage.COPY_SRC,Uint32Array.of(5,2,0,66));
-        const badPaths=buf("unqualified paths",giForwardPathArenaBytes(5,true,false),storage|GPUBufferUsage.COPY_SRC,Uint32Array.of(5,2,0,66));
-        await prepareSecondaryExteriorVacuum(device,false,q.hasWindGeometry).promise;
-        const command=GPUCommandContext.create(graphics,"Renderer/visibility-frame");
-        try{
-          const p=command.gpu_encoder.beginComputePass();p.setPipeline(transformPipe);
-          p.setBindGroup(0,device.createBindGroup({layout:transformPipe.getBindGroupLayout(0),
-            entries:[source.sourceSnapshot,identity,source.records,source.bounds].map((b,binding)=>({binding,resource:{buffer:b}}))}));
-          p.dispatchWorkgroups(1);p.end();
-          assert.ok(encodeSecondaryExteriorVacuum(command,q,false,paths,origins,bounds,bounds.size,args,wave));
-          assert.ok(encodeSecondaryExteriorVacuum(command,q,false,badPaths,origins,incomplete,incomplete.size,args,wave));
-          command.finish();await command.gpuDone;
-        }finally{if(!command.closed)command.abort();}
-        const result=await readBufferU32(device,paths);const badResult=await readBufferU32(device,badPaths);
-        const valid=Array.from({length:5},(_,i)=>result[4+16*5+4*i+2]);
-        assert.deepEqual(valid,[1,0,0,1,0],"actual outside witnesses, closed interior, open boundary and invalid origin");
-        assert.ok(badResult.subarray(4).every(x=>x===0),"incomplete source cannot certify vacuum");
-        for(const i of [0,3]){assert.equal(result[4+16*5+4*i],0);assert.equal(result[4+16*5+4*i+1],7);}
-        return {valid,unqualifiedSourceRejected:true,nonShadowCasting:true};
-      }finally{await q.retire();}
-    }
-    if(exteriorOnly)return {exteriorVacuum:await checkExteriorVacuum()};
-
 
     // --- Part 4b: Multi-layer (5 cutout MASK + 1 opaque, and 7 cutout MASK > 6 steps) via GiExactTrace ---
     await residency.prepare();
@@ -908,7 +716,7 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
     const demand=buf("actual fused MASK demand",32,storage,Uint32Array.of(3,0,0,0,3,0,0,0));
     const positive=buf("actual positive MASK wave",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(0,3,0,0));
     const zero=buf("actual zero MASK wave",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,Uint32Array.of(3,3,0,0));
-    const prep=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:GI_FORWARD_PREPARE_WGSL}),entryPoint:"main"}});
+    const prep=await device.createComputePipelineAsync({layout:"auto",compute:{module:device.createShaderModule({code:FUSED_PREPARE_WGSL}),entryPoint:"main"}});
     const prepGroups=[positive,zero].map(wave=>device.createBindGroup({layout:prep.getBindGroupLayout(0),entries:[demand,fusedArgs,wave].map((buffer,binding)=>({binding,resource:{buffer}}))}));
     const makeMaskHit=name=>buf(name,3*GI_SCENE_HIT_BYTES,storage|GPUBufferUsage.COPY_SRC);
     const splitHit=makeMaskHit("split exact indirect source"),fusedFullHit=makeMaskHit("fused full old waves"),fusedHit=makeMaskHit("fused certified one wave"),zeroHit=makeMaskHit("fused exact zero sentinel");
@@ -1193,9 +1001,8 @@ async function checkC4QueryStackAndMultiLayerMaskGpu(device, core8Only = false, 
       assert.equal(words[2 * stride + 5], 0xfffffffe, "Core8 continuation exhaustion must stay unresolved");
       const transformedT = [3, 4, 5, 6].map(lane => floats[lane * stride + 4]);
       assert.deepEqual(transformedT, [1, 3.5, 1, 3.5], "mirror and rotation must preserve texture-space alpha");
-      const glass = await checkGlassNativeAlphaConsumer(device, graphics, queryMask, materials, buf, owned, measureGlass);
       return { opaqueT: floats[4], throughFiveHolesT: floats[stride + 4], exhausted: words[2 * stride + 5], transformedT,
-        gpuAdmittedRays: coreCount, rejectedTailRecords: capacity - coreCount, glass };
+        gpuAdmittedRays: coreCount, rejectedTailRecords: capacity - coreCount };
     }
 
     return {
@@ -1790,16 +1597,8 @@ async function checkC6Materials129RoutesGpu(device) {
   }
 }
 
-export async function runSecondaryExteriorVacuumGpu(device) {
-  return checkC4QueryStackAndMultiLayerMaskGpu(device,true,false,false,true);
-}
-
 export async function runCore8AlphaTraceGpu(device) {
   return checkC4QueryStackAndMultiLayerMaskGpu(device, true);
-}
-
-export async function runGlassAlphaWaveCostGpu(device) {
-  return checkC4QueryStackAndMultiLayerMaskGpu(device, true, true);
 }
 
 export async function runGiCardCCacheRecoveryGpu(device) {

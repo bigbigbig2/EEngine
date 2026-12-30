@@ -28,7 +28,7 @@ verifies:
     - engine/src/render/gi/GiRenderer.ts
     - engine/src/render/gi/GiWorldSdf.ts
     - engine/src/render/gi/GiSurfaceCache.ts
-    - engine/src/render/gi/GiScreenProbes.ts
+    - engine/src/render/gi/SrcGiRuntime.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
 ---
 

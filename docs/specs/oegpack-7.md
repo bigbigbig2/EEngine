@@ -29,7 +29,6 @@ verifies:
     - engine/src/shaders/view_geometry_route.ts
     - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/shaders/native/native_surface.ts
-    - engine/src/shaders/primary_surface_identity.ts
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/src/render/GeometryTraversalPlanPages.ts
     - engine/src/render/ViewGeometryExecution.ts

@@ -73,24 +73,10 @@ const SKIP_DIRECTORIES = new Set([
   "build-wasm-threads",
 ]);
 
-/**
- * Format targets, in review order. `engine/src` is the production engine and
- * the reason this tool exists. The list is explicit because widening the blast
- * radius of a formatter should be a deliberate act, not a side effect of a glob.
- *
- * `tools/atmosphere-port/` and `tools/fsr3-port/` are deliberately excluded.
- * They hold pinned upstream source manifests and licence records
- * (`sources.json`, `mapping.md`) whose diff shape is part of the provenance
- * evidence, plus generator scripts that mirror donor structure. Reformatting
- * them churns that evidence without improving engine readability, and Prettier
- * collapses their human-maintained arrays onto single lines — the opposite of
- * what an auditable source ledger wants. The exclusion is enforced by path
- * prefix so walking `tools` cannot reintroduce it.
- */
 const FORMAT_TARGETS = Object.freeze(["engine/src", "engine/tests", "tools"]);
 
 /** Path prefixes never formatted, even when a parent target is walked. */
-const EXCLUDE_PREFIXES = Object.freeze(["tools/atmosphere-port/", "tools/fsr3-port/"]);
+const EXCLUDE_PREFIXES = Object.freeze([]);
 
 const FORMATTABLE = new Set([".ts", ".mjs", ".js", ".json", ".yaml", ".yml", ".md"]);
 

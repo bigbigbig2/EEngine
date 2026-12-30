@@ -220,17 +220,28 @@ export function authoredIndependentDirectionalEnergy(kind:number,roughness:numbe
   const i=Math.min(31,Math.floor(x)),j=Math.min(31,Math.floor(y));const f=x-i,g=y-j,b=i*33+j,tab=kind===1?GGX:BECKMANN;
   return (tab[b]!*(1-g)+tab[b+1]!*g)*(1-f)+(tab[b+33]!*(1-g)+tab[b+34]!*g)*f;
 }
+function emitZeroSpillDirLutWgsl(name: string, table: readonly number[]): string {
+  const cases: string[] = [];
+  for (let i = 0; i < table.length; i += 4) {
+    const v0 = (table[i] ?? 1.0).toFixed(7);
+    const v1 = (table[i + 1] ?? table[i] ?? 1.0).toFixed(7);
+    const v2 = (table[i + 2] ?? table[i] ?? 1.0).toFixed(7);
+    const v3 = (table[i + 3] ?? table[i] ?? 1.0).toFixed(7);
+    cases.push(`    case ${i >>> 2}u: { q = vec4f(${v0}, ${v1}, ${v2}, ${v3}); }`);
+  }
+  return `fn ${name}(idx: u32) -> f32 {\n  var q = vec4f(1.0);\n  switch (idx >> 2u) {\n${cases.join("\n")}\n    default: {}\n  }\n  return select(select(q.x, q.y, (idx & 1u) != 0u), select(q.z, q.w, (idx & 1u) != 0u), (idx & 2u) != 0u);\n}`;
+}
 /** Only insert into the qualified independent-source environment shader. */
-export const AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL=/* wgsl */ `
-const ee_independent_dir_ggx=array<f32,1089>(${GGX.map(v=>v.toFixed(7)).join(',')});
-const ee_independent_dir_beckmann=array<f32,1089>(${BECKMANN.map(v=>v.toFixed(7)).join(',')});
+export const AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL = /* wgsl */ `
+${emitZeroSpillDirLutWgsl("ee_independent_dir_ggx_at", GGX)}
+${emitZeroSpillDirLutWgsl("ee_independent_dir_beckmann_at", BECKMANN)}
 fn authored_independent_directional_energy(kind:u32,r0:f32,noV0:f32)->f32{
   if noV0<=0.0 || (kind!=1u&&kind!=2u){return 0.0;}
   let r=clamp(r0,0.0,1.0);let a=r*r;if a*a<=2e-10{return 1.0;}
   let nv=clamp(noV0,0.0,1.0);let t=(1.0+a)*nv/(nv+a);
   let x=clamp((r-0.1)/0.9,0.0,1.0)*32.0;let y=clamp(t,0.0,1.0)*32.0;
   let i=min(u32(x),31u);let j=min(u32(y),31u);let f=x-f32(i);let g=y-f32(j);let b=i*33u+j;
-  if kind==1u{return mix(mix(ee_independent_dir_ggx[b],ee_independent_dir_ggx[b+1u],g),mix(ee_independent_dir_ggx[b+33u],ee_independent_dir_ggx[b+34u],g),f);}
-  return mix(mix(ee_independent_dir_beckmann[b],ee_independent_dir_beckmann[b+1u],g),mix(ee_independent_dir_beckmann[b+33u],ee_independent_dir_beckmann[b+34u],g),f);
+  if kind==1u{return mix(mix(ee_independent_dir_ggx_at(b),ee_independent_dir_ggx_at(b+1u),g),mix(ee_independent_dir_ggx_at(b+33u),ee_independent_dir_ggx_at(b+34u),g),f);}
+  return mix(mix(ee_independent_dir_beckmann_at(b),ee_independent_dir_beckmann_at(b+1u),g),mix(ee_independent_dir_beckmann_at(b+33u),ee_independent_dir_beckmann_at(b+34u),g),f);
 }
 `;

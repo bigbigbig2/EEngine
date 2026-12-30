@@ -109,7 +109,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
   static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false,partial=false): Promise<GiInlineShadowAlphaBatch> {
     let reset = resets.get(device);
     if (reset === undefined) {
-      const stride = Math.max(16,device.limits.minUniformBufferOffsetAlignment);
+      const stride = Math.max(32,device.limits.minUniformBufferOffsetAlignment);
       const definitions = [
         ["Inline exact alpha batch reset", GI_INLINE_SHADOW_ALPHA_RESET_WGSL],
         ["Inline exact alpha partition",giInlineShadowAlphaPartitionWgsl(stride/4)],
@@ -138,7 +138,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
   partition(command: GPUCommandContext, domain: number, unitWidth: number,
     maxRequestsPerUnit: number, countSource?: GPUBuffer, countWord=0): GiInlineShadowAlphaPartition {
     const device=this.device;
-    const stride=Math.max(16,device.limits.minUniformBufferOffsetAlignment);
+    const stride=Math.max(32,device.limits.minUniformBufferOffsetAlignment);
     const cap=Math.floor(this.capacity/maxRequestsPerUnit/unitWidth)*unitWidth;
     if(!Number.isSafeInteger(domain)||domain<1||!Number.isSafeInteger(cap)||cap<unitWidth||unitWidth<1||
       maxRequestsPerUnit<1||(countSource!==undefined&&(countWord<0||countWord*4+4>countSource.size)))

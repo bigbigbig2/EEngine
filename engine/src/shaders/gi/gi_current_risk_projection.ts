@@ -40,6 +40,7 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
    // TLAS emits an unbounded leaf for missing current query support.
    var risky=k>=params.y||k>=arrayLength(&sources)||k>=arrayLength(&transforms);
    var omittedShadow=risky;
+   var omittedAlphaShadow=risky;
    if !risky{
      let source=sources[k];let t=transforms[k];let mw=k>>5u;
      let bit=1u<<(k&31u);
@@ -51,6 +52,7 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
      omittedShadow=(source.flags&${F.CastsShadow}u)!=0u&&(
        (source.flags&${F.Transparent|F.GeometryPending|F.WindAnimated|F.MotionInvalid|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor}u)!=0u||
        missing||unknownTransform);
+     omittedAlphaShadow=omittedShadow||((source.flags&${F.CastsShadow|F.AlphaTested}u)==${F.CastsShadow|F.AlphaTested}u);
      risky=(source.flags&${F.Transparent|F.AlphaTested|F.DynamicShadowCaster|F.MotionNonIdentity|F.MotionInvalid|F.GeometryPending|F.WindAnimated|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor|F.Unlit}u)!=0u||
       source.dynamic_revision!=0u||(t.shardGenerationMaskFlags[3]&0x80000000u)!=0u||t.shardGenerationMaskFlags[2]==0u||
       mw>=params.w||(sourceMasks[mw]&bit)!=0u||(sourceMasks[params.w+mw]&bit)!=0u;
@@ -64,6 +66,7 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
    }
    if risky||omittedShadow{flags|=2u;}
    if omittedShadow{flags|=4u;}
+   if omittedAlphaShadow{flags|=8u;}
  }
  atomicStore(&projected[at+7u],flags);
 }
@@ -90,7 +93,7 @@ var<workgroup> roundingX:atomic<u32>;var<workgroup> roundingY:atomic<u32>;var<wo
  if lid==0u{
   atomicMax(&projected[4],atomicLoad(&roundingX));atomicMax(&projected[5],atomicLoad(&roundingY));atomicMax(&projected[6],atomicLoad(&roundingZ));
  }
- let riskBits=flags&6u;
+ let riskBits=flags&14u;
  if riskBits==0u{return;}
  var p=leaf>>1u;
  while p>0u{

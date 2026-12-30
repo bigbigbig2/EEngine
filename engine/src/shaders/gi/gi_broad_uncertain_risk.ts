@@ -21,7 +21,7 @@ fn gi_broad_uncertain_source_exited(a:vec3f,ray:vec3f,lo:vec3f,hi:vec3f)->bool{
 // competitor checks over *all* active sources.
 fn gi_broad_heap_next(n:u32)->u32{
  var j=n;
- loop{if j<=1u{return 0u;}if (j&1u)==0u{return j+1u;}j>>=1u;}
+ while j>1u{if (j&1u)==0u{return j+1u;}j>>=1u;}
  return 0u;
 }
 fn gi_broad_risk_segment(a:vec3f,b:vec3f,lo:vec3f,hi:vec3f,u:f32)->bool{
@@ -67,13 +67,14 @@ fn gi_broad_uncertain_heap_clear(a:vec3f,b:vec3f,uncertainty:f32,riskHeader:u32,
  let start=riskHeader+4u;let count=${bufferName}[riskHeader];let limit=${bufferName}[riskHeader+3u];
  if limit==0u||limit>65536u||(limit&(limit-1u))!=0u||count!=limit*2u||count>(arrayLength(&${bufferName})-start)/8u||${bufferName}[riskHeader+2u]!=lease{return false;}
  let ray=b-a;let activeMask=select(select(2u,1u,ownSolved),4u,omittedShadow);
+ let effMask=select(activeMask,8u,originOrdinal==0xfffffffcu);
  let round=bitcast<vec3f>(vec3u(${bufferName}[riskHeader+4u],${bufferName}[riskHeader+5u],${bufferName}[riskHeader+6u]));
  if !all(round>=vec3f(0.0))||!all(round<=vec3f(3e30)){return false;}
  var node=1u;
  loop{
   if node==0u{break;}if node>=count{return false;}
   let k=start+node*8u;let flags=${bufferName}[k+7u];
-  if (flags&activeMask)==0u{node=gi_broad_heap_next(node);continue;}
+  if (flags&effMask)==0u{node=gi_broad_heap_next(node);continue;}
   let lo=bitcast<vec3f>(vec3u(${bufferName}[k],${bufferName}[k+1u],${bufferName}[k+2u]))-round;
   let hi=bitcast<vec3f>(vec3u(${bufferName}[k+4u],${bufferName}[k+5u],${bufferName}[k+6u]))+round;
   if !all(lo<=hi)||!all(abs(lo)<=vec3f(3.402823466e38))||!all(abs(hi)<=vec3f(3.402823466e38)){return false;}

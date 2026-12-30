@@ -131,6 +131,8 @@ export interface SparseTileClosurePoolOptions {
   readonly slab2Ratio?: number;
   /** Previous fully consumed actual Slab1 demand, used only for a single-slab default plan. Advisory, never a bound on the next frame. */
   readonly observedSingleSlabPixels?: number;
+  /** Previous fully consumed actual (Slab1, Slab2) demand for a dual-slab default plan. Advisory, never a bound on the next frame. */
+  readonly observedDualSlabPixels?: readonly [number, number];
 }
 
 export interface SparseTileClosurePoolPlan {
@@ -251,11 +253,33 @@ export function planSparseTileClosurePool(
     observation !== undefined && Number.isSafeInteger(observation) && observation > 0 && observation <= maxTilePixels;
   const observedCap = observedSingleSlab ? Math.min(maxTilePixels, Math.ceil((observation! + 63) / 64) * 64) : 0;
   if (observedSingleSlab) slab1Cap = Math.max(slab1Cap, observedCap);
+  const dualObs = options?.observedDualSlabPixels;
+  const observedDualSlab =
+    hasSlab1 &&
+    hasSlab2 &&
+    !hasF90Tail &&
+    explicitS1 === undefined &&
+    explicitS2 === undefined &&
+    dualObs !== undefined &&
+    Number.isSafeInteger(dualObs[0]) &&
+    dualObs[0] > 0 &&
+    dualObs[0] <= maxTilePixels &&
+    Number.isSafeInteger(dualObs[1]) &&
+    dualObs[1] >= 0 &&
+    dualObs[1] <= dualObs[0];
+  const dualCap1 = observedDualSlab ? Math.min(maxTilePixels, Math.ceil((dualObs![0] + 63) / 64) * 64) : 0;
+  const dualCap2 = observedDualSlab
+    ? Math.min(maxTilePixels, Math.max(64, Math.ceil((Math.max(1, dualObs![1]) + 63) / 64) * 64))
+    : 0;
   let slab2Cap = hasSlab2
     ? Math.min(maxTilePixels, Math.max(64, Math.ceil((maxTilePixels * s2Ratio) / 64) * 64))
     : 0;
   if (hasSlab2 && explicitS2 === undefined && explicitS1 === undefined && slab2Cap + 64 <= maxTilePixels) {
     slab2Cap += 64;
+  }
+  if (observedDualSlab) {
+    slab1Cap = Math.max(slab1Cap, dualCap1);
+    slab2Cap = Math.max(slab2Cap, dualCap2);
   }
 
   // Capability clamp: keep single-binding `closurePool` strictly `<= maxStorageBytes` (e.g. 128 MiB WebGPU Core)
@@ -300,7 +324,9 @@ export function planSparseTileClosurePool(
       }
     }
   }
-  const fullSlab1Wave0 = observedSingleSlab && slab1Cap >= observedCap;
+  const fullSlab1Wave0 =
+    (observedSingleSlab && slab1Cap >= observedCap) ||
+    (observedDualSlab && slab1Cap >= dualCap1 && slab2Cap >= dualCap2);
 
   // Mathematical worst-case wave bound:
   // In Wave 0 (`pre_alloc_extended_tiles`), 3-tier priority reserves Wave 0 capacity for SSSR/VBAO/Half-GI:
@@ -322,7 +348,7 @@ export function planSparseTileClosurePool(
     maxWaves = Math.min(tileCount, 1 + Math.ceil(remAfterWave0 / eff1));
   } else {
     const s1LowCap = Math.max(64, Math.floor(slab1Cap / 16));
-    const eff0 = Math.max(1, s1LowCap - 63);
+    const eff0 = Math.max(1, (fullSlab1Wave0 ? Math.min(slab1Cap, slab2Cap) : s1LowCap) - 63);
     const eff1 = Math.max(1, slab1Cap - 63);
     const eff2 = Math.max(1, slab2Cap - 63);
     const remAfterWave0 = Math.max(0, maxTilePixels - eff0);
@@ -406,8 +432,8 @@ export function sparseClosurePoolMetaWords(plan: SparseTileClosurePoolPlan): Uin
   words[11] = 0; // total_s2_committed (mirrored from ctrl[17])
   words[12] = 0; // total_waves_executed (mirrored from ctrl[15])
   words[13] = 0; // last_wave_active_tiles (mirrored from ctrl[3])
-  words[14] = plan.f90TailWordBase||1; // optional exact tail, legacy default unchanged
-  words[15] = plan.fullSlab1Wave0 ? 2 : 1; // private Wave-0 single-slab capacity mode
+  words[14] = plan.f90TailWordBase || 1; // optional exact tail, legacy default unchanged
+  words[15] = plan.fullSlab1Wave0 ? (plan.slab2Cap > 0 ? 3 : 2) : 1; // private Wave-0 observed capacity mode (2=single-slab, 3=dual-slab)
   return words;
 }
 
@@ -1413,13 +1439,16 @@ fn pre_alloc_extended_tiles(
 
         // R0.19 3-Tier Wave-0 Priority Partition for SSSR + VBAO + Half-GI:
         //   Tier 1 (COAT): full [0, s1_cap) -> guarantees 100% of COAT tiles fit in Wave 0 (0 wave VBAO/Half-GI!).
-        //   Tier 2 (SLAB2 without COAT): 75% of s1_cap -> guarantees 25% headroom for COAT while keeping anisotropy in Wave 0.
-        //   Tier 3 (EON/emissive/canopy): 6.25% soft cap -> prevents bulk EON surfaces from evicting COAT/SLAB2.
+        //   Tier 2 (SLAB2 without COAT): 93.75% of s1_cap -> preserves 6.25% exclusive headroom for COAT.
+        //   Tier 3 (emissive/canopy/thin-film; EON now lives in its own eonWordBase u8 plane):
+        //     87.5% of s1_cap -> avoids artificial 6.25% Wave-1 spill & full-scene software Wave-0 replay
+        //     while still reserving 12.5% exclusive priority headroom for COAT/SLAB2.
         // Mode 2 is published only after a prior actual single-slab demand fit
         // the selected cap including tile slack. Never apply it to dual slabs.
         // Any larger current demand still enters the same exact spill path.
         let full_single_slab_wave0 = pool[3u].w == 2u && s2_cap == 0u;
-        let sparse_mode = s1_cap < tile_cap * 64u && !full_single_slab_wave0;
+        let full_dual_slab_wave0 = pool[3u].w == 3u;
+        let sparse_mode = s1_cap < tile_cap * 64u && !full_single_slab_wave0 && !full_dual_slab_wave0;
         let is_coat_tile = (tf & ${CLOSURE_TILE_FLAG_COAT}u) != 0u;
         let is_s2_tile = (tf & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u;
         let s1_low_cap = max(64u, s1_cap >> 4u);
@@ -1547,7 +1576,7 @@ fn prepare_wave_clear_indirect() {
     atomicStore(&ctrl[14u], 0u);
     let m2 = pool[2u];
     pool[2u] = vec4u(m2.x, m2.y, atomicLoad(&ctrl[16u]), atomicLoad(&ctrl[17u]));
-    pool[3u] = vec4u(atomicLoad(&ctrl[15u]), atomicLoad(&ctrl[3u]), 1u, pool[3u].w);
+    pool[3u] = vec4u(atomicLoad(&ctrl[15u]), atomicLoad(&ctrl[3u]), pool[3u].z, pool[3u].w);
     return;
   }
   let prev_active = min(atomicLoad(&ctrl[3u]), tile_cap);
@@ -1620,7 +1649,7 @@ fn finalize_wave_tile_indirect() {
 
   let m2 = pool[2u];
   pool[2u] = vec4u(m2.x, m2.y, atomicLoad(&ctrl[16u]), atomicLoad(&ctrl[17u]));
-  pool[3u] = vec4u(atomicLoad(&ctrl[15u]), wave_active, 1u, pool[3u].w);
+  pool[3u] = vec4u(atomicLoad(&ctrl[15u]), wave_active, pool[3u].z, pool[3u].w);
 }
 
 // MegaLights must finish all material samples before its frame-wide history filter.
@@ -2001,10 +2030,10 @@ fn wm_tile_has_bit(pixel: vec2u) -> bool {
 
 fn wm_pixel_bin(pixel: vec2u) -> u32 {
   let raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
-  if (raw_key.x == 0xffffffffu && raw_key.y == 0xffffffffu) {
+  if (all(raw_key == vec2u(0xffffffffu)) || all(raw_key == vec2u(0xfffffffeu))) {
     return 0xffffffffu;
   }
-  let inst_slot = raw_key.x & 0x7fffffffu;
+  let inst_slot = raw_key.x;
   if (inst_slot >= arrayLength(&frame_instances)) {
     return 0xffffffffu;
   }
@@ -2025,6 +2054,14 @@ fn wave_micro_reset(@builtin(local_invocation_index) lane: u32) {
   let scratch_words = 4u + bins * 4u;
   for (var i = lane; i < scratch_words; i += 64u) {
     atomicStore(&scratch[i], 0u);
+  }
+  for (var b = lane; b < bins; b += 64u) {
+    let bin_base = b * 8u;
+    queue[bin_base] = 0u;
+    queue[bin_base + 1u] = 0u;
+    queue[bin_base + 2u] = 0u;
+    queue[bin_base + 3u] = 0u;
+    queue[bin_base + 4u] = 0u;
   }
   let chunk_count = settings.chunk_info.y;
   let table_off = settings.chunk_info.z;
@@ -2109,6 +2146,12 @@ fn wave_micro_finalize(@builtin(local_invocation_index) lane: u32) {
       let base = bin * 8u;
       queue[base] = meta_words + exclusive;
       queue[base + 1u] = count;
+      let bin_groups = (count + 63u) / 64u;
+      let bx = min(bin_groups, max_groups);
+      let by = select(0u, (bin_groups + max(bx, 1u) - 1u) / max(bx, 1u), bin_groups != 0u);
+      queue[base + 2u] = bx;
+      queue[base + 3u] = by;
+      queue[base + 4u] = select(0u, 1u, bin_groups != 0u);
       let bin_end = exclusive + count;
       let table_base = table_off + chunk_count * 4u;
       for (var c = 0u; c < chunk_count; c++) {

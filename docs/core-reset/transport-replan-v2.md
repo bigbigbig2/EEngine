@@ -9,18 +9,16 @@ verifies:
     - docs/core-reset/plan.json
     - docs/core-reset/issues.json
     - engine/src/gpu/GpuVramGovernor.ts
-    - engine/src/render/gi/SecondaryTransport.ts
-    - engine/src/render/gi/ForwardIncident.ts
+    - engine/src/render/gi/SrcGiRuntime.ts
+    - engine/src/shaders/gi/src_gi.ts
     - engine/src/render/gi/GiSceneMaterials.ts
     - engine/src/render/WorldSceneQuery.ts
     - engine/src/render/reflections/HybridReflectionsRuntime.ts
+    - engine/src/render/lighting/SolidGlassRefractionPass.ts
     - engine/src/render/lighting/RefractiveCausticsPass.ts
-    - engine/src/render/program/StartupOpticalReceipt.ts
     - engine/src/render/gi/GiSceneLease.ts
     - engine/src/shaders/authored_sphere_sample.ts
     - engine/src/shaders/light_attenuation.ts
-    - engine/tests/oracle/p1-refl-hit-light-gpu.mjs
-    - engine/tests/oracle/transport-product-proof-gpu.mjs
     - tools/diagnostics/lib/transport-proof.mjs
     - tools/diagnostics/short-bench.mjs
 ---

@@ -144,11 +144,12 @@ fn gi_hit_material_secondary(base:u32,inputs:NativeMaterialInputs,hit:GiSceneHit
     let diffuse=color*(1.0-metallic);
     if(!gi_secondary_finite3(diffuse)||!gi_secondary_finite3(f0)||!gi_secondary_finite3(n)||dot(n,n)<0.999||
       !gi_secondary_finite3(le)||!(rough>=0.002&&rough<=1.0)||!(eon>=0.0&&eon<=1.0)||!(ao>=0.0&&ao<=1.0)){return unknown;}
-    ${program.secondaryDielectric?giSecondaryDielectricProducerWgsl(program):""}
-    ${program.secondaryExtended&&!program.secondaryDielectric?`if(coat>0.0||aniso>0.0||any(f82!=vec3f(1.0))){
+    ${program.secondaryDielectric
+      ? giSecondaryDielectricProducerWgsl(program)
+      : `${program.secondaryExtended ? `if(coat>0.0||aniso>0.0||any(f82!=vec3f(1.0))){
       ${giSecondaryExtendedProducerWgsl(program)}
-    }`:""}
-    return GiSecondaryMaterial(vec4f(diffuse,eon),vec4f(f0,sourceBaseF90),vec4f(n,rough),vec4f(n,0.0),vec4f(le,ao),vec4f(1.0));
+    }` : ""}
+    return GiSecondaryMaterial(vec4f(diffuse,eon),vec4f(f0,sourceBaseF90),vec4f(n,rough),vec4f(n,0.0),vec4f(le,ao),vec4f(1.0));`}
   `}
 }
 `;

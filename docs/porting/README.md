@@ -4,7 +4,7 @@ state: current
 verifies:
   files:
     - engine/src/index.ts
-    - tools/atmosphere-port/README.md
+    - engine/src/render/assets/atmosphere/source.json
 ---
 
 # EEngine 移植与来源账本

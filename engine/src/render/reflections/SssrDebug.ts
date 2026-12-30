@@ -1,7 +1,7 @@
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { FULLSCREEN_TRIANGLE_VERTEX_WGSL } from "../../shaders/fullscreen_triangle.js";
-import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/sssr/sssr_common.js";
+import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL } from "../../shaders/reflections/refl_common.js";
 import type { SssrDiagnosticMode, SssrSignalCaptureMode } from "./SssrAbi.js";
 import { RenderDebugView } from "../../debug/RenderDebugView.js";
 import { resolveTextureView } from "../RenderTargetViews.js";

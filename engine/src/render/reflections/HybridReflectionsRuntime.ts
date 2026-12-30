@@ -1,36 +1,13 @@
-import {GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES} from "../../shaders/gi/gi_surface_direct_abi.js";
-import type {GiBroadUncertainRiskResources} from "../gi/GiBroadUncertainRisk.js";
-import type {GiBroadUncertainBounds} from "../gi/GiBroadUncertainBounds.js";
-import { staticOpticalDistributionKey,sameStaticOpticalDistribution,type StaticOpticalDistributionKey } from "../gi/StaticOpticalDistribution.js";
-import {opticalGeometryPublication,opticalGeometryDelta,type OpticalGeometryPublication,type OpticalGeometryDelta} from "../gi/OpticalReplayProof.js";
-import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
-import type { GpuVramSliceLease } from "../../gpu/GpuVramGovernor.js";
-import {
-  SECONDARY_SAMPLE_QUALIFICATION,
-  SECONDARY_TASK_STATE,
-  qualificationForSecondaryTaskState,
-  verifySecondaryRequestClosure,
-  type SecondaryAdmissionStatus,
-  type SecondaryMediumBounds,
-  type SecondarySampleQualification,
-  type SecondaryTaskState,
-  type SecondaryTransport
-} from "../gi/SecondaryTransport.js";
-import type {WorldSceneQuerySnapshot} from "../WorldSceneQuery.js";
-import type {GPULightCollection} from "../../gpu/LightDatabase.js";
-import {reflExactTransportSeedWgsl} from "../../shaders/sssr/refl_hit_light.js";
-import {planTransportDomain} from "../gi/TransportDomainPlan.js";
-import {reflShadeExactTransportWgsl,reflSharedPrimaryReceiptWgsl} from "../../shaders/sssr/sssr_intersect.js";
-import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "../gi/GiInlineAlphaReplay.js";
-import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
-import { SSSR_LOBE_BYTES, SSSR_LOBE_FORMAT,SSSR_LOBE_F90_FORMAT } from "../../shaders/sssr/sssr_surface_lobes.js";
-import { beginNativeComputePass,recordNativeFact } from "../../devtools/NativeScopes.js";
+import { GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES } from "../../shaders/gi/gi_surface_direct_abi.js";
+import { core8WindLayout } from "../lighting/Core8GeometryProfile.js";
+import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
+import { SSSR_LOBE_BYTES, SSSR_LOBE_FORMAT, SSSR_LOBE_F90_FORMAT } from "../../shaders/reflections/refl_surface_lobes.js";
+import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-import type {SecondaryReceiverBound,PrimaryReflectionReceiverBound} from "./SecondaryReceiverBound.js";
+import type { SecondaryReceiverBound, PrimaryReflectionReceiverBound } from "./SecondaryReceiverBound.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import {
   estimateTextureBytes,
   type ResourceAccounting,
@@ -48,8 +25,6 @@ import {
   OPAQUE_DEFERRED_RT1_FORMAT,
   OPAQUE_DEFERRED_RT2_FORMAT
 } from "../../shaders/deferred_surface_read.js";
-import { GI_SCENE_MATERIAL_BYTES,GI_SECONDARY_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
-import { GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import {
   reflBinScatterWgsl,
   reflClassifyBinHistWgsl,
@@ -58,13 +33,14 @@ import {
   reflPrepareSecondaryBatchWgsl,
   reflPlanSecondaryBatchesWgsl,
   reflPrepareWorldArgsWgsl,
-  reflTraceHizGeomWgsl
-} from "../../shaders/sssr/sssr_intersect.js";
+  reflTraceHizGeomWgsl,
+  reflWorldTraceShadeCore8Wgsl
+} from "../../shaders/reflections/refl_intersect.js";
 import {
   reflAtrousWgsl,
   reflSecondaryAtrousWgsl,
   SSSR_TEMPORAL_WGSL
-} from "../../shaders/sssr/sssr_temporal.js";
+} from "../../shaders/reflections/refl_temporal.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { FogFrame } from "../environment/FogView.js";
 import type { GiLightGrid } from "../gi/GiLightGrid.js";
@@ -76,16 +52,11 @@ import {
   planSssrCapacity,
   reflectionDiagnosticBits,
   reflectionContinuationChunkCount,reflectionChunkCount,reflectionSharedChunkSize,
-  REFL_CHUNK32_ARGS_OFFSET,
-  REFL_CHUNK64_ARGS_OFFSET,
   REFL_COMPACT_ARGS_OFFSET,
-  REFL_CWBVH_GEO_MAT_BYTES,
+  REFL_CWBVH_ARGS_OFFSET,
   REFL_RAY_ENTRY_BYTES,
-  reflectionMirrorArgsOffset,
-  reflectionAlphaGateArgsOffset,
   REFL_MEDIUM_PENDING_OFFSET,
   REFL_SHARED_TAIL_DEBT_OFFSET,
-  selectReflectionWorldRoute,
   REFL_HITLIGHT_CHUNK_SIZE,
   REFL_NOISE_COMPACT_BYTES,
   REFL_SCATTER_ARGS_OFFSET,
@@ -146,13 +117,13 @@ export interface HybridReflectionsResolvedProduct {
 }
 
 export interface HybridReflectionsFrameInput {
-  readonly secondaryExact?:boolean;
-  readonly secondaryExtended?:boolean;
-  readonly sharedTransport?:boolean;
-  readonly secondaryTransport?:Readonly<{lightingField?:GiCurrentLightingFieldResources|null;broadUncertainBounds?:GiBroadUncertainBounds;broadUncertainRisk?:GiBroadUncertainRiskResources;owner:SecondaryTransport;worldQuery:WorldSceneQuerySnapshot;lights:GPULightCollection;currentAuthoredOpticalContent?:boolean;lightGrid:GiLightGrid["resources"]|null;visibilityEnabled:boolean;frameIndex:number;referenceCamera:readonly[number,number,number];mediumBounds?:SecondaryMediumBounds;sourceEnvironment?:Pick<import("../gi/SecondaryTransport.js").SecondaryTransportInput,"physical"|"authoredEnvironment"|"environmentSource"|"directEnvironment">}>;
+  readonly secondaryExact?: boolean;
+  readonly secondaryExtended?: boolean;
+  readonly sharedTransport?: boolean;
+  readonly secondaryTransport?: unknown;
   /** Private same-frame receiver certificate supplied by the actual View owner. */
-  readonly secondaryReceiverBound?: (capacity:SssrCapacity)=>SecondaryReceiverBound;
-  readonly primaryReceiverBound?: (capacity:SssrCapacity,maxAlpha:number)=>PrimaryReflectionReceiverBound;
+  readonly secondaryReceiverBound?: (capacity: SssrCapacity) => SecondaryReceiverBound;
+  readonly primaryReceiverBound?: (capacity: SssrCapacity, maxAlpha: number) => PrimaryReflectionReceiverBound;
   readonly allowCoat: boolean;
   readonly width: number;
   readonly height: number;
@@ -278,13 +249,8 @@ interface PendingFrame {
   readonly write: 0 | 1;
   readonly historyValid: boolean;
   readonly historyKey: string;
-  readonly historyWorldQuery:GiSceneQuery|null;
-  readonly historyWorldEpochs:string;
-  readonly historyLightSources:StaticOpticalDistributionKey|null;
-  readonly opticalGeometryPublication:OpticalGeometryPublication|null;
-  readonly opticalGeometryDelta:OpticalGeometryDelta|null;
-  readonly staticEstimatorKey:StaticOpticalDistributionKey|null;
-  readonly staticEstimatorReuse:boolean;
+  readonly historyWorldQuery: GiSceneQuery | null;
+  readonly historyWorldEpochs: string;
   readonly maxAlpha: number;
   readonly strength: number;
   readonly frameTag: number;
@@ -292,16 +258,16 @@ interface PendingFrame {
   readonly revertAtrousClearcoat: boolean;
   readonly traceDiagnosticBits: number;
   readonly compositeDiagnosticBits: number;
-  screenCurrentReady?:boolean; // current world solve, even without optional screen acceleration
-  screenCandidateReady?:boolean; // actual optional nearest-triangle accelerator
-  plannedPrimaryServiceChunks?:number;
-  sharedChunkSize?:number;
-  sharedChunkCap?:number;
+  screenCurrentReady?: boolean;
+  screenCandidateReady?: boolean;
+  plannedPrimaryServiceChunks?: number;
+  sharedChunkSize?: number;
+  sharedChunkCap?: number;
   encoded: boolean;
   attached: boolean;
   outRadiance?: GPUTexture;
-  secondaryBound?:SecondaryReceiverBound;
-  encodedSecondaryContinuations?:number;
+  secondaryBound?: SecondaryReceiverBound;
+  encodedSecondaryContinuations?: number;
   secFiltered?: boolean;
   command?: GPUCommandContext;
 }
@@ -317,11 +283,11 @@ interface HybridReflectionsPrograms {
   readonly traceHizG3Layout: GPUBindGroupLayout;
   readonly prepareWorldG0Layout: GPUBindGroupLayout;
   readonly compact64G0Layout: GPUBindGroupLayout;
-  readonly rrSeedG0Layout:GPUBindGroupLayout;
-  readonly rrShadeG0Layout:GPUBindGroupLayout;
+  readonly worldCore8G0Layout: GPUBindGroupLayout;
+  readonly sharcReadLayout: GPUBindGroupLayout;
   readonly shadeG2Layouts: Readonly<Record<OpticalProfile, GPUBindGroupLayout>>;
   readonly shadeG3Layout: GPUBindGroupLayout;
-  readonly shadeG3FogLayout:GPUBindGroupLayout;
+  readonly shadeG3FogLayout: GPUBindGroupLayout;
   readonly denoiseG0Layout: GPUBindGroupLayout;
   readonly denoiseG1Layout: GPUBindGroupLayout;
   readonly atrousG0Layout: GPUBindGroupLayout;
@@ -399,39 +365,64 @@ export class HybridReflectionsRuntime {
   private readonly pendingView = new Float32Array(16);
   private active: Workset | null = null;
   private pending: PendingFrame | null = null;
-  /** Private diagnostic A/B: identical physical shaders; only empty alpha reset/advance execution differs. */
-  public gateEmptyAlphaWaves=true;
-  private alphaWaveGateReceipt:Readonly<{tag:number;gbufFrameIndex:number;requested:boolean;eligible:boolean;used:boolean;chunks:number;sourceResetDirect:number;sourceResetGated:number;coreResetDirect:number;coreResetGated:number;replayAdvanceDirect:number;replayAdvanceGated:number}>|null=null;
-  get lastAlphaWaveGateReceipt(){return this.alphaWaveGateReceipt;}
-  private sharedTransportReceipt:Readonly<{tag:number;gbufFrameIndex:number;encodedChunks:number;unresolvedChunks:number;coldSkippedChunks:number;primaryEncodedChunks:number;primaryUnresolvedChunks:number;encodedWaves:number;effectiveChunkSize:number;allocatedChunkSize:number;reservedChunkSize:number;retainedContinuationEncoded:boolean;adaptiveStratumActive:boolean;repairEncodedChunks:number;plannedCoatContinuations:number;taskState:SecondaryTaskState;sampleQualification:SecondarySampleQualification}>|null=null;
-  get lastSharedTransportReceipt(){return this.sharedTransportReceipt;}
-  get lastOpticalPendingBuffer(){
-    const pending=this.pending;
-    if(pending?.encoded)return {buffer:pending.set.counts,byteOffset:REFL_MEDIUM_PENDING_OFFSET,tag:pending.frameTag};
-    if(!pending&&this.active&&this.lastAlphaWaveGateReceipt?.tag===this.lastCommittedTag&&this.lastCommittedTag!==0)
-      return {buffer:this.active.counts,byteOffset:REFL_MEDIUM_PENDING_OFFSET,tag:this.lastCommittedTag};
+  public gateEmptyAlphaWaves = true;
+  private alphaWaveGateReceipt: Readonly<{
+    tag: number;
+    gbufFrameIndex: number;
+    requested: boolean;
+    eligible: boolean;
+    used: boolean;
+    chunks: number;
+    sourceResetDirect: number;
+    sourceResetGated: number;
+    coreResetDirect: number;
+    coreResetGated: number;
+    replayAdvanceDirect: number;
+    replayAdvanceGated: number;
+  }> | null = null;
+  get lastAlphaWaveGateReceipt() {
+    return this.alphaWaveGateReceipt;
+  }
+  get lastSharedTransportReceipt() {
     return null;
   }
-  get lastMediumPendingBuffer(){return this.lastOpticalPendingBuffer;}
-  /** Exact total actual survivor debt over every current View chunk, not the
-   * broader optical pending count. No ordinary readback or false completion. */
-  get lastSharedTailDebtBuffer(){const p=this.lastOpticalPendingBuffer;return p?{...p,byteOffset:REFL_SHARED_TAIL_DEBT_OFFSET}:null;}
-  get lastSharedRetainedCounters(){const p=this.lastOpticalPendingBuffer;return p?{...p,byteOffset:REFL_SHARED_TAIL_DEBT_OFFSET+4,byteSize:8}:null;}
+  get lastOpticalPendingBuffer() {
+    const pending = this.pending;
+    if (pending?.encoded) {
+      return { buffer: pending.set.counts, byteOffset: REFL_MEDIUM_PENDING_OFFSET, tag: pending.frameTag };
+    }
+    if (!pending && this.active && this.lastAlphaWaveGateReceipt?.tag === this.lastCommittedTag && this.lastCommittedTag !== 0) {
+      return { buffer: this.active.counts, byteOffset: REFL_MEDIUM_PENDING_OFFSET, tag: this.lastCommittedTag };
+    }
+    return null;
+  }
+  get lastMediumPendingBuffer() {
+    return this.lastOpticalPendingBuffer;
+  }
+  get lastSharedTailDebtBuffer() {
+    const p = this.lastOpticalPendingBuffer;
+    return p ? { ...p, byteOffset: REFL_SHARED_TAIL_DEBT_OFFSET } : null;
+  }
+  get lastSharedRetainedCounters() {
+    const p = this.lastOpticalPendingBuffer;
+    return p ? { ...p, byteOffset: REFL_SHARED_TAIL_DEBT_OFFSET + 4, byteSize: 8 } : null;
+  }
   private readIndex: 0 | 1 = 0;
   private lastMaxAlpha = 0.25;
   private lastStrength = 0;
   private submittedPhase = 0;
   private lastCommittedTag = 0;
-  // CPU-only exact same submitted View evidence; private, no GPU readback.
-  private lastSecondaryReceiverReceipt:Readonly<{tag:number;phase:number;gbufFrameIndex:number;bound:SecondaryReceiverBound|null;encodedContinuations:number;oldMax:number}>|null=null;
+  private lastSecondaryReceiverReceipt: Readonly<{
+    tag: number;
+    phase: number;
+    gbufFrameIndex: number;
+    bound: SecondaryReceiverBound | null;
+    encodedContinuations: number;
+    oldMax: number;
+  }> | null = null;
   private historyKey = "";
-  private historyWorldQuery:GiSceneQuery|null=null;
-  private historyWorldEpochs="";
-  private historyLightSources:StaticOpticalDistributionKey|null=null;
-  private previousOpticalGeometry:OpticalGeometryPublication|null=null;
-  /** Actual source journal for this pending view, not path/RGB qualification. */
-  get currentOpticalGeometryDelta():OpticalGeometryDelta|null{return this.pending?.opticalGeometryDelta??null;}
-  private staticEstimatorKey:StaticOpticalDistributionKey|null=null;
+  private historyWorldQuery: GiSceneQuery | null = null;
+  private historyWorldEpochs = "";
   private invalid = true;
   private lastFence: Promise<void> | null = null;
   private retiredBytes = 0;
@@ -441,6 +432,7 @@ export class HybridReflectionsRuntime {
   private destroyed = false;
   private lost = false;
   private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
+  private readonly dummySharcUniform: GPUBuffer;
 
   private constructor(
     private readonly device: GPUDevice,
@@ -516,6 +508,8 @@ export class HybridReflectionsRuntime {
     this.track(this.dummyLightRecords, "buffer", 64);
     this.dummyLightGridData = device.createBuffer({ label: "Refl/dummy light grid data", size: 256, usage: GPUBufferUsage.STORAGE });
     this.track(this.dummyLightGridData, "buffer", 256);
+    this.dummySharcUniform = device.createBuffer({ label: "Refl/dummy sharc world", size: GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM });
+    this.track(this.dummySharcUniform, "buffer", GI_SURFACE_CACHE_WORLD_UNIFORM_BYTES);
   }
 
   private static getOrCreatePrograms(device: GPUDevice): HybridReflectionsPrograms {
@@ -567,21 +561,61 @@ export class HybridReflectionsRuntime {
           storage(6, false)
         ]
       });
-      const traceHizG0Layout=device.createBindGroupLayout({label:"Refl/current pending debt g0",entries:[uniform(0),uniform(8),storage(12,false)]});
+      const traceHizG0Layout = device.createBindGroupLayout({
+        label: "Refl/traceHiz g0",
+        entries: [
+          uniform(0),
+          sampled(1, "unfilterable-float"),
+          sampled(2, "uint"),
+          sampled(3, "depth"),
+          sampled(4, "unfilterable-float"),
+          sampled(5, "uint"),
+          storage(6, false),
+          sampled(7, "uint"),
+          uniform(8),
+          sampled(10, "unfilterable-float"),
+          storage(12, false)
+        ]
+      });
       const traceHizG3Layout = device.createBindGroupLayout({
         label: "Refl/traceHiz g3",
         entries: [storage(0, true), storage(1, true), storage(2, true), storage(3, true)]
       });
       const prepareWorldG0Layout = device.createBindGroupLayout({
         label: "Refl/prepareWorldArgs g0",
-        entries: [uniform(0), storage(1, true), storage(2, true),storage(3,true)]
+        entries: [uniform(0), storage(1, true), storage(2, true), storage(3, true)]
       });
       const compact64G0Layout = device.createBindGroupLayout({
         label: "Refl/compact64Bin g0",
         entries: [uniform(0), uniform(1), storage(2, false), storage(3, true), storage(4, true)]
       });
-      const rrSeedG0Layout=device.createBindGroupLayout({label:"Refl/actual compact transport ray seed",entries:[uniform(0),uniform(1),uniformDynamic(2),storage(3,false),storage(4,false),storage(5,false),sampled(6,"unfilterable-float"),sampled(7,"uint"),sampled(8,"depth"),sampled(9,"uint"),storage(10,true),storage(11,true),storage(12,true)]});
-      const rrShadeG0Layout=device.createBindGroupLayout({label:"Refl/actual compact transport result",entries:[uniform(0),uniform(1),uniformDynamic(2),storage(3,false),storage(4,false),storage(5,false),storage(6,false),storage(8,false),storage(9,false),uniform(10),uniform(11)]});
+      const worldCore8G0Layout = device.createBindGroupLayout({
+        label: "Refl/worldCore8 g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          storage(3, false),
+          sampled(4, "unfilterable-float"),
+          sampled(5, "uint"),
+          sampled(6, "depth"),
+          sampled(7, "uint"),
+          storage(8, true),
+          storage(9, true)
+        ]
+      });
+      const sharcReadLayout = device.createBindGroupLayout({
+        label: "Refl/sharc read-only",
+        entries: [
+          storage(0, false),
+          storage(1, false),
+          storage(2, false),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          uniform(6)
+        ]
+      });
       const shadeG2BaseEntries:GPUBindGroupLayoutEntry[]=[sampled(2,"float")];
       const shadeG2AirEntries: GPUBindGroupLayoutEntry[] = [
         ...shadeG2BaseEntries,
@@ -704,9 +738,8 @@ export class HybridReflectionsRuntime {
         traceHizG3Layout,
         prepareWorldG0Layout,
         compact64G0Layout,
-
-        rrSeedG0Layout,rrShadeG0Layout,
-
+        worldCore8G0Layout,
+        sharcReadLayout,
         shadeG2Layouts,
         shadeG3Layout,shadeG3FogLayout,
         denoiseG0Layout,
@@ -748,82 +781,140 @@ export class HybridReflectionsRuntime {
     }
   }
 
-  /** Admit only the actual fixed subgroup layout and sufficient combined
-   * CWBVH + compact local terminal LDS. Other devices use original exact path. */
-  private readonly rrSnapshots=new Map<boolean,GPUComputePipeline>();
-  private readonly rrSnapshotPending=new Map<boolean,Promise<GPUComputePipeline>>();
-  private prepareRrSnapshot(compact=false):Promise<GPUComputePipeline>{
-    const live=this.rrSnapshots.get(compact);if(live)return Promise.resolve(live);
-    let task=this.rrSnapshotPending.get(compact);
-    if(!task){const label="HybridRefl/Shared exact primary receipt "+Number(compact);
-      const module=this.device.createShaderModule({label,code:reflSharedPrimaryReceiptWgsl(compact)});
-      task=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({label,layout:"auto",compute:{module,entryPoint:"main"}}),label,PipelineCompilationPriority.Normal).then(p=>{this.rrSnapshots.set(compact,p);return p;});
-      this.rrSnapshotPending.set(compact,task);void task.catch(()=>this.rrSnapshotPending.delete(compact));
-    }return task;
-  }
-  private readonly rrSeeds=new Map<string,GPUComputePipeline>();
-  private readonly rrSeedPending=new Map<string,Promise<GPUComputePipeline>>();
-  private readonly rrShade=new Map<OpticalProfile,GPUComputePipeline>();
-  private readonly screenFieldPipes=new Map<string,GPUComputePipeline>();
-  private readonly screenFieldG2=new Map<string,GPUBindGroupLayout>();
-  private readonly screenFieldPending=new Map<string,Promise<GPUComputePipeline>>();
-  private screenFieldLayout:GPUBindGroupLayout|null=null;
-  private screenFieldG0Layout:GPUBindGroupLayout|null=null;
+  private readonly traceHizPipes = new Map<string, GPUComputePipeline>();
+  private readonly traceHizPending = new Map<string, Promise<GPUComputePipeline>>();
+  private readonly worldCore8Pipes = new Map<
+    string,
+    { readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }
+  >();
+  private readonly worldCore8Pending = new Map<
+    string,
+    Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }>
+  >();
 
-  private prepareScreenField(profile:OpticalProfile,detachedMedium=false):Promise<GPUComputePipeline>{
-    const key=profile+"/"+detachedMedium;const ready=this.screenFieldPipes.get(key);if(ready)return Promise.resolve(ready);
-    let pending=this.screenFieldPending.get(key);if(pending)return pending;
-    const visibility=GPUShaderStage.COMPUTE;
-    if(!this.screenFieldLayout)this.screenFieldLayout=this.device.createBindGroupLayout({entries:[0,1,2,3,4].map(binding=>({binding,visibility,buffer:{type:"read-only-storage" as const}}))});
-    if(!this.screenFieldG0Layout){const u=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform"}});const s=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"read-only-storage"}});const tex=(binding:number,sampleType:GPUTextureSampleType):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType}});this.screenFieldG0Layout=this.device.createBindGroupLayout({entries:[u(0),tex(1,"unfilterable-float"),tex(2,"uint"),tex(3,"depth"),tex(4,"unfilterable-float"),tex(5,"uint"),s(6),tex(7,"uint"),u(8),tex(9,"uint"),tex(10,"unfilterable-float"),{binding:11,visibility,sampler:{type:"filtering"}},s(12)]});}
-    const label="Refl/current source screen lighting "+profile,air=profile!=="none",fog=profile.startsWith("cloud");
-    const module=this.device.createShaderModule({label,code:reflTraceHizGeomWgsl(air,fog,profile==="cloud-rgb",profile==="cloud-incident",true,detachedMedium)});
-    let g2=this.screenFieldG2.get(key);
-    if(!g2){
-      const tex=(binding:number,sampleType:GPUTextureSampleType,viewDimension:GPUTextureViewDimension="2d"):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType,viewDimension}});
-      const u=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform"}});
-      const st=(binding:number):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"read-only-storage"}});
-      const e:GPUBindGroupLayoutEntry[]=[tex(2,"float")];
-      if(air)e.push(u(3),tex(4,"float"),tex(5,"float"),tex(6,"float","3d"),{binding:7,visibility,sampler:{type:"filtering"}},...(detachedMedium?[]:[tex(14,"float"),tex(15,"float")]));
-      if(fog)e.push(u(9),tex(10,"float","3d"),tex(11,"float"));
-      if(profile==="cloud-rgb")e.push(tex(12,"float","3d"));
-      if(profile==="cloud-incident")e.push(st(13));
-      if(detachedMedium)e.push(u(16),u(17),tex(18,"float"),tex(19,"float"),tex(20,"float"),{binding:21,visibility,sampler:{type:"filtering"}});
-      g2=this.device.createBindGroupLayout({entries:e});this.screenFieldG2.set(key,g2);
+  private prepareTraceHiz(profile: OpticalProfile, hasSharc: boolean): Promise<GPUComputePipeline> {
+    const key = `${profile}/${Number(hasSharc)}`;
+    const ready = this.traceHizPipes.get(key);
+    if (ready) {
+      return Promise.resolve(ready);
     }
-    const layout=this.device.createPipelineLayout({label,bindGroupLayouts:[this.screenFieldG0Layout,this.screenFieldLayout,g2,this.programs.traceHizG3Layout]});
-    pending=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({label,layout,compute:{module,entryPoint:"main"}}),label,PipelineCompilationPriority.Normal).then(p=>{this.screenFieldPipes.set(key,p);return p;});
-    this.screenFieldPending.set(key,pending);void pending.catch(()=>{if(this.screenFieldPending.get(key)===pending)this.screenFieldPending.delete(key);});return pending;
-  }
-  private readonly rrShadePending=new Map<OpticalProfile,Promise<GPUComputePipeline>>();
-  private prepareRrSeed(spawn=false,compact=false):Promise<GPUComputePipeline>{
-    const key=`${spawn}/${compact}`;const live=this.rrSeeds.get(key);if(live)return Promise.resolve(live);
-    let task=this.rrSeedPending.get(key);
-    if(!task){
-      const label=`HybridRefl/Actual receiver spawn ${key}`;
-      let g0=this.programs.rrSeedG0Layout;
-      if(spawn){
-        const visibility=GPUShaderStage.COMPUTE;
-        const u=(binding:number,dynamic=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:"uniform",hasDynamicOffset:dynamic}});
-        const st=(binding:number,write=false):GPUBindGroupLayoutEntry=>({binding,visibility,buffer:{type:write?"storage":"read-only-storage"}});
-        const tex=(binding:number,sampleType:GPUTextureSampleType):GPUBindGroupLayoutEntry=>({binding,visibility,texture:{sampleType}});
-        g0=this.device.createBindGroupLayout({entries:[u(0),u(1),u(2,true),st(3),st(4),st(5),tex(6,"unfilterable-float"),tex(7,"uint"),tex(8,"depth"),tex(9,"uint"),st(10,true),st(11,true),st(12,true),tex(13,"uint"),st(14),st(15),st(16),st(17),st(18),st(19,true)]});
+    let pending = this.traceHizPending.get(key);
+    if (pending) {
+      return pending;
+    }
+    const air = profile !== "none";
+    const fog = profile.startsWith("cloud");
+    const label = `HybridRefl/TraceHiz/${key}`;
+    const code = reflTraceHizGeomWgsl(
+      air,
+      fog,
+      profile === "cloud-rgb",
+      profile === "cloud-incident",
+      hasSharc
+    );
+    const layout = this.device.createPipelineLayout({
+      label,
+      bindGroupLayouts: [
+        this.programs.traceHizG0Layout,
+        hasSharc ? this.programs.sharcReadLayout : this.programs.emptyLayout,
+        this.programs.shadeG2Layouts[profile],
+        this.programs.traceHizG3Layout
+      ]
+    });
+    pending = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label,
+            layout,
+            compute: { module: this.device.createShaderModule({ label, code }), entryPoint: "main" }
+          }),
+        label,
+        PipelineCompilationPriority.Normal
+      )
+      .then((pipeline) => {
+        this.traceHizPipes.set(key, pipeline);
+        return pipeline;
+      });
+    this.traceHizPending.set(key, pending);
+    void pending.catch(() => {
+      if (this.traceHizPending.get(key) === pending) {
+        this.traceHizPending.delete(key);
       }
-      const layout=this.device.createPipelineLayout({label,bindGroupLayouts:[g0]});
-      const module=this.device.createShaderModule({label,code:reflExactTransportSeedWgsl(spawn,spawn,compact)});
-      task=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({label,layout,compute:{module,entryPoint:"main"}}),label,PipelineCompilationPriority.Normal).then(p=>{this.rrSeeds.set(key,p);return p;});
-      this.rrSeedPending.set(key,task);void task.catch(()=>this.rrSeedPending.delete(key));
-    }return task;
+    });
+    return pending;
   }
-  private prepareRrShade(profile:OpticalProfile):Promise<GPUComputePipeline>{
-    const ready=this.rrShade.get(profile);if(ready)return Promise.resolve(ready);
-    let pending=this.rrShadePending.get(profile);if(pending)return pending;
-    const fog=profile.startsWith("cloud"),rgb=profile==="cloud-rgb",incident=profile==="cloud-incident",air=profile!=="none";
-    const label="HybridRefl/Shared exact source output "+profile;
-    const module=this.device.createShaderModule({label,code:reflShadeExactTransportWgsl(air,fog,rgb,incident)});
-    const layout=this.device.createPipelineLayout({label,bindGroupLayouts:[this.programs.rrShadeG0Layout,this.programs.emptyLayout,this.programs.shadeG2Layouts[profile],this.programs.shadeG3FogLayout]});
-    pending=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({label,layout,compute:{module,entryPoint:"main"}}),label,PipelineCompilationPriority.Normal).then(p=>{this.rrShade.set(profile,p);return p;});
-    this.rrShadePending.set(profile,pending);void pending.catch(()=>{if(this.rrShadePending.get(profile)===pending)this.rrShadePending.delete(profile);});return pending;
+
+  private prepareWorldCore8(
+    profile: OpticalProfile,
+    hasSharc: boolean,
+    withWpo = false,
+    partial = false
+  ): Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }> {
+    const key = `${profile}/${Number(hasSharc)}/${Number(withWpo)}/${Number(partial)}`;
+    const ready = this.worldCore8Pipes.get(key);
+    if (ready) {
+      return Promise.resolve(ready);
+    }
+    let pending = this.worldCore8Pending.get(key);
+    if (pending) {
+      return pending;
+    }
+    const air = profile !== "none";
+    const fog = profile.startsWith("cloud");
+    const label = `HybridRefl/WorldCore8/${key}`;
+    const g1Layout = this.device.createBindGroupLayout({
+      label: `${label}/g1`,
+      entries: [
+        storage(0, false),
+        partial ? storage(1, true) : storage(1, false),
+        storage(2, false),
+        storage(3, false),
+        uniform(4),
+        ...core8WindLayout(withWpo)
+      ]
+    });
+    const code = reflWorldTraceShadeCore8Wgsl(
+      air,
+      fog,
+      profile === "cloud-rgb",
+      profile === "cloud-incident",
+      hasSharc,
+      withWpo,
+      partial
+    );
+    const layout = this.device.createPipelineLayout({
+      label,
+      bindGroupLayouts: [
+        this.programs.worldCore8G0Layout,
+        g1Layout,
+        this.programs.shadeG2Layouts[profile],
+        hasSharc ? this.programs.sharcReadLayout : this.programs.emptyLayout
+      ]
+    });
+    pending = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label,
+            layout,
+            compute: { module: this.device.createShaderModule({ label, code }), entryPoint: "main" }
+          }),
+        label,
+        PipelineCompilationPriority.Normal
+      )
+      .then((pipeline) => {
+        const entry = { pipeline, g1Layout };
+        this.worldCore8Pipes.set(key, entry);
+        return entry;
+      });
+    this.worldCore8Pending.set(key, pending);
+    void pending.catch(() => {
+      if (this.worldCore8Pending.get(key) === pending) {
+        this.worldCore8Pending.delete(key);
+      }
+    });
+    return pending;
   }
   private compileStage(
     stage: Stage,
@@ -861,8 +952,15 @@ export class HybridReflectionsRuntime {
           layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.programs.scatterG0Layout] });
           break;
         case "traceHizNone":
-          code=reflTraceHizGeomWgsl();
-          layout=this.device.createPipelineLayout({bindGroupLayouts:[this.programs.traceHizG0Layout,this.programs.emptyLayout,this.programs.emptyLayout,this.programs.traceHizG3Layout]});
+          code = reflTraceHizGeomWgsl(false, false, false, false, false);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [
+              this.programs.traceHizG0Layout,
+              this.programs.emptyLayout,
+              this.programs.shadeG2Layouts.none,
+              this.programs.traceHizG3Layout
+            ]
+          });
           break;
         case "prepareWorldArgs":
         case "prepareDirectWorldArgs":
@@ -963,13 +1061,13 @@ export class HybridReflectionsRuntime {
       // - omit clearcoat `secAtrous*` when no clearcoat material exists
       // - omit non-cache `shadeCwbvh(false)` when GI SurfaceCache is active
       // - never speculatively compile SDF fallback on CWBVH-8 devices.
+      const hasSharc = (options?.hasSurfaceCache ?? true) && this.device.limits.maxStorageBuffersPerShaderStage >= 15;
       const requiredStages: Stage[] = [
         "classify",
         "prefix64",
         "prepareSecondaryBatch",
         "planSecondaryBatches",
         "scatter",
-        traceHizStageFor(profile),
         "prepareWorldArgs",
         "prepareDirectWorldArgs",
         "compact64Bin",
@@ -979,8 +1077,11 @@ export class HybridReflectionsRuntime {
         "atrous3"
       ];
       const backgroundStages: Stage[] = hasCoat ? ["secAtrous1", "secAtrous2", "secAtrous3"] : [];
-      pending=Promise.all([this.prepareRrSeed(),this.prepareRrSeed(false,true),this.prepareRrSnapshot(),this.prepareRrSnapshot(true),this.prepareRrShade(profile),
-        ...requiredStages.map(stage=>this.compileStage(stage,PipelineCompilationPriority.Normal))]).then(()=>undefined);
+      pending = Promise.all([
+        this.prepareTraceHiz(profile, hasSharc),
+        this.prepareWorldCore8(profile, hasSharc, options?.withWpo === true, options?.partial === true),
+        ...requiredStages.map((stage) => this.compileStage(stage, PipelineCompilationPriority.Normal))
+      ]).then(() => undefined);
       for (const stage of backgroundStages) {
         void this.compileStage(stage, PipelineCompilationPriority.Background).catch(() => undefined);
       }
@@ -1035,218 +1136,23 @@ export class HybridReflectionsRuntime {
     return required + this.retiredBytes <= this.memory.ownerMaxBytes;
   }
 
-  private reservedSharedProfile="";
-  private reservedSharedSize=REFL_HITLIGHT_CHUNK_SIZE;
-  private heldViewReservation: GpuVramSliceLease | null = null;
+  private reservedSharedSize = REFL_HITLIGHT_CHUNK_SIZE;
   cancelHeldViewReservation(): number {
-    const refunded = this.heldViewReservation?.cancel() ?? 0;
-    this.heldViewReservation = null;
-    return refunded;
-  }
-  budgetRecoveryTasks(): readonly Promise<unknown>[] {
-    return [...this.retiringFences];
+    return 0;
   }
 
-  /** Call from existing publication-ready preflight before encoding a full
-   * View; previous snapshot is used ONLY for owner preparation, not for
-   * physical current-frame ray consumption. */
-  reserveSharedTransport(
-    world: WorldSceneQuerySnapshot,
-    owner: SecondaryTransport,
-    width: number,
-    height: number,
-    resolution: ScreenSpaceReflectionsSettings["reflectionResolution"],
-    medium: boolean,
-    requiresLocal: boolean,
-    diagnostic = false,
-    signalCapture = false,
-    mediumBounds?: SecondaryMediumBounds,
-    completeRequiredWorld=true
-  ): SecondaryAdmissionStatus {
-    const materials = world.fullMaterials?.materials;
-    const query = world.query;
-    if (!materials || !query || !world.ready || !world.epochsConsistent || !materials.secondaryExact) {
-      return "pending-dependency";
-    }
-    const profile = [
-      width,
-      height,
-      resolution,
-      materials.hasSourceHeight,
-      materials.secondaryExtended,
-      materials.secondaryDielectric,
-      medium,
-      requiresLocal,
-      query.hasWindGeometry,
-      query.hasMissingSubtrees,
-      query.hasAlphaTestedGeometry,
-      diagnostic,
-      signalCapture
-    ].join("/");
-    if (profile !== this.reservedSharedProfile) {
-      this.reservedSharedProfile = profile;
-      this.reservedSharedSize = REFL_HITLIGHT_CHUNK_SIZE;
-    }
-    const plan = (size: number) =>
-      planSssrCapacity(
-        width,
-        height,
-        this.device.limits,
-        this.memory,
-        diagnostic,
-        1,
-        signalCapture,
-        resolution,
-        materials.hasSourceHeight,
-        true,
-        materials.secondaryExtended,
-        true,
-        size
-      );
-    let base: SssrCapacity;
-    try {
-      base = plan(REFL_HITLIGHT_CHUNK_SIZE);
-    } catch (e) {
-      if (e instanceof RangeError) {
-        return "unsupported-capability";
-      }
-      throw e;
-    }
-    // Do not reserve an empty larger chunk when the actual frame's entire
-    // possible ray domain fits fewer chunks. The final partial chunk only
-    // needs its actual admitted ray count, not padding up to the stride.
-    const max = Math.min(
-      reflectionSharedChunkSize((world.query?.hasQualifiedZeroAlphaGeometry(world.command)||(world.command.closed&&world.ready&&world.epochsConsistent&&world.query?.hasAlphaTestedGeometry===false))?materials.secondaryDirectSpanCapacity:materials.hitCapacity),
-      Math.max(1, Math.ceil(base.rayQueueCapacity / REFL_HITLIGHT_CHUNK_SIZE)) * REFL_HITLIGHT_CHUNK_SIZE,
-      // During real upstream world publication bootstrap, keep the legal
-      // existing exact material span rather than pin every possible future
-      // reflection lane while the GI/SDF publisher is still allocating.
-      // The SAME solver services disjoint ranges now; no request is delayed
-      // by this sizing choice, and a complete world immediately grows once.
-      completeRequiredWorld?Infinity:reflectionSharedChunkSize(materials.hitCapacity)
-    );
-    let sawBudgetWait = false;
-    // Select highest truly affordable span against the current group quote,
-    // not yesterday's material-queue/retained-chunk ceiling.
-    const startSize = max;
-    for (let size = startSize; size >= REFL_HITLIGHT_CHUNK_SIZE; size -= REFL_HITLIGHT_CHUNK_SIZE) {
-      let c: SssrCapacity;
-      try {
-        c = plan(size);
-      } catch (e) {
-        if (e instanceof RangeError) {
-          continue;
-        }
-        throw e;
-      }
-      const active = this.active;
-      const debug = (diagnostic ? 4 * c.workPixels : 0) + (signalCapture ? 8 * c.workPixels : 0);
-      const same =
-        active?.capacity.width === c.width &&
-        active.capacity.height === c.height &&
-        active.capacity.rate === c.rate &&
-        active.capacity.traceMode === c.traceMode &&
-        active.capacity.sourceHeight === c.sourceHeight &&
-        active.capacity.secondaryExtended === c.secondaryExtended &&
-        active.capacity.sharedTransport &&
-        active.capacity.hitLightChunkSize === size;
-      const charge = same ? 0 : c.activeBytes - SSSR_NOISE_BYTES;
-      const ownerExceedsNow = SSSR_NOISE_BYTES + (active?.charge ?? 0) + charge + debug + this.retiredBytes > this.memory.ownerMaxBytes;
-      const ownerFitsAfterRetire = SSSR_NOISE_BYTES + (active?.charge ?? 0) + charge + debug <= this.memory.ownerMaxBytes;
-      if (ownerExceedsNow) {
-        if (ownerFitsAfterRetire && this.retiredBytes > 0) {
-          sawBudgetWait = true;
-        }
-        continue;
-      }
-      const heldBytes = this.heldViewReservation?.remainingBytes ?? 0;
-      const viewAdmission = owner.evaluateReflectionViewAdmission(
-        charge,
-        Boolean(active) && !same,
-        heldBytes
-      );
-      if (viewAdmission.status !== "ready") {
-        if (viewAdmission.status === "pending-budget") {
-          sawBudgetWait = true;
-        }
-        continue;
-      }
-      const newCount = Math.min(c.rayQueueCapacity, size);
-      // Group reservation below charges the actual new/old overlap for
-      // all shared owners. The historical 98k recovered-byte estimate is
-      // not a second admission rule; it blocks a coherent large frontier.
-      let nextLease = null as GpuVramSliceLease | null;
-      const result = owner.reserveReflectionChunk(
-        world,
-        materials,
-        medium,
-        requiresLocal,
-        newCount,
-        charge,
-        mediumBounds,
-        {
-          callerHeldViewBytes: heldBytes,
-          callerHeldViewLease: this.heldViewReservation,
-          onHoldViewLease: (lease) => {
-            nextLease = lease;
-          }
-        }
-      );
-      if (result === "unsupported-capability") {
-        nextLease?.cancel();
-        continue;
-      }
-      if (result === "pending-budget") {
-        nextLease?.cancel();
-        sawBudgetWait = true;
-        continue;
-      }
-      if (result === "invalid") {
-        nextLease?.cancel();
-        this.cancelHeldViewReservation();
-        return "invalid";
-      }
-      // Pending preparation is not an admitted current scratch size. Keep
-      // the last ready reservation until all actual owners have settled.
-      if (result === "ready") {
-        this.cancelHeldViewReservation();
-        this.heldViewReservation = nextLease;
-        this.reservedSharedSize = size;
-      } else {
-        nextLease?.cancel();
-        this.cancelHeldViewReservation();
-      }
-      return result;
-    }
-    this.cancelHeldViewReservation();
-    return sawBudgetWait ? "pending-budget" : "unsupported-capability";
-  }
-  get reservedReflectionChunkSize():number{return this.reservedSharedSize;}
-  private admittedSharedChunk(input:HybridReflectionsFrameInput):number {
-    const context=input.secondaryTransport,materials=context?.worldQuery.fullMaterials?.materials;
-    if(!context||!materials)return 0;
-    const hasSources=(context.lightGrid?.lightCount??0)>0||(context.lights.source?.elements.length??0)>0||(context.sourceEnvironment?.directEnvironment??(input.atmosphere!=null));
-    const medium=input.fog?.enabled===true;
-    let current=context.owner.admittedReflectionChunkCapacity(context.worldQuery,materials,medium,hasSources,context.mediumBounds);
-    if(current===0&&!context.worldQuery.command.closed&&context.worldQuery.ready&&context.worldQuery.epochsConsistent){
-      // A previous allocation is a sizing quote only. Newly published alpha/
-      // nonuniform source is not silently treated as the prior compact profile.
-      // Use the same group's real current full or compact exact admission; if
-      // cold, the existing physical pending receipt remains truthful.
-      const span=context.owner.affordableGiSourceCapacity(context.worldQuery,materials,medium,hasSources,this.reservedSharedSize,()=>0,context.mediumBounds);
-      if(span>0)context.owner.reserveReflectionChunk(context.worldQuery,materials,medium,hasSources,span,0,context.mediumBounds);
-      current=context.owner.admittedReflectionChunkCapacity(context.worldQuery,materials,medium,hasSources,context.mediumBounds);
-    }
-    return current;
+  get reservedReflectionChunkSize(): number {
+    return this.reservedSharedSize;
   }
 
-  private extentAdmissionReceipt:Readonly<{gbufFrameIndex:number;reservedChunkSize:number;currentAdmitted:number;retainedChunkSize:number;allocatedChunkSize:number;rayQueueCapacity:number;currentMaterialKnown:boolean}>|null=null;
-  get lastExtentAdmissionReceipt(){return this.extentAdmissionReceipt;}
-  private currentSharedRouteEvidence:Readonly<Record<string,unknown>>|null=null;
-  get lastCurrentSharedRouteEvidence(){return this.currentSharedRouteEvidence;}
+  private extentAdmissionReceipt: Readonly<Record<string, unknown>> | null = null;
+  get lastExtentAdmissionReceipt() {
+    return this.extentAdmissionReceipt;
+  }
+
   prepare(input: HybridReflectionsFrameInput): boolean {
     this.assertLive();
-    this.extentAdmissionReceipt=null;this.currentSharedRouteEvidence=null;
+    this.extentAdmissionReceipt = null;
     if (this.pending) {
       throw new Error("Hybrid Reflections already has a prepared frame");
     }
@@ -1254,16 +1160,7 @@ export class HybridReflectionsRuntime {
     if (!settings.enabled || settings.strength === 0) {
       throw new Error("Inactive Hybrid Reflections must not prepare full-screen work");
     }
-    // The current exact source can be unavailable during a legitimate scene
-    // lease transition. Retained allocation shape is not actual ray support.
-    // Do not shrink an existing compatible view solely because its current
-    // material profile has not been published yet.
-    const sharedRequested=true;
-    const currentMaterials=input.secondaryTransport?.worldQuery.fullMaterials?.materials;
-    const allocationSourceHeight=currentMaterials?.hasSourceHeight??this.active?.capacity.sourceHeight??false;
-    const allocationExtended=input.secondaryExtended===true||(currentMaterials?.secondaryExtended??this.active?.capacity.secondaryExtended??false);
-    let currentAdmitted=0;
-    let capacity = planSssrCapacity(
+    const capacity = planSssrCapacity(
       input.width,
       input.height,
       this.device.limits,
@@ -1271,58 +1168,23 @@ export class HybridReflectionsRuntime {
       input.diagnostic !== undefined,
       1,
       input.capture !== undefined,
-      settings.reflectionResolution,
-      allocationSourceHeight,
-      true,
-      allocationExtended,
-      sharedRequested
+      settings.reflectionResolution
     );
-    // Choose a larger allocated view only if the actual shared transport
-    // scratch (including direct/alpha) is already ready, and the entire
-    // candidate view fits the real global/per-owner overlap. Once allocated,
-    // retain it across temporary source readiness changes; effective stride
-    // depends only on actual shared admission, never a different solver.
-    const active=this.active;
-    const sameProfile=Boolean(active&&active.capacity.width===capacity.width&&active.capacity.height===capacity.height&&
-      active.capacity.rate===capacity.rate&&active.capacity.traceMode===capacity.traceMode&&active.capacity.sourceHeight===capacity.sourceHeight&&
-      active.capacity.secondaryExact===capacity.secondaryExact&&active.capacity.secondaryExtended===capacity.secondaryExtended&&
-      active.capacity.sharedTransport===capacity.sharedTransport&&active.capacity.secondaryLayout.maxSecondaryTiles===capacity.secondaryLayout.maxSecondaryTiles);
-    const retained=sameProfile?active!.capacity.hitLightChunkSize:REFL_HITLIGHT_CHUNK_SIZE;
-    if(capacity.sharedTransport){
-      const context=input.secondaryTransport;
-      const plan=(size:number)=>planSssrCapacity(input.width,input.height,this.device.limits,this.memory,
-        input.diagnostic!==undefined,1,input.capture!==undefined,settings.reflectionResolution,
-        capacity.sourceHeight,capacity.secondaryExact,capacity.secondaryExtended,true,size);
-      if(retained>REFL_HITLIGHT_CHUNK_SIZE)capacity=plan(retained);
-      if(context){
-      // Only actual admitted capacity can justify a larger allocation. Try
-      // descending legal factors; never change the requested rayQueueCapacity.
-      const admitted=this.admittedSharedChunk(input);currentAdmitted=admitted;
-      const available=admitted>=Math.min(capacity.rayQueueCapacity,this.reservedSharedSize)?this.reservedSharedSize:
-        Math.min(this.reservedSharedSize,reflectionSharedChunkSize(admitted));
-      // Smaller/zero current support is a legitimate pending optical
-      // product, not a changed View extent. Retain already allocated shape;
-      // only actually admitted scratch may grow it. Encode independently
-      // verifies actual current source and derives its legal chunk stride.
-      for(let size=available;size>retained&&capacity.ordinaryChunks>1;size-=REFL_HITLIGHT_CHUNK_SIZE){
-        try{
-          const c=plan(size);
-          const debug=(input.diagnostic?4*c.workPixels:0)+(input.capture?8*c.workPixels:0);
-          const newCharge=c.activeBytes-SSSR_NOISE_BYTES-debug;
-          const heldBytes = this.heldViewReservation?.remainingBytes ?? 0;
-          if(SSSR_NOISE_BYTES+(active?.charge??0)+newCharge+debug+this.retiredBytes>this.memory.ownerMaxBytes||
-             !context.owner.canAdmitReflectionViewBytes(c.activeBytes-SSSR_NOISE_BYTES,active!==null,heldBytes))continue;
-          capacity=c;break;
-        }catch(error){if(!(error instanceof RangeError))throw error;}
-      }
-      }
-    }
     this.validateInputs(input, capacity);
     const debugBytes =
       (input.diagnostic ? 4 * capacity.workPixels : 0) +
       (input.capture ? 8 * capacity.workPixels : 0);
     const revertAtrousClearcoat = captureAmortizationOff("revert.m4-atrous-clearcoat");
-    const historyKey = `${screenSpaceReflectionsHistoryKey(settings)}|coat:${Number(input.allowCoat)}|tm:${capacity.traceMode}`;
+    const rawMaxAlpha = screenSpaceReflectionsMaxAlpha(settings);
+    const lumenGiHandoffAlpha = Math.fround(0.38 * 0.38);
+    const hasGiOctField =
+      input.gi != null &&
+      input.diagnostic === undefined &&
+      input.capture === undefined;
+    const maxAlpha = hasGiOctField
+      ? Math.min(rawMaxAlpha, lumenGiHandoffAlpha)
+      : rawMaxAlpha;
+    const historyKey = `${screenSpaceReflectionsHistoryKey(settings)}|ma:${maxAlpha}|coat:${Number(input.allowCoat)}|tm:${capacity.traceMode}`;
     let set = this.active;
     if (
       !set ||
@@ -1330,10 +1192,7 @@ export class HybridReflectionsRuntime {
       set.capacity.height !== input.height ||
       set.capacity.rate !== capacity.rate ||
       set.capacity.traceMode !== capacity.traceMode ||
-      set.capacity.sourceHeight !== capacity.sourceHeight ||
-      set.capacity.secondaryExact !== capacity.secondaryExact ||
-      set.capacity.secondaryExtended !== capacity.secondaryExtended || set.capacity.sharedTransport !== capacity.sharedTransport ||
-      set.capacity.hitLightChunkSize!==capacity.hitLightChunkSize || set.capacity.secondaryLayout.maxSecondaryTiles !== capacity.secondaryLayout.maxSecondaryTiles
+      set.capacity.secondaryLayout.maxSecondaryTiles !== capacity.secondaryLayout.maxSecondaryTiles
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
       const withoutRetired = SSSR_NOISE_BYTES + (this.active?.charge ?? 0) + charge + debugBytes;
@@ -1341,41 +1200,26 @@ export class HybridReflectionsRuntime {
         throw new RangeError("Hybrid Reflections owner cannot hold active and candidate worksets");
       }
       if (withoutRetired + this.retiredBytes > this.memory.ownerMaxBytes) {
-        this.cancelHeldViewReservation();
         return false;
       }
       set = this.allocate(capacity);
-      this.heldViewReservation?.commit(charge);
-      this.cancelHeldViewReservation();
     } else if (this.reservedBytes + debugBytes > this.memory.ownerMaxBytes) {
-      this.cancelHeldViewReservation();
       if (this.reservedBytes - this.retiredBytes + debugBytes > this.memory.ownerMaxBytes) {
         throw new RangeError("Hybrid Reflections diagnostic consumer exceeds owner memory ceiling");
       }
       return false;
-    } else {
-      this.cancelHeldViewReservation();
     }
-    const historyWorldQuery=input.worldQuery?.shadowQuery ?? input.gi?.worldFallback?.shadowQuery ?? null;
-    const historyWorldEpochs=historyWorldQuery ? `${historyWorldQuery.addressEpoch}|${historyWorldQuery.shadowOpticsEpoch}|${historyWorldQuery.shadowOmmEpoch}`:"";
-    const ctx=input.secondaryTransport,env=ctx?.sourceEnvironment;
-    // Endpoint geometry identity alone cannot qualify stale incident radiance
-    // after actual authored source publication. No per-frame blanket reset.
-    const historyLightSources:StaticOpticalDistributionKey|null=ctx?[ctx.lights,ctx.lights.publicationRevision,ctx.lights.authoredIbl.publicationRevision,env?.authoredEnvironment??"",env?.environmentSource??"",Number(env?.directEnvironment===true)]:null;
-    const sameSources=historyLightSources===null?this.historyLightSources===null:sameStaticOpticalDistribution(historyLightSources,this.historyLightSources);
+    const historyWorldQuery = input.worldQuery?.shadowQuery ?? input.gi?.worldFallback?.shadowQuery ?? null;
+    const historyWorldEpochs = historyWorldQuery
+      ? `${historyWorldQuery.addressEpoch}|${historyWorldQuery.shadowOpticsEpoch}|${historyWorldQuery.shadowOmmEpoch}`
+      : "";
     const historyValid =
-      set === this.active && !this.invalid && !input.reset && historyKey === this.historyKey &&
-      historyWorldQuery===this.historyWorldQuery && historyWorldEpochs===this.historyWorldEpochs && sameSources;
-    const staticEstimatorKey=captureAmortizationOff("transport.enable-static-reflection-estimator")&&ctx&&set.capacity.rate===1?
-      staticOpticalDistributionKey({world:ctx.worldQuery,lights:ctx.lights,sourceCurrent:ctx.currentAuthoredOpticalContent===true,
-        environmentSource:env?.environmentSource,authoredEnvironment:env?.authoredEnvironment,directEnvironment:env?.directEnvironment,
-        physical:env?.physical,hasCache:!!input.gi,hasMedium:input.fog?.enabled===true,
-        width:input.width,height:input.height,projection:input.camera.viewProjection,camera:ctx.referenceCamera,
-        visibilityEnabled:ctx.visibilityEnabled,extra:[set.capacity.traceMode]}):null;
-    const opticalPublication=ctx?opticalGeometryPublication(ctx.worldQuery):null;
-    const geometryDelta=ctx?opticalGeometryDelta(this.previousOpticalGeometry,opticalPublication,ctx.worldQuery.command):null;
-    const staticEstimatorReuse=historyValid&&geometryDelta!==null&&geometryDelta.boxes.length===0&&sameStaticOpticalDistribution(staticEstimatorKey,this.staticEstimatorKey);
-    const maxAlpha = screenSpaceReflectionsMaxAlpha(settings);
+      set === this.active &&
+      !this.invalid &&
+      !input.reset &&
+      historyKey === this.historyKey &&
+      historyWorldQuery === this.historyWorldQuery &&
+      historyWorldEpochs === this.historyWorldEpochs;
     const frameTag = ((this.submittedPhase % 4095) + 1) >>> 0;
     const prevFrameTag = historyValid ? this.lastCommittedTag : 0;
     const pending: PendingFrame = {
@@ -1385,9 +1229,7 @@ export class HybridReflectionsRuntime {
       historyValid,
       historyKey,
       historyWorldQuery,
-      historyWorldEpochs,historyLightSources,
-      opticalGeometryPublication:opticalPublication,opticalGeometryDelta:geometryDelta,
-      staticEstimatorKey,staticEstimatorReuse,
+      historyWorldEpochs,
       maxAlpha,
       strength: settings.strength,
       frameTag,
@@ -1399,7 +1241,6 @@ export class HybridReflectionsRuntime {
       attached: false
     };
     this.pending = pending;
-    if(sharedRequested)this.extentAdmissionReceipt=Object.freeze({gbufFrameIndex:input.gbufFrameIndex,reservedChunkSize:this.reservedSharedSize,currentAdmitted,retainedChunkSize:retained,allocatedChunkSize:capacity.hitLightChunkSize,rayQueueCapacity:capacity.rayQueueCapacity,currentMaterialKnown:currentMaterials!=null});
     this.pendingViewProjection.set(input.camera.viewProjection);
     this.pendingInverseProjection.set(input.camera.inverseProjection);
     this.pendingView.set(input.camera.view);
@@ -1585,11 +1426,17 @@ export class HybridReflectionsRuntime {
         (captureAmortizationOff("revert.r4-hit-visibility-reuse") ? 1024 : 0) |
         (set.capacity.secondaryExact?2048:0) |
         ((chunkFactorMinus1&15)<<12) | (((chunkFactorMinus1>>>4)&7)<<29) |
-        ((pending.frameTag & 0xfff) << 16) | (pending.screenCurrentReady?1<<28:0)) >>> 0;
+        ((pending.frameTag & 0xfff) << 16) |
+        (pending.screenCurrentReady ? 1 << 28 : 0)) >>> 0;
     const packedRateAndMode =
-      ((set.capacity.rate & 0xf) | ((set.capacity.traceMode & 3) << 4) | ((write & 1) << 6) | pending.traceDiagnosticBits |
-        (pending.staticEstimatorKey?1<<14:0)|(pending.staticEstimatorReuse?1<<15:0)|(pending.screenCandidateReady?1<<17:0)|
-        (pending.plannedPrimaryServiceChunks===undefined?0:(1<<29)|((pending.plannedPrimaryServiceChunks&2047)<<18))) >>> 0;
+      ((set.capacity.rate & 0xf) |
+        ((set.capacity.traceMode & 3) << 4) |
+        ((write & 1) << 6) |
+        pending.traceDiagnosticBits |
+        (pending.screenCandidateReady ? 1 << 17 : 0) |
+        (pending.plannedPrimaryServiceChunks === undefined
+          ? 0
+          : (1 << 29) | ((pending.plannedPrimaryServiceChunks & 2047) << 18))) >>> 0;
     uints.set(
       [set.capacity.workWidth, set.capacity.workHeight, packedRateAndMode, packedWorkFlags],
       20
@@ -1607,15 +1454,6 @@ export class HybridReflectionsRuntime {
     ];
     for (let m = 0; m < matrices.length; m++) {
       floats.set(matrices[m]!, 24 + m * 16);
-    }
-    if(set.capacity.secondaryExact){
-      const lease=((input.secondaryTransport?.worldQuery.epochs?.leaseSerial??input.worldQuery?.leaseSerial??0)>>>0);
-      const size=pending.sharedChunkSize??REFL_HITLIGHT_CHUNK_SIZE;
-      if(set.chunkLeaseSerial!==lease||set.chunkPublishedSize!==size){
-        const words=set.capacity.chunkUniformStride/4,chunkData=new Uint32Array(set.capacity.ordinaryChunks*words);
-        for(let c=0;c<set.capacity.ordinaryChunks;c++){const o=c*words;chunkData[o]=c;chunkData[o+1]=c*size;chunkData[o+2]=pending.sharedChunkCap??set.hlChunkCap;chunkData[o+3]=lease;}
-        this.device.queue.writeBuffer(set.chunkUniforms,0,chunkData);set.chunkLeaseSerial=lease;set.chunkPublishedSize=size;
-      }
     }
     this.device.queue.writeBuffer(set.uniform, 0, this.scratch);
     set.unsubmittedUploads = true;
@@ -1821,9 +1659,20 @@ export class HybridReflectionsRuntime {
       throw new Error("Hybrid Reflections frame was already encoded");
     }
     const { input, set, write, maxAlpha, strength } = pending;
-    this.sharedTransportReceipt=null;
-    const gateReceipt={tag:pending.frameTag,gbufFrameIndex:input.gbufFrameIndex,requested:this.gateEmptyAlphaWaves,
-      eligible:false,used:false,chunks:0,sourceResetDirect:0,sourceResetGated:0,coreResetDirect:0,coreResetGated:0,replayAdvanceDirect:0,replayAdvanceGated:0};
+    const gateReceipt = {
+      tag: pending.frameTag,
+      gbufFrameIndex: input.gbufFrameIndex,
+      requested: this.gateEmptyAlphaWaves,
+      eligible: false,
+      used: false,
+      chunks: 0,
+      sourceResetDirect: 0,
+      sourceResetGated: 0,
+      coreResetDirect: 0,
+      coreResetGated: 0,
+      replayAdvanceDirect: 0,
+      replayAdvanceGated: 0
+    };
     const reflectionLobes = this.view(input.gbufReflectionLobes ?? this.dummyReflectionLobes);
     if (input.diagnostic) {
       encoder.clearBuffer(input.diagnostic.buffer, 0, set.capacity.workPixels * 4);
@@ -1853,34 +1702,38 @@ export class HybridReflectionsRuntime {
         : input.atmosphere
           ? "air"
           : "none";
-    const gasActive=input.fog?.enabled===true;
-    const mediumPhysical=gasActive?(input.secondaryTransport?.sourceEnvironment?.physical??input.atmosphere):input.atmosphere;
-    const mediumReady=!gasActive||mediumPhysical!=null;
-    const detachedMedium=gasActive&&mediumPhysical!=null&&mediumPhysical!==input.atmosphere;
-    const wf=input.gi?.worldFallback??null;
-    const wq=input.worldQuery??null;
-    const shadowQuery=input.secondaryTransport?.worldQuery.query??null;
-    const materials=input.secondaryTransport?.worldQuery.fullMaterials?.materials??null;
-    const sharedTransport=true;
-    const secondaryExact=true;
-    for(const compact of [false,true]){
-      void this.prepareRrSeed(false,compact).catch(()=>undefined);
-      if(materials?.secondaryDielectric&&input.primaryVisibilityKey&&input.primaryDescriptorHeap&&input.sourceInstances)void this.prepareRrSeed(true,compact).catch(()=>undefined);
-      void this.prepareRrSnapshot(compact).catch(()=>undefined);
+    const wf = input.gi?.worldFallback ?? null;
+    const wq = input.worldQuery ?? null;
+    const shadowQuery = wq?.shadowQuery ?? wf?.shadowQuery ?? null;
+    const surfaceCache = wf?.surfaceCache ?? null;
+    const canStorageSharc = this.device.limits.maxStorageBuffersPerShaderStage >= 15;
+    const hasSharcData = surfaceCache !== null && canStorageSharc;
+    const withWpo = shadowQuery?.hasWindGeometry === true;
+    const partial = shadowQuery?.hasMissingSubtrees === true;
+    const cwbvhReady = Boolean(
+      shadowQuery !== null &&
+        shadowQuery.shadowInlineReady &&
+        (!withWpo || (shadowQuery.wpoAuxiliaryReady && pending.command !== undefined && shadowQuery.windBindings(pending.command) !== undefined))
+    );
+
+    const traceHizKey = `${opticalProfile}/${Number(hasSharcData)}`;
+    if (!this.traceHizPipes.has(traceHizKey)) {
+      void this.prepareTraceHiz(opticalProfile, hasSharcData).catch(() => undefined);
     }
-    if(!this.rrShade.has(opticalProfile))void this.prepareRrShade(opticalProfile).catch(()=>undefined);
-    const traceHizStage = traceHizStageFor(opticalProfile);
-    if (this.programs.pipelines[traceHizStage] === undefined) {
-      void this.compileStage(traceHizStage, PipelineCompilationPriority.Normal).catch(() => undefined);
+    const worldCore8Key = `${opticalProfile}/${Number(hasSharcData)}/${Number(withWpo)}/${Number(partial)}`;
+    if (cwbvhReady && !this.worldCore8Pipes.has(worldCore8Key)) {
+      void this.prepareWorldCore8(opticalProfile, hasSharcData, withWpo, partial).catch(() => undefined);
     }
+
     const classifyPipe = this.programs.pipelines.classify;
     const prefixPipe = this.programs.pipelines.prefix64;
     const prepareSecondaryPipe = this.programs.pipelines.prepareSecondaryBatch;
     const planSecondaryPipe = this.programs.pipelines.planSecondaryBatches;
     const scatterPipe = this.programs.pipelines.scatter;
-    let traceHizPipe=this.programs.pipelines[traceHizStage];
+    const traceHizPipe = this.traceHizPipes.get(traceHizKey) ?? this.traceHizPipes.get(`${opticalProfile}/0`);
+    const traceHizUsesSharc = traceHizPipe !== undefined && traceHizPipe === this.traceHizPipes.get(`${opticalProfile}/1`);
+    const worldCore8Entry = cwbvhReady ? this.worldCore8Pipes.get(worldCore8Key) : undefined;
     const prepareWorldPipe = this.programs.pipelines.prepareWorldArgs;
-    const prepareDirectWorldPipe=this.programs.pipelines.prepareDirectWorldArgs;
     const compact64Pipe = this.programs.pipelines.compact64Bin;
     const denoisePipe = this.programs.pipelines.denoise;
     if (
@@ -1890,119 +1743,41 @@ export class HybridReflectionsRuntime {
       !planSecondaryPipe ||
       !scatterPipe ||
       !traceHizPipe ||
-      !prepareWorldPipe || !prepareDirectWorldPipe ||
+      !prepareWorldPipe ||
       !compact64Pipe ||
       !denoisePipe
     ) {
-      const missing = !classifyPipe
-        ? "classify"
-        : !prefixPipe
-          ? "prefix64"
-          : !prepareSecondaryPipe
-            ? "prepareSecondaryBatch"
-            : !planSecondaryPipe ? "planSecondaryBatches"
-          : !scatterPipe
-            ? "scatter"
-            : !traceHizPipe
-              ? traceHizStage
-              : !prepareWorldPipe
-                ? "prepareWorldArgs"
-                : !compact64Pipe
-                  ? "compact64Bin"
-                  : "denoise";
-      throw new Error(`Hybrid Reflections pipeline ${missing} was not prepared`);
+      void this.prepareOpticalProfile(opticalProfile, {
+        hasSurfaceCache: hasSharcData,
+        hasCoat: input.allowCoat,
+        withWpo,
+        partial
+      }).catch(() => undefined);
+    }
+    if (!classifyPipe || !prefixPipe || !prepareSecondaryPipe || !planSecondaryPipe || !scatterPipe || !prepareWorldPipe || !compact64Pipe || !denoisePipe) {
+      throw new Error("Hybrid Reflections core pipeline was not prepared");
     }
 
-    const exactOnly=true;
-    const certifiedSpawn=materials?.secondaryDielectric===true;
-    const spawnRows=certifiedSpawn&&input.primaryVisibilityKey&&input.primaryDescriptorHeap&&input.sourceInstances?shadowQuery?.rasterSpawnRows??null:null;
+    const worldG1 =
+      cwbvhReady && worldCore8Entry !== undefined && pending.command !== undefined
+        ? shadowQuery!.encodeInlineCore8ShadowGroup(pending.command, worldCore8Entry.g1Layout, {
+            smoothNormals: true
+          })
+        : null;
+    const route = { cwbvh: worldG1 !== null && worldCore8Entry !== undefined, sdf: false, flags: Number(worldG1 !== null && worldCore8Entry !== undefined) << 1 };
+    pending.screenCurrentReady = true;
+    this.packFrame(pending, route.flags);
+    recordNativeFact(encoder, "refl.currentScreenCurrentReady", 1);
+    recordNativeFact(encoder, "refl.exactGeometryPending", Number(!route.cwbvh && shadowQuery !== null));
 
-    if(sharedTransport&&certifiedSpawn&&spawnRows&&shadowQuery){void shadowQuery.prepareScreenCandidateTrace().catch(()=>undefined);}
-    const acquireVtFeedback = wq?.acquireVtQueryFeedback ?? wf?.acquireVtQueryFeedback;
-    const admittedChunk=sharedTransport?this.admittedSharedChunk(input):0;
-    const actualChunkSize=sharedTransport?(admittedChunk>=Math.min(set.capacity.rayQueueCapacity,set.capacity.hitLightChunkSize)?set.capacity.hitLightChunkSize:
-      Math.min(set.capacity.hitLightChunkSize,reflectionSharedChunkSize(admittedChunk))):REFL_HITLIGHT_CHUNK_SIZE;
-    const actualChunkCap=sharedTransport?Math.min(set.capacity.rayQueueCapacity,actualChunkSize):set.hlChunkCap;
-    // The allocated queue is a worst-case storage envelope, not the number
-    // of current CPU service batches. Current certified raster source bounds
-    // account primary and coat independently. Uncertain geometry/material
-    // retains full same-frame processing, including all true new demands.
-    const gateChunks=reflectionChunkCount(set.capacity.rayQueueCapacity,actualChunkSize);
-    const revertSecondaryPlan=captureAmortizationOff("revert.r4-secondary-batch-plan");
-    const bound=!revertSecondaryPlan&&input.allowCoat?input.secondaryReceiverBound?.(set.capacity):undefined;
-    const primaryBound=sharedTransport&&!revertSecondaryPlan?input.primaryReceiverBound?.(set.capacity,pending.maxAlpha):undefined;
-    const primaryMax=set.capacity.traceWidth*set.capacity.traceHeight;
-    const primaryUpper=primaryBound&&primaryBound.frameIndex===input.gbufFrameIndex&&Number.isSafeInteger(primaryBound.upper)&&primaryBound.upper>=0&&primaryBound.upper<=primaryMax?primaryBound.upper:primaryMax;
-    const currentCoatBound=bound&&bound.frameIndex===input.gbufFrameIndex&&Number.isSafeInteger(bound.upper)&&bound.upper>=0&&bound.upper<=set.capacity.traceTiles?bound:undefined;
-    const coatTilesUpper=currentCoatBound?.upper??set.capacity.traceTiles;
-    const coatUpper=input.allowCoat||revertSecondaryPlan?Math.min(set.capacity.secondaryLayout.maxSecondaryTiles,coatTilesUpper)*64:0;
-    const domainPlan=planTransportDomain(sharedTransport&&!revertSecondaryPlan?primaryUpper+coatUpper:set.capacity.rayQueueCapacity,actualChunkSize);
-    const actualChunks=domainPlan.ranges.length;
-    pending.plannedPrimaryServiceChunks=sharedTransport&&actualChunks<gateChunks?actualChunks:undefined;
-    pending.sharedChunkSize=actualChunkSize;pending.sharedChunkCap=actualChunkCap;
-    const sharedPrimary=sharedTransport&&admittedChunk>=actualChunkCap&&pending.command&&materials?.secondaryExact&&shadowQuery?input.secondaryTransport?.owner.preparePrimary(pending.command,actualChunkCap,false,materials.secondaryRecordBytes,materials.secondaryDielectric,input.fog?.enabled===true,materials.hasSourceHeight,shadowQuery.hasQualifiedZeroAlphaGeometry(pending.command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha"))??null:null;
-    const compact=sharedPrimary?.compactFacts===true&&sharedPrimary.compactMaterials===true;
-    const rrCurrentSeed=(!certifiedSpawn||spawnRows&&shadowQuery?.solidSpawnTraceReady)?this.rrSeeds.get(`${certifiedSpawn}/${compact}`):undefined;
-    const rrCurrentSnapshot=this.rrSnapshots.get(compact);
-    const sharedPrerequisitesReady=Boolean(sharedTransport&&admittedChunk>=actualChunkCap&&rrCurrentSeed&&rrCurrentSnapshot&&this.rrShade.has(opticalProfile)&&input.secondaryTransport?.owner&&sharedPrimary&&
-      pending.command&&input.secondaryTransport.worldQuery.ready&&input.secondaryTransport.worldQuery.epochsConsistent&&
-      shadowQuery?.standaloneTraceReady&&shadowQuery===input.secondaryTransport.worldQuery.query&&materials?.secondaryExact&&materials===input.secondaryTransport.worldQuery.fullMaterials?.materials&&actualChunkCap<=(shadowQuery?.hasQualifiedZeroAlphaGeometry(pending.command!)?materials.secondaryDirectSpanCapacity:materials.hitCapacity)&&
-      (!shadowQuery.hasAlphaTestedGeometry||materials.hasCoverage)&&
-      (!materials.hasSourceHeight||set.capacity.sourceHeight)&&(!materials.secondaryExtended||set.capacity.secondaryExtended));
-    const sharedContext=input.secondaryTransport;
-    const sharedProfile=sharedPrerequisitesReady&&sharedContext&&pending.command&&shadowQuery&&materials?
-      sharedContext.owner.prepareCurrentProfile(pending.command,{
-        worldQuery:sharedContext.worldQuery,query:shadowQuery,materials,lights:sharedContext.lights,lightGrid:sharedContext.lightGrid,
-        ...(sharedContext.sourceEnvironment??{physical:input.atmosphere??null}),lightingField:sharedContext.lightingField??null,
-        referenceCamera:sharedContext.referenceCamera,fog:input.fog??null,mediumEnabled:input.fog?.enabled===true
-      }):null;
-    if(sharedProfile?.failure!==null&&sharedProfile?.failure!==undefined)throw sharedProfile.failure;
-    // Keep the same actual world demand route while its common solver is
-    // cold. Clearing this flag would otherwise misrepresent pending exact
-    // world transport as a reduced-capability approximation.
-    const sharedReady=sharedPrerequisitesReady;
-    const needsMaterialFeedback=materials?.virtual===true||materials?.secondaryVirtual===true;
-    const vtFeedback=sharedReady&&needsMaterialFeedback&&pending.command?acquireVtFeedback?.(pending.command):undefined;
-    const cwbvh=sharedReady&&(!needsMaterialFeedback||vtFeedback!==undefined);
-    const legacyRoute={cwbvh,sdf:false,flags:Number(cwbvh)<<1};
-    if(sharedTransport)this.currentSharedRouteEvidence=Object.freeze({gbufFrameIndex:input.gbufFrameIndex,actualChunkCap,admittedChunk,primaryBound:primaryBound??null,coatBound:bound??null,primaryUpper,coatUpper,plannedServiceChunks:actualChunks,allocatedGateChunks:gateChunks,domainServiceMode:domainPlan.mode,sourceDomainUpper:domainPlan.sourceUpper,sourceEnvironment:input.secondaryTransport?.sourceEnvironment?.environmentSource??null,directEnvironment:input.secondaryTransport?.sourceEnvironment?.directEnvironment??null,sourceRuntime:!!input.secondaryTransport?.sourceEnvironment?.physical,authoredMap:!!input.secondaryTransport?.sourceEnvironment?.authoredEnvironment,sharedPrerequisitesReady,sharedProfileReady:sharedProfile?.ready??false,sharedProfileReason:sharedProfile?.ready===true?null:"current-shared-profile-pending",rrSeed:!!rrCurrentSeed,certifiedSpawn,spawnRows:!!spawnRows,rrSnapshot:!!rrCurrentSnapshot,compactFacts:compact,rrShade:this.rrShade.has(opticalProfile),sharedPrimary:!!sharedPrimary,currentWorldReady:input.secondaryTransport?.worldQuery.ready??false,currentWorldEpochs:input.secondaryTransport?.worldQuery.epochsConsistent??false,currentShadowIdentity:shadowQuery===input.secondaryTransport?.worldQuery.query,currentMaterialIdentity:materials===input.secondaryTransport?.worldQuery.fullMaterials?.materials,materialExact:materials?.secondaryExact??false,materialCoverage:materials?.hasCoverage??false,needsMaterialFeedback,feedbackReady:vtFeedback!==undefined,routeCwbvh:legacyRoute.cwbvh,routeSdf:legacyRoute.sdf});
-    // A current full exact route is the physical product. The optional
-    // raster triangle best-bound accelerator may be unavailable on a storage
-    // limit; that must not retain invalid previous-camera incident radiance.
-    pending.screenCurrentReady=Boolean(sharedTransport&&legacyRoute.cwbvh&&sharedPrerequisitesReady&&sharedProfile?.ready);
-    pending.screenCandidateReady=Boolean(pending.screenCurrentReady&&certifiedSpawn&&(compact?shadowQuery?.compactFactTraceReady(true,true):shadowQuery?.screenCandidateTraceReady));
-    // The native dynamic atrium actual candidate admitted zero strata and
-    // consumed extra dispatch topology. Retire this unqualified experiment
-    // from production; the ordinary classifier emits all independent rays.
-    // The explicit factory remains only for isolated research/negative evidence.
-    const sceneCommand=pending.command;
-    const sceneField=input.secondaryTransport?.lightingField;
-    const coarseRisk=input.secondaryTransport?.broadUncertainRisk;
-    // Known current raster endpoints are not disabled by unrelated uncertain
-    // sources. Every actual segment checks that same command's risk tree.
-    const screenRisk=sceneCommand&&coarseRisk?.commandId===sceneCommand.id&&
-      coarseRisk.lease===input.secondaryTransport?.worldQuery.epochs.leaseSerial&&
-      coarseRisk.size>=16&&coarseRisk.size<=coarseRisk.buffer.size&&coarseRisk.size<=this.device.limits.maxStorageBufferBindingSize?coarseRisk:null;
-    const screenFieldCurrent=sceneCommand&&sceneField?.commandId===sceneCommand.id&&sceneField.lease===screenRisk?.lease;
-    const sharedRaster=sceneField?.rasterSupport;
-    const sceneSupport=sceneCommand&&materials?.lease.isCurrent(sceneCommand)&&pending.screenCurrentReady&&screenFieldCurrent&&shadowQuery&&screenRisk&&sharedRaster?.commandId===sceneCommand.id&&sharedRaster.lease===screenRisk.lease&&sharedRaster.gbufFrameIndex===input.gbufFrameIndex?{buffer:sharedRaster.buffer,size:sharedRaster.size}:null;
-    const route=legacyRoute;
-    this.packFrame(pending,route.flags);
-    recordNativeFact(encoder,"refl.currentScreenCurrentReady",Number(pending.screenCurrentReady));
-    recordNativeFact(encoder,"refl.currentScreenCandidateReady",Number(pending.screenCandidateReady));
-    // An unqualified exact geometry profile is pending, never an SDF/static
-    // substitute or a successful world-product receipt.
-    recordNativeFact(encoder,"refl.exactGeometryPending",Number((exactOnly||secondaryExact)&&!route.cwbvh));
-
-    // ── Shared Optical G2 & SurfaceCache G1 Bind Groups ──
     const envMapView =
-      input.secondaryTransport?.sourceEnvironment?.authoredEnvironment??wq?.authoredEnvironment??wf?.authoredEnvironment??
+      wq?.authoredEnvironment ??
+      wf?.authoredEnvironment ??
       (opticalProfile !== "none" && input.atmosphere && input.atmosphere.ibl?.hasDynamicSkyContent
-        ? input.atmosphere.ibl.views.skyCloudField : this.dummyAuthoredEnvView);
+        ? input.atmosphere.ibl.views.skyCloudField
+        : this.dummyAuthoredEnvView);
 
-    const shadeG2Entries: GPUBindGroupEntry[] = [
-      { binding: 2, resource: envMapView }
-    ];
+    const shadeG2Entries: GPUBindGroupEntry[] = [{ binding: 2, resource: envMapView }];
     if (opticalProfile !== "none" && input.atmosphere) {
       shadeG2Entries.push(
         { binding: 3, resource: { buffer: input.atmosphere.parameters } },
@@ -2014,13 +1789,13 @@ export class HybridReflectionsRuntime {
         { binding: 6, resource: input.atmosphere.atmosphereView!.aerialPerspective },
         { binding: 7, resource: input.atmosphere.luts.sampler }
       );
-      if ((opticalProfile === "cloud"||opticalProfile==="cloud-rgb"||opticalProfile==="cloud-incident") && input.fog) {
+      if ((opticalProfile === "cloud" || opticalProfile === "cloud-rgb" || opticalProfile === "cloud-incident") && input.fog) {
         shadeG2Entries.push(
           { binding: 9, resource: { buffer: input.fog.parametersBuffer } },
           { binding: 10, resource: input.fog.scatterView },
           { binding: 11, resource: input.atmosphere.luts.views.irradiance },
-          ...(opticalProfile==="cloud-rgb"?[{binding:12,resource:input.fog.scatterExtinctionView!}]:[]),
-          ...(opticalProfile==="cloud-incident"?[{binding:13,resource:{buffer:input.fog.incidentBuffer!}}]:[])
+          ...(opticalProfile === "cloud-rgb" ? [{ binding: 12, resource: input.fog.scatterExtinctionView! }] : []),
+          ...(opticalProfile === "cloud-incident" ? [{ binding: 13, resource: { buffer: input.fog.incidentBuffer! } }] : [])
         );
       }
     }
@@ -2028,15 +1803,23 @@ export class HybridReflectionsRuntime {
       layout: this.programs.shadeG2Layouts[opticalProfile],
       entries: shadeG2Entries
     });
-    const shadeFog=secondaryExact||opticalProfile==="cloud"||opticalProfile==="cloud-rgb"||opticalProfile==="cloud-incident";
-    const shadeG3 = this.groups.create(this.device, {
-      layout: shadeFog?this.programs.shadeG3FogLayout:this.programs.shadeG3Layout,
-      entries: [
-        { binding: 0, resource: { buffer: set.rawAndAux } },
-        { binding: 1, resource: { buffer: set.secondaryBase } },
-        ...(shadeFog?[{binding:2,resource:{buffer:set.counts}}]:[])
-      ]
-    });
+
+    const sharcLookup = surfaceCache?.lookupResources ?? null;
+    const sharcReadGroup =
+      hasSharcData && sharcLookup !== null
+        ? this.groups.create(this.device, {
+            layout: this.programs.sharcReadLayout,
+            entries: [
+              { binding: 0, resource: { buffer: sharcLookup.keys } },
+              { binding: 1, resource: { buffer: sharcLookup.life } },
+              { binding: 2, resource: { buffer: sharcLookup.geometry } },
+              { binding: 3, resource: { buffer: sharcLookup.indirect } },
+              { binding: 4, resource: { buffer: sharcLookup.sun } },
+              { binding: 5, resource: { buffer: sharcLookup.local } },
+              { binding: 6, resource: { buffer: sharcLookup.worldUniform } }
+            ]
+          })
+        : null;
 
     // ── Pass Scope 1 (Scope 388): Refl/ClassifyBinSort ──
     const classifyG0 = this.groups.create(this.device, {
@@ -2072,13 +1855,28 @@ export class HybridReflectionsRuntime {
         { binding: 2, resource: { buffer: set.args } }
       ]
     });
-    const secondaryPlanGroup = revertSecondaryPlan || !input.allowCoat || coatTilesUpper===0 || set.secondaryBatchIndices === null ? null : this.groups.create(this.device,{layout:this.programs.planSecondaryBatchesG0Layout,entries:[
-      {binding:0,resource:{buffer:set.counts}},{binding:1,resource:{buffer:set.secondaryBase}},{binding:2,resource:{buffer:set.secondaryBatchIndices}}
-    ]});
-    const maxContinuations=Math.max(0,Math.ceil(coatTilesUpper/set.capacity.secondaryLayout.maxSecondaryTiles)-1);
-    pending.secondaryBound=currentCoatBound;
-    pending.encodedSecondaryContinuations=(input.allowCoat||revertSecondaryPlan)?maxContinuations:0;
-    const prepareSecondaryGroups = Array.from({ length:pending.encodedSecondaryContinuations }, (_, batchIndex) =>
+    const revertSecondaryPlan = captureAmortizationOff("revert.r4-secondary-batch-plan");
+    const bound = !revertSecondaryPlan && input.allowCoat ? input.secondaryReceiverBound?.(set.capacity) : undefined;
+    const currentCoatBound =
+      bound && bound.frameIndex === input.gbufFrameIndex && Number.isSafeInteger(bound.upper) && bound.upper >= 0 && bound.upper <= set.capacity.traceTiles
+        ? bound
+        : undefined;
+    const coatTilesUpper = currentCoatBound?.upper ?? set.capacity.traceTiles;
+    const secondaryPlanGroup =
+      revertSecondaryPlan || !input.allowCoat || coatTilesUpper === 0 || set.secondaryBatchIndices === null
+        ? null
+        : this.groups.create(this.device, {
+            layout: this.programs.planSecondaryBatchesG0Layout,
+            entries: [
+              { binding: 0, resource: { buffer: set.counts } },
+              { binding: 1, resource: { buffer: set.secondaryBase } },
+              { binding: 2, resource: { buffer: set.secondaryBatchIndices } }
+            ]
+          });
+    const maxContinuations = Math.max(0, Math.ceil(coatTilesUpper / set.capacity.secondaryLayout.maxSecondaryTiles) - 1);
+    pending.secondaryBound = currentCoatBound;
+    pending.encodedSecondaryContinuations = input.allowCoat || revertSecondaryPlan ? maxContinuations : 0;
+    const prepareSecondaryGroups = Array.from({ length: pending.encodedSecondaryContinuations }, (_, batchIndex) =>
       this.groups.create(this.device, {
         layout: this.programs.prepareSecondaryBatchG0Layout,
         entries: [
@@ -2111,40 +1909,19 @@ export class HybridReflectionsRuntime {
     classifyPass.setPipeline(prefixPipe);
     classifyPass.setBindGroup(0, prefixG0);
     classifyPass.dispatchWorkgroups(1, 1, 1);
-    if(secondaryPlanGroup!==null){
-      classifyPass.setPipeline(planSecondaryPipe);classifyPass.setBindGroup(0,secondaryPlanGroup);
-      classifyPass.dispatchWorkgroups(Math.ceil(set.capacity.secondaryContinuationCount/64));
+    if (secondaryPlanGroup !== null) {
+      classifyPass.setPipeline(planSecondaryPipe);
+      classifyPass.setBindGroup(0, secondaryPlanGroup);
+      classifyPass.dispatchWorkgroups(Math.ceil(set.capacity.secondaryContinuationCount / 64));
     }
     classifyPass.setPipeline(scatterPipe);
     classifyPass.setBindGroup(0, scatterG0);
     classifyPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
     classifyPass.end();
 
-    // ── Pass Scope 2 (Scope 184): Refl/TraceHiz (Fused Hi-Z + Inline Screen Shade + True 64-Bin Compaction) ──
-    let screenFieldGroup:GPUBindGroup|null=null;let screenFieldG2=shadeG2;
-    const field=sceneField,fieldCommand=sceneCommand;
-    if(mediumReady&&field&&screenFieldCurrent&&sceneSupport&&screenRisk&&fieldCommand&&shadowQuery&&input.primaryVisibilityKey&&input.sourceInstances&&input.gbufRt0&&input.secondaryTransport?.visibilityEnabled===true&&this.device.limits.maxStorageBuffersPerShaderStage>=(opticalProfile==="cloud-incident"?12:11)){
-      const fieldKey=opticalProfile+"/"+detachedMedium;
-      if(!this.screenFieldPipes.has(fieldKey))void this.prepareScreenField(opticalProfile,detachedMedium).catch(()=>undefined);
-      const fieldPipe=this.screenFieldPipes.get(fieldKey);
-      if(fieldPipe&&this.screenFieldLayout){
-        screenFieldGroup=this.groups.create(this.device,{layout:this.screenFieldLayout,entries:[{binding:0,resource:{buffer:field.geometry}},{binding:1,resource:{buffer:input.sourceInstances}},{binding:2,resource:{buffer:shadowQuery.physicalOrdinalBuffer}},{binding:3,resource:sceneSupport},{binding:4,resource:{buffer:screenRisk.buffer,size:screenRisk.size}}]});
-        const entries=[...shadeG2Entries];
-        if(input.atmosphere&&!detachedMedium)entries.push({binding:14,resource:input.atmosphere.luts.views.irradiance},{binding:15,resource:input.atmosphere.luts.views.multiScattering});
-        if(detachedMedium&&mediumPhysical)entries.push({binding:16,resource:{buffer:input.fog!.parametersBuffer}},{binding:17,resource:{buffer:mediumPhysical.parameters}},{binding:18,resource:mediumPhysical.luts.views.transmittance},{binding:19,resource:mediumPhysical.luts.views.irradiance},{binding:20,resource:mediumPhysical.luts.views.multiScattering},{binding:21,resource:mediumPhysical.luts.sampler});
-        screenFieldG2=this.groups.create(this.device,{layout:this.screenFieldG2.get(fieldKey)!,entries});
-        traceHizPipe=fieldPipe;
-      }
-    }
-    recordNativeFact(encoder,"refl.currentScreenFieldReady",Number(screenFieldGroup!==null));
-    if(this.currentSharedRouteEvidence)this.currentSharedRouteEvidence=Object.freeze({...this.currentSharedRouteEvidence,rasterFieldActive:screenFieldGroup!==null,rasterFieldCommandId:sceneCommand?.id??null,rasterFieldCurrent:!!sceneSupport});
-    // When the current source screen product is absent, every independent
-    // ray already exists in the actual direction-sorted scatter queue.
-    // No second HiZ/histogram/compaction ownership for an empty screen path.
-    const directSortedWorld=route.cwbvh&&screenFieldGroup===null;
-    const traceHizG0 = directSortedWorld?null:this.groups.create(this.device, {
-      layout: screenFieldGroup?this.screenFieldG0Layout!:this.programs.traceHizG0Layout,
-      entries: screenFieldGroup?[
+    const traceHizG0 = this.groups.create(this.device, {
+      layout: this.programs.traceHizG0Layout,
+      entries: [
         { binding: 0, resource: { buffer: set.uniform } },
         { binding: 1, resource: this.view(input.gbufRt1) },
         { binding: 2, resource: this.view(input.gbufRt2) },
@@ -2154,12 +1931,11 @@ export class HybridReflectionsRuntime {
         { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 7, resource: reflectionLobes },
         { binding: 8, resource: { buffer: set.args } },
-        { binding:9,resource:this.view(input.primaryVisibilityKey!) },{ binding:10,resource:this.view(input.gbufRt0!) },
-        { binding: 11, resource: this.linearSampler },
+        { binding: 10, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
         { binding: 12, resource: { buffer: set.rayAndMissBuf } }
-      ]:[{binding:0,resource:{buffer:set.uniform}},{binding:8,resource:{buffer:set.args}},{binding:12,resource:{buffer:set.rayAndMissBuf}}]
+      ]
     });
-    const traceHizG3 = directSortedWorld?null:this.groups.create(this.device, {
+    const traceHizG3 = this.groups.create(this.device, {
       layout: this.programs.traceHizG3Layout,
       entries: [
         { binding: 0, resource: { buffer: set.rawAndAux } },
@@ -2177,7 +1953,7 @@ export class HybridReflectionsRuntime {
         { binding: 3, resource: { buffer: set.l23Args } }
       ]
     });
-    const compact64G0 = directSortedWorld?null:this.groups.create(this.device, {
+    const compact64G0 = this.groups.create(this.device, {
       layout: this.programs.compact64G0Layout,
       entries: [
         { binding: 0, resource: { buffer: set.uniform } },
@@ -2187,209 +1963,56 @@ export class HybridReflectionsRuntime {
         { binding: 4, resource: { buffer: set.rayAndMissBuf } }
       ]
     });
+    const worldCore8G0 = route.cwbvh
+      ? this.groups.create(this.device, {
+          layout: this.programs.worldCore8G0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: { buffer: input.currentExposure, size: 4 } },
+            { binding: 3, resource: { buffer: set.rayAndMissBuf } },
+            { binding: 4, resource: this.view(input.gbufRt1) },
+            { binding: 5, resource: this.view(input.gbufRt2) },
+            { binding: 6, resource: this.view(input.depth) },
+            { binding: 7, resource: reflectionLobes },
+            { binding: 8, resource: { buffer: set.rawAndAux } },
+            { binding: 9, resource: { buffer: set.secondaryBase } }
+          ]
+        })
+      : null;
 
-    const encodeTraceAndWorld = (numChunks: number,mainPrimary=false): void => {
-    const traceHizPass=beginNativeComputePass(encoder,184,{label:directSortedWorld?"Refl/DirectSortedWorldArgs":"Refl/TraceHiz"});
-    if(directSortedWorld){
-      traceHizPass.setPipeline(prepareDirectWorldPipe);traceHizPass.setBindGroup(0,prepWorldG0);traceHizPass.dispatchWorkgroups(1);
-    }else{
-      traceHizPass.setPipeline(traceHizPipe);
-      traceHizPass.setBindGroup(0,traceHizG0!);
-      traceHizPass.setBindGroup(1,screenFieldGroup??this.emptyBindGroup);
-      traceHizPass.setBindGroup(2,screenFieldGroup?screenFieldG2:this.emptyBindGroup);
-      traceHizPass.setBindGroup(3,traceHizG3!);
-      traceHizPass.dispatchWorkgroupsIndirect(set.args,SSSR_TRACE_RAYS_ARGS_OFFSET);
-      if(route.cwbvh){
-        traceHizPass.setPipeline(prepareWorldPipe);traceHizPass.setBindGroup(0,prepWorldG0);traceHizPass.dispatchWorkgroups(1);
-        traceHizPass.setPipeline(compact64Pipe);traceHizPass.setBindGroup(0,compact64G0!);traceHizPass.dispatchWorkgroupsIndirect(set.args,REFL_COMPACT_ARGS_OFFSET);
+    const encodeTraceAndWorld = (): void => {
+      if (traceHizPipe !== undefined) {
+        const traceHizPass = beginNativeComputePass(encoder, 184, { label: "Refl/TraceHiz" });
+        traceHizPass.setPipeline(traceHizPipe);
+        traceHizPass.setBindGroup(0, traceHizG0);
+        traceHizPass.setBindGroup(1, traceHizUsesSharc && sharcReadGroup ? sharcReadGroup : this.emptyBindGroup);
+        traceHizPass.setBindGroup(2, shadeG2);
+        traceHizPass.setBindGroup(3, traceHizG3);
+        traceHizPass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+        if (route.cwbvh) {
+          traceHizPass.setPipeline(prepareWorldPipe);
+          traceHizPass.setBindGroup(0, prepWorldG0);
+          traceHizPass.dispatchWorkgroups(1);
+          traceHizPass.setPipeline(compact64Pipe);
+          traceHizPass.setBindGroup(0, compact64G0);
+          traceHizPass.dispatchWorkgroupsIndirect(set.args, REFL_COMPACT_ARGS_OFFSET);
+        }
+        traceHizPass.end();
+
+        if (route.cwbvh && worldCore8Entry !== undefined && worldCore8G0 !== null && worldG1 !== null) {
+          const worldPass = beginNativeComputePass(encoder, 392, { label: "Refl/WorldTraceShadeCore8" });
+          worldPass.setPipeline(worldCore8Entry.pipeline);
+          worldPass.setBindGroup(0, worldCore8G0);
+          worldPass.setBindGroup(1, worldG1);
+          worldPass.setBindGroup(2, shadeG2);
+          worldPass.setBindGroup(3, hasSharcData && sharcReadGroup ? sharcReadGroup : this.emptyBindGroup);
+          worldPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+          worldPass.end();
+        }
       }
-    }
-    traceHizPass.end();
-
-    if(route.cwbvh&&sharedTransport){
-      const cmd=pending.command!,context=input.secondaryTransport!,scratch=sharedPrimary!;
-      const leaseSerial=(context.worldQuery.epochs?.leaseSerial??0)>>>0;
-      const mediumBoundsBinding=certifiedSpawn
-        ? context.owner.ensureMediumBounds(cmd,context.mediumBounds,leaseSerial,shadowQuery!)
-        : null;
-      const chunkUniformBinding={buffer:set.chunkUniforms,offset:0,size:16};
-      const rrSeedG0=rrCurrentSeed?this.groups.create(this.device,{layout:rrCurrentSeed.getBindGroupLayout(0),entries:[
-        {binding:0,resource:{buffer:set.uniform}},{binding:1,resource:{buffer:set.args}},{binding:2,resource:chunkUniformBinding},
-        {binding:3,resource:{buffer:set.rawAndAux}},{binding:4,resource:{buffer:set.rayAndMissBuf}},{binding:5,resource:{buffer:set.secondaryBase}},
-        {binding:6,resource:this.view(input.gbufRt1)},{binding:7,resource:this.view(input.gbufRt2)},{binding:8,resource:this.view(input.depth)},
-        {binding:9,resource:reflectionLobes},{binding:10,resource:{buffer:scratch.rays[0]!}},{binding:11,resource:{buffer:scratch.primaryOrigins}},{binding:12,resource:compact?{buffer:set.hitWorkBuf,size:actualChunkCap*32}:{buffer:scratch.legacy}},
-        ...(certifiedSpawn?[
-          {binding:13,resource:this.view(input.primaryVisibilityKey!)},
-          {binding:14,resource:{buffer:input.primaryDescriptorHeap!}},
-          {binding:15,resource:{buffer:shadowQuery!.physicalOrdinalBuffer}},
-          {binding:16,resource:{buffer:input.sourceInstances!}},
-          {binding:17,resource:{buffer:spawnRows!}},
-          {binding:18,resource:mediumBoundsBinding?{buffer:mediumBoundsBinding.buffer,size:mediumBoundsBinding.size}:{buffer:scratch.zeroOrigins,size:16}},
-          {binding:19,resource:{buffer:scratch.screenCandidates,size:actualChunkCap*16}}
-        ]:[])
-      ]}):null;
-      const rrSnapshotGroup=rrCurrentSnapshot?this.groups.create(this.device,{layout:rrCurrentSnapshot.getBindGroupLayout(0),entries:[
-        {binding:0,resource:compact?{buffer:scratch.hits}:{buffer:scratch.hits,size:actualChunkCap*GI_SCENE_HIT_BYTES}},
-        {binding:1,resource:{buffer:set.rrPrimaryArgs!,size:16}},
-        {binding:2,resource:{buffer:set.hitWorkBuf,size:actualChunkCap*32}},{binding:3,resource:{buffer:scratch.rays[0]!}}
-      ]}):null;
-      let sharedEncodedChunks=0,sharedUnresolvedChunks=0,sharedColdSkippedChunks=0,sharedEncodedWaves=0;
-      const receiptBinding={buffer:set.hitWorkBuf,size:actualChunkCap*32};
-      const originBinding={buffer:scratch.primaryOrigins,size:actualChunkCap*16};
-      const shadeShared=(dynOff:number,outgoing:GPUBuffer,tailArgs:GPUBuffer,shadeArgs:{buffer:GPUBuffer;offset?:number;size:number},dispatch:GPUBuffer,dispatchOffset:number)=>{
-          const shadeGroup=this.groups.create(this.device,{layout:this.programs.rrShadeG0Layout,entries:[
-            {binding:0,resource:{buffer:set.uniform}},{binding:1,resource:{buffer:set.args}},{binding:2,resource:chunkUniformBinding},
-            {binding:3,resource:{buffer:input.currentExposure,size:4}},{binding:4,resource:{buffer:set.rayAndMissBuf}},
-            {binding:5,resource:{buffer:shadowQuery!.instanceSource.sourceSnapshot}},{binding:6,resource:receiptBinding},
-            {binding:8,resource:{buffer:outgoing}},{binding:9,resource:originBinding},{binding:10,resource:{buffer:tailArgs,size:16}},{binding:11,resource:shadeArgs}
-          ]});
-          const out=beginNativeComputePass(encoder,dynOff===0?392:396,{label:"Refl/shared actual outgoing"});
-          out.setPipeline(this.rrShade.get(opticalProfile)!);out.setBindGroup(0,shadeGroup,[dynOff]);out.setBindGroup(1,this.emptyBindGroup);out.setBindGroup(2,shadeG2);out.setBindGroup(3,shadeG3);
-          out.dispatchWorkgroupsIndirect(dispatch,dispatchOffset);out.end();
-      };
-      for(let c=0;c<numChunks;c++){
-        const dynOff=c*set.capacity.chunkUniformStride,off64=REFL_CHUNK64_ARGS_OFFSET+c*16,off32=REFL_CHUNK32_ARGS_OFFSET+c*16;
-        const actualGateOffset=reflectionAlphaGateArgsOffset(gateChunks,c);
-        let outgoing=set.rrPending!,tailArgs=scratch.resetArgs;
-        if(!sharedProfile?.ready){encoder.copyBufferToBuffer(set.args,off32,set.rrPrimaryArgs!,0,16);encoder.copyBufferToBuffer(set.args,off64,set.rrPrimaryArgs!,16,16);encoder.clearBuffer(set.hitWorkBuf,0,actualChunkCap*32);}
-        if(sharedProfile?.ready){
-        // Actual original compact world miss rays, one common exact
-        // primary query/MASK/material product, no legacy geo replay.
-        encoder.copyBufferToBuffer(set.args,off32,set.rrPrimaryArgs!,0,16);
-        encoder.copyBufferToBuffer(set.args,off64,set.rrPrimaryArgs!,16,16);
-        const seed=beginNativeComputePass(encoder,c===0?393:396,{label:"Refl/actual shared transport rays"});
-        seed.setPipeline(rrCurrentSeed!);seed.setBindGroup(0,rrSeedG0!,[dynOff]);seed.dispatchWorkgroupsIndirect(set.args,off64);seed.end();
-        if(!compact){
-          scratch.exact.trace(cmd,shadowQuery!,materials!,scratch.rays[0]!,scratch.hits,actualChunkCap,undefined,"Refl shared actual primary",set.rrPrimaryArgs!,0,16,materials!.hasSourceHeight,vtFeedback,context.owner.gateActualCountClear,{buffer:set.l23Args,offset:actualGateOffset},certifiedSpawn,undefined,true,undefined,pending.screenCandidateReady?scratch.screenCandidates:undefined);
-          materials!.encode(cmd,scratch.hits,scratch.legacy,false,vtFeedback,actualChunkCap,undefined,set.rrPrimaryArgs!,0,400,"Refl shared actual primary",undefined,0,0,set.l23Args,actualGateOffset,materials!.hasSourceHeight,scratch.exactMaterials);
-        }
-        const capturePrimaryReceipt=()=>{const receiptPass=beginNativeComputePass(encoder,400,{label:"Refl/actual compact primary query receipt"});
-          receiptPass.setPipeline(rrCurrentSnapshot!);receiptPass.setBindGroup(0,rrSnapshotGroup!);receiptPass.dispatchWorkgroupsIndirect(set.rrPrimaryArgs!,0);receiptPass.end();};
-        if(!compact)capturePrimaryReceipt();
-          const fieldBoundedWaves =
-            Boolean(context.lightingField != null) &&
-            context.owner.explicitQualificationReadbackCommandId !== cmd.id;
-          let result=context.owner.encode(cmd,{
-            primaryRays:scratch.rays[0]!,primaryHits:scratch.hits,primaryExactMaterials:scratch.exactMaterials,primaryMaterialDeferred:compact,primaryOrigins:sharedPrimary!.primaryOrigins,
-            ...(compact?{primaryTraceDeferred:{solidSpawn:certifiedSpawn,exactGeometryOnly:maxAlpha<.25,screenCandidates:pending.screenCandidateReady?scratch.screenCandidates:undefined,receipt:set.hitWorkBuf,capture:capturePrimaryReceipt}}:{}),
-            primaryLegacyStatus:{buffer:sharedPrimary!.legacy,size:compact?GI_SCENE_MATERIAL_BYTES:actualChunkCap*GI_SCENE_MATERIAL_BYTES},
-            count:actualChunkCap,primaryArgs:set.rrPrimaryArgs!,query:shadowQuery!,materials:materials!,worldQuery:context.worldQuery,
-            lights:context.lights,lightGrid:context.lightGrid,...(context.sourceEnvironment??{physical:input.atmosphere??null,authoredEnvironment:wq?.authoredEnvironment??wf?.authoredEnvironment??null}),
-            lightingField:context.lightingField??null,consumerDomain:"reflection",
-            visibilityEnabled:context.visibilityEnabled,feedback:vtFeedback,frameIndex:context.frameIndex,
-            referenceCamera:[...context.referenceCamera],fog:input.fog??null,mediumEnabled:input.fog?.enabled===true,mediumBounds:context.mediumBounds,applyPrimaryMedium:true,
-            ...(fieldBoundedWaves ? { serviceWaves: c === 0 ? 6 : 4 } : {})
-          },sharedPrimary!);
-          // Whole-domain normal route: the stable actual frontier stays in
-          // this one owner and advances by depth. Genuine resource-limited
-          // fallback gives every current slice the same complete service
-          // envelope before scratch reuse. No retained-copy capacity can
-          // lose live paths or defer a new receiver to another frame.
-          if(mainPrimary&&!fieldBoundedWaves&&result.resumeCurrent)result=result.resumeCurrent(4);
-          sharedEncodedWaves+=result.serviceWaves??0;
-          if(result.encoded&&result.reason===null)sharedEncodedChunks++;else sharedUnresolvedChunks++;
-          outgoing=result.encoded&&result.outgoing?result.outgoing:set.rrPending!;
-          tailArgs=result.survivorQueue?.args??scratch.resetArgs;
-        }else{
-          sharedUnresolvedChunks++;if(sharedProfile!==null)sharedColdSkippedChunks++;
-        }
-        // Cold lanes use original actual demand and immutable pending sentinel.
-        shadeShared(dynOff,outgoing,tailArgs,{buffer:set.rrPrimaryArgs!,size:16},set.args,off64);
-      }
-      recordNativeFact(encoder,"refl.sharedTransportChunkSize",actualChunkSize);recordNativeFact(encoder,"refl.sharedTransportAllocatedChunkSize",set.capacity.hitLightChunkSize);recordNativeFact(encoder,"refl.sharedTransportEncodedChunks",sharedEncodedChunks);recordNativeFact(encoder,"refl.sharedTransportUnresolvedChunks",sharedUnresolvedChunks);recordNativeFact(encoder,"refl.sharedTransportColdSkippedChunks",sharedColdSkippedChunks);
-      const previous=this.sharedTransportReceipt?.tag===pending.frameTag&&this.sharedTransportReceipt.gbufFrameIndex===input.gbufFrameIndex?this.sharedTransportReceipt:null;
-      const totalEncodedChunks = (previous?.encodedChunks ?? 0) + sharedEncodedChunks;
-      const totalUnresolvedChunks = (previous?.unresolvedChunks ?? 0) + sharedUnresolvedChunks;
-      const totalColdSkippedChunks = (previous?.coldSkippedChunks ?? 0) + sharedColdSkippedChunks;
-      const reflTaskState: SecondaryTaskState =
-        totalUnresolvedChunks > 0 || totalColdSkippedChunks > 0
-          ? SECONDARY_TASK_STATE.WAIT_DEPENDENCY
-          : SECONDARY_TASK_STATE.CPU_ENCODED;
-      const reflSampleQualification: SecondarySampleQualification =
-        qualificationForSecondaryTaskState(reflTaskState);
-      const receipt = Object.freeze({
-        tag: pending.frameTag,
-        gbufFrameIndex: input.gbufFrameIndex,
-        encodedChunks: totalEncodedChunks,
-        unresolvedChunks: totalUnresolvedChunks,
-        coldSkippedChunks: totalColdSkippedChunks,
-        primaryEncodedChunks: (previous?.primaryEncodedChunks ?? 0) + (mainPrimary ? sharedEncodedChunks : 0),
-        primaryUnresolvedChunks: (previous?.primaryUnresolvedChunks ?? 0) + (mainPrimary ? sharedUnresolvedChunks : 0),
-        encodedWaves:(previous?.encodedWaves??0)+sharedEncodedWaves,
-        effectiveChunkSize: actualChunkSize,
-        allocatedChunkSize: set.capacity.hitLightChunkSize,
-        reservedChunkSize: this.reservedSharedSize,
-        retainedContinuationEncoded:false,
-        adaptiveStratumActive:false,
-        repairEncodedChunks:0,
-        plannedCoatContinuations:pending.encodedSecondaryContinuations??0,
-        taskState: reflTaskState,
-        sampleQualification: reflSampleQualification
-      });
-      this.sharedTransportReceipt = receipt;
-      const clearReceipt = () => {
-        if (this.sharedTransportReceipt === receipt) {
-          this.sharedTransportReceipt = null;
-        }
-      };
-      pending.command?.observeSubmission({
-        submitted: (fence) => {
-          void fence.catch(clearReceipt);
-        },
-        aborted: clearReceipt,
-        failed: clearReceipt
-      });
-      const requestedChunkUnits = totalEncodedChunks + totalUnresolvedChunks;
-      const unresolvedNonCold = Math.max(0, totalUnresolvedChunks - totalColdSkippedChunks);
-      const requestedLanes = requestedChunkUnits * actualChunkSize;
-      const cpuEncodedLanes = totalEncodedChunks * actualChunkSize;
-      const partialLanes = unresolvedNonCold * actualChunkSize;
-      const coldWaitLanes = totalColdSkippedChunks * actualChunkSize;
-      context.owner.recordDomainTaskReceipt(
-        cmd,
-        {
-          domain: "reflection",
-          commandId: cmd.id,
-          taskState: reflTaskState,
-          sampleQualification: reflSampleQualification,
-          requestedCount: requestedLanes,
-          cpuEncodedCount: cpuEncodedLanes,
-          admittedCount: cpuEncodedLanes,
-          gpuWorkState: totalEncodedChunks > 0 ? "gpu-indirect-unread" : "not-encoded",
-          gpuActualWorkCount: null,
-          gpuCompletedCount: null,
-          gpuPendingCount: null,
-          gpuContinuationCount: null,
-          encodedWaves: receipt.encodedWaves,
-          reason:
-            totalColdSkippedChunks > 0
-              ? "reflection shared transport profile cold"
-              : totalUnresolvedChunks > 0
-                ? "reflection shared transport chunks unresolved"
-                : null,
-          closure: verifySecondaryRequestClosure({
-            requested: requestedLanes,
-            exactComplete: 0,
-            knownZero: 0,
-            rrTerminated: 0,
-            qualifiedApprox: 0,
-            partial: partialLanes,
-            cpuEncodedUnverified: cpuEncodedLanes,
-            waitDependency: coldWaitLanes,
-            waitBudget: 0,
-            inCommandContinuation: 0,
-            queuedReplay: 0,
-            unsupported: 0,
-            invalid: 0,
-            cancelledStale: 0
-          })
-        },
-        "reflection-shared"
-      );
-    }
-
     };
-    encodeTraceAndWorld(actualChunks,true);
+    encodeTraceAndWorld();
     // ── Pass Scope 4 (Scope 185): Refl/Denoise (Full-Res Temporal + R9 + Secondary Clearcoat Temporal) ──
     const prevDepthTex =
       input.previousDepth &&
@@ -2564,22 +2187,22 @@ export class HybridReflectionsRuntime {
       const secondaryPreparePass = beginNativeComputePass(encoder, 388, { label: "Refl/PrepareSecondaryBatch" });
       secondaryPreparePass.setPipeline(prepareSecondaryPipe!);
       secondaryPreparePass.setBindGroup(0, batchGroup);
-      if(revertSecondaryPlan)secondaryPreparePass.dispatchWorkgroups(set.capacity.secondaryLayout.maxSecondaryTiles,1,1);
-      else secondaryPreparePass.dispatchWorkgroupsIndirect(set.secondaryBatchIndices!,batchIndex*set.capacity.chunkUniformStride+4);
+      if (revertSecondaryPlan) {
+        secondaryPreparePass.dispatchWorkgroups(set.capacity.secondaryLayout.maxSecondaryTiles, 1, 1);
+      } else {
+        secondaryPreparePass.dispatchWorkgroupsIndirect(
+          set.secondaryBatchIndices!,
+          batchIndex * set.capacity.chunkUniformStride + 4
+        );
+      }
+      secondaryPreparePass.setPipeline(prefixPipe);
+      secondaryPreparePass.setBindGroup(0, prefixG0);
+      secondaryPreparePass.dispatchWorkgroups(1, 1, 1);
+      secondaryPreparePass.setPipeline(scatterPipe);
+      secondaryPreparePass.setBindGroup(0, scatterG0);
+      secondaryPreparePass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
       secondaryPreparePass.end();
-
-      const secondaryPrefixPass = beginNativeComputePass(encoder, 388, { label: "Refl/PrefixSecondaryBatch" });
-      secondaryPrefixPass.setPipeline(prefixPipe);
-      secondaryPrefixPass.setBindGroup(0, prefixG0);
-      secondaryPrefixPass.dispatchWorkgroups(1, 1, 1);
-      secondaryPrefixPass.end();
-
-      const secondaryScatterPass = beginNativeComputePass(encoder, 388, { label: "Refl/ScatterSecondaryBatch" });
-      secondaryScatterPass.setPipeline(scatterPipe);
-      secondaryScatterPass.setBindGroup(0, scatterG0);
-      secondaryScatterPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
-      secondaryScatterPass.end();
-      encodeTraceAndWorld(reflectionContinuationChunkCount(set.capacity,batchIndex,actualChunkSize,coatTilesUpper));
+      encodeTraceAndWorld();
 
       const secondaryDenoisePass = beginNativeComputePass(encoder, 185, { label: "Refl/SecondaryTemporalBatch" });
       secondaryDenoisePass.setPipeline(denoisePipe);
@@ -2644,9 +2267,8 @@ export class HybridReflectionsRuntime {
       compositeDiagnosticBits: pending.compositeDiagnosticBits,
       frameTag: pending.frameTag,
       opticalWorldRoute: route.cwbvh ? "cwbvh" : route.sdf ? "sdf" : "screen",
-      opticalSurfaceCache: screenFieldCurrent===true,
-      opticalCore8Required: sharedTransport || this.device.limits.maxStorageBuffersPerShaderStage >= 15,
-      // Shared transport qualifies its actual source/visibility and counter; old optional legacy cache PSO is not its product.
+      opticalSurfaceCache: hasSharcData,
+      opticalCore8Required: this.device.limits.maxStorageBuffersPerShaderStage >= 15,
       opticalSurfaceCacheRequired: false
     };
   }
@@ -2682,11 +2304,8 @@ export class HybridReflectionsRuntime {
     this.previousInverseProjection.set(this.pendingInverseProjection);
     this.previousView.set(this.pendingView);
     this.historyKey = pending.historyKey;
-    this.historyWorldQuery=pending.historyWorldQuery;
-    this.historyWorldEpochs=pending.historyWorldEpochs;
-    this.historyLightSources=pending.historyLightSources;
-    this.previousOpticalGeometry=pending.opticalGeometryPublication;
-    this.staticEstimatorKey=pending.staticEstimatorKey;
+    this.historyWorldQuery = pending.historyWorldQuery;
+    this.historyWorldEpochs = pending.historyWorldEpochs;
     // Prepared epochs describe the dispatched product.
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
     this.lastCommittedTag = pending.frameTag;
@@ -2737,8 +2356,8 @@ export class HybridReflectionsRuntime {
     this.invalid = true;
     this.submittedPhase = 0;
     this.historyKey = "";
-    this.historyWorldQuery=null;
-    this.historyWorldEpochs="";this.historyLightSources=null;this.staticEstimatorKey=null;this.previousOpticalGeometry=null;
+    this.historyWorldQuery = null;
+    this.historyWorldEpochs = "";
     this.groups.clear();
   }
 
@@ -2900,6 +2519,7 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyLightGridUniform);
       this.releaseResource(this.dummyLightRecords);
       this.releaseResource(this.dummyLightGridData);
+      this.releaseResource(this.dummySharcUniform);
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);

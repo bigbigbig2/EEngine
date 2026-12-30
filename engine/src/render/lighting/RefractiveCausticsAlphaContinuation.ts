@@ -1,5 +1,6 @@
 import { core8AttributeWindEntries } from "./Core8GeometryProfile.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
@@ -60,6 +61,11 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
   private readonly settings: readonly [GPUBuffer, GPUBuffer];
   private readonly extractSettings: readonly [GPUBuffer, GPUBuffer];
   private readonly waveStride: number;
+  private readonly bindGroups = new GpuBindGroupCache(64);
+  private readonly traceG0Layout: GPUBindGroupLayout;
+  private readonly traceG1Layout: GPUBindGroupLayout;
+  private readonly attributesG0Layout: GPUBindGroupLayout;
+  private readonly jacobianSplatG0Layout: GPUBindGroupLayout;
 
   private constructor(
     device: GPUDevice,
@@ -78,6 +84,10 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
   ) {
     super(device, "RefractiveCaustics/alpha continuation", maximumBytes, accounting);
     this.waveStride = waveStride;
+    this.traceG0Layout = pipelines[0].getBindGroupLayout(0);
+    this.traceG1Layout = pipelines[0].getBindGroupLayout(1);
+    this.attributesG0Layout = attributes.getBindGroupLayout(0);
+    this.jacobianSplatG0Layout = pipelines[1].getBindGroupLayout(0);
     const bankBytes = Math.ceil((waveCapacity + 1) / 2) * waveStride;
     try {
       this.outcomes = this.allocate("settled photon outcomes", maxPhotons * CAUSTICS_OUTCOME_BYTES, GPUBufferUsage.STORAGE);
@@ -258,7 +268,7 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     if (geometry === null || geometry.bankCount !== this.bankCount || query.hasWindGeometry !== this.withWpo || query.hasMissingSubtrees !== this.partial) {
       return null;
     }
-    const core = query.encodeInlineCore8ShadowGroup(command, trace.getBindGroupLayout(1), input.shadow);
+    const core = query.encodeInlineCore8ShadowGroup(command, this.traceG1Layout, input.shadow);
     if (core === null) {
       return null;
     }
@@ -272,8 +282,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       input.waves > 0 ? Math.floor((input.waves - 1) / 2) * this.waveStride + CAUSTICS_ALPHA_ARGS_BYTES : 0;
 
     const traceGroup = (settings: GPUBuffer, previous: CausticsAlphaWaveArgs, next: CausticsAlphaWaveArgs) =>
-      this.device.createBindGroup({
-        layout: trace.getBindGroupLayout(0),
+      this.bindGroups.create(this.device, {
+        layout: this.traceG0Layout,
         entries: [
           { binding: 0, resource: { buffer: input.paramsBuf } },
           { binding: 1, resource: { buffer: this.outcomes } },
@@ -286,8 +296,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
       });
 
     const resolveGroup = (args: CausticsAlphaWaveArgs, index: number) =>
-      this.device.createBindGroup({
-        layout: this.attributes.getBindGroupLayout(0),
+      this.bindGroups.create(this.device, {
+        layout: this.attributesG0Layout,
         entries: [
           ...geometry.banks.map((buffer, binding) => ({ binding, resource: { buffer } })),
           { binding: 4, resource: { buffer: geometry.directories } },
@@ -368,8 +378,8 @@ export class RefractiveCausticsAlphaContinuation extends GiGpuOwner {
     }
 
     // Stage 2: Dedicated Jacobian + Splat pass over the exact original 2D emitter lattice after all waves settle.
-    const splatGroup = this.device.createBindGroup({
-      layout: jacobianSplat.getBindGroupLayout(0),
+    const splatGroup = this.bindGroups.create(this.device, {
+      layout: this.jacobianSplatG0Layout,
       entries: [
         { binding: 0, resource: { buffer: input.paramsBuf } },
         { binding: 1, resource: input.sceneDepthView },

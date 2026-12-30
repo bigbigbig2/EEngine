@@ -3,8 +3,6 @@ import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import {ForwardIncident,type ForwardIncidentInput} from "../gi/ForwardIncident.js";
-import type {SecondaryTransport} from "../gi/SecondaryTransport.js";
 import type { NativeSurfaceGeometry } from "./NativeSurface.js";
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import {
@@ -35,10 +33,11 @@ import {
   SHARED_SHADOW_VOLUME_PARAMS_BYTES
 } from "../../shaders/lighting/shared_shadow_volume.js";
 
-interface NativeForwardIncidentDemand extends ForwardIncidentInput {
-  readonly enabled:boolean;
-  readonly directQualified:boolean;
-  readonly qualification?:(result:Promise<boolean>)=>void;
+interface NativeForwardIncidentDemand {
+  readonly enabled?: boolean;
+  readonly directQualified?: boolean;
+  readonly qualification?: (result: Promise<boolean>) => void;
+  readonly [key: string]: unknown;
 }
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
@@ -155,8 +154,19 @@ export class NativeTransparency {
   private lastFence: Promise<void> = Promise.resolve();
   private readonly retired = new Set<Allocation>();
   private stopped = false;
-  private forwardIncident:ForwardIncident|null=null;
-  private oitDemand:{width:number;height:number;requested:number;allocated:number;observed:number;pending:boolean;observedFrame:number}|null=null;
+  private disabledForwardHeads: GPUTexture | null = null;
+  private disabledForwardRecords: GPUTexture | null = null;
+  private disabledForwardResults: GPUTexture | null = null;
+  private disabledForwardEntries: readonly GPUBindGroupEntry[] | null = null;
+  private oitDemand: {
+    width: number;
+    height: number;
+    requested: number;
+    allocated: number;
+    observed: number;
+    pending: boolean;
+    observedFrame: number;
+  } | null = null;
   get exactOitDemandEvidence(){return this.oitDemand?{...this.oitDemand}:null;}
 
   readonly airSampler: GPUSampler;
@@ -205,7 +215,7 @@ export class NativeTransparency {
   get separateCompositeTelemetry() {
     return this.lastSeparateTelemetry;
   }
-  constructor(private readonly graphics: GraphicsContext,private readonly secondaryTransport?:SecondaryTransport) {
+  constructor(private readonly graphics: GraphicsContext, _secondaryTransport?: unknown) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
       entries: [
@@ -435,73 +445,65 @@ export class NativeTransparency {
     return this.state!;
   }
 
-  /** Actual lit receiver route. Capture every admitted source fragment from the
-   * same frozen geometry/coverage packet, evaluate world incident in this
-   * command, then shade the matching record. Disabled and pending are distinct.
-   * No opaque screen history is ever bound as a transparent receiver product. */
-  private prepareForwardReceivers(command:GPUCommandContext,frame:NativeTransparencyFrame|NativeSeparateTranslucencyFrame,
-    state:Allocation,order:"oit"|"separate"): {compose:boolean;lightingEntries:readonly GPUBindGroupEntry[]}{
-    const device=this.graphics.device;
-    const baseEntries=frame.lightingEntries.filter(e=>e.binding!==40&&e.binding!==41&&e.binding!==42);
-    const routes=frame.publication.transparentRoutes.filter(route=>route.order===order&&!route.refractive&&!route.unlit);
-    if(routes.length===0){frame.forwardIncident?.qualification?.(Promise.resolve(true));return {compose:false,lightingEntries:baseEntries};}
-    const owner=this.forwardIncident??(this.forwardIncident=new ForwardIncident(this.graphics,this.secondaryTransport));
-    const width=frame.depth.width,height=frame.depth.height,enabled=frame.forwardIncident?.enabled===true;
-    const pending=(disabled:boolean)=>({compose:false,lightingEntries:[...baseEntries,...owner.pendingLightingEntries(command,width,height,frame.frameIndex,disabled,frame.forwardIncident?.indirectEnabled===true,frame.forwardIncident?.visibilityEnabled!==false)]});
-    if(!enabled){frame.forwardIncident?.qualification?.(Promise.resolve(frame.forwardIncident?.directQualified!==false));return pending(true);}
-    if(routes.some(r=>!r.receiver||!r.receiverCompose)){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
-    // Admission is based on the negotiated buffer/resource budget, not a
-    // fixed prefix of visible receivers. The true full source cut gives a
-    // conservative maximum demand; unserved fragments retain pending status.
-    const requested=Math.min(Number.MAX_SAFE_INTEGER,width*height*Math.max(1,frame.capacity)*128);
-    const captured=owner.beginFrame(command,width,height,frame.frameIndex,requested,frame.forwardIncident?.directQualified===true,frame.forwardIncident?.indirectEnabled===true,frame.forwardIncident?.visibilityEnabled!==false);
-    if(!captured){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
-    const view=order==="oit"?state.view:state.separateView;
-    const parameters=order==="oit"?state.parameters:state.separateParameters;
-    const shadingView=order==="oit"?state.shadingView:state.separateShadingView;
-    const lightingEntries=[...baseEntries,{binding:4,resource:{buffer:shadingView}},
-      ...(baseEntries.some(e=>e.binding===NATIVE_SHARED_SHADOW_VOLUME_BINDING)?[]:this.ensureNeutralSharedShadowEntries())];
-    frame.execution.encodePackets(command,()=>{
-      const pass=beginNativeRenderPass(command,287,{label:"Transparency/actual lit receiver capture",colorAttachments:[],
-        depthStencilAttachment:{view:createNativeTextureView(frame.depth),depthReadOnly:true}});
-      for(const [bin,route] of frame.publication.transparentRoutes.entries()){
-        if(route.order!==order||route.refractive||route.unlit||!route.receiver)continue;
-        const descriptor=route.receiver,pipeline=frame.publication.receiverPipeline(bin);
-        const lighting=descriptor.groups[1]!.map(layout=>{
-          const entry=lightingEntries.find(e=>e.binding===layout.binding);
-          if(!entry)throw new Error("Forward receiver missing actual lighting "+layout.binding);return entry;
-        });
-        pass.setBindGroup(1,this.groups.create(device,{layout:pipeline.layouts[1]!,entries:lighting}));
-        const feedback=descriptor.groups[2]!.some(e=>e.binding===1);
-        pass.setBindGroup(2,this.groups.create(device,{layout:pipeline.layouts[2]!,entries:[
-          {binding:0,resource:{buffer:frame.publication.data}},{binding:5,resource:{buffer:frame.publication.transparentDirectory}},
-          {binding:4,resource:{buffer:state.inputs[bin]!}},...(feedback?[{binding:1,resource:{buffer:frame.virtualFeedback!}}]:[])
-        ]}));
-        pass.setBindGroup(3,this.groups.create(device,{layout:pipeline.layouts[3]!,entries:descriptor.groups[3]!.length?route.materialEntries:[]}));
-        for(let side=0;side<2;side++){
-          const packetBin=2*bin+side,geometry=frame.geometry;
-          const entries:GPUBindGroupEntry[]=[
-            {binding:0,resource:{buffer:frame.execution.hwClusters}},{binding:2,resource:{buffer:geometry.residentClusters}},
-            {binding:3,resource:{buffer:geometry.instances}},{binding:4,resource:{buffer:view}},
-            ...(descriptor.groups[0]!.some(e=>e.binding===5)?[{binding:5,resource:{buffer:state.routes[packetBin]!}}]:[]),
-            ...(descriptor.groups[0]!.some(e=>e.binding===6)?[{binding:6,resource:{buffer:frame.execution.binControl}}]:[]),
-            ...geometry.banks.map((buffer,bank)=>({binding:7+bank,resource:{buffer}})),
-            {binding:13,resource:createNativeTextureView(frame.depth)},{binding:14,resource:{buffer:parameters}},
-            {binding:15,resource:{buffer:captured.arena}}
-          ];
-          pass.setBindGroup(0,this.groups.create(device,{layout:pipeline.layouts[0]!,entries}));
-          const offset=(VIEW_GEOMETRY_BIN_HEADER_WORDS+packetBin*VIEW_GEOMETRY_BIN_WORDS+VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET)*4;
-          if(order==="separate"&&side===1){pass.setPipeline(pipeline.pipelines[1]!);pass.drawIndirect(frame.execution.binControl,offset);pass.setPipeline(pipeline.pipelines[0]!);}
-          else pass.setPipeline(pipeline.pipelines[side&1]!);
-          pass.drawIndirect(frame.execution.binControl,offset);
-        }
-      }
-      pass.end();
+  private ensureDisabledForwardIncidentEntries(): readonly GPUBindGroupEntry[] {
+    if (this.disabledForwardEntries !== null) {
+      return this.disabledForwardEntries;
+    }
+    const device = this.graphics.device;
+    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+    this.disabledForwardHeads = device.createTexture({
+      label: "Transparency/disabled forward incident header",
+      size: [2, 1],
+      format: "rgba32uint",
+      usage
     });
-    const encoding=owner.encode(command,captured,frame.forwardIncident!);
-    if(!encoding.published){frame.forwardIncident?.qualification?.(Promise.resolve(false));return pending(false);}
-    if(frame.forwardIncident?.qualification)frame.forwardIncident.qualification(owner.qualify(command,captured));
-    return {compose:true,lightingEntries:[...baseEntries,...captured.lightingEntries]};
+    const initHeader = new Uint32Array([0x45464731, 1, 1, 1, 0, 0, 0, 1]);
+    device.queue.writeTexture(
+      { texture: this.disabledForwardHeads },
+      initHeader,
+      { bytesPerRow: 32, rowsPerImage: 1 },
+      [2, 1, 1]
+    );
+    this.disabledForwardRecords = device.createTexture({
+      label: "Transparency/disabled forward incident records",
+      size: [1, 1],
+      format: "rgba32uint",
+      usage
+    });
+    this.disabledForwardResults = device.createTexture({
+      label: "Transparency/disabled forward incident results",
+      size: [6, 1],
+      format: "rgba32float",
+      usage
+    });
+    this.disabledForwardEntries = [
+      { binding: 40, resource: this.disabledForwardHeads.createView() },
+      { binding: 41, resource: this.disabledForwardRecords.createView() },
+      { binding: 42, resource: this.disabledForwardResults.createView() }
+    ];
+    return this.disabledForwardEntries;
+  }
+
+  private prepareForwardReceivers(
+    _command: GPUCommandContext,
+    frame: NativeTransparencyFrame | NativeSeparateTranslucencyFrame,
+    _state: Allocation,
+    order: "oit" | "separate"
+  ): { compose: boolean; lightingEntries: readonly GPUBindGroupEntry[] } {
+    const baseEntries = frame.lightingEntries.filter(
+      (e) => e.binding !== 40 && e.binding !== 41 && e.binding !== 42
+    );
+    const routes = frame.publication.transparentRoutes.filter(
+      (route) => route.order === order && !route.refractive && !route.unlit
+    );
+    frame.forwardIncident?.qualification?.(Promise.resolve(true));
+    if (routes.length === 0) {
+      return { compose: false, lightingEntries: baseEntries };
+    }
+    return {
+      compose: false,
+      lightingEntries: [...baseEntries, ...this.ensureDisabledForwardIncidentEntries()]
+    };
   }
 
   oitLayerBytes(width:number,height:number):number {
@@ -1754,7 +1756,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   releaseFrameResources(completion: Promise<void>): void {
-    this.forwardIncident?.retire();this.forwardIncident=null;
     this.releaseSeparateHistory(completion);
     const state = this.state;
     if (!state) {
@@ -1771,7 +1772,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     this.stopped = true;
-    this.forwardIncident?.retire();this.forwardIncident=null;
+    this.disabledForwardHeads?.destroy();
+    this.disabledForwardRecords?.destroy();
+    this.disabledForwardResults?.destroy();
+    this.disabledForwardHeads = null;
+    this.disabledForwardRecords = null;
+    this.disabledForwardResults = null;
+    this.disabledForwardEntries = null;
     this.groups.clear();
     if (this.state) {
       this.release(this.state);

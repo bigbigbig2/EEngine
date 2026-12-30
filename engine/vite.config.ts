@@ -144,7 +144,7 @@ export default defineConfig({
         for (const [name, sourcePath] of [
           ["gl-matrix/LICENSE.md", "node_modules/gl-matrix/LICENSE.md"],
           ["meshoptimizer/LICENSE.md", "node_modules/meshoptimizer/LICENSE.md"],
-          ["fsr3/LICENSE.txt", "../tools/fsr3-port/upstream/sdk/LICENSE.txt"]
+          ["fidelityfx/LICENSE.txt", "src/render/assets/sssr/LICENSE.txt"]
         ]) {
           this.emitFile({
             type: "asset",

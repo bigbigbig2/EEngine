@@ -54,7 +54,7 @@ import { DEFERRED_SETTINGS_AND_VIEW_WGSL } from "../opaque_deferred_lighting.js"
 import { vsmCullAuxReadWgsl } from "../vsm/vsm_cull_aux.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 
-export const SUN_SHADOW_V2_MAX_TRANS_BOXES = 12;
+export const SUN_SHADOW_V2_MAX_TRANS_BOXES = 24;
 export const SUN_SHADOW_V2_MAX_MOVING_BOXES = 8;
 export const SUN_SHADOW_V2_PARAMS_BYTES =
   160 + SUN_SHADOW_V2_MAX_TRANS_BOXES * 32 + SUN_SHADOW_V2_MAX_MOVING_BOXES * 32;
@@ -659,18 +659,9 @@ fn sun_build_basis(n: vec3f) -> mat2x3<f32> {
   return mat2x3<f32>(t, bt);
 }
 
-struct SunQueryRay { originNear:vec4f,directionFar:vec4f, }
-fn sun_geometry_query_ray(position:vec3f,sun_face:vec3f,mapped_face:vec3f,cam_dist:f32,stbn:vec2f,
-  p:SunShadowV2Params,flags:u32,hasRt2:bool)->SunQueryRay{
-  let sun_dir=p.sun_dir_tan.xyz;
-  let disk=sun_concentric_disk(stbn)*p.sun_dir_tan.w;
-  let basis=sun_build_basis(sun_dir);
-  let ray_dir=normalize(sun_dir+basis[0]*disk.x+basis[1]*disk.y);
-  let revert=(flags&SUN_FLAG_REVERT_M2F_EDGE)!=0u;
-  let grazing=1.0-max(dot(sun_face,sun_dir),0.0);
-  let curve=select(clamp((1.0-max(dot(sun_face,mapped_face),0.0))*20.0,0.0,1.0),1.0,revert||!hasRt2);
-  let lift=max(0.0015,cam_dist*0.00025)+max(0.0095,cam_dist*0.00095)*grazing*grazing*curve;
-  return SunQueryRay(vec4f(position+sun_face*lift,p.range_params.x),vec4f(ray_dir,select(max(p.range_params.z,45.0),3.402823466e38,p.dispatch_limits.z!=0u)));
+struct SunQueryRay {
+  originNear: vec4f,
+  directionFar: vec4f,
 }
 
 fn sun_pack_raw(vis: f32, dist_m: f32, needs_cwbvh: bool) -> u32 {
@@ -739,18 +730,42 @@ fn sun_ray_hits_aabb_inv(origin: vec3f, inv_d: vec3f, bmin: vec3f, bmax: vec3f, 
   let exit_t = min(min(tmax.x, tmax.y), min(tmax.z, t_max));
   return enter_t <= exit_t;
 }
+`;
+
+const SUN_SHADOW_PARAMS_QUERY_WGSL = /* wgsl */ `
+fn sun_geometry_query_ray(
+  position: vec3f,
+  sun_face: vec3f,
+  mapped_face: vec3f,
+  cam_dist: f32,
+  stbn: vec2f,
+  flags: u32,
+  hasRt2: bool
+) -> SunQueryRay {
+  let sun_dir = sun_params.sun_dir_tan.xyz;
+  let disk = sun_concentric_disk(stbn) * sun_params.sun_dir_tan.w;
+  let basis = sun_build_basis(sun_dir);
+  let ray_dir = normalize(sun_dir + basis[0] * disk.x + basis[1] * disk.y);
+  let revert = (flags & SUN_FLAG_REVERT_M2F_EDGE) != 0u;
+  let grazing = 1.0 - max(dot(sun_face, sun_dir), 0.0);
+  let curve = select(clamp((1.0 - max(dot(sun_face, mapped_face), 0.0)) * 20.0, 0.0, 1.0), 1.0, revert || !hasRt2);
+  let lift = max(0.0015, cam_dist * 0.00025) + max(0.0095, cam_dist * 0.00095) * grazing * grazing * curve;
+  return SunQueryRay(
+    vec4f(position + sun_face * lift, sun_params.range_params.x),
+    vec4f(ray_dir, select(max(sun_params.range_params.z, 45.0), 3.402823466e38, sun_params.dispatch_limits.z != 0u))
+  );
+}
 
 fn sun_ray_hits_trans_aabb(
   origin: vec3f,
   dir: vec3f,
-  p: SunShadowV2Params,
   t_max: f32,
   flags: u32
 ) -> bool {
   if ((flags & SUN_FLAG_TRANSPARENT) == 0u) {
     return false;
   }
-  if (p.trans_aabb_min.w < 0.5) {
+  if (sun_params.trans_aabb_min.w < 0.5) {
     return true;
   }
   let inv_d = vec3f(
@@ -758,15 +773,15 @@ fn sun_ray_hits_trans_aabb(
     select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
     select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
   );
-  if (!sun_ray_hits_aabb_inv(origin, inv_d, p.trans_aabb_min.xyz, p.trans_aabb_max.xyz, t_max)) {
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_aabb_min.xyz, sun_params.trans_aabb_max.xyz, t_max)) {
     return false;
   }
-  let box_cnt = min(bitcast<u32>(p.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u);
+  let box_cnt = min(bitcast<u32>(sun_params.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u);
   if (box_cnt == 0u) {
     return true;
   }
   for (var i = 0u; i < box_cnt; i++) {
-    if (sun_ray_hits_aabb_inv(origin, inv_d, p.trans_boxes[i * 2u].xyz, p.trans_boxes[i * 2u + 1u].xyz, t_max)) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_boxes[i * 2u].xyz, sun_params.trans_boxes[i * 2u + 1u].xyz, t_max)) {
       return true;
     }
   }
@@ -776,14 +791,13 @@ fn sun_ray_hits_trans_aabb(
 fn sun_ray_hits_moving_aabb(
   origin: vec3f,
   dir: vec3f,
-  p: SunShadowV2Params,
   t_max: f32,
   flags: u32
 ) -> bool {
   if ((flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u) {
     return false;
   }
-  if ((flags & SUN_FLAG_MOVING_BOUNDED) == 0u || p.moving_aabb_min.w < 0.5) {
+  if ((flags & SUN_FLAG_MOVING_BOUNDED) == 0u || sun_params.moving_aabb_min.w < 0.5) {
     return true;
   }
   let inv_d = vec3f(
@@ -791,15 +805,15 @@ fn sun_ray_hits_moving_aabb(
     select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
     select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
   );
-  if (!sun_ray_hits_aabb_inv(origin, inv_d, p.moving_aabb_min.xyz, p.moving_aabb_max.xyz, t_max)) {
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, sun_params.moving_aabb_min.xyz, sun_params.moving_aabb_max.xyz, t_max)) {
     return false;
   }
-  let box_cnt = min(bitcast<u32>(p.moving_aabb_max.w), ${SUN_SHADOW_V2_MAX_MOVING_BOXES}u);
+  let box_cnt = min(bitcast<u32>(sun_params.moving_aabb_max.w), ${SUN_SHADOW_V2_MAX_MOVING_BOXES}u);
   if (box_cnt == 0u) {
     return true;
   }
   for (var i = 0u; i < box_cnt; i++) {
-    if (sun_ray_hits_aabb_inv(origin, inv_d, p.moving_boxes[i * 2u].xyz, p.moving_boxes[i * 2u + 1u].xyz, t_max)) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, sun_params.moving_boxes[i * 2u].xyz, sun_params.moving_boxes[i * 2u + 1u].xyz, t_max)) {
       return true;
     }
   }
@@ -1027,11 +1041,11 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
         px_blk_max = clamp((mm.y - recv_rz) / depth_scale, px_blk_min, SUN_NO_HIT_DIST);
 
         // Single verified R2.10/R2.11 certificate path:
-        // Note: VSM depth atlas contains strictly OPAQUE casters (transparent glass is excluded from VSM).
-        // Therefore trans_hit disqualifies ALL_LIT (glass could tint sunlit light), while ALL_DARK
-        // (solid opaque umbra over full solar cone) remains mathematically exact (0.0 * T_glass === 0.0)!
-        let can_cert_dark_px = (px_cert_reasons & ~SUN_CERT_REASON_UNKNOWN_MATERIAL) == 0u && !is_translucent && !wpo_near && !has_alpha_tested;
-        let can_cert_lit_px = px_cert_reasons == 0u;
+        // Note: VSM depth atlas contains strictly OPAQUE casters (transparent glass is excluded from VSM),
+        // and non-empty pages in scenes with AlphaTested foliage emit SUN_CERT_REASON_UNKNOWN_MATERIAL above
+        // because sub-texel leaf cutouts cannot be certified from 8x8 PageHZB depth min/max.
+        let can_cert_dark_px = px_cert_reasons == 0u && !is_translucent && !wpo_near;
+        let can_cert_lit_px = px_cert_reasons == 0u && !trans_hit && !is_translucent && !wpo_near;
         if (can_cert_lit_px || can_cert_dark_px) {
           // R2.10 depth32float precision floors + explicit 1 ULP conservative 16-bit PageHZB quantization.
           let hzb_quant = 1.0 / 65535.0;
@@ -1061,6 +1075,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
             can_cert_lit_px &&
             !cert_center_clear &&
             !trans_hit &&
+            cam_dist < 18.0 &&
             (flags & SUN_FLAG_CONTACT) != 0u &&
             sun_params.jitter_contact_params.z >= 0.15 &&
             sun_ndl_g > 0.25
@@ -1077,7 +1092,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
               }
             }
           }
-          let cert_lit_m_raw = (min(sun_params.range_params.z, 45.0) * tan_sun) / blk_w + 0.125;
+          let cert_lit_m_raw = (max(sun_params.range_params.z, 45.0) * tan_sun) / blk_w + 0.125;
           let cert_center_eligible = can_cert_lit_px && (cert_center_clear || cert_need_tex3x3);
           var cert_cone_lit = false;
           if (cert_center_eligible && cert_lit_m_raw <= 7.5) {
@@ -1416,8 +1431,10 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
   else if backface_culled {vis=0.0;blocker_dist=.05;}
   else if receives_shadow&&needs_cwbvh&&${hasRt2?"rt2_valid&&":""}!trans_hit_px&&!is_translucent&&!wpo_near&&contact_vis>=.999&&
      (flags&SUN_FLAG_CERT_AUDIT_FORCE_TRACE)==0u&&
-     sun_params.dispatch_limits.z!=0u&&arrayLength(&vsm_cull_aux)>11u&&(vsm_cull_aux[11]&8u)!=0u{
-     if primary_risk_clear{
+     vsm_primary_ok{
+     if primary_occluded_prefix{
+       vis=0.0;blocker_dist=primary_prefix_dist;needs_cwbvh=false;primary_solved=true;
+     }else if primary_risk_clear{
        if primary_exit.t<=primary_ray.originNear.w{
           vis=1.0;blocker_dist=SUN_NO_HIT_DIST;needs_cwbvh=false;primary_solved=true;
        }else{
@@ -1515,6 +1532,120 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 ${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
 @group(0) @binding(2) var contact_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+${SUN_SHADOW_PARAMS_QUERY_WGSL}
+
+var<workgroup> wg_trans_min: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_max: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_cnt: u32;
+var<workgroup> wg_moving_min: array<vec3f, ${SUN_SHADOW_V2_MAX_MOVING_BOXES}>;
+var<workgroup> wg_moving_max: array<vec3f, ${SUN_SHADOW_V2_MAX_MOVING_BOXES}>;
+var<workgroup> wg_moving_cnt: u32;
+
+fn sun_ray_hits_trans_aabb_wg(origin: vec3f, dir: vec3f, t_max: f32, flags: u32) -> bool {
+  if ((flags & SUN_FLAG_TRANSPARENT) == 0u) {
+    return false;
+  }
+  if (sun_params.trans_aabb_min.w < 0.5) {
+    return true;
+  }
+  let inv_d = vec3f(
+    select(1.0 / dir.x, 1.0e12, abs(dir.x) < 1.0e-8),
+    select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
+    select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
+  );
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_aabb_min.xyz, sun_params.trans_aabb_max.xyz, t_max)) {
+    return false;
+  }
+  let box_cnt = wg_trans_cnt;
+  if (box_cnt == 0u) {
+    return true;
+  }
+  for (var i = 0u; i < box_cnt; i++) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, wg_trans_min[i], wg_trans_max[i], t_max)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn sun_trans_broad_mask_wg(origin: vec3f, inv_d: vec3f, t_max: f32, expand: vec3f) -> u32 {
+  if (sun_params.trans_aabb_min.w < 0.5) {
+    return 0xffffffffu;
+  }
+  let box_cnt = wg_trans_cnt;
+  if (box_cnt == 0u) {
+    if (sun_params.dispatch_limits.z != 0u || sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_aabb_min.xyz - expand, sun_params.trans_aabb_max.xyz + expand, t_max)) {
+      return 0xffffffffu;
+    }
+    return 0u;
+  }
+  if (sun_params.dispatch_limits.z != 0u) {
+    return select((1u << box_cnt) - 1u, 0xffffffffu, box_cnt >= 32u);
+  }
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_aabb_min.xyz - expand, sun_params.trans_aabb_max.xyz + expand, t_max)) {
+    return 0u;
+  }
+  var mask = 0u;
+  for (var i = 0u; i < box_cnt; i++) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, wg_trans_min[i] - expand, wg_trans_max[i] + expand, t_max)) {
+      mask |= (1u << i);
+    }
+  }
+  return mask;
+}
+
+fn sun_ray_hits_trans_mask_wg(origin: vec3f, dir: vec3f, t_max: f32, mask_in: u32) -> bool {
+  if (mask_in == 0u) {
+    return false;
+  }
+  let inv_d = vec3f(
+    select(1.0 / dir.x, 1.0e12, abs(dir.x) < 1.0e-8),
+    select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
+    select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
+  );
+  if (mask_in == 0xffffffffu) {
+    if (sun_params.trans_aabb_min.w < 0.5) {
+      return true;
+    }
+    return sun_ray_hits_aabb_inv(origin, inv_d, sun_params.trans_aabb_min.xyz, sun_params.trans_aabb_max.xyz, t_max);
+  }
+  var m = mask_in;
+  while (m != 0u) {
+    let i = countTrailingZeros(m);
+    m &= m - 1u;
+    if (sun_ray_hits_aabb_inv(origin, inv_d, wg_trans_min[i], wg_trans_max[i], t_max)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn sun_ray_hits_moving_aabb_wg(origin: vec3f, dir: vec3f, t_max: f32, flags: u32) -> bool {
+  if ((flags & SUN_FLAG_HAS_MOVING_INSTANCES) == 0u) {
+    return false;
+  }
+  if ((flags & SUN_FLAG_MOVING_BOUNDED) == 0u || sun_params.moving_aabb_min.w < 0.5) {
+    return true;
+  }
+  let inv_d = vec3f(
+    select(1.0 / dir.x, 1.0e12, abs(dir.x) < 1.0e-8),
+    select(1.0 / dir.y, 1.0e12, abs(dir.y) < 1.0e-8),
+    select(1.0 / dir.z, 1.0e12, abs(dir.z) < 1.0e-8)
+  );
+  if (!sun_ray_hits_aabb_inv(origin, inv_d, sun_params.moving_aabb_min.xyz, sun_params.moving_aabb_max.xyz, t_max)) {
+    return false;
+  }
+  let box_cnt = wg_moving_cnt;
+  if (box_cnt == 0u) {
+    return true;
+  }
+  for (var i = 0u; i < box_cnt; i++) {
+    if (sun_ray_hits_aabb_inv(origin, inv_d, wg_moving_min[i], wg_moving_max[i], t_max)) {
+      return true;
+    }
+  }
+  return false;
+}
 ${vsmActive && isSmrt ? "@group(0) @binding(4) var<storage, read> vsm_cull_aux: array<u32>;" : ""}
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
 ${isSmrt ? "@group(0) @binding(6) var<storage, read_write> active_tiles: array<atomic<u32>>;\n@group(0) @binding(7) var<storage, read_write> tile_indirect: array<atomic<u32>>;\n@group(0) @binding(9) var<storage, read_write> tile_flags: array<u32>;\n@group(0) @binding(10) var<storage, read_write> tile_evidence: array<SunShadowTileEvidence>;" : ""}
@@ -1532,20 +1663,38 @@ ${primarySmrt?`
 // its original exact segment and fallback. No sample direction changes.
 var<workgroup> wg_sun_receiver_max:array<vec3f,64>;
 var<workgroup> wg_sun_tile_risk_clear:u32;
-fn sun_tile_omitted_clear(lo:vec3f,hi:vec3f,cam:vec3f,dir:vec3f,tanSun:f32,lease:u32)->bool{
- if !all(lo<=hi)||!all(abs(lo)<vec3f(1e25))||!all(abs(hi)<vec3f(1e25))||!(tanSun>=0.0&&tanSun<1.0)||arrayLength(&sun_risk)<20u||sun_risk[1]!=2u||sun_risk[2]!=lease||lease==0u{return false;}
- let rootFlags=sun_risk[19u];
- if (rootFlags&1u)==0u{return true;}
- let round=bitcast<vec3f>(vec3u(sun_risk[4u],sun_risk[5u],sun_risk[6u]));
- let rootLo=bitcast<vec3f>(vec3u(sun_risk[12u],sun_risk[13u],sun_risk[14u]))-round;
- let rootHi=bitcast<vec3f>(vec3u(sun_risk[16u],sun_risk[17u],sun_risk[18u]))+round;
- if !all(round>=vec3f(0))||!all(rootLo<=rootHi)||!all(abs(rootLo)<vec3f(1e25))||!all(abs(rootHi)<vec3f(1e25)){return false;}
+var<workgroup> wg_sun_root_state:u32;
+var<workgroup> wg_sun_vsm_primary_ok:u32;
+var<workgroup> wg_sun_root_lo:vec3f;
+var<workgroup> wg_sun_root_hi:vec3f;
+fn sun_fast_scene_exit_wg(o:vec3f,d:vec3f,tMax:f32)->GiBroadSceneExit{
+ var out:GiBroadSceneExit;
+ if !(tMax>0.0&&tMax<=3.402823466e38)||!all(abs(o)<=vec3f(1e25))||
+    !all(abs(d)<=vec3f(3.402823466e38))||!(dot(d,d)>0.0)||wg_sun_root_state==0u{return out;}
+ if wg_sun_root_state==1u{return GiBroadSceneExit(true,0.0);}
+ let lo=wg_sun_root_lo;let hi=wg_sun_root_hi;
+ var enter=0.0;var leave=3.402823466e38;
+ for(var axis=0u;axis<3u;axis++){
+  let pad=max(.0001,3.814697266e-6*max(abs(o[axis]),max(abs(lo[axis]),abs(hi[axis]))));
+  let mn=lo[axis]-pad;let mx=hi[axis]+pad;
+  if d[axis]==0.0{if o[axis]<mn||o[axis]>mx{return GiBroadSceneExit(true,0.0);}}
+  else{let x=(mn-o[axis])/d[axis];let y=(mx-o[axis])/d[axis];enter=max(enter,min(x,y));leave=min(leave,max(x,y));if enter>leave{return GiBroadSceneExit(true,0.0);}}
+ }
+ let end=leave+max(.0001,abs(leave)*3.814697266e-6);
+ if !(end>0.0&&end<tMax&&end<=3.402823466e38){return out;}
+ return GiBroadSceneExit(true,end);
+}
+fn sun_tile_omitted_clear(lo:vec3f,hi:vec3f,cam:vec3f,dir:vec3f,tanSun:f32,lease:u32,includeAlpha:bool)->bool{
+ if !all(lo<=hi)||!all(abs(lo)<vec3f(1e25))||!all(abs(hi)<vec3f(1e25))||!(tanSun>=0.0&&tanSun<1.0)||wg_sun_root_state==0u{return false;}
+ if wg_sun_root_state==1u{return true;}
+ let rootLo=wg_sun_root_lo;
+ let rootHi=wg_sun_root_hi;
  let c=(lo+hi)*.5;let r=length((hi-lo)*.5);let maxCam=length(c-cam)+r;
  let lift=max(.0015,maxCam*.00025)+max(.0095,maxCam*.00095);
  let reach=length(max(abs(rootLo-c),abs(rootHi-c)))+r+lift;
- let guard=max(.0001,reach*3.814697266e-6);
+ let guard=max(.0001,reach*3.814697266e-6)+select(0.0,max(0.05,maxCam*0.004),includeAlpha);
  let pad=r+lift+reach*tanSun+guard;
- return gi_broad_exact_shadow_omitted_clear(c,c+dir*(reach+guard),pad,0u,lease);
+ return gi_broad_uncertain_clear_from_source(c,c+dir*(reach+guard),pad,0u,lease,select(0xfffffffdu,0xfffffffcu,includeAlpha));
 }
 `:""}
 
@@ -1566,6 +1715,32 @@ fn main(
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
+  let preload_flags = sun_params.flags_frame.y;
+  let preload_trans_cnt = select(
+    0u,
+    min(bitcast<u32>(sun_params.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u),
+    (preload_flags & SUN_FLAG_TRANSPARENT) != 0u && sun_params.trans_aabb_min.w >= 0.5
+  );
+  let preload_mov_cnt = select(
+    0u,
+    min(bitcast<u32>(sun_params.moving_aabb_max.w), ${SUN_SHADOW_V2_MAX_MOVING_BOXES}u),
+    (preload_flags & (SUN_FLAG_HAS_MOVING_INSTANCES | SUN_FLAG_MOVING_BOUNDED)) ==
+      (SUN_FLAG_HAS_MOVING_INSTANCES | SUN_FLAG_MOVING_BOUNDED) &&
+      sun_params.moving_aabb_min.w >= 0.5
+  );
+  if (lid < preload_trans_cnt) {
+    wg_trans_min[lid] = sun_params.trans_boxes[lid * 2u].xyz;
+    wg_trans_max[lid] = sun_params.trans_boxes[lid * 2u + 1u].xyz;
+  }
+  if (lid >= 32u && (lid - 32u) < preload_mov_cnt) {
+    let mi = lid - 32u;
+    wg_moving_min[mi] = sun_params.moving_boxes[mi * 2u].xyz;
+    wg_moving_max[mi] = sun_params.moving_boxes[mi * 2u + 1u].xyz;
+  }
+  if (lid == 0u) {
+    wg_trans_cnt = preload_trans_cnt;
+    wg_moving_cnt = preload_mov_cnt;
+  }
   ${
     isSmrt
       ? `if (lid == 0u) {
@@ -1579,7 +1754,7 @@ fn main(
   var th_max_blk = 0.0;
   var th_min_rz = 1.0e30;
   var th_max_rz = -1.0e30;`
-      : ""
+      : "workgroupBarrier();"
   }
 
   let dims = settings.dimensions.xy;
@@ -1601,15 +1776,36 @@ fn main(
   if tile_valid{tile_position=deferred_reconstruct_position(id.xy,dims,tile_depth,settings.inverse_view_projection);}
   if lid==0u{
     wg_sun_tile_risk_clear=0u;
-    if arrayLength(&sun_risk)>=20u&&sun_risk[1u]==2u&&sun_risk[2u]==sun_params.dispatch_limits.z&&sun_params.dispatch_limits.z!=0u&&(sun_risk[19u]&4u)==0u{wg_sun_tile_risk_clear=1u;}
+    wg_sun_root_state=0u;
+    let r_lease=sun_params.dispatch_limits.z;
+    wg_sun_vsm_primary_ok=u32(r_lease!=0u&&arrayLength(&vsm_cull_aux)>11u&&(vsm_cull_aux[11]&8u)!=0u);
+    let r_len=arrayLength(&sun_risk);
+    if r_len>=20u&&sun_risk[1u]==2u&&sun_risk[2u]==r_lease&&r_lease!=0u{
+      let r_c=sun_risk[0u];let r_lim=sun_risk[3u];
+      if r_lim!=0u&&r_lim<=65536u&&(r_lim&(r_lim-1u))==0u&&r_c==r_lim*2u&&r_c<=(r_len-4u)/8u{
+        let r_flags=sun_risk[19u];
+        let r_mask=select(4u,8u,(flags&SUN_FLAG_HAS_UNBACKED_ALPHA)!=0u);
+        if (r_flags&r_mask)==0u{wg_sun_tile_risk_clear=1u;}
+        if (r_flags&1u)==0u{wg_sun_root_state=1u;}
+        else{
+          let r_round=bitcast<vec3f>(vec3u(sun_risk[4u],sun_risk[5u],sun_risk[6u]));
+          let r_lo=bitcast<vec3f>(vec3u(sun_risk[12u],sun_risk[13u],sun_risk[14u]))-r_round;
+          let r_hi=bitcast<vec3f>(vec3u(sun_risk[16u],sun_risk[17u],sun_risk[18u]))+r_round;
+          if all(r_round>=vec3f(0.0))&&all(r_lo<=r_hi)&&all(abs(r_lo)<=vec3f(1.0e25))&&all(abs(r_hi)<=vec3f(1.0e25)){
+            wg_sun_root_lo=r_lo;wg_sun_root_hi=r_hi;wg_sun_root_state=2u;
+          }
+        }
+      }
+    }
   }
+  let vsm_primary_ok=workgroupUniformLoad(&wg_sun_vsm_primary_ok)!=0u;
   let root_risk_clear=workgroupUniformLoad(&wg_sun_tile_risk_clear)!=0u;
   if !root_risk_clear{
     wg_r_bounds[lid]=vec4f(select(vec3f(1e30),tile_position,tile_valid),0);
     wg_sun_receiver_max[lid]=select(vec3f(-1e30),tile_position,tile_valid);
     workgroupBarrier();
     for(var stride=32u;stride>0u;stride>>=1u){if lid<stride{wg_r_bounds[lid]=min(wg_r_bounds[lid],wg_r_bounds[lid+stride]);wg_sun_receiver_max[lid]=max(wg_sun_receiver_max[lid],wg_sun_receiver_max[lid+stride]);}workgroupBarrier();}
-    if lid==0u{wg_sun_tile_risk_clear=u32(sun_tile_omitted_clear(wg_r_bounds[0].xyz,wg_sun_receiver_max[0],settings.camera_position_exposure.xyz,sun_params.sun_dir_tan.xyz,sun_params.sun_dir_tan.w,sun_params.dispatch_limits.z));}
+    if lid==0u{wg_sun_tile_risk_clear=u32(sun_tile_omitted_clear(wg_r_bounds[0].xyz,wg_sun_receiver_max[0],settings.camera_position_exposure.xyz,sun_params.sun_dir_tan.xyz,sun_params.sun_dir_tan.w,sun_params.dispatch_limits.z,(flags&SUN_FLAG_HAS_UNBACKED_ALPHA)!=0u));}
   }
   let tile_risk_clear=workgroupUniformLoad(&wg_sun_tile_risk_clear)!=0u;
   `:""}
@@ -1749,18 +1945,32 @@ fn main(
       // not pay for a discarded 8–16 step SMRT evaluation or center ray.
       let primary_stbn=sun_stbn_2d(pixel,sun_params.flags_frame.x);
       var primary_ray:SunQueryRay;var primary_exit:GiBroadSceneExit;var primary_risk_clear=false;
+      var primary_occluded_prefix=false;var primary_prefix_dist=SUN_NO_HIT_DIST;
       if receives_shadow&&!backface_culled{
         ${hasRt2?`let trace_geometry=raw_geometry_normal;let trace_translucent=(rt2.y&${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)!=0u;`:`let trace_geometry=geometry_normal;let trace_translucent=false;`}
         let trace_view=native_safe_normal(cam_pos-position,trace_geometry);
         let trace_face=select(trace_geometry,-trace_geometry,dot(trace_geometry,trace_view)<0.0);
         let trace_shading_face=select(raw_source_normal,-raw_source_normal,dot(raw_source_normal,trace_view)<0.0);
-        primary_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,primary_stbn,sun_params,flags,${hasRt2?"true":"false"});
+        primary_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,primary_stbn,flags,${hasRt2?"true":"false"});
         if needs_cwbvh&&native_receiver&&!ground_contact&&${hasRt2?"rt2_valid&&":""}!is_translucent&&!wpo_near&&contact_vis>=.999&&
-           (flags&SUN_FLAG_CERT_AUDIT_FORCE_TRACE)==0u&&sun_params.dispatch_limits.z!=0u&&arrayLength(&vsm_cull_aux)>11u&&(vsm_cull_aux[11]&8u)!=0u{
+           (flags&SUN_FLAG_CERT_AUDIT_FORCE_TRACE)==0u&&vsm_primary_ok{
           let o=primary_ray.originNear.xyz;let d=primary_ray.directionFar.xyz;
-          primary_exit=gi_broad_scene_exit(o,d,primary_ray.directionFar.w,0u,sun_params.dispatch_limits.z);
+          primary_exit=sun_fast_scene_exit_wg(o,d,primary_ray.directionFar.w);
           if primary_exit.valid{
-            primary_risk_clear=tile_risk_clear||primary_exit.t<=primary_ray.originNear.w||gi_broad_uncertain_clear_from_source(o,o+d*primary_exit.t,0.0,0u,sun_params.dispatch_limits.z,0xfffffffdu);
+            let primary_unbacked=(flags&SUN_FLAG_HAS_UNBACKED_ALPHA)!=0u;
+            let primary_risk_pad=select(0.0,max(0.05,cam_dist*0.004),primary_unbacked);
+            let primary_risk_mask=select(0xfffffffdu,0xfffffffcu,primary_unbacked);
+            primary_risk_clear=primary_exit.t<=primary_ray.originNear.w||tile_risk_clear||gi_broad_uncertain_clear_from_source(o,o+d*primary_exit.t,primary_risk_pad,0u,sun_params.dispatch_limits.z,primary_risk_mask);
+            if !primary_risk_clear&&primary_exit.t>primary_ray.originNear.w{
+              let prefix_fp=max(cam_dist*sun_params.screen_params.z,1e-5);
+              let prefix_smrt=vsm_sample_primary_smrt(o,d,primary_ray.originNear.w,primary_exit.t,cam_dist,prefix_fp,primary_stbn.y);
+              if prefix_smrt.qualified&&prefix_smrt.visibility<=0.0{
+                let prefix_t=min(primary_exit.t,prefix_smrt.distance+max(0.06,cam_dist*0.006));
+                if gi_broad_uncertain_clear_from_source(o,o+d*prefix_t,primary_risk_pad,0u,sun_params.dispatch_limits.z,primary_risk_mask){
+                  primary_occluded_prefix=true;primary_prefix_dist=prefix_smrt.distance;
+                }
+              }
+            }
           }
         }
       }
@@ -1768,50 +1978,47 @@ fn main(
       // Only unresolved/risky lanes need specific transparency routing;
       // the exact fallback uses the same nonzero disk ray, never its center.
       var sampled_trans=false;
-      if receives_shadow&&!backface_culled&&!primary_risk_clear&&(flags&SUN_FLAG_TRANSPARENT)!=0u{
-        sampled_trans=sun_ray_hits_trans_aabb(primary_ray.originNear.xyz,primary_ray.directionFar.xyz,sun_params,primary_ray.directionFar.w,flags);
+      if receives_shadow&&!backface_culled&&!primary_risk_clear&&!primary_occluded_prefix&&(flags&SUN_FLAG_TRANSPARENT)!=0u{
+        sampled_trans=sun_ray_hits_trans_aabb_wg(primary_ray.originNear.xyz,primary_ray.directionFar.xyz,primary_ray.directionFar.w,flags);
         ${hasRt2?`if !sampled_trans&&is_translucent&&dot(primary_ray.directionFar.xyz,sun_face)<0.0{
-          sampled_trans=sun_ray_hits_trans_aabb(primary_ray.originNear.xyz-sun_face*.015,primary_ray.directionFar.xyz,sun_params,primary_ray.directionFar.w,flags);
+          sampled_trans=sun_ray_hits_trans_aabb_wg(primary_ray.originNear.xyz-sun_face*.015,primary_ray.directionFar.xyz,primary_ray.directionFar.w,flags);
         }`:""}
       }
       let trans_hit_px=sampled_trans;
       ${typedLanes?`if sampled_trans{atomicOr(&wg_sun_lane_masks[lid>>5u],1u<<(lid&31u));atomicOr(&wg_sun_lane_masks[2u+(lid>>5u)],1u<<(lid&31u));}`:""}
-      `:`      let trans_center_hit=receives_shadow&&!backface_culled&&(contact_vis>0.0||sun_params.dispatch_limits.z!=0u)&&
-        (flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_dir,sun_params,select(max(sun_params.range_params.z,45.0),3.402823466e38,sun_params.dispatch_limits.z!=0u),flags);
-      ${isSmrt&&typedLanes?`// Classify the actual sampled ray, not its whole tile or only its center
+      `:`      ${isSmrt&&typedLanes?`// Classify the actual sampled ray, not its whole tile or only its center
       // cone. Reproduce the Stage 2 normal convention even on an invalid RT2
       // receiver. Preserve the cone support separately for VSM/hand-off.
+      var trans_center_hit=false;
       var sampled_trans=false;
       if(receives_shadow&&!backface_culled&&(contact_vis>0.0||sun_params.dispatch_limits.z!=0u)&&(flags&SUN_FLAG_TRANSPARENT)!=0u){
-        // The padded union is a broad phase only. A normalized disk direction
-        // deviates from the central ray by <= tan(radius)*t; the maximum
-        // normal lift and optional 1.5cm shift bound all query origins.
         let reach=max(sun_params.range_params.z,45.0);
         let liftBound=max(0.0015,cam_dist*0.00025)+max(0.0095,cam_dist*0.00095)+0.015;
         let coordScale=max(max(abs(position.x),abs(position.y)),abs(position.z));
         let expand=vec3f(reach*sun_params.sun_dir_tan.w+liftBound+0.001+coordScale*1.0e-6);
         let invSun=vec3f(select(1.0/sun_dir.x,1.0e12,abs(sun_dir.x)<1.0e-8),select(1.0/sun_dir.y,1.0e12,abs(sun_dir.y)<1.0e-8),select(1.0/sun_dir.z,1.0e12,abs(sun_dir.z)<1.0e-8));
-        let broad=sun_params.dispatch_limits.z!=0u||trans_center_hit||sun_params.trans_aabb_min.w<0.5||sun_ray_hits_aabb_inv(position,invSun,sun_params.trans_aabb_min.xyz-expand,sun_params.trans_aabb_max.xyz+expand,reach);
-        if broad {
+        let cand_mask=sun_trans_broad_mask_wg(position,invSun,reach,expand);
+        if (cand_mask!=0u) {
+        let center_reach=select(reach,3.402823466e38,sun_params.dispatch_limits.z!=0u);
+        trans_center_hit=sun_ray_hits_trans_mask_wg(position,sun_dir,center_reach,cand_mask);
         ${hasRt2?`let trace_geometry=raw_geometry_normal;
         let trace_translucent=(rt2.y&${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)!=0u;`:`let trace_geometry=geometry_normal;let trace_translucent=false;`}
         let trace_view=native_safe_normal(cam_pos-position,trace_geometry);
         let trace_face=select(trace_geometry,-trace_geometry,dot(trace_geometry,trace_view)<0.0);
         let trace_source=raw_source_normal;
         let trace_shading_face=select(trace_source,-trace_source,dot(trace_source,trace_view)<0.0);
-        let trace_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
-        sampled_trans=sun_ray_hits_trans_aabb(trace_ray.originNear.xyz,trace_ray.directionFar.xyz,sun_params,trace_ray.directionFar.w,flags);
-        // The actual inline query can shift a backface origin. The old broad
-        // padded bounds remain conservative; test that origin as well on the
-        // rare shifted lane rather than treating uncertain admission as opaque.
+        let trace_ray=sun_geometry_query_ray(position,trace_face,trace_shading_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),flags,${hasRt2?"true":"false"});
+        sampled_trans=sun_ray_hits_trans_mask_wg(trace_ray.originNear.xyz,trace_ray.directionFar.xyz,trace_ray.directionFar.w,cand_mask);
         if(!sampled_trans&&trace_translucent&&dot(trace_ray.directionFar.xyz,trace_face)<0.0){
-          sampled_trans=sun_ray_hits_trans_aabb(trace_ray.originNear.xyz-trace_face*0.015,trace_ray.directionFar.xyz,sun_params,trace_ray.directionFar.w,flags);
+          sampled_trans=sun_ray_hits_trans_mask_wg(trace_ray.originNear.xyz-trace_face*0.015,trace_ray.directionFar.xyz,trace_ray.directionFar.w,cand_mask);
         }
         }
       }
       let trans_hit_px=trans_center_hit||sampled_trans;
       if(sampled_trans){atomicOr(&wg_sun_lane_masks[lid>>5u],1u<<(lid&31u));}
-      if(trans_hit_px){atomicOr(&wg_sun_lane_masks[2u+(lid>>5u)],1u<<(lid&31u));}`:"let trans_hit_px=trans_center_hit;"}
+      if(trans_hit_px){atomicOr(&wg_sun_lane_masks[2u+(lid>>5u)],1u<<(lid&31u));}`:`let trans_center_hit=receives_shadow&&!backface_culled&&(contact_vis>0.0||sun_params.dispatch_limits.z!=0u)&&
+        (flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb_wg(position,sun_dir,select(max(sun_params.range_params.z,45.0),3.402823466e38,sun_params.dispatch_limits.z!=0u),flags);
+      let trans_hit_px=trans_center_hit;`}
 `}
       var trans_component_pending=trans_hit_px&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u;
       ${isSmrt?"if trans_hit_px&&!trans_component_pending&&(flags&SUN_FLAG_CWBVH)!=0u {needs_cwbvh=true;}":""}
@@ -1827,10 +2034,9 @@ fn main(
         !backface_culled &&
         (cam_dist <= sun_params.range_params.z||sun_params.dispatch_limits.z!=0u) &&
         (flags & SUN_FLAG_MOVING_BOUNDED) != 0u &&
-        sun_ray_hits_moving_aabb(
+        sun_ray_hits_moving_aabb_wg(
           position,
           sun_dir,
-          sun_params,
           select(sun_params.range_params.z,3.402823466e38,sun_params.dispatch_limits.z!=0u),
           flags
         );
@@ -1853,7 +2059,7 @@ fn main(
         if (contact_vis < 0.999 || ${primaryReceiverDepth?"!native_receiver":"(flags & SUN_FLAG_HAS_GROUND_COVER) != 0u"} || cam_dist <= 0.35) {
           px_cert_reasons |= SUN_CERT_REASON_THIN_CONTACT;
         }
-        if (cam_dist >= sun_params.range_params.y) {
+        if (cam_dist >= sun_params.range_params.y && cam_dist <= sun_params.range_params.z) {
           px_cert_reasons |= SUN_CERT_REASON_CROSS_LAYER;
         }
         ${vsmActive ? "" : "px_cert_reasons |= SUN_CERT_REASON_MISSING_PAGE;"}
@@ -1907,7 +2113,7 @@ fn main(
         select(0u,4096u,vsm_pending)|select(0u,16384u,trans_component_pending)|select(0u,32768u,primary_solved)|select(0u,131072u,ground_provisional);
       atomicStore(&trace_audit[ab],receipt);atomicStore(&trace_audit[ab+1u],px_cert_reasons);
       let audit_face=select(shading_normal,-shading_normal,${independentSource && hasRt2 ? "dot(shading_normal,view_dir)<0.0" : "dot(geometry_normal,view_dir)<0.0"});
-      let audit_ray=sun_geometry_query_ray(position,sun_face,audit_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),sun_params,flags,${hasRt2?"true":"false"});
+      let audit_ray=sun_geometry_query_ray(position,sun_face,audit_face,cam_dist,sun_stbn_2d(pixel,sun_params.flags_frame.x),flags,${hasRt2?"true":"false"});
       let audit_origin=audit_ray.originNear.xyz+select(vec3f(0.0),-sun_face*select(0.0,0.015,is_translucent),dot(audit_ray.directionFar.xyz,sun_face)<0.0);
       let ar0=bitcast<vec4u>(vec4f(audit_origin,audit_ray.originNear.w));
       let ar1=bitcast<vec4u>(audit_ray.directionFar);
@@ -2179,7 +2385,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   if (
     sun_params.jitter_contact_params.w <= 1.5 ||
     ((flags & SUN_FLAG_HAS_MOVING_INSTANCES) != 0u && (flags & SUN_FLAG_MOVING_BOUNDED) == 0u) ||
-    ((flags & SUN_FLAG_MOVING_BOUNDED) != 0u && sun_ray_hits_moving_aabb(position, sun_dir, sun_params, ray_t_max, flags))
+    ((flags & SUN_FLAG_MOVING_BOUNDED) != 0u && sun_ray_hits_moving_aabb(position, sun_dir, ray_t_max, flags))
   ) {
     atomicAdd(&trace_audit[8], 1u);
   }
@@ -2223,7 +2429,7 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
 
   let flags = sun_params.flags_frame.y;
   let wpo_near = (flags & SUN_FLAG_WPO) != 0u && cam_dist <= sun_params.range_params.w;
-  let trans_needed=${typedLanes?"route_support":"(flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_params.sun_dir_tan.xyz,sun_params,max(sun_params.range_params.z,45.0),flags)"};
+  let trans_needed=${typedLanes?"route_support":"(flags&SUN_FLAG_TRANSPARENT)!=0u&&sun_ray_hits_trans_aabb(position,sun_params.sun_dir_tan.xyz,max(sun_params.range_params.z,45.0),flags)"};
   if trans_needed&&(flags&SUN_FLAG_TRANSPARENT_PENDING)!=0u {return;}
   let vsm_pending=sun_raw_vsm_unqualified(raw_vis_dist[pixel_idx]);
   // A distant missing VSM value may share a tile with a near native request.
@@ -2244,13 +2450,13 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   }
 
   let sun_dir=sun_params.sun_dir_tan.xyz;
-  let ray=sun_geometry_query_ray(position,sun_face,mapped_face,cam_dist,stbn,sun_params,flags,${hasRt2?"true":"false"});
+  let ray=sun_geometry_query_ray(position,sun_face,mapped_face,cam_dist,stbn,flags,${hasRt2?"true":"false"});
   let ray_dir=ray.directionFar.xyz;
   let ray_origin=ray.originNear.xyz;
   let ray_t_max=ray.directionFar.w;
   let eff_ray_mask = ${
     transmissive && !typedLanes
-      ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, sun_params, ray_t_max, flags))`
+      ? `select(${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, ${rayMaskExpr}, sun_ray_hits_trans_aabb(ray_origin, ray_dir, ray_t_max, flags))`
       : rayMaskExpr
   };
 `;
@@ -2310,7 +2516,7 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${SUN_SHADOW_V2_COMMON_WGSL}
 ${SUN_SHADOW_COMPACT_LIST_WGSL}
 ${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
-${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit, undefined, false,tileCandidates,withWpo,leanOpaque)}
+${giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, true, true, hasAlphaOmm, traceAudit, undefined, false,tileCandidates,withWpo,leanOpaque,false,1,partial)}
 ${alphaBatch ? giInlineShadowAlphaAppendWgsl(0,8,9) : ""}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
@@ -2318,6 +2524,7 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 ${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
 @group(0) @binding(2) var contact_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+${SUN_SHADOW_PARAMS_QUERY_WGSL}
 @group(0) @binding(4) var<storage, read> active_tiles: array<u32>;
 @group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
 ${tintBinding}
@@ -2363,7 +2570,10 @@ fn main(
     ${alphaBatch ? `
     if shi_alpha_pending(tr) {
       let exactOrigin = ray_origin + select(vec3f(0.0), -sun_face * select(0.0, 0.015, is_translucent), dot(ray_dir,sun_face) < 0.0);
-      let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, sun_params.range_params.x, ray_t_max, eff_ray_mask, false,
+      let knownAlphaDist = -tr.w - 2.0;
+      let alphaFar = select(min(ray_t_max, knownAlphaDist), ray_t_max, knownAlphaDist >= SUN_NO_HIT_DIST);
+      let alphaNear = max(sun_params.range_params.x, select(sun_params.range_params.x, shi_first_alpha_t * 0.9999 - 1.0e-4, shi_first_alpha_t < 1.0e30));
+      let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, alphaNear, alphaFar, ${GI_CWBVH8_MASK_ALPHA_OMM}u, false,
         pixel_idx | select(0u, 0x80000000u, sun_params.dispatch_limits.z==0u&&(wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y))));
       ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],8192u);} } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
     }` : ""}
@@ -2417,6 +2627,9 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
   let z = max(1u,(n+max(x*y,1u)-1u)/max(x*y,1u));
   let dst=gid.x*${strideWords}u;
   args[dst]=x; args[dst+1u]=y; args[dst+2u]=z; args[dst+3u]=first;
+  if (${strideWords}u >= 8u) {
+    args[dst+4u]=select(0u,1u,n>0u); args[dst+5u]=1u; args[dst+6u]=1u; args[dst+7u]=0u;
+  }
 }
 `;
 }
@@ -2558,6 +2771,7 @@ ${SUN_SHADOW_V2_COMMON_WGSL}
 @group(0) @binding(1) var contact_depth: texture_depth_2d;
 @group(0) @binding(2) var prev_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+${SUN_SHADOW_PARAMS_QUERY_WGSL}
 @group(0) @binding(4) var<uniform> seed_view: NativeTemporalSeedView;
 @group(0) @binding(5) var<storage, read> raw_vis_dist: array<u32>;
 @group(0) @binding(6) var<storage, read> prev_history: array<u32>;
@@ -2734,7 +2948,6 @@ fn main(
         px_moving_cone = sun_ray_hits_moving_aabb(
           wpos_m,
           sun_params.sun_dir_tan.xyz,
-          sun_params,
           select(sun_params.range_params.z,3.402823466e38,sun_params.dispatch_limits.z!=0u),
           flags
         );
@@ -2791,15 +3004,15 @@ ${movingReprojBlock}
             } else {
               let base_px = vec2i(floor(prev_pos));
               let f = clamp(prev_pos - vec2f(base_px), vec2f(0.0), vec2f(1.0));
-              let ws = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-              let offs = array<vec2i, 4>(vec2i(0, 0), vec2i(1, 0), vec2i(0, 1), vec2i(1, 1));
               var w_sum = 0.0;
               var vis_sum = 0.0;
               var neff_sum = 0.0;
               var dist_min = SUN_NO_HIT_DIST;
               ${transmissive ? "var t_sum = vec3f(0.0);" : ""}
               for (var k = 0u; k < 4u; k++) {
-                let tp = clamp(base_px + offs[k], vec2i(0), dims_i - vec2i(1));
+                let ox = i32(k & 1u);
+                let oy = i32(k >> 1u);
+                let tp = clamp(base_px + vec2i(ox, oy), vec2i(0), dims_i - vec2i(1));
                 var d_ok = true;
                 ${idCheckBilinearTap}
                 if (d_ok && has_prev_d) {
@@ -2810,7 +3023,7 @@ ${movingReprojBlock}
                   let tidx = u32(tp.y) * dims.x + u32(tp.x);
                   let pd = sun_unpack_history(prev_history[tidx]);
                   if (pd.z >= 0.25) {
-                    let wk = ws[k];
+                    let wk = select(1.0 - f.x, f.x, ox != 0) * select(1.0 - f.y, f.y, oy != 0);
                     w_sum += wk;
                     vis_sum += pd.x * wk;
                     neff_sum += pd.z * wk;
@@ -3241,12 +3454,11 @@ fn main(
         var h_min_d14 = 16383u;
         if (dom_z > 0.0) {
           let dom_tol = max(0.08, 0.05 * dom_z);
-          let idxs = array<u32, 4>(i00, i10, i01, i11);
-          let zs = array<f32, 4>(z00, z10, z01, z11);
           for (var k = 0u; k < 4u; k++) {
-            let zk = zs[k];
+            let zk = select(select(z00, z10, k == 1u), select(z01, z11, k == 3u), k >= 2u);
             if (zk > 0.0 && abs(zk - dom_z) <= dom_tol) {
-              let hwk = wg_hist[idxs[k]];
+              let ik = select(select(i00, i10, k == 1u), select(i01, i11, k == 3u), k >= 2u);
+              let hwk = wg_hist[ik];
               vis_sum += f32(hwk & 0xfffu) * (1.0 / 4095.0);
               z_sum += zk;
               h_min_d14 = min(h_min_d14, (hwk >> 12u) & 0x3fffu);

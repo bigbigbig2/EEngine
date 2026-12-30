@@ -14,6 +14,7 @@ import { authoredMaterialProfileForOptics,hasAuthoredDeltaGlassForOptics } from 
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
@@ -31,15 +32,10 @@ import {
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import { SHARED_SHADOW_VOLUME_PARAMS_BYTES } from "../../shaders/lighting/shared_shadow_volume.js";
-import { GLASS_TRACE_TILE_BYTES, GLASS_TRACE_TILE_EDGE, GLASS_TRACE_RECORD_VEC4S } from "../../shaders/lighting/glass_trace_record.js";
-import { GLASS_ALPHA_JOB_BYTES } from "../../shaders/lighting/glass_alpha_resume.js";
+import { GLASS_TRACE_TILE_BYTES, GLASS_TRACE_RECORD_VEC4S } from "../../shaders/lighting/glass_trace_record.js";
 import { GI_CWBVH8_SHADOW_OPTICS_BYTES } from "../../shaders/gi/gi_cwbvh8.js";
-import { GI_MAX_MASK_CONTINUATION_STEPS } from "../../shaders/gi/gi_mask_continuation.js";
 import type { ActiveCoverageMaterials } from "../WorldSceneQuery.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
-import { SolidGlassAlphaContinuation, type GlassAlphaFrameResult } from "./SolidGlassAlphaContinuation.js";
-import { GlassSecondaryTransport,type GlassSharedTransportInput } from "./GlassSecondaryTransport.js";
-import {SECONDARY_TASK_STATE,SECONDARY_SAMPLE_QUALIFICATION,verifySecondaryRequestClosure} from "../gi/SecondaryTransport.js";
 
 const COMPUTE = 4;
 const ACTIVE_TILES_TEX_DIM = 256;
@@ -47,16 +43,6 @@ const ACTIVE_TILES_TEX_BYTES = ACTIVE_TILES_TEX_DIM * ACTIVE_TILES_TEX_DIM * 4;
 const INDIRECT_ARGS_BYTES = 32;
 const INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 const MIN_TRACE_RECORD_TILES = 256;
-// Sized from device limits & materials.capacity (up to 1,024 tiles = 65,536 concurrent Unknown-alpha pixels
-// in Pass 0 alone, 4x larger than 256 while remaining inside 128 MiB storage binding and 4 GB GPU budgets).
-const MAX_ALPHA_CONTINUATION_SLICE_TILES = 1024;
-const ALPHA_TILE_PIXELS = GLASS_TRACE_TILE_EDGE ** 2;
-
-interface GlassDeferredReadbackSlot {
-  readonly buffer: GPUBuffer;
-  inFlight: boolean;
-  pending: Promise<void>;
-}
 
 interface TracePipelineEntry {
   readonly g0Layout: GPUBindGroupLayout;
@@ -104,8 +90,8 @@ export interface SolidGlassSharcInputs {
 }
 
 export interface SolidGlassRefractionEncodeInput {
-  readonly sharedTransport?:GlassSharedTransportInput;
-  readonly requireSharedTransport?:boolean;
+  readonly sharedTransport?: unknown;
+  readonly requireSharedTransport?: boolean;
   readonly command: GPUCommandContext;
   readonly width: number;
   readonly height: number;
@@ -161,12 +147,6 @@ export interface SolidGlassRefractionEncodeInput {
   readonly coverageMaterials?: ActiveCoverageMaterials | null;
   /** True when the active scene publication contains alpha-tested materials. */
   readonly hasMaskedMaterials?: boolean;
-  /** Diagnostic/negative-control overrides (production defaults derive from capability and GI_MAX_MASK_CONTINUATION_STEPS). */
-  readonly alphaContinuationWaves?: number;
-  readonly alphaContinuationTileCapacity?: number;
-  readonly alphaContinuationMaxDeferredSlices?: number;
-  /** Diagnostic hook observing the encoded continuation result buffers before submit (never performs CPU readback). */
-  readonly onAlphaContinuationEncoded?: (result: GlassAlphaFrameResult, traceRecords: GPUBuffer, activeTilesArgs: GPUBuffer) => void;
 }
 
 export class SolidGlassRefractionPass {
@@ -180,15 +160,26 @@ export class SolidGlassRefractionPass {
 
   private linearSamplerObj: GPUSampler | null = null;
   private paramsBuf: GPUBuffer | null = null;
-  private opticalPendingBuffer:GPUBuffer|null=null;
-  private opticalPendingReceipt:Readonly<{buffer:GPUBuffer;countBuffer?:GPUBuffer;commandId:number;historyCandidate?:boolean;adaptiveCandidate?:boolean;rasterRouteBuffer?:GPUBuffer;rasterActivation?:import('./GlassSecondaryTransport.js').GlassRasterActivationEvidence|null}>|null=null;
-  get lastOpticalPendingEvidence(){return this.opticalPendingReceipt;}
-  private rasterActivationReceipt:import('./GlassSecondaryTransport.js').GlassRasterActivationEvidence|null=null;
-  get lastRasterActivationEvidence(){return this.rasterActivationReceipt;}
-  get lastOpticalPendingBuffer(){return this.opticalPendingReceipt?.buffer??this.opticalPendingBuffer;}
-  private sharedGlass:GlassSecondaryTransport|null=null;
-  /** Compatibility getter: now counts any actual unresolved optical contribution. */
-  get lastMediumPendingBuffer(){return this.opticalPendingBuffer;}
+  private opticalPendingBuffer: GPUBuffer | null = null;
+  private opticalPendingReceipt: Readonly<{
+    buffer: GPUBuffer;
+    countBuffer?: GPUBuffer;
+    commandId: number;
+    historyCandidate?: boolean;
+    adaptiveCandidate?: boolean;
+  }> | null = null;
+  get lastOpticalPendingEvidence() {
+    return this.opticalPendingReceipt;
+  }
+  get lastRasterActivationEvidence() {
+    return null;
+  }
+  get lastOpticalPendingBuffer() {
+    return this.opticalPendingReceipt?.buffer ?? this.opticalPendingBuffer;
+  }
+  get lastMediumPendingBuffer() {
+    return this.opticalPendingBuffer;
+  }
   private envCubeBuf: GPUBuffer | null = null;
   private activeTilesTex: GPUTexture | null = null;
   private activeTilesView: GPUTextureView | null = null;
@@ -204,50 +195,16 @@ export class SolidGlassRefractionPass {
   private traceRecordsBuf: GPUBuffer | null = null;
   private traceRecordsBytes = 0;
   private traceRecordTiles = 0;
-  private traceRecordDeltaDirection=false;
-  private glassSourceOwner:GPULightCollection|undefined;
-  private glassSourceRevision=-1;
-  private glassSourceIds:Uint32Array|undefined;
-  private glassSourceMaterials:readonly GlassSourceMaterial[]|undefined;
-  private glassSourceDirectory:GlassSourceDirectory|null=null;
-  private uploadedGlassSourceDirectory:GlassSourceDirectory|null=null;
-  private uploadedGlassSourceBuffer:GPUBuffer|null=null;
-  private alphaContinuation: SolidGlassAlphaContinuation | null = null;
-  private alphaContinuationPending: Promise<void> | null = null;
-  private alphaContinuationKey = "";
-  private alphaDeferredReadback: readonly GlassDeferredReadbackSlot[] | null = null;
-  private alphaDeferredReadbackRetired = false;
-  private alphaObservedDeferredSlices = 0;
-  private alphaZeroDeferredStreak = 0;
-  private alphaLastDeferredTiles = 0;
-  private alphaLastOverflowLanes = 0;
-  private lastAlphaTelemetry: {
-    readonly active: boolean;
-    readonly tileCapacity: number;
-    readonly maxDeferredTiles: number;
-    readonly encodedSlices: number;
-    readonly deferredSlices: number;
-    readonly wavesPerSlice: number;
-    readonly scratchBytes: number;
-    readonly lastDeferredTiles: number;
-    readonly lastOverflowLanes: number;
-  } = {
-    active: false,
-    tileCapacity: 0,
-    maxDeferredTiles: 0,
-    encodedSlices: 0,
-    deferredSlices: 0,
-    wavesPerSlice: 0,
-    scratchBytes: 0,
-    lastDeferredTiles: 0,
-    lastOverflowLanes: 0
-  };
+  private traceRecordDeltaDirection = false;
+  private glassSourceOwner: GPULightCollection | undefined;
+  private glassSourceRevision = -1;
+  private glassSourceIds: Uint32Array | undefined;
+  private glassSourceMaterials: readonly GlassSourceMaterial[] | undefined;
+  private glassSourceDirectory: GlassSourceDirectory | null = null;
+  private uploadedGlassSourceDirectory: GlassSourceDirectory | null = null;
+  private uploadedGlassSourceBuffer: GPUBuffer | null = null;
   private opticalVirtualMotionPopulated = false;
   private destroyed = false;
-
-  get lastAlphaContinuationTelemetry() {
-    return this.lastAlphaTelemetry;
-  }
 
   get lastOpticalVirtualMotionPopulated(): boolean {
     return this.opticalVirtualMotionPopulated;
@@ -263,8 +220,10 @@ export class SolidGlassRefractionPass {
   ) {}
 
   get allocatedBytes(): number {
-    const shared=(this.sharedGlass?.byteLength??0)+(this.neutralSkyTex?8:0)+(this.dummyVmotionOutTex?8:0);
-    if (this.paramsBuf === null) return shared;
+    const shared = (this.neutralSkyTex ? 8 : 0) + (this.dummyVmotionOutTex ? 8 : 0);
+    if (this.paramsBuf === null) {
+      return shared;
+    }
     return shared + (
       SOLID_GLASS_PARAMS_BYTES +
       SOLID_GLASS_ENV_CUBE_BYTES +
@@ -274,7 +233,7 @@ export class SolidGlassRefractionPass {
       SHARED_SHADOW_VOLUME_PARAMS_BYTES +
       GI_CWBVH8_SHADOW_OPTICS_BYTES +
       this.traceRecordsBytes +
-      (this.alphaContinuation?.byteLength ?? 0)+(this.opticalPendingBuffer?.size??0)
+      (this.opticalPendingBuffer?.size ?? 0)
     );
   }
 
@@ -323,169 +282,11 @@ export class SolidGlassRefractionPass {
     }
   }
 
-  private retireDeferredReadback(immediate = false): void {
-    const slots = this.alphaDeferredReadback;
-    this.alphaDeferredReadback = null;
-    this.alphaDeferredReadbackRetired = true;
-    this.alphaObservedDeferredSlices = 0;
-    this.alphaZeroDeferredStreak = 0;
-    this.alphaLastDeferredTiles = 0;
-    this.alphaLastOverflowLanes = 0;
-    if (slots === null) return;
-    const finalize = (): void => {
-      for (const s of slots) {
-        try {
-          s.buffer.unmap();
-        } catch {
-          // Ignore already unmapped buffers.
-        }
-        s.buffer.destroy();
-      }
-    };
-    if (immediate) {
-      finalize();
-      return;
-    }
-    const waiters: Promise<unknown>[] = slots.map((s) => s.pending);
-    const done = this.device.queue?.onSubmittedWorkDone?.();
-    if (done !== undefined) {
-      waiters.push(done);
-    }
-    void Promise.allSettled(waiters).then(finalize, finalize);
-  }
-
-  private ensureDeferredReadback(): readonly GlassDeferredReadbackSlot[] {
-    if (this.alphaDeferredReadback === null) {
-      this.alphaDeferredReadbackRetired = false;
-      this.alphaDeferredReadback = [0, 1].map((idx) => ({
-        buffer: this.device.createBuffer({
-          label: `SolidGlassRefraction/deferred telemetry ${idx}`,
-          size: 16,
-          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-        }),
-        inFlight: false,
-        pending: Promise.resolve()
-      }));
-    }
-    return this.alphaDeferredReadback;
-  }
-
-  private retireAlphaContinuation(immediate = false): void {
-    this.retireDeferredReadback(immediate);
-    const owner = this.alphaContinuation;
-    this.alphaContinuation = null;
-    this.alphaContinuationKey = "";
-    if (owner !== null) {
-      if (immediate) {
-        void owner.retire();
-      } else {
-        const done = this.device.queue?.onSubmittedWorkDone?.();
-        if (done !== undefined) {
-          void done.then(() => owner.retire(), () => owner.retire());
-        } else {
-          void owner.retire();
-        }
-      }
-    }
-  }
-
-  private resolveAlphaContinuationPlan(
-    maxTiles: number,
-    materialsCapacity: number,
-    bankCount: number,
-    requestedTileCapacity?: number,
-    requestedWaves?: number
-  ): { readonly tileCapacity: number; readonly waveCapacity: number; readonly maxDeferredTiles: number; readonly bytes: number; readonly key: string } | null {
-    if (this.device.limits.maxStorageBuffersPerShaderStage < 8 || bankCount < 1 || bankCount > 4) {
-      return null;
-    }
-    const maxByBinding = Math.floor(
-      Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize) /
-        (2 * ALPHA_TILE_PIXELS * GLASS_ALPHA_JOB_BYTES)
-    );
-    const maxByMaterials = Math.floor(materialsCapacity / ALPHA_TILE_PIXELS);
-    const maxByWorkgroups = Math.floor(this.device.limits.maxComputeWorkgroupsPerDimension / 2);
-    const maxAllowed = Math.min(MAX_ALPHA_CONTINUATION_SLICE_TILES, maxByBinding, maxByMaterials, maxByWorkgroups);
-    if (maxAllowed < 1) {
-      return null;
-    }
-    const tileCapacity = requestedTileCapacity !== undefined
-      ? Math.max(1, Math.min(requestedTileCapacity, maxAllowed))
-      : Math.min(maxTiles, maxAllowed);
-    const waveCapacity = Math.max(GI_MAX_MASK_CONTINUATION_STEPS, requestedWaves ?? GI_MAX_MASK_CONTINUATION_STEPS);
-    const maxDeferredTiles = maxTiles > tileCapacity ? Math.min(maxTiles, 65536) : 0;
-    const bytes = SolidGlassAlphaContinuation.estimateBytes(this.device, tileCapacity, waveCapacity, maxDeferredTiles);
-    const key = `${tileCapacity}/${waveCapacity}/${bankCount}/${maxDeferredTiles}`;
-    return { tileCapacity, waveCapacity, maxDeferredTiles, bytes, key };
-  }
-
-  private ensureAlphaContinuation(
-    plan: { readonly tileCapacity: number; readonly waveCapacity: number; readonly maxDeferredTiles: number; readonly bytes: number; readonly key: string },
-    bankCount: number,
-    withWpo = false,
-    partial = false
-  ): Promise<void> {
-    if (
-      this.alphaContinuation !== null &&
-      this.alphaContinuation.tileCapacity === plan.tileCapacity &&
-      this.alphaContinuation.waveCapacity >= plan.waveCapacity &&
-      this.alphaContinuation.bankCount === bankCount &&
-      this.alphaContinuation.withWpo === withWpo && this.alphaContinuation.partial === partial &&
-      this.alphaContinuation.maxDeferredTiles >= plan.maxDeferredTiles
-    ) {
-      return Promise.resolve();
-    }
-    const key = `${plan.key}/${withWpo}/${partial}`;
-    if (this.alphaContinuationPending !== null && this.alphaContinuationKey === key) {
-      return this.alphaContinuationPending;
-    }
-    this.alphaContinuationKey = key;
-    const task = SolidGlassAlphaContinuation.create(
-      this.device,
-      plan.tileCapacity,
-      plan.waveCapacity,
-      plan.bytes + 4096,
-      bankCount,
-      this.accounting,
-      plan.maxDeferredTiles,
-      withWpo,
-      partial
-    )
-      .then((owner) => {
-        if (this.destroyed || this.alphaContinuationKey !== key) {
-          void owner.retire();
-          return;
-        }
-        const prev = this.alphaContinuation;
-        this.alphaContinuation = owner;
-        if (prev !== null) {
-          const done = this.device.queue?.onSubmittedWorkDone?.();
-          if (done !== undefined) {
-            void done.then(() => prev.retire(), () => prev.retire());
-          } else {
-            void prev.retire();
-          }
-        }
-      })
-      .catch(() => {
-        if (this.alphaContinuationKey === key) {
-          this.alphaContinuationKey = "";
-        }
-      })
-      .finally(() => {
-        if (this.alphaContinuationPending === task) {
-          this.alphaContinuationPending = null;
-        }
-      });
-    this.alphaContinuationPending = task;
-    return task;
-  }
-
   /** Strictly releases all GPU buffers/fallbacks (`0 B`) when no refractive glass exists. */
   releaseResources(immediate = false): void {
-    const oldGlass=this.sharedGlass;this.sharedGlass=null;if(oldGlass)void oldGlass.retire();
-    this.retireAlphaContinuation(immediate);
-    this.releaseTracked(this.opticalPendingBuffer,immediate);this.opticalPendingBuffer=null;this.opticalPendingReceipt=null;
+    this.releaseTracked(this.opticalPendingBuffer, immediate);
+    this.opticalPendingBuffer = null;
+    this.opticalPendingReceipt = null;
     if (
       this.paramsBuf === null &&
       this.envCubeBuf === null &&
@@ -910,24 +711,16 @@ export class SolidGlassRefractionPass {
     return `${Number(withCwbvh)}/${Number(withFog)}/${Number(lightingTerms)}/${Number(withSharc)}/${Number(withCwbvh && withWpo)}/${Number(withFog&&rgbExtinction)}/${Number(withFog&&directionalIncident)}`;
   }
 
-  prepareSharedTransport():Promise<void>{return GlassSecondaryTransport.prepare(this.device);}
-
   prepare(
     options: {
       readonly withCwbvh: boolean;
       readonly withWpo?: boolean;
       readonly partial?: boolean;
       readonly withFog: boolean;
-      readonly rgbExtinction?:boolean;
-      readonly directionalIncident?:boolean;
+      readonly rgbExtinction?: boolean;
+      readonly directionalIncident?: boolean;
       readonly lightingTerms?: boolean;
       readonly withSharc?: boolean;
-      readonly alphaContinuation?: {
-        readonly tileCapacity: number;
-        readonly bankCount: number;
-        readonly waveCapacity?: number;
-        readonly maxDeferredTiles?: number;
-      };
     },
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
@@ -936,32 +729,15 @@ export class SolidGlassRefractionPass {
     }
     const lightingTerms = options.lightingTerms === true;
     const maxStorage = this.device.limits.maxStorageBuffersPerShaderStage;
-    const sharcNeeded = (options.withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0)+1+Number(!!options.directionalIncident);
+    const sharcNeeded = (options.withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0) + 1 + Number(!!options.directionalIncident);
     const withSharc = Boolean(options.withSharc && options.withCwbvh && maxStorage >= sharcNeeded);
-    const key = this.pipelineKey(options.withCwbvh, options.withFog, lightingTerms, withSharc, options.withWpo,options.rgbExtinction,options.directionalIncident);
+    const key = this.pipelineKey(options.withCwbvh, options.withFog, lightingTerms, withSharc, options.withWpo, options.rgbExtinction, options.directionalIncident);
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, priority);
     const envProbeEntry = this.ensureEnvProbePipeline(priority);
     const traceWait = options.withCwbvh ? this.ensureTracePipeline(priority, options.withWpo, options.partial).ready : Promise.resolve();
-    let alphaWait: Promise<void> = Promise.resolve();
-    if (options.withCwbvh && options.alphaContinuation !== undefined) {
-      const ac = options.alphaContinuation;
-      const waveCap = ac.waveCapacity ?? GI_MAX_MASK_CONTINUATION_STEPS;
-      const maxDeferred = ac.maxDeferredTiles ?? 0;
-      const bytes = SolidGlassAlphaContinuation.estimateBytes(this.device, ac.tileCapacity, waveCap, maxDeferred);
-      alphaWait = this.ensureAlphaContinuation(
-        {
-          tileCapacity: ac.tileCapacity,
-          waveCapacity: waveCap,
-          maxDeferredTiles: maxDeferred,
-          bytes,
-          key: `${ac.tileCapacity}/${waveCap}/${ac.bankCount}/${maxDeferred}`
-        },
-        ac.bankCount, options.withWpo, options.partial
-      );
-    }
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
-      return Promise.all([classifyEntry.ready, envProbeEntry.ready, traceWait, alphaWait, existing.ready]).then(() => undefined);
+      return Promise.all([classifyEntry.ready, envProbeEntry.ready, traceWait, existing.ready]).then(() => undefined);
     }
     const g0Entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
@@ -1064,40 +840,12 @@ export class SolidGlassRefractionPass {
       });
     Object.assign(entry, { ready });
     this.pipelines.set(key, entry);
-    return Promise.all([classifyEntry.ready, traceWait, alphaWait, ready]).then(() => undefined);
+    return Promise.all([classifyEntry.ready, traceWait, ready]).then(() => undefined);
   }
 
   encode(input: SolidGlassRefractionEncodeInput): boolean {
-    this.opticalPendingReceipt=null;
-    this.rasterActivationReceipt=null;
+    this.opticalPendingReceipt = null;
     this.opticalVirtualMotionPopulated = false;
-    if(input.requireSharedTransport||input.sharedTransport){
-      if(this.destroyed||!input.sharedTransport)return false;
-      const tiles=Math.ceil(input.width/8)*Math.ceil(input.height/8);
-      const receiverCapacity=GlassSecondaryTransport.receiverCapacityFor(input.width,input.height,input.maxActiveTilesHint,input.maxReceiverPixelsHint);
-      if(!this.sharedGlass||!this.sharedGlass.valid||this.sharedGlass.tileCapacity<tiles||this.sharedGlass.receiverCapacity<receiverCapacity){
-        const old=this.sharedGlass;const owner=input.sharedTransport.owner;
-        const bytes=GlassSecondaryTransport.allocationBytes(receiverCapacity);
-        const next=owner.reserveGlassReceiverAdapter(bytes,old?.byteLength??0,()=>new GlassSecondaryTransport(this.device,tiles,receiverCapacity,this.accounting));
-        if(!next){
-          this.rasterActivationReceipt=Object.freeze({commandId:input.command.id,lightingFieldPresent:!!input.sharedTransport.lightingField,
-            availableStorageBindings:this.device.limits.maxStorageBuffersPerShaderStage,rasterReady:false,rasterActive:false,
-            blockedReasons:Object.freeze(["glass compact receiver owner budget unavailable"])});
-          // The conservative source bound is not a measured GPU request. No
-          // work was encoded; report a real budget dependency, not empty glass.
-          owner.recordDomainTaskReceipt(input.command,{domain:"glass",commandId:input.command.id,taskState:SECONDARY_TASK_STATE.WAIT_BUDGET,sampleQualification:SECONDARY_SAMPLE_QUALIFICATION.PARTIAL,requestedCount:receiverCapacity,cpuEncodedCount:0,admittedCount:0,gpuWorkState:"not-encoded",gpuActualWorkCount:null,gpuCompletedCount:null,gpuPendingCount:null,gpuContinuationCount:null,encodedWaves:0,reason:"glass compact receiver owner budget unavailable",closure:verifySecondaryRequestClosure({requested:receiverCapacity,exactComplete:0,knownZero:0,rrTerminated:0,qualifiedApprox:0,partial:0,cpuEncodedUnverified:0,waitDependency:0,waitBudget:receiverCapacity,inCommandContinuation:0,queuedReplay:0,unsupported:0,invalid:0,cancelledStale:0})},"glass-primary");
-          return false;
-        }
-        this.sharedGlass=next;if(old)void old.retire();
-      }
-      const res=this.ensureSharedPresentation();
-      const encoded=this.sharedGlass.encode(input,input.sharedTransport,res.neutralSkyView,res.dummyVmotionOutView);
-      this.rasterActivationReceipt=this.sharedGlass.lastRasterActivation;
-      if(!encoded)return false;
-      const receipt=Object.freeze({buffer:this.sharedGlass.opticalPending,countBuffer:this.sharedGlass.count,commandId:input.command.id,historyCandidate:this.sharedGlass.lastHistoryCandidate,adaptiveCandidate:false,rasterRouteBuffer:this.sharedGlass.lastRasterRouting,rasterActivation:this.sharedGlass.lastRasterActivation});this.opticalPendingReceipt=receipt;
-      input.command.onAborted.addOne(()=>{if(this.opticalPendingReceipt===receipt)this.opticalPendingReceipt=null;});
-      this.opticalVirtualMotionPopulated=input.opticalVirtualMotionOut!=null;return true;
-    }
     if (this.destroyed) {
       return false;
     }
@@ -1198,11 +946,17 @@ export class SolidGlassRefractionPass {
     input.command.writeBuffer(res.paramsBuf, 0, packed, 0, SOLID_GLASS_PARAMS_BYTES);
     input.command.writeBuffer(res.indirectArgsBuf, 0, INDIRECT_RESET.buffer, 0, INDIRECT_ARGS_BYTES);
 
-    const glassDepthView = input.glassDepth.createView({ aspect: "depth-only" });
-    const postFogView = input.opaqueHdr.createView();
-    const outputHdrView = input.outputHdr.createView();
-    const reflVmotionInView = input.reflectionVirtualMotion?.createView() ?? res.neutralSkyView;
-    const opticalVmotionOutView = input.opticalVirtualMotionOut?.createView() ?? res.dummyVmotionOutView;
+    const glassDepthView = createNativeTextureView(input.glassDepth, { aspect: "depth-only" });
+    const postFogView = createNativeTextureView(input.opaqueHdr);
+    const outputHdrView = createNativeTextureView(input.outputHdr);
+    const reflVmotionInView =
+      input.reflectionVirtualMotion != null
+        ? createNativeTextureView(input.reflectionVirtualMotion)
+        : res.neutralSkyView;
+    const opticalVmotionOutView =
+      input.opticalVirtualMotionOut != null
+        ? createNativeTextureView(input.opticalVirtualMotionOut)
+        : res.dummyVmotionOutView;
     const classifyG0 = this.bindGroups.create(this.device, {
       layout: classifyEntry.layout,
       entries: lightingTerms && input.transmissionTermsBuffer != null
@@ -1228,12 +982,15 @@ export class SolidGlassRefractionPass {
     });
 
     const preFogTex = revert ? input.opaqueHdr : (input.preFogOpaqueHdr ?? input.opaqueHdr);
+    const preFogView = createNativeTextureView(preFogTex);
+    const glassGbufView = createNativeTextureView(input.glassGbuf);
+    const opaqueDepthView = createNativeTextureView(input.opaqueDepth, { aspect: "depth-only" });
     const g0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: res.paramsBuf } },
-      { binding: 1, resource: input.glassGbuf.createView() },
+      { binding: 1, resource: glassGbufView },
       { binding: 2, resource: glassDepthView },
-      { binding: 3, resource: preFogTex.createView() },
-      { binding: 4, resource: input.opaqueDepth.createView({ aspect: "depth-only" }) },
+      { binding: 3, resource: preFogView },
+      { binding: 4, resource: opaqueDepthView },
       { binding: 5, resource: input.skySpecIbl ?? res.neutralSkyView },
       { binding: 6, resource: res.linearSampler },
       { binding: 7, resource: input.sharedShadow?.view ?? res.neutralShvView },
@@ -1255,25 +1012,15 @@ export class SolidGlassRefractionPass {
       entries: g0Entries
     });
 
-    const glassGbufView = input.glassGbuf.createView();
-    const opaqueDepthView = input.opaqueDepth.createView({ aspect: "depth-only" });
     let traceG0: GPUBindGroup | null = null;
     let traceG1: GPUBindGroup | null = null;
-    let traceGlobals: readonly GPUBindGroupEntry[] | null = null;
-    let shadowOpts: { readonly optics?: GPUBuffer; readonly smoothNormals: boolean } | null = null;
     let g1: GPUBindGroup | null = null;
-    let alphaContinuationToRun: {
-      readonly owner: SolidGlassAlphaContinuation;
-      readonly materials: ActiveCoverageMaterials;
-      readonly feedback: GPUBuffer | undefined;
-      readonly waves: number;
-    } | null = null;
     if (withCwbvh && traceEntry !== null) {
-      shadowOpts = {
+      const shadowOpts = {
         optics: input.shadowOpticsBuffer ?? undefined,
         smoothNormals: !revert
       };
-      traceGlobals = [
+      const traceGlobals: readonly GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: glassGbufView },
         { binding: 2, resource: glassDepthView },
@@ -1282,51 +1029,14 @@ export class SolidGlassRefractionPass {
         { binding: 5, resource: { buffer: traceRec.buf } },
         { binding: 6, resource: { buffer: res.envCubeBuf } }
       ];
-      const coverage = input.coverageMaterials ?? null;
-      const geomAttr = input.shadowQuery!.geometryAttributeResources;
-      if (coverage !== null && coverage.materials.hasCoverage && geomAttr !== null) {
-        const waves = Math.max(0, input.alphaContinuationWaves ?? GI_MAX_MASK_CONTINUATION_STEPS);
-        const plan = this.resolveAlphaContinuationPlan(
-          traceRec.maxTiles,
-          coverage.materials.capacity,
-          geomAttr.bankCount,
-          input.alphaContinuationTileCapacity,
-          waves
-        );
-        if (plan !== null) {
-          void this.ensureAlphaContinuation(plan, geomAttr.bankCount, withWpo, partial);
-          const owner = this.alphaContinuation;
-          if (
-            owner !== null &&
-            owner.tileCapacity === plan.tileCapacity &&
-            owner.waveCapacity >= waves &&
-            owner.bankCount === geomAttr.bankCount &&
-            owner.withWpo === withWpo && owner.partial === partial &&
-            owner.maxDeferredTiles >= plan.maxDeferredTiles
-          ) {
-            const feedback = coverage.materials.coverageVirtual
-              ? coverage.acquireVtQueryFeedback(input.command)
-              : undefined;
-            if (!coverage.materials.coverageVirtual || feedback !== undefined) {
-              alphaContinuationToRun = { owner, materials: coverage, feedback, waves };
-            }
-          }
-        }
-      } else if (input.hasMaskedMaterials !== true && coverage === null && this.alphaContinuation !== null) {
-        this.retireAlphaContinuation(false);
+      traceG1 = input.shadowQuery!.encodeInlineCore8ShadowGroup(input.command, traceEntry.g1Layout, shadowOpts);
+      if (traceG1 === null) {
+        return false;
       }
-
-      if((hasAuthoredRayMaterial||input.hasMaskedMaterials===true||coverage?.materials.hasCoverage===true)&&alphaContinuationToRun===null)return false;
-      if (alphaContinuationToRun === null) {
-        traceG1 = input.shadowQuery!.encodeInlineCore8ShadowGroup(input.command, traceEntry.g1Layout, shadowOpts);
-        if (traceG1 === null) {
-          return false;
-        }
-        traceG0 = this.bindGroups.create(this.device, {
-          layout: traceEntry.g0Layout,
-          entries: traceGlobals
-        });
-      }
+      traceG0 = this.bindGroups.create(this.device, {
+        layout: traceEntry.g0Layout,
+        entries: traceGlobals
+      });
       g1 = input.shadowQuery!.encodeInlineCore8ShadeGroup(
         input.command,
         entry.layouts[1]!,
@@ -1336,9 +1046,6 @@ export class SolidGlassRefractionPass {
         return false;
       }
     } else {
-      if (input.hasMaskedMaterials !== true && this.alphaContinuation !== null) {
-        this.retireAlphaContinuation(false);
-      }
       g1 = this.bindGroups.create(this.device, {
         layout: entry.layouts[1]!,
         entries: [{ binding: 0, resource: { buffer: input.shadowOpticsBuffer ?? res.neutralOpticsBuf } }]
@@ -1403,7 +1110,7 @@ export class SolidGlassRefractionPass {
       layout: envProbeEntry.layout,
       entries: [
         { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 1, resource: preFogTex.createView() },
+        { binding: 1, resource: preFogView },
         { binding: 2, resource: opaqueDepthView },
         { binding: 3, resource: input.skySpecIbl ?? res.neutralSkyView },
         { binding: 4, resource: input.skyDiffIbl ?? res.neutralSkyView },
@@ -1414,24 +1121,22 @@ export class SolidGlassRefractionPass {
       ]
     });
 
+    const groups16X = Math.max(1, Math.ceil(input.width / 16));
+    const maxSliceGroups16 = Math.min(9984, Math.min(groups16X, 256) * 76);
+    const hasBoundedActiveTiles =
+      input.maxActiveTilesHint !== undefined &&
+      input.maxActiveTilesHint > 0 &&
+      input.maxActiveTilesHint <= traceRec.maxTiles &&
+      traceRec.maxTiles <= 35840;
+    const maxSliceTiles8 = hasBoundedActiveTiles
+      ? 35840
+      : Math.min(traceRec.maxTiles, 35840);
     const slices = planSolidGlassTileSlices(
       input.width,
       input.height,
-      Math.min(traceRec.maxTiles, 35840),
-      9984
+      maxSliceTiles8,
+      maxSliceGroups16
     );
-
-    this.lastAlphaTelemetry = {
-      active: false,
-      tileCapacity: this.alphaContinuation?.tileCapacity ?? 0,
-      maxDeferredTiles: this.alphaContinuation?.maxDeferredTiles ?? 0,
-      encodedSlices: 0,
-      deferredSlices: 0,
-      wavesPerSlice: 0,
-      scratchBytes: this.alphaContinuation?.byteLength ?? 0,
-      lastDeferredTiles: this.alphaLastDeferredTiles,
-      lastOverflowLanes: this.alphaLastOverflowLanes
-    };
 
     let firstSlice = true;
     for (const slice of slices) {
@@ -1459,95 +1164,7 @@ export class SolidGlassRefractionPass {
       }
       classifyPass.end();
 
-      if (withCwbvh && alphaContinuationToRun !== null && traceGlobals !== null && shadowOpts !== null) {
-        const ownerCapacity = Math.max(1, alphaContinuationToRun.owner.tileCapacity);
-        const boundedDeferredSlices = Math.ceil(slice.tile8Count / ownerCapacity);
-        const requestedDeferredSlices = input.alphaContinuationMaxDeferredSlices ?? boundedDeferredSlices;
-        const frameResult = alphaContinuationToRun.owner.encodeFrame(
-          input.command,
-          input.shadowQuery!,
-          alphaContinuationToRun.materials.materials,
-          traceGlobals,
-          res.indirectArgsBuf,
-          slice.tile8Count,
-          alphaContinuationToRun.waves,
-          shadowOpts,
-          alphaContinuationToRun.feedback,
-          requestedDeferredSlices,
-          (label) => beginNativeComputePass(input.command.gpu_encoder, 386, { label })
-        );
-        if (frameResult === null) {
-          return false;
-        }
-        // Readback remains telemetry only. Same-frame correctness is already covered by boundedDeferredSlices.
-        if (frameResult.deferredStatus !== null && input.alphaContinuationMaxDeferredSlices === undefined) {
-          const slots = this.ensureDeferredReadback();
-          const readSlot = slots.find((candidate) => !candidate.inFlight);
-          if (readSlot !== undefined) {
-            readSlot.inFlight = true;
-            input.command.copyBufferToBuffer(
-              frameResult.deferredStatus.buffer,
-              frameResult.deferredStatus.offset,
-              readSlot.buffer,
-              0,
-              16
-            );
-            const maxRequired = boundedDeferredSlices;
-            const slotsRef = slots;
-            readSlot.pending = input.command.gpuDone
-              .then(async () => {
-                if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
-                  return;
-                }
-                await readSlot.buffer.mapAsync(GPUMapMode.READ);
-                try {
-                  if (this.destroyed || this.alphaDeferredReadbackRetired || this.alphaDeferredReadback !== slotsRef) {
-                    return;
-                  }
-                  const words = new Uint32Array(readSlot.buffer.getMappedRange());
-                  const deferredTiles = words[0]!;
-                  const overflowLanes = words[1]!;
-                  this.alphaLastDeferredTiles = deferredTiles;
-                  this.alphaLastOverflowLanes = overflowLanes;
-                  if (deferredTiles === 0) {
-                    if (this.alphaObservedDeferredSlices > 0) {
-                      this.alphaZeroDeferredStreak++;
-                      if (this.alphaZeroDeferredStreak >= 4) {
-                        this.alphaObservedDeferredSlices = 0;
-                        this.alphaZeroDeferredStreak = 0;
-                      }
-                    }
-                  } else {
-                    this.alphaZeroDeferredStreak = 0;
-                    const needed = Math.ceil(deferredTiles / ownerCapacity);
-                    this.alphaObservedDeferredSlices = Math.min(maxRequired, needed);
-                  }
-                } finally {
-                  readSlot.buffer.unmap();
-                }
-              })
-              .catch(() => undefined)
-              .finally(() => {
-                readSlot.inFlight = false;
-              });
-          }
-        }
-        const reportedDeferredSlices = input.alphaContinuationMaxDeferredSlices !== undefined || this.alphaLastDeferredTiles > 0
-          ? frameResult.deferredSlices
-          : 0;
-        this.lastAlphaTelemetry = {
-          active: true,
-          tileCapacity: alphaContinuationToRun.owner.tileCapacity,
-          maxDeferredTiles: alphaContinuationToRun.owner.maxDeferredTiles,
-          encodedSlices: 1 + reportedDeferredSlices,
-          deferredSlices: reportedDeferredSlices,
-          wavesPerSlice: frameResult.wavesPerSlice,
-          scratchBytes: alphaContinuationToRun.owner.byteLength,
-          lastDeferredTiles: this.alphaLastDeferredTiles,
-          lastOverflowLanes: this.alphaLastOverflowLanes
-        };
-        input.onAlphaContinuationEncoded?.(frameResult, traceRec.buf, res.indirectArgsBuf);
-      } else if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {
+      if (withCwbvh && traceEntry?.pipeline !== undefined && traceG0 !== null && traceG1 !== null) {
         const tracePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
           label: "Transparency/SolidGlassRefract"
         });
@@ -1582,7 +1199,6 @@ export class SolidGlassRefractionPass {
   }
 
   destroy(): void {
-    if(this.sharedGlass)void this.sharedGlass.retire();this.sharedGlass=null;
     this.destroyed = true;
     this.releaseResources(true);
     this.classifyPipelines.clear();

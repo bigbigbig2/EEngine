@@ -1,4 +1,4 @@
-import {GI_WORLD_CARD_RESIDUAL_WORDS} from "./gi_world_card_radiance.js";
+const GI_WORLD_CARD_RESIDUAL_WORDS = 5;
 import { GI_SC_SPLIT_CELL_DIRECT_BYTES, giSurfaceDirectRecordWgsl } from "./gi_surface_direct_abi.js";
 export { GI_SC_SPLIT_CELL_DIRECT_BYTES };
 import {GI_SCENE_RAY_WGSL,giCompactFactArenaWgsl} from "./gi_scene_query.js";
@@ -989,7 +989,7 @@ ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
 @group(0) @binding(6) var<storage,read_write> gi_primary_facts:array<u32>;
 @group(0) @binding(8) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
 ${giCompactFactArenaWgsl("gi_primary_facts",true)}`:""}
-${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 10, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo,false,false,1,canonicalFirst)}
+${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 14, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo,false,false,1,canonicalFirst)}
 ${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,3)+authoredDirectionalSkyWgsl("unused",true)+/* wgsl */`
 fn gi_sc_authored_base(slot:u32)->u32{
  for(var i=0u;i<shi_core_cfg.offsets2.w;i++){

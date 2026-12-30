@@ -1,9 +1,9 @@
-import { qualifySunRaw } from "../program/StartupGeometryQualification.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { NATIVE_TEMPORAL_IDENTITY_FORMAT, NATIVE_TEMPORAL_SEED_VIEW_BYTES } from "../../gpu/FinalPixelAbi.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import {
@@ -27,8 +27,10 @@ import {
   SUN_CERT_PIXEL_AUDIT_HEADER_WORDS,SUN_CERT_PIXEL_AUDIT_STRIDE_WORDS,
   SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
   SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
+  SUN_SHADOW_V2_DEFAULT_HANDOFF_END_M,
   SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M,
   SUN_SHADOW_V2_MAX_NEFF,
+  SUN_SHADOW_V2_MAX_TRANS_BOXES,
   SUN_SHADOW_V2_PARAMS_BYTES,
   packSunShadowV2Params,
   sunShadowClassifyAndPreMarchWgsl,
@@ -44,6 +46,70 @@ import {
 
 const SCOPE_SUN_SHADOW_CLASSIFY = 362;
 const SCOPE_SUN_SHADOW_CWBVH8 = 378;
+
+function clusterTransparentCasterBoxes(
+  boxes: readonly { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] }[],
+  pad: number,
+  maxBoxes: number
+): { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] }[] {
+  const work: [number, number, number, number, number, number][] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    work.push([
+      b.min[0] - pad,
+      b.min[1] - pad,
+      b.min[2] - pad,
+      b.max[0] + pad,
+      b.max[1] + pad,
+      b.max[2] + pad
+    ]);
+  }
+  const boxMetric = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): number => {
+    const dx = Math.max(0, x1 - x0);
+    const dy = Math.max(0, y1 - y0);
+    const dz = Math.max(0, z1 - z0);
+    return dx * dy * dz + (dx * dy + dy * dz + dz * dx);
+  };
+  while (work.length > maxBoxes) {
+    let bestI = 0;
+    let bestJ = 1;
+    let bestCost = Infinity;
+    for (let i = 0; i < work.length; i++) {
+      const a = work[i]!;
+      const costA = boxMetric(a[0], a[1], a[2], a[3], a[4], a[5]);
+      for (let j = i + 1; j < work.length; j++) {
+        const b = work[j]!;
+        const costB = boxMetric(b[0], b[1], b[2], b[3], b[4], b[5]);
+        const ux0 = Math.min(a[0], b[0]);
+        const uy0 = Math.min(a[1], b[1]);
+        const uz0 = Math.min(a[2], b[2]);
+        const ux1 = Math.max(a[3], b[3]);
+        const uy1 = Math.max(a[4], b[4]);
+        const uz1 = Math.max(a[5], b[5]);
+        const delta = boxMetric(ux0, uy0, uz0, ux1, uy1, uz1) - (costA + costB);
+        if (delta < bestCost) {
+          bestCost = delta;
+          bestI = i;
+          bestJ = j;
+        }
+      }
+    }
+    const a = work[bestI]!;
+    const b = work[bestJ]!;
+    a[0] = Math.min(a[0], b[0]);
+    a[1] = Math.min(a[1], b[1]);
+    a[2] = Math.min(a[2], b[2]);
+    a[3] = Math.max(a[3], b[3]);
+    a[4] = Math.max(a[4], b[4]);
+    a[5] = Math.max(a[5], b[5]);
+    work[bestJ] = work[work.length - 1]!;
+    work.pop();
+  }
+  return work.map((c) => ({
+    min: [c[0], c[1], c[2]] as const,
+    max: [c[3], c[4], c[5]] as const
+  }));
+}
 const SCOPE_SUN_SHADOW_SIGMA = 379;
 const COMPUTE = 4; // GPUShaderStage.COMPUTE (safe under Node/SSR import)
 
@@ -112,8 +178,6 @@ export interface MovingShadowCasterBounds {
 }
 
 export interface SunShadowEncodeInputs {
-  readonly startupWorldReceipt?: (usedWorld: boolean) => void;
-  readonly startupSunQualification?: (qualified:Promise<boolean>)=>void;
   readonly width: number;
   readonly height: number;
   readonly settings: GPUBuffer;
@@ -197,6 +261,7 @@ export class SunShadowPass {
   private readonly dilatePyr0Pipelines = new Map<boolean, PipelineEntry>();
   private readonly sigmaPipelines = new Map<string, PipelineEntry>();
   private pyrDownPipeline: PipelineEntry | null = null;
+  private readonly bindGroups = new GpuBindGroupCache();
 
   private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private size: readonly [number, number] = [0, 0];
@@ -221,7 +286,7 @@ export class SunShadowPass {
   /** Cold route selection for exact same-quality Sun candidate trial; default remains verified until ordinary net win. */
   public tileCandidateTraversalEnabled = false;
   /** Independent scalar exact work-elimination candidate; no changed ray or material. */
-  public leanOpaqueTraversalEnabled=true;
+  public leanOpaqueTraversalEnabled = false;
   private lastLeanOpaquePipeline=false;
   get lastUsedLeanOpaquePipeline():boolean{return this.lastLeanOpaquePipeline;}
   /** Actual encoded route witness, not proof that any individual tile admitted. */
@@ -600,9 +665,20 @@ export class SunShadowPass {
     if (existing !== undefined) return existing;
     const module = this.device.createShaderModule({label: key,
       code: kind === "partition" ? sunShadowAlphaPartitionWgsl(stride / 4) : sunShadowInlineAlphaResolveWgsl(kind === "trans",audit)});
-    const entry: PipelineEntry = {ready: PipelineCompilationQueue.forDevice(this.device).run(
-      () => this.device.createComputePipelineAsync({label:key,layout:"auto",compute:{module,entryPoint:"main"}}), key
-    ).then(p => {entry.pipeline = p;})};
+    const entry: PipelineEntry = {
+      ready: PipelineCompilationQueue.forDevice(this.device)
+        .run(
+          () => this.device.createComputePipelineAsync({ label: key, layout: "auto", compute: { module, entryPoint: "main" } }),
+          key
+        )
+        .then((p) => {
+          entry.pipeline = p;
+          entry.layouts =
+            kind === "partition"
+              ? [p.getBindGroupLayout(0)]
+              : [p.getBindGroupLayout(0), p.getBindGroupLayout(1)];
+        })
+    };
     this.alphaPipelines.set(key,entry);
     return entry;
   }
@@ -612,6 +688,7 @@ export class SunShadowPass {
     if (this.alphaChunkArgs !== null && this.alphaChunkArgs.size !== bytes) {
       this.releaseTracked(this.alphaChunkArgs);
       this.alphaChunkArgs = null;
+      this.bindGroups.clear();
     }
     if (bytes > 0 && this.alphaChunkArgs === null) {
       this.alphaChunkArgs = this.trackBuffer(this.device.createBuffer({
@@ -877,7 +954,23 @@ export class SunShadowPass {
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority,false,false,typedLanes).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority,false,false,typedLanes).ready,
       ...(canCwbvh
-        ? [this.ensureCwbvhPipeline(false, true, false, false, priority,false,false,false,false,false,false,typedLanes).ready,...(mode==="smrt"&&vsmActive?[this.ensureDistanceHaloPipeline(false,priority,typedLanes).ready]:[])]
+        ? [
+            this.ensureCwbvhPipeline(
+              false,
+              true,
+              false,
+              false,
+              priority,
+              false,
+              false,
+              false,
+              false,
+              false,
+              this.leanOpaqueTraversalEnabled,
+              typedLanes
+            ).ready,
+            ...(mode === "smrt" && vsmActive ? [this.ensureDistanceHaloPipeline(false, priority, typedLanes).ready] : [])
+          ]
         : []),
       this.ensureTemporalPipeline(false, false, priority).ready,
       this.ensureTemporalPipeline(false, true, priority).ready,
@@ -897,7 +990,22 @@ export class SunShadowPass {
         this.ensureSigmaPipeline(true, true, priority).ready
       );
     }
-    if(Boolean(vsmActive&&mode==="smrt")&&!captureAmortizationOff("revert.sun-smrt-primary"))jobs.push(this.ensureClassifyPipeline(vsmFilter,true,mode,true,true,priority,false,false,typedLanes,true).ready);
+    if (Boolean(vsmActive && mode === "smrt") && !captureAmortizationOff("revert.sun-smrt-primary")) {
+      jobs.push(
+        this.ensureClassifyPipeline(
+          vsmFilter,
+          true,
+          mode,
+          true,
+          true,
+          priority,
+          false,
+          false,
+          typedLanes,
+          true
+        ).ready
+      );
+    }
     await Promise.all(jobs);
   }
 
@@ -1128,6 +1236,7 @@ export class SunShadowPass {
     this.tintA = null;
     this.tintB = null;
     this.tintSize = [0, 0];
+    this.bindGroups.clear();
   }
 
   private releaseSizedResources(): void {
@@ -1154,6 +1263,7 @@ export class SunShadowPass {
     this.size = [0, 0];
     this.historyValid = false;
     this.prevUnjitteredVp = null;
+    this.bindGroups.clear();
   }
 
   /** Releases all transient & persistent GPU memory immediately (`0 Pass / 0 B` when sun shadows off). */
@@ -1218,10 +1328,21 @@ export class SunShadowPass {
     const independentSource=hasRt2&&inputs.independentSourceLobes!=null;
     const shadowQuery = !bypassSigma && this.canUseInlineCwbvh() && inputs.shadowQuery?.shadowInlineReady ? inputs.shadowQuery : null;
 
-    const risk=inputs.broadUncertainRisk;
-    const primaryCandidate=(classifyMode==="smrt"&&inputs.vsmActive&&inputs.vsmCullAux!=null&&
-      shadowQuery!==null&&risk!=null&&risk.commandId===command.id&&risk.lease>0&&risk.size>=80)&&!captureAmortizationOff("revert.sun-smrt-primary")&&!this.certAuditForceTrace&&
-      (!shadowQuery.hasWindGeometry||shadowQuery.wpoAuxiliaryReady)&&(!inputs.hasGroundCover||inputs.nativeReceiverDepthTexture!=null);
+    const risk = inputs.broadUncertainRisk;
+    const primaryCandidate =
+      classifyMode === "smrt" &&
+      inputs.vsmActive &&
+      inputs.vsmCullAux != null &&
+      shadowQuery !== null &&
+      risk != null &&
+      risk.commandId === command.id &&
+      risk.lease > 0 &&
+      risk.size >= 80 &&
+      !captureAmortizationOff("revert.sun-smrt-primary") &&
+      !this.certPixelAuditEnabled &&
+      !this.certAuditForceTrace &&
+      (!shadowQuery.hasWindGeometry || shadowQuery.wpoAuxiliaryReady) &&
+      (!inputs.hasGroundCover || inputs.nativeReceiverDepthTexture != null);
     const slen = Math.hypot(
       inputs.sunDirectionToLight[0],
       inputs.sunDirectionToLight[1],
@@ -1259,12 +1380,9 @@ export class SunShadowPass {
       const pad = Math.max(0.5, 45.0 * inputs.tanSunAngularRadius);
       transAabbMin = [tb.min[0] - pad, tb.min[1] - pad, tb.min[2] - pad];
       transAabbMax = [tb.max[0] + pad, tb.max[1] + pad, tb.max[2] + pad];
-      if (tb.boxes !== undefined && tb.boxes.length > 0 && tb.boxes.length <= 12) {
+      if (tb.boxes !== undefined && tb.boxes.length > 0) {
         const bPad = Math.max(0.18, 25.0 * inputs.tanSunAngularRadius);
-        transBoxesPadded = tb.boxes.map((b) => ({
-          min: [b.min[0] - bPad, b.min[1] - bPad, b.min[2] - bPad] as const,
-          max: [b.max[0] + bPad, b.max[1] + bPad, b.max[2] + bPad] as const
-        }));
+        transBoxesPadded = clusterTransparentCasterBoxes(tb.boxes, bPad, SUN_SHADOW_V2_MAX_TRANS_BOXES);
       }
       const m = inputs.viewProjectionMatrix;
       if (!primaryCandidate&&m != null && m.length >= 16) {
@@ -1437,7 +1555,7 @@ export class SunShadowPass {
     const alphaSource = hasAlphaTested && (this.device.limits.maxStorageBuffersPerShaderStage >= 16)
       ? shadowQuery!.resolveInlineShadowAlpha(command, this.alphaBatchLanesForTesting ?? Math.ceil(w/8) * Math.ceil(h/8) * 64)
       : null;
-    const alphaStride = Math.max(16,this.device.limits.minUniformBufferOffsetAlignment);
+    const alphaStride = Math.max(32, this.device.limits.minUniformBufferOffsetAlignment);
     const alphaPartitionEntry = alphaSource !== null ? this.ensureAlphaPipeline("partition",alphaStride) : null;
     const alphaOpaqueResolveEntry = alphaSource !== null ? this.ensureAlphaPipeline("opaque",alphaStride,auditActive) : null;
     const alphaTransResolveEntry = alphaSource !== null && transmissive ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
@@ -1473,11 +1591,14 @@ export class SunShadowPass {
       this.lastUseCwbvh = useCwbvh;
     }
 
+    const handoffStartM = SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M;
+    const handoffEndM = SUN_SHADOW_V2_DEFAULT_HANDOFF_END_M;
     const needFarSmrt =
-      primarySmrt||inputs.wpoActive ||
+      primarySmrt ||
+      inputs.wpoActive ||
       hasUnbackedAlpha ||
       !useCwbvh ||
-      (inputs.maxVisibleReceiverDistM ?? Infinity) >= SUN_SHADOW_V2_DEFAULT_HANDOFF_START_M;
+      (inputs.maxVisibleReceiverDistM ?? Infinity) >= handoffStartM;
 
     if (inputs.temporalReset) {
       this.historyValid = false;
@@ -1522,8 +1643,15 @@ export class SunShadowPass {
       hasRt2,
       needFarSmrt,PipelineCompilationPriority.Normal,this.certPixelAuditEnabled&&classifyMode==="smrt",independentSource,typedLanes,primarySmrt,primaryReceiverDepth
     );
-    const haloEntry=!primarySmrt&&classifyMode==="smrt"&&inputs.vsmActive&&useCwbvh&&!this.certAuditForceTrace&&!this.disableTileEvidence
-      ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled,PipelineCompilationPriority.Normal,typedLanes) : null;
+    const haloEntry =
+      !primarySmrt &&
+      classifyMode === "smrt" &&
+      inputs.vsmActive &&
+      useCwbvh &&
+      !this.certAuditForceTrace &&
+      !this.disableTileEvidence
+        ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled, PipelineCompilationPriority.Normal, typedLanes)
+        : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
     const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(useTint) : [null, null];
     const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(useTint, hasRt2) : null;
@@ -1590,6 +1718,8 @@ export class SunShadowPass {
           ? SUN_SHADOW_V2_DEFAULT_CWBVH_START_M
           : SUN_SHADOW_V2_DEFAULT_CONTACT_MAX_DIST_M,
         cwbvhStartM: SUN_SHADOW_V2_DEFAULT_CWBVH_START_M,
+        handoffStartM,
+        handoffEndM,
         maxNeff: dynamicMaxNeff,
         hasTransparent:transparentDemand,
         transparentPending:transparentDemand&&!useTint,
@@ -1668,12 +1798,12 @@ export class SunShadowPass {
           ]
         : [{ binding: 8, resource: outView }])
     ];
-    const classifyG0 = this.device.createBindGroup({
+    const classifyG0 = this.bindGroups.create(this.device, {
       label: "SunShadow/classify-g0",
       layout: classifyEntry.layouts![0]!,
       entries: classifyG0Entries
     });
-    const classifyG1 = this.device.createBindGroup({
+    const classifyG1 = this.bindGroups.create(this.device, {
       label: "SunShadow/classify-g1",
       layout: classifyEntry.layouts![1]!,
       entries: g1Entries
@@ -1703,7 +1833,7 @@ export class SunShadowPass {
     pass1.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
     this.lastEncodedPrimarySmrt=primarySmrt;
     if(haloEntry!==null){
-      const haloGroup=this.device.createBindGroup({label:"SunShadow/distance-halo-g0",layout:haloEntry.layouts![0]!,entries:[
+      const haloGroup=this.bindGroups.create(this.device,{label:"SunShadow/distance-halo-g0",layout:haloEntry.layouts![0]!,entries:[
         {binding:0,resource:{buffer:this.paramsBuffer!}},
         {binding:1,resource:{buffer:this.rawVisDistBuffer!}},
         {binding:2,resource:{buffer:this.tileFlagsBuffer!}},
@@ -1719,8 +1849,6 @@ export class SunShadowPass {
 
     if (bypassSigma) {
       this.historyValid = false;
-      if(inputs.startupSunQualification)inputs.startupSunQualification(qualifySunRaw(command,this.rawVisDistBuffer!,w*h));
-    inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
       return true;
     }
 
@@ -1747,12 +1875,12 @@ export class SunShadowPass {
         {binding:9,resource:{buffer:batch.args}},
         {binding:10,resource:{buffer:this.alphaChunkArgs!,size:16}}
       ] : [];
-      const cwbvhOpaqueG0 = this.device.createBindGroup({
+      const cwbvhOpaqueG0 = this.bindGroups.create(this.device, {
         label: "SunShadow/cwbvh8-opaque-g0",
         layout: cwbvhOpaqueEntry!.layouts![0]!,
         entries: [...cwbvhBaseG0Entries,...alphaBindings]
       });
-      const cwbvhTransG0 = useTransCwbvh && cwbvhTransG1 !== null ? this.device.createBindGroup({
+      const cwbvhTransG0 = useTransCwbvh && cwbvhTransG1 !== null ? this.bindGroups.create(this.device, {
         label:"SunShadow/cwbvh8-trans-g0",
         layout:cwbvhTransEntry!.layouts![0]!,
         entries:[...cwbvhBaseG0Entries,{binding:6,resource:{buffer:this.rawTint!}},...alphaBindings]
@@ -1775,38 +1903,40 @@ export class SunShadowPass {
         }
       } else {
         const partition = alphaPartitionEntry!.pipeline!;
-        const partitionGroup = this.device.createBindGroup({layout:partition.getBindGroupLayout(0),entries:[
+        const partitionGroup = this.bindGroups.create(this.device, {layout:alphaPartitionEntry!.layouts![0]!,entries:[
           {binding:0,resource:{buffer:this.activeTilesBuffer!}},
           {binding:1,resource:{buffer:this.alphaChunkArgs!}},
           {binding:2,resource:{buffer:this.paramsBuffer!}}
         ]});
         pass2.setPipeline(partition); pass2.setBindGroup(0,partitionGroup);
         pass2.dispatchWorkgroups(Math.ceil(alphaChunks * 2 / 64));
-        const run = (kind: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolve: GPUComputePipeline) => {
-          const resolveG0 = this.device.createBindGroup({layout:resolve.getBindGroupLayout(0),entries:[
+        const run = (kind: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolveEntry: PipelineEntry) => {
+          const resolve = resolveEntry.pipeline!;
+          const resolveG0 = this.bindGroups.create(this.device, {layout:resolveEntry.layouts![0]!,entries:[
             {binding:0,resource:{buffer:this.rawVisDistBuffer!}},
             ...(kind===1?[{binding:1,resource:{buffer:this.rawTint!}}]:[]),
             ...(auditActive?[{binding:2,resource:{buffer:this.traceAuditBuffer!}}]:[])
           ]});
-          const resolveG1 = this.device.createBindGroup({layout:resolve.getBindGroupLayout(1),entries:[
+          const resolveG1 = this.bindGroups.create(this.device, {layout:resolveEntry.layouts![1]!,entries:[
             {binding:0,resource:{buffer:batch.requests}},
             {binding:1,resource:{buffer:batch.state}},
             {binding:2,resource:{buffer:batch.args,size:16}}
           ]});
           for(let chunk=0;chunk<alphaChunks;chunk++) {
             const offset=(kind*alphaChunks+chunk)*alphaStride;
-            batch.reset(command,pass2);
+            const chunkResetGate={buffer:this.alphaChunkArgs!,offset:offset+16};
+            batch.reset(command,pass2,chunkResetGate);
             pass2.setPipeline(p);pass2.setBindGroup(0,g0,[offset]);pass2.setBindGroup(1,g1);
             pass2.dispatchWorkgroupsIndirect(this.alphaChunkArgs!,offset);
-            if (batch.encode(command,pass2,shadowQuery!,source.coverage.materials,source.feedback,undefined,kind===0&&alphaOpaqueAnyHitFrontier)) {
+            if (batch.encode(command,pass2,shadowQuery!,source.coverage.materials,source.feedback,chunkResetGate,kind===0&&alphaOpaqueAnyHitFrontier)) {
               pass2.setPipeline(resolve);pass2.setBindGroup(0,resolveG0);pass2.setBindGroup(1,resolveG1);
               pass2.dispatchWorkgroupsIndirect(batch.args,0);
             }
           }
         };
-        run(0,cwbvhOpaqueEntry!.pipeline!,cwbvhOpaqueG0,cwbvhOpaqueG1,alphaOpaqueResolveEntry!.pipeline!);
+        run(0,cwbvhOpaqueEntry!.pipeline!,cwbvhOpaqueG0,cwbvhOpaqueG1,alphaOpaqueResolveEntry!);
         if (cwbvhTransG0 !== null && cwbvhTransG1 !== null)
-          run(1,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!.pipeline!);
+          run(1,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!);
       }
       pass2.end();
     }
@@ -1849,13 +1979,13 @@ export class SunShadowPass {
       );
     }
     temporalEntries.push({ binding: 14, resource: { buffer: this.tileFlagsBuffer! } });
-    const temporalBg = this.device.createBindGroup({
+    const temporalBg = this.bindGroups.create(this.device, {
       label: "SunShadow/temporal-g0",
       layout: temporalEntry!.layouts![0]!,
       entries: temporalEntries
     });
 
-    const dilateBg = this.device.createBindGroup({
+    const dilateBg = this.bindGroups.create(this.device, {
       label: "SunShadow/dilate-pyr0-g0",
       layout: dilateEntry!.layouts![0]!,
       entries: [
@@ -1873,7 +2003,7 @@ export class SunShadowPass {
       ]
     });
 
-    const pyr1Bg = this.device.createBindGroup({
+    const pyr1Bg = this.bindGroups.create(this.device, {
       label: "SunShadow/pyr1-g0",
       layout: pyrDownEntry!.layouts![0]!,
       entries: [
@@ -1883,7 +2013,7 @@ export class SunShadowPass {
       ]
     });
 
-    const pyr2Bg = this.device.createBindGroup({
+    const pyr2Bg = this.bindGroups.create(this.device, {
       label: "SunShadow/pyr2-g0",
       layout: pyrDownEntry!.layouts![0]!,
       entries: [
@@ -1907,7 +2037,7 @@ export class SunShadowPass {
       { binding: 10, resource: outView },
       { binding: 11, resource: { buffer: this.activeTilesBuffer! } }
     ];
-    const sigmaBg = this.device.createBindGroup({
+    const sigmaBg = this.bindGroups.create(this.device, {
       label: "SunShadow/sigma-g0",
       layout: sigmaEntry!.layouts![0]!,
       entries: sigmaEntries
@@ -1986,14 +2116,13 @@ export class SunShadowPass {
     } else {
       this.prevUnjitteredVp = null;
     }
-    if(inputs.startupSunQualification)inputs.startupSunQualification(qualifySunRaw(command,this.rawVisDistBuffer!,w*h));
-    inputs.startupWorldReceipt?.(useCwbvh && (!transmissive || useTransCwbvh));
     return true;
   }
 
   destroy(): void {
     this.destroyed = true;
     this.releaseResources();
+    this.bindGroups.clear();
     this.classifyPipelines.clear();
     this.distanceHaloPipelines.clear();
     this.cwbvhPipelines.clear();

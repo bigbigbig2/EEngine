@@ -3,7 +3,6 @@ id: porting/shading
 state: current
 verifies:
   files:
-    - engine/src/shaders/environment_brdf.ts
     - engine/src/shaders/native/native_environment_brdf.ts
     - engine/src/shaders/specular_ambient_occlusion.ts
     - engine/src/shaders/lighting_brdf.ts

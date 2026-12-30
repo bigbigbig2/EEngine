@@ -99,8 +99,8 @@ interface Pending {
   budgetBlocked?:boolean;
 }
 
-export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
-export const GI_LEASE_MAX_BYTES_QUALITY = 128 * 1024 * 1024;
+export const GI_LEASE_MAX_BYTES_PERFORMANCE = 192 * 1024 * 1024;
+export const GI_LEASE_MAX_BYTES_QUALITY = 256 * 1024 * 1024;
 function estimateTopReserveBytes(instanceCount: number): number {
   const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, instanceCount)));
   return leafCount * 64 + 2 * 1024 * 1024;
@@ -501,9 +501,6 @@ export class GiSceneLease {
     if (need && this.current !== null && this.current.query.standaloneTraceSupported) {
       if (!this.current.query.standaloneTraceReady) {
         void this.current.query.ensureStandaloneTrace().catch(() => undefined);
-      }
-      if (!this.current.query.solidSpawnTraceReady) {
-        void this.current.query.ensureSolidSpawnTrace().catch(() => undefined);
       }
     }
   }
@@ -1074,9 +1071,6 @@ export class GiSceneLease {
           this.accountingOwner,
           this.needStandaloneTrace
         );
-        if (this.needStandaloneTrace && query.standaloneTraceSupported) {
-          await query.ensureSolidSpawnTrace();
-        }
       } catch (error) {
         transforms.destroy();
         if (pending.abandoned || this.pending !== pending || this.stopped) {

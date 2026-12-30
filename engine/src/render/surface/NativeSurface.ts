@@ -1,5 +1,4 @@
-import type { GiReceiverCurrentResources } from "../gi/GiScreenProbes.js";
-import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_F90_FORMAT,sssrLobeFormat } from "../../shaders/sssr/sssr_surface_lobes.js";
+import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_F90_FORMAT,sssrLobeFormat } from "../../shaders/reflections/refl_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
@@ -48,7 +47,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext, type CurrentPrimaryDirectInputs, type DeferredIncidentDefer, type DeferredIncidentFinish } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -237,12 +236,10 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly command?: GPUCommandContext;
   readonly reflectionResolved?: SssrResolvedProduct;
   readonly hasActiveGlobalIllumination?: boolean;
-  readonly scenePrimaryDirect?:CurrentPrimaryDirectInputs;
   readonly giOctFiltered?: GPUTexture;
   readonly giProbeGeometry?: GPUBuffer;
   readonly giEnvDiffuse?: GPUTexture;
   readonly giEnvVisibility?: GPUTexture;
-  readonly giReceiverCurrent?: GiReceiverCurrentResources;
   readonly disableProvisionalGiGapFill?: boolean;
   readonly vbaoParams?: InlineVbaoParamsInput;
 }
@@ -310,6 +307,7 @@ interface ClosureCapacityObservation {
   readonly gbuf: DeferredGbufSet;
   readonly frameIndex: number;
   readonly slab1Pixels: number;
+  readonly slab2Pixels?: number;
   readonly wave0SpilledTiles: number;
 }
 
@@ -768,21 +766,47 @@ export class NativeSurface {
     const previous = slot.gbuf.closurePoolPlan;
     const graphics = this.graphics;
     const governor = graphics?.vram_governor;
-    if (!observation || observation.gbuf !== slot.gbuf || observation.frameIndex >= frameIndex ||
-        !graphics || !governor || governor.budgetBytes === null || governor.softWatermarkBytes === null ||
-        governor.underPressure || previous.slab1Cap === 0 || previous.slab2Cap !== 0 ||
-        observation.wave0SpilledTiles === 0) return slot;
-    this.closureCapacityObservation = null;
+    if (
+      !observation ||
+      observation.gbuf !== slot.gbuf ||
+      observation.frameIndex >= frameIndex ||
+      !graphics ||
+      !governor ||
+      governor.underPressure ||
+      previous.slab1Cap === 0 ||
+      observation.wave0SpilledTiles === 0
+    ) {
+      return slot;
+    }
     const maxStorageBytes = Math.min(
-      Number(this.device.limits.maxBufferSize), Number(this.device.limits.maxStorageBufferBindingSize)
+      Number(this.device.limits.maxBufferSize),
+      Number(this.device.limits.maxStorageBufferBindingSize)
     );
-    const next = planSparseTileClosurePool(slot.width, slot.height, true, false, {
-      maxStorageBytes, hasEon: previous.eonBytes > 0, hasSlab1: true,hasF90Tail:previous.f90TailWordBase>0,
-      observedSingleSlabPixels: observation.slab1Pixels
+    const hasSlab2 = previous.slab2Cap > 0;
+    const next = planSparseTileClosurePool(slot.width, slot.height, true, hasSlab2, {
+      maxStorageBytes,
+      hasEon: previous.eonBytes > 0,
+      hasSlab1: true,
+      hasF90Tail: previous.f90TailWordBase > 0,
+      ...(hasSlab2
+        ? { observedDualSlabPixels: [observation.slab1Pixels, observation.slab2Pixels ?? 0] as const }
+        : { observedSingleSlabPixels: observation.slab1Pixels })
     });
-    if (!next.fullSlab1Wave0 ||
-        (previous.fullSlab1Wave0 && next.slab1Cap <= previous.slab1Cap) ||
-        next.slab1Cap < previous.slab1Cap) return slot;
+    const growsBytes = next.totalBytes > previous.totalBytes || next.ctrlBytes > previous.ctrlBytes;
+    if (growsBytes && (governor.budgetBytes === null || governor.softWatermarkBytes === null)) {
+      return slot;
+    }
+    this.closureCapacityObservation = null;
+    if (
+      !next.fullSlab1Wave0 ||
+      (previous.fullSlab1Wave0 &&
+        next.slab1Cap <= previous.slab1Cap &&
+        next.slab2Cap <= previous.slab2Cap) ||
+      next.slab1Cap < previous.slab1Cap ||
+      next.slab2Cap < previous.slab2Cap
+    ) {
+      return slot;
+    }
 
     // The existing frame-role allocation will rebuild its binding recipe. Count
     // that full transient overlap plus both old/new closure pools before admitting
@@ -794,9 +818,15 @@ export class NativeSurface {
       (oldAllocation.ownedHdr ? slot.width * slot.height * 8 : 0) +
       (oldAllocation.deferredLocalDirect ? slot.width * slot.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES : 0);
     const newOverlap = next.totalBytes + next.ctrlBytes + rebuiltBytes;
-    const ceiling = Math.min(governor.budgetBytes, governor.softWatermarkBytes);
-    if (newOverlap > governor.normalTransientOverlapBytes ||
-        graphics.resource_accounting.totalBytes + newOverlap > ceiling) return slot;
+    if (newOverlap > governor.normalTransientOverlapBytes) {
+      return slot;
+    }
+    if (governor.budgetBytes !== null && governor.softWatermarkBytes !== null) {
+      const ceiling = Math.min(governor.budgetBytes, governor.softWatermarkBytes);
+      if (graphics.resource_accounting.totalBytes + newOverlap > ceiling) {
+        return slot;
+      }
+    }
 
     return this.replaceOwnedClosureStorage(slot, next, maxStorageBytes);
   }
@@ -2039,11 +2069,14 @@ export class NativeSurface {
           5 + frame.geometry.banks.length <= Number(this.device.limits.maxStorageBuffersPerShaderStage);
         await this.prepareMicroVisAttrPipeline(frame.geometry.banks.length, hasWind);
       }
+      const hasCompactWaveBins =
+        frame.routes.length > 1 &&
+        frame.routes.some((route) => !route.unlit && frame.publication.descriptor(route.programIndex).microVisAttr !== true);
       if (frame.hasDeferredExtended !== false) {
         await Promise.all([
           this.prepareClosurePreAllocPipeline(),
           this.prepareClosureWavePipelines(),
-          ...(hasMicroVis ? [this.prepareClosureWaveMicroPipelines()] : [])
+          ...(hasMicroVis || hasCompactWaveBins ? [this.prepareClosureWaveMicroPipelines()] : [])
         ]);
       }
       await this.prepareDeferredPipelines(frame.publication, frame.hasActiveSunShadows ?? true);
@@ -2817,6 +2850,8 @@ export class NativeSurface {
       let microChunkUniformsWave = previous?.microChunkUniformsWave;
       let microRouteConstants = previous?.microRouteConstants;
       let waveMicroQueueSettings = previous?.waveMicroQueueSettings;
+      const metadataWords = frame.publication.bins.length * NATIVE_EXECUTION_BIN_WORDS;
+      const chunkTableOffset = bins.plan.microChunkTableOffset;
       if (hasMicroVis && microChunkCap > 0 && microChunkCount > 0 && bins.queue !== null) {
         if (microVisAttrBuffer === undefined) {
           const microBytes = microChunkCap * MICRO_VIS_ATTR_RECORD_BYTES;
@@ -2828,8 +2863,6 @@ export class NativeSurface {
           resources.push(microVisAttrBuffer);
           this.track(microVisAttrBuffer, "buffer", microBytes);
         }
-        const metadataWords = frame.publication.bins.length * NATIVE_EXECUTION_BIN_WORDS;
-        const chunkTableOffset = bins.plan.microChunkTableOffset;
         if (microChunkUniforms === undefined) {
           const chunkWords = new Uint32Array(microChunkCount * 64);
           for (let c = 0; c < microChunkCount; c++) {
@@ -2849,25 +2882,30 @@ export class NativeSurface {
             chunkTableOffset, hasMicroMaterialReplay);
           microRouteConstants = buffer(rcWords.byteLength, rcWords);
         }
-        if (waveMicroQueueSettings === undefined) {
-          waveMicroQueueSettings = buffer(
-            48,
-            new Uint32Array([
-              frame.width,
-              frame.height,
-              frame.routes.length,
-              metadataWords,
-              microChunkCap,
-              microChunkCount,
-              chunkTableOffset,
-              bins.plan.maxGroups,
-              bins.plan.pixels,
-              0,
-              0,
-              0
-            ])
-          );
-        }
+      }
+      if (
+        waveMicroQueueSettings === undefined &&
+        bins.queue !== null &&
+        ((hasMicroVis && microChunkCap > 0 && microChunkCount > 0) ||
+          (hasMicroMaterialReplay && frame.routes.length > 1 && this.closureWaveMicroPipelines !== null))
+      ) {
+        waveMicroQueueSettings = buffer(
+          48,
+          new Uint32Array([
+            frame.width,
+            frame.height,
+            frame.routes.length,
+            metadataWords,
+            microChunkCap,
+            microChunkCount,
+            chunkTableOffset,
+            bins.plan.maxGroups,
+            bins.plan.pixels,
+            0,
+            0,
+            0
+          ])
+        );
       }
       const visibilityView = createNativeTextureView(frame.visibility);
       let microVisAttrState: MicroVisAttrState | undefined;
@@ -2994,6 +3032,13 @@ export class NativeSurface {
         { binding: 4, resource: { buffer: shadingView } }
       ];
       const routes: RouteState[] = [];
+      const useWaveBinQueue =
+        bins.queue !== null &&
+        bins.scratch !== null &&
+        this.closureWaveMicroPipelines !== null &&
+        waveMicroQueueSettings !== undefined &&
+        frame.routes.length > 1;
+      const waveRouteMode = useWaveBinQueue ? 2 : 1;
       frame.routes.forEach((route, bin) => {
         const pipeline = frame.publication.pipeline(route.programIndex);
         const descriptor = frame.publication.descriptor(route.programIndex);
@@ -3006,7 +3051,7 @@ export class NativeSurface {
         const constants =
           previous?.routeBuffers[bin]!.constants ?? buffer(16, new Uint32Array([bin, 0, 0, 0]));
         const waveConstants =
-          previous?.routeBuffers[bin]!.waveConstants ?? buffer(16, new Uint32Array([bin, 0, 0, 1]));
+          previous?.routeBuffers[bin]!.waveConstants ?? buffer(16, new Uint32Array([bin, 0, 0, waveRouteMode]));
         const program = frame.publication.entries.find(
           (entry) => entry.programIndex === route.programIndex
         )!.program;
@@ -3430,24 +3475,10 @@ export class NativeSurface {
     }
   }
 
-  /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/SSSR. */
-  private preparedDeferredIncident:{command:GPUCommandContext;finish:DeferredIncidentFinish}|null=null;
-  /** The actual current direct source injection precedes optical consumers. */
-  encodeDeferredIncident(encoder:GPUCommandEncoder,resolve:NativeSurfaceDeferredResolveInput):null {
-    const command=resolve.command;
-    if(!command||command.closed||command.gpu_encoder!==encoder||!this.preparedState?.deferredProfile||this.preparedDeferredIncident?.command===command)return null;
-    this.preparedDeferredIncident=null;
-    this.encodeDeferredResolve(encoder,resolve,finish=>{
-      this.preparedDeferredIncident={command,finish};
-      const release=()=>{if(this.preparedDeferredIncident?.command===command)this.preparedDeferredIncident=null;};
-      command.observeSubmission({submitted:release,aborted:release,failed:release});
-    });
-    return null;
-  }
+  /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/Reflections. */
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
-    resolve?: NativeSurfaceDeferredResolveInput,
-    deferFinal?:DeferredIncidentDefer
+    resolve?: NativeSurfaceDeferredResolveInput
   ): OpaqueDeferredWaveSpillContext | null {
     if (!this.prepared || !this.gbufferEncoded || this.preparedState === null) {
       throw new Error("NativeSurface.encodeDeferredResolve requires encodeGBuffer first");
@@ -3460,11 +3491,6 @@ export class NativeSurface {
     }
     if (this.encoded) {
       throw new Error("NativeSurface.encodeDeferredResolve already encoded for this frame");
-    }
-    if(!deferFinal&&this.preparedDeferredIncident!==null){
-      const prepared=this.preparedDeferredIncident;this.preparedDeferredIncident=null;
-      if(prepared.command===resolve?.command&&!prepared.command.closed)return prepared.finish(resolve.reflectionResolved);
-      // No old prepared graph product can leak into another command.
     }
     let optical: OpaqueDeferredWaveSpillContext | null = null;
     if (state.deferredGbuf !== undefined && state.reactive !== undefined) {
@@ -3562,23 +3588,21 @@ export class NativeSurface {
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
         hasActiveGlobalIllumination: resolve?.hasActiveGlobalIllumination,
-        scenePrimaryDirect:resolve?.scenePrimaryDirect,
         giOctFiltered: resolve?.giOctFiltered,
         giProbeGeometry: resolve?.giProbeGeometry,
         giEnvDiffuse: resolve?.giEnvDiffuse,
         giEnvVisibility: resolve?.giEnvVisibility,
-        giReceiverCurrent: resolve?.giReceiverCurrent,
         disableProvisionalGiGapFill:
           resolve?.disableProvisionalGiGapFill ?? this.currentDisableProvisionalGiGapFill,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
           : undefined
-      },deferFinal?late=>deferFinal(resolved=>finish(late(resolved))):undefined);
-      if(deferFinal)return null;
-      optical=finish(spillCtx);return optical;
+      });
+      optical = finish(spillCtx);
+      return optical;
     }
-    if(!deferFinal)this.encoded=true;
+    this.encoded = true;
     return optical;
   }
 
@@ -3588,12 +3612,25 @@ export class NativeSurface {
   ): void {
     const plan = gbuf.closurePoolPlan;
     const governor = this.graphics?.vram_governor;
-    if (!command || command.gpu_encoder !== encoder || command.closed || frameIndex === undefined ||
-        !Number.isSafeInteger(frameIndex) || frameIndex < 0 || this.destroyed ||
-        this.closureCapacityBoundaryFrame !== frameIndex ||
-        !governor || governor.budgetBytes === null || governor.underPressure ||
-        plan.slab1Cap === 0 || plan.slab2Cap !== 0 || plan.maxWaves <= 1 || gbuf.closureCtrl === null ||
-        this.closureCapacityReadbackBusy || this.closureCapacityReadbackRetiring) return;
+    if (
+      !command ||
+      command.gpu_encoder !== encoder ||
+      command.closed ||
+      frameIndex === undefined ||
+      !Number.isSafeInteger(frameIndex) ||
+      frameIndex < 0 ||
+      this.destroyed ||
+      this.closureCapacityBoundaryFrame !== frameIndex ||
+      !governor ||
+      governor.underPressure ||
+      plan.slab1Cap === 0 ||
+      plan.maxWaves <= 1 ||
+      gbuf.closureCtrl === null ||
+      this.closureCapacityReadbackBusy ||
+      this.closureCapacityReadbackRetiring
+    ) {
+      return;
+    }
     // ctrl words 0..19 include both pending banks and the final unique committed
     // count. Environment replays reset the count before reconstructing the same masks.
     const bytes = 20 * 4;
@@ -3609,17 +3646,35 @@ export class NativeSurface {
     const buffer = readback;
     this.closureCapacityReadbackBusy = true;
     encoder.copyBufferToBuffer(gbuf.closureCtrl, 0, buffer, 0, bytes);
+    const hasDualSlab = plan.slab2Cap > 0;
     void command.gpuDone.then(async () => {
       if (this.destroyed || this.closureCapacityReadbackRetiring) return;
       await buffer.mapAsync(GPUMapMode.READ, 0, bytes);
       const raw = new Uint32Array(buffer.getMappedRange(0, bytes));
-      const complete = raw[2] === 0 && raw[11] === 0 && raw[13] === 0 &&
-        raw[17] === 0 && raw[16]! <= gbuf.rt2.width * gbuf.rt2.height;
+      const maxPixels = gbuf.rt2.width * gbuf.rt2.height;
+      const slab2Valid = hasDualSlab ? raw[17]! <= raw[16]! : raw[17] === 0;
+      const complete =
+        raw[2] === 0 &&
+        raw[11] === 0 &&
+        raw[13] === 0 &&
+        slab2Valid &&
+        raw[16]! <= maxPixels;
       if (complete && !this.destroyed && !this.closureCapacityReadbackRetiring &&
           this.ownedDeferredGbuf?.gbuf === gbuf) {
-        this.closureCapacityObservation = {
-          gbuf, frameIndex, slab1Pixels: raw[16]!, wave0SpilledTiles: raw[18]!
-        };
+        this.closureCapacityObservation = hasDualSlab
+          ? {
+              gbuf,
+              frameIndex,
+              slab1Pixels: raw[16]!,
+              slab2Pixels: raw[17]!,
+              wave0SpilledTiles: raw[18]!
+            }
+          : {
+              gbuf,
+              frameIndex,
+              slab1Pixels: raw[16]!,
+              wave0SpilledTiles: raw[18]!
+            };
       }
     }, () => undefined).catch(() => undefined).finally(() => {
       if (buffer.mapState === "mapped") buffer.unmap();
@@ -3660,21 +3715,32 @@ export class NativeSurface {
         { binding: 1, resource: { buffer: gbuf.closureCtrl } }
       ]
     });
-    const nonMicroWaveRoutes = state.routes.filter((r) => !r.microVisAttr && !r.unlit && r.waveGroup2 !== undefined);
+    const nonMicroWaveRoutes = state.routes
+      .map((r, bin) => ({ route: r, bin }))
+      .filter(({ route }) => !route.microVisAttr && !route.unlit && route.waveGroup2 !== undefined);
     const microWaveRoutes = state.routes
       .map((r, bin) => ({ route: r, bin }))
       .filter(({ route }) => route.microVisAttr && !route.unlit && route.waveMaterialChunkGroups !== undefined);
+    const waveQueueSettings = state.microVisAttr?.waveQueueSettings ?? state.allocation.waveMicroQueueSettings;
+    const useNonMicroBinQueue =
+      nonMicroWaveRoutes.length > 0 &&
+      state.routes.length > 1 &&
+      waveQueueSettings !== undefined &&
+      state.bins.queue !== null &&
+      state.bins.scratch !== null &&
+      this.closureWaveMicroPipelines !== null;
     const hasWaveMicro =
       microWaveRoutes.length > 0 &&
       state.microVisAttr !== undefined &&
       state.bins.queue !== null &&
       state.bins.scratch !== null &&
       this.closureWaveMicroPipelines !== null;
-    const waveMicroBg = hasWaveMicro
+    const hasWaveBinQueue = useNonMicroBinQueue || hasWaveMicro;
+    const waveMicroBg = hasWaveBinQueue
       ? this.bindGroups.create(this.device, {
           layout: this.closureWaveMicroPipelines!.layout,
           entries: [
-            { binding: 0, resource: { buffer: state.microVisAttr!.waveQueueSettings } },
+            { binding: 0, resource: { buffer: waveQueueSettings! } },
             { binding: 1, resource: createNativeTextureView(state.visibility) },
             { binding: 2, resource: { buffer: state.geometry.instances } },
             { binding: 3, resource: { buffer: state.publication.data } },
@@ -3713,16 +3779,7 @@ export class NativeSurface {
       spillPass.setBindGroup(0, prepareBg);
       spillPass.dispatchWorkgroups(1);
 
-      for (const route of nonMicroWaveRoutes) {
-        spillPass.setPipeline(route.pipeline);
-        spillPass.setBindGroup(0, route.groups[0]!);
-        spillPass.setBindGroup(1, route.groups[1]!);
-        spillPass.setBindGroup(2, route.waveGroup2!);
-        spillPass.setBindGroup(3, route.groups[3]!);
-        spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
-      }
-
-      if (hasWaveMicro && waveMicroBg !== null) {
+      if (hasWaveBinQueue && waveMicroBg !== null) {
         const wm = this.closureWaveMicroPipelines!;
         spillPass.setPipeline(wm.resetPipeline);
         spillPass.setBindGroup(0, waveMicroBg);
@@ -3739,7 +3796,22 @@ export class NativeSurface {
         spillPass.setPipeline(wm.scatterPipeline);
         spillPass.setBindGroup(0, waveMicroBg);
         spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
+      }
 
+      for (const { route, bin } of nonMicroWaveRoutes) {
+        spillPass.setPipeline(route.pipeline);
+        spillPass.setBindGroup(0, route.groups[0]!);
+        spillPass.setBindGroup(1, route.groups[1]!);
+        spillPass.setBindGroup(2, route.waveGroup2!);
+        spillPass.setBindGroup(3, route.groups[3]!);
+        if (useNonMicroBinQueue) {
+          spillPass.dispatchWorkgroupsIndirect(state.bins.queue!, state.bins.indirectOffset(bin, 0));
+        } else {
+          spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_FULL_ROUTE_INDIRECT_OFFSET);
+        }
+      }
+
+      if (hasWaveMicro && waveMicroBg !== null) {
         const micro = state.microVisAttr!;
         for (let c = 0; c < waveMicroChunks; c++) {
           spillPass.setPipeline(micro.pipeline);

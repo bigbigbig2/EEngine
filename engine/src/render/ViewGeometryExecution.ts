@@ -1,4 +1,4 @@
-import { SSSR_LOBE_FRAGMENT_BINDING } from "../shaders/sssr/sssr_surface_lobes.js";
+import { SSSR_LOBE_FRAGMENT_BINDING } from "../shaders/reflections/refl_surface_lobes.js";
 import {
   nativePacketDepthIdPipelineDescriptor,
   nativePacketMrtPipelineDescriptor,

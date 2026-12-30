@@ -82,7 +82,7 @@ export class Geometry {
     }
     const triCount = src.triangleCount;
     const vCount = src.vertexCount;
-    if (!pos || pos.componentCount < 3 || pos.dataType !== "float32" || triCount < 4 || vCount < 4) {
+    if (!pos || pos.componentCount < 3 || pos.dataType !== "float32" || triCount < 1 || vCount < 3) {
       this.#convexSolid = false;
       return false;
     }

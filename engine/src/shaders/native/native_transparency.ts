@@ -954,7 +954,7 @@ export function nativeTransparencyDescriptor(
     : isRefractive
       ? projectNativeMaterial(
           program,
-          ["alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"]), ...(refractiveClosure?["baseColor","roughness","metallic","ior","specularWeight","specularColor","coatWeight","thinFilmWeight","fuzzWeight","translucencyWeight","transmission","anisotropyStrength","f82Tint","diffuseRoughness","emissive","occlusion"]:[])].filter((k) => program.outputs[k] !== undefined)
+          ["baseColor", "roughness", "alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"]), ...(refractiveClosure?["metallic","ior","specularWeight","specularColor","coatWeight","thinFilmWeight","fuzzWeight","translucencyWeight","transmission","anisotropyStrength","f82Tint","diffuseRoughness","emissive","occlusion"]:[])].filter((k) => program.outputs[k] !== undefined)
         )
       : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
@@ -1265,13 +1265,13 @@ ${
   ${hasAuthoredDeltaGlass?`let source_wo=native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix);
   let n_sh=ee_authored_valid_specular_normal(geometric,source_wo,n_sh_source);
   let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=geometric;`}
-  let source_key=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
-  let frontKey=vec4u(pack2x16snorm(refr_oct_encode(n_sh)),pack2x16snorm(refr_oct_encode(source_geom)),source_key);
-  ${refractiveClosure?`
-  // Same actual front fragment, full projected optical graph (including actual vertexColor dependencies).
-  // Unsupported surface terms stay invalid; frozen per-source bulk table independently qualifies IOR/T/medium.
   let color=max(${vector("baseColor","vec3f(1.0)")},vec3f(0.0));
   let rough=clamp(${scalar("roughness","0.05")},${hasAuthoredDeltaGlass?"0.0":"0.002"},1.0);
+  ${refractiveClosure?`
+  let source_key=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
+  let frontKey=vec4u(pack2x16snorm(refr_oct_encode(n_sh)),pack2x16snorm(refr_oct_encode(source_geom)),source_key);
+  // Same actual front fragment, full projected optical graph (including actual vertexColor dependencies).
+  // Unsupported surface terms stay invalid; frozen per-source bulk table independently qualifies IOR/T/medium.
   let qualified=!${hasAuthoredHeight?"true":"false"} && alpha==1.0 &&
     clamp(${scalar("metallic","0.0")},0.0,1.0)==0.0 &&
     clamp(${scalar("coatWeight","0.0")},0.0,1.0)==0.0 &&
@@ -1290,7 +1290,13 @@ ${
     ${hasAuthoredDeltaGlass?`${scalar(AUTHORED_DELTA_GLASS_OUTPUT,"0.0")}==1.0&&rough==0.0`:"true"};
   let closure=select(vec4u(0u),vec4u(bitcast<vec3u>(color),bitcast<u32>(rough)|0x80000000u),qualified);
   return NativeOitOutput(frontKey,closure);
-  `:"return frontKey;"}
+  `:`let is_delta_glass = ${hasAuthoredDeltaGlass ? `${scalar(AUTHORED_DELTA_GLASS_OUTPUT, "0.0")} == 1.0 && rough == 0.0` : "false"};
+  return vec4u(
+    pack2x16snorm(refr_oct_encode(n_sh)),
+    pack2x16snorm(refr_oct_encode(source_geom)),
+    pack4x8unorm(vec4f(sqrt(clamp(color, vec3f(0.0), vec3f(1.0))), select(sqrt(rough), 0.0, is_delta_glass))),
+    (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
+  );`}
 `
     : profile.layers === "temporal"
     ? `

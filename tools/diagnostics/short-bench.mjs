@@ -40,7 +40,7 @@ export function shortOptions(command, args) {
   if (hero) {
     options.pose = values.pose ?? "original";
     options.event = values.event ?? "original-stop";
-    if (!values.size) options.viewport = [640, 360];
+    if (!values.size) options.viewport = [1920, 1080];
     if (options.pose !== "original" || options.event !== "original-stop" || options.mode !== "ordinary" || command !== "quick" ||
         options.seed !== 0 || options.viewport[0] * options.viewport[1] > 1920 * 1080) throw new Error("invalid flagship probe");
     options.size = options.viewport.join("x");

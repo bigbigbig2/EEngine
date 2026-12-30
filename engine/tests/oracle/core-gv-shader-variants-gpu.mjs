@@ -6,7 +6,8 @@ import * as cwbvh from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
 import { giMissingLeafFeedbackWgsl as feedback } from "../../.test-dist/shaders/gi/gi_missing_leaf_feedback.js";
 import * as sun from "../../.test-dist/shaders/lighting/sun_shadow_v2.js";
 import * as mega from "../../.test-dist/shaders/lighting/megalights_v2.js";
-import * as giScreen from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import * as srcGi from "../../.test-dist/shaders/gi/src_gi.js";
+import * as giCacheOwner from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import * as giCache from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
 import * as refl from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import * as reflHistorical from "./reference/reflection-legacy-world.mjs";
@@ -16,7 +17,6 @@ import * as glass from "../../.test-dist/shaders/lighting/solid_glass_refraction
 import * as fog from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
 import * as shared from "../../.test-dist/shaders/lighting/shared_shadow_volume.js";
 import * as caustics from "../../.test-dist/shaders/lighting/refractive_caustics.js";
-import * as glassAlpha from "../../.test-dist/shaders/lighting/glass_alpha_resume.js";
 import * as causticsAlpha from "../../.test-dist/shaders/lighting/caustics_alpha_resume.js";
 import * as coreAlpha from "../../.test-dist/shaders/gi/gi_core8_alpha.js";
 import * as direct from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -63,15 +63,13 @@ export async function runCoreGvShaderVariantsGpu(device) {
       add("Sun/alpha/" + tag, () => sun.sunShadowCwbvh8ActiveTilesWgsl(false, true, true, false, true, false, false, wpo, partial));
       add("Mega/noncompact/" + tag, () => mega.megaLightsV2Cwbvh8TraceWgsl(false, false, true, false, wpo, partial));
       add("Mega/alpha/" + tag, () => mega.megaLightsV2Cwbvh8TraceWgsl(false, true, true, true, wpo, partial));
-      add("GI/screen-world/" + tag, () => withFeedback(giScreen.giScreenProbeWorldTraceCwbvh8Wgsl(null, false, wpo)));
       add("GI/cache-world/" + tag, () => withFeedback(giCache.giSurfaceCacheSplitCwbvh8TraceWgsl(null, wpo)));
+      add("Refl/world-core8/" + tag, () => refl.reflWorldTraceShadeCore8Wgsl(true, true, wpo, partial));
       add("Refl/world/" + tag, () => withFeedback(reflHistorical.reflTraceWorldCwbvh8Wgsl(false, wpo)));
       add("Refl/shadow/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhDirectShadowWgsl(false, true, false, wpo)));
       add("Refl/shadow-alpha/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhDirectShadowWgsl(true, true, true, wpo)));
       add("Refl/mirror/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhMirrorBounceWgsl(null, "legacy", wpo)));
       if(device.features.has("subgroups")&&navigator.gpu.wgslLanguageFeatures.has("subgroup_id")) add("Refl/mirror-local/" + tag, () => withFeedback(reflHitHistorical.reflCwbvhMirrorBounceWgsl(null, "local", wpo)));
-      add("Glass/trace/" + tag, () => glass.solidGlassTraceWgsl(false, wpo, partial));
-      add("Glass/trace-alpha/" + tag, () => glass.solidGlassTraceWgsl(true, wpo, partial));
       add("Caustics/splat/" + tag, () => caustics.refractiveCausticsSplatWgsl(wpo, partial));
       add("Caustics/trace-alpha/" + tag, () => caustics.refractiveCausticsTraceAlphaWgsl(wpo, partial));
       add("Fog/world/" + tag, () => fog.volumetricFogInjectScatterWgsl(true, true, false, false, true, false, wpo, partial));
@@ -86,7 +84,6 @@ export async function runCoreGvShaderVariantsGpu(device) {
     }
     add("World/attrs/wpo=" + wpo, () => cwbvh.giCwbvh8ResolveAttributesWgsl(2, undefined, wpo));
     add("Refl/attrs/wpo=" + wpo, () => reflHitHistorical.reflCwbvhResolveAttrsWgsl(2, wpo));
-    add("Glass/attrs/wpo=" + wpo, () => glassAlpha.glassAlphaResolveAttributesWgsl(2, wpo));
     add("Caustics/attrs/wpo=" + wpo, () => causticsAlpha.causticsAlphaResolveAttributesWgsl(2, wpo));
     add("Glass/resolve/wpo=" + wpo, () => glass.solidGlassRefractionWgsl(true, true, false, false, wpo));
   }
@@ -108,10 +105,20 @@ export async function runCoreGvShaderVariantsGpu(device) {
   add("Mega/raygen-noncompact", () => mega.megaLightsV2StochRayGenWgsl(false));
   add("Mega/localVSM", () => mega.megaLightsV2LocalVsmStochWgsl());
   add("Mega/shade", () => mega.megaLightsV2ShadeLitStochWgsl(true, true, true));
-  add("GI/screen-scalar", () => giScreen.giScreenProbeScreenTraceWgsl(false, 8, true));
-  if(device.features.has("subgroups")) add("GI/screen-subgroups", () => giScreen.giScreenProbeScreenTraceWgsl(true, 8, true));
+  add("GI/src-place", () => srcGi.srcGiPlaceProbesWgsl());
+  add("GI/src-c3", () => srcGi.srcGiTraceC3Wgsl());
+  add("GI/src-c2", () => srcGi.srcGiTraceC2Wgsl());
+  add("GI/src-c1", () => srcGi.srcGiTraceC1Wgsl());
+  add("GI/src-sh-phys", () => srcGi.srcGiSpatialProjectShWgsl(true));
+  add("GI/src-sh-auth", () => srcGi.srcGiSpatialProjectShWgsl(false));
+  add("GI/cache-owner-sdf", () => giCacheOwner.giSurfaceCacheOwnerWgsl(true, true, false));
+  add("GI/cache-owner-broad", () => giCacheOwner.giSurfaceCacheOwnerWgsl(true, true, true));
   add("GI/cache-shade", () => giCache.giSurfaceCacheSplitShadeWgsl(true));
-  add("GI/screen-world-shade", () => giScreen.giScreenProbeWorldShadeCwbvh8Wgsl(true));
+  add("Refl/sssr-intersect", () => refl.SSSR_INTERSECT_WGSL);
+  add("Refl/shade-screen", () => refl.reflShadeScreenWgsl());
+  add("Mega/temporal-0", () => mega.megaLightsV2TemporalAccumWgsl(false));
+  add("Mega/temporal-1", () => mega.megaLightsV2TemporalAccumWgsl(true));
+  add("Mega/reblur", () => mega.megaLightsV2ReblurLiteWgsl(false));
   add("Refl/world-shade", () => reflHistorical.reflShadeWorldCwbvhWgsl(true, true, true));
   add("Refl/direct-eval", () => reflHitHistorical.reflCwbvhDirectEvalWgsl());
   add("Refl/alpha-resolve", () => reflHitHistorical.reflCwbvhDirectAlphaResolveWgsl());

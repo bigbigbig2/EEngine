@@ -22,7 +22,6 @@ import {
   verifyQueryWaveConservation,
 } from "../../.test-dist/gpu/QueryQueueAbi.js";
 import { giSurfaceCacheSplitCwbvh8TraceWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache_cwbvh8.js";
-import { giScreenProbeWorldTraceCwbvh8Wgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { reflCwbvhMirrorBounceWgsl } from "../oracle/reference/reflection-legacy-hit-light.mjs";
 import { giExactLeafWgsl } from "../../.test-dist/shaders/gi/gi_exact_leaf.js";
 import {
@@ -432,6 +431,5 @@ test("R2.02 WGSL contracts: :3139 forbids finalizing truncated candidates, multi
   const scTrace = giSurfaceCacheSplitCwbvh8TraceWgsl();
   assert.match(scTrace, /select\(select\(0u, 3u, hit\.escaped\), 1u, hit\.hit\)/);
   assert.match(scTrace, /if hit\.escaped \{\s*out\.surf\.w \|= 1u;/);
-  assert.match(giScreenProbeWorldTraceCwbvh8Wgsl(), /if hit\.escaped \{\s*out\.surf\.w \|= 1u;/);
   assert.match(reflCwbvhMirrorBounceWgsl(), /if \(tr\.escaped\) \{\s*b2Rad \+= b2Tp \* diffSun2;/);
 });

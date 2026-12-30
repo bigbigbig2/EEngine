@@ -327,7 +327,7 @@ export function runExampleApp(options: ExampleAppOptions): ExampleAppHandle {
 
     renderer.device.addEventListener("uncapturederror", (event) => {
       options.onUncapturedError?.(event);
-      console.error(`[${options.id}] WebGPU error:`, event.error);
+      console.error(`[${options.id}] WebGPU error: ${event.error?.message ?? event.error}`);
     });
 
     resize();

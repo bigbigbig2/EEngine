@@ -2,7 +2,7 @@
 id: porting/platform
 state: current
 verifies:
-  - tools/atmosphere-port/README.md
+  - engine/src/render/assets/atmosphere/source.json
 ---
 # Platform
 

@@ -15,7 +15,7 @@ export const GI_SURFACE_ATTACHMENT=Object.freeze({
 // geometry sources own disjoint regions; explicit detailed/attached source
 // requests remain in the existing precise tail.
 export const GI_SOURCE_CARD_DESCRIPTOR_WORDS=16;
-export const GI_COARSE_SURFACE_ATLAS=Object.freeze({levels:5,baseSize:.5,meta:0x20000000,slots:245760});
+export const GI_COARSE_SURFACE_ATLAS=Object.freeze({levels:5,baseSize:.5,meta:0x20000000,slots:1024});
 export const GI_COARSE_SURFACE_ATLAS_WGSL=/*wgsl*/`
 const GI_ATLAS_LEVELS:u32=${GI_COARSE_SURFACE_ATLAS.levels}u;
 const GI_ATLAS_SLOTS:u32=${GI_COARSE_SURFACE_ATLAS.slots}u;

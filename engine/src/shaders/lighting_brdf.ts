@@ -130,12 +130,54 @@ fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughnes
 // alpha*(NoV+NoL); exact projected-disk measure is dx dy/(pi*cos theta).
 // Fixed CPU quadrature holdout: 2520 scalar cases, .1–.668, to 89.98 deg,
 // peak inside/outside disk, max normalized error 0.233 of 0.2%/0.001 tolerance.
-const authored_disk_nodes_x=array<f32,24>(0.995187220,0.974728556,0.938274552,0.886415527,0.820001986,0.740124192,0.648093652,0.545421471,0.433793508,0.315042680,0.191118867,0.064056893,-0.064056893,-0.191118867,-0.315042680,-0.433793508,-0.545421471,-0.648093652,-0.740124192,-0.820001986,-0.886415527,-0.938274552,-0.974728556,-0.995187220);
-const authored_disk_weights_x=array<f32,24>(0.012341230,0.028531389,0.044277439,0.059298585,0.073346481,0.086190162,0.097618652,0.107444270,0.115505669,0.121670473,0.125837456,0.127938195,0.127938195,0.125837456,0.121670473,0.115505669,0.107444270,0.097618652,0.086190162,0.073346481,0.059298585,0.044277439,0.028531389,0.012341230);
-const authored_disk_nodes_y=array<f32,8>(0.960289856,0.796666477,0.525532410,0.183434642,-0.183434642,-0.525532410,-0.796666477,-0.960289856);
-const authored_disk_weights_y=array<f32,8>(0.101228536,0.222381034,0.313706646,0.362683783,0.362683783,0.313706646,0.222381034,0.101228536);
-const authored_disk_radial=array<f32,4>(0.069431844,0.330009478,0.669990522,0.930568156);
-const authored_disk_radial_w=array<f32,4>(0.173927423,0.326072577,0.326072577,0.173927423);
+fn authored_disk_xw(idx: u32) -> vec2f {
+  switch (idx) {
+    case 0u: { return vec2f(0.995187220, 0.012341230); }
+    case 1u: { return vec2f(0.974728556, 0.028531389); }
+    case 2u: { return vec2f(0.938274552, 0.044277439); }
+    case 3u: { return vec2f(0.886415527, 0.059298585); }
+    case 4u: { return vec2f(0.820001986, 0.073346481); }
+    case 5u: { return vec2f(0.740124192, 0.086190162); }
+    case 6u: { return vec2f(0.648093652, 0.097618652); }
+    case 7u: { return vec2f(0.545421471, 0.107444270); }
+    case 8u: { return vec2f(0.433793508, 0.115505669); }
+    case 9u: { return vec2f(0.315042680, 0.121670473); }
+    case 10u: { return vec2f(0.191118867, 0.125837456); }
+    case 11u: { return vec2f(0.064056893, 0.127938195); }
+    case 12u: { return vec2f(-0.064056893, 0.127938195); }
+    case 13u: { return vec2f(-0.191118867, 0.125837456); }
+    case 14u: { return vec2f(-0.315042680, 0.121670473); }
+    case 15u: { return vec2f(-0.433793508, 0.115505669); }
+    case 16u: { return vec2f(-0.545421471, 0.107444270); }
+    case 17u: { return vec2f(-0.648093652, 0.097618652); }
+    case 18u: { return vec2f(-0.740124192, 0.086190162); }
+    case 19u: { return vec2f(-0.820001986, 0.073346481); }
+    case 20u: { return vec2f(-0.886415527, 0.059298585); }
+    case 21u: { return vec2f(-0.938274552, 0.044277439); }
+    case 22u: { return vec2f(-0.974728556, 0.028531389); }
+    default: { return vec2f(-0.995187220, 0.012341230); }
+  }
+}
+fn authored_disk_yw(idx: u32) -> vec2f {
+  switch (idx) {
+    case 0u: { return vec2f(0.960289856, 0.101228536); }
+    case 1u: { return vec2f(0.796666477, 0.222381034); }
+    case 2u: { return vec2f(0.525532410, 0.313706646); }
+    case 3u: { return vec2f(0.183434642, 0.362683783); }
+    case 4u: { return vec2f(-0.183434642, 0.362683783); }
+    case 5u: { return vec2f(-0.525532410, 0.313706646); }
+    case 6u: { return vec2f(-0.796666477, 0.222381034); }
+    default: { return vec2f(-0.960289856, 0.101228536); }
+  }
+}
+fn authored_disk_rw(idx: u32) -> vec2f {
+  switch (idx) {
+    case 0u: { return vec2f(0.069431844, 0.173927423); }
+    case 1u: { return vec2f(0.330009478, 0.326072577); }
+    case 2u: { return vec2f(0.669990522, 0.326072577); }
+    default: { return vec2f(0.930568156, 0.173927423); }
+  }
+}
 fn authored_disk_direction(l:vec3f,t:vec3f,b:vec3f,sr:f32,x:f32,y:f32)->vec3f {
   let z=sqrt(max(0.0,1.0-sr*sr*(x*x+y*y)));
   return l*z+sr*(x*t+y*b);
@@ -164,7 +206,7 @@ fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,rou
   // direction quadrature. No source GGX center convolution or fake Fresnel.
   if specWanted&&nv>=0.25&&nl>=0.25&&roughness>=0.1&&radius<=0.004675&&!dPartial {
     let bt=cross(l,tangent0);let halfSin=sin(0.5*radius);let dm=2.0*halfSin*halfSin;let factor=2.0/(2.0-dm);
-    for(var i=0u;i<4u;i++){let d=dm*authored_disk_radial[i];let z=1.0-d;let rs=sqrt(d*(2.0-d));let w=authored_disk_radial_w[i]*factor*0.125;
+    for(var i=0u;i<4u;i++){let rw=authored_disk_rw(i);let d=dm*rw.x;let z=1.0-d;let rs=sqrt(d*(2.0-d));let w=rw.y*factor*0.125;
       for(var j=0u;j<8u;j++){let phi=6.283185307179586*(f32(j)+0.5)*0.125;let ld=z*l+rs*(cos(phi)*tangent0+sin(phi)*bt);
         sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}}
     return AuthoredIndependentResponse(df,sf);
@@ -178,7 +220,7 @@ fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,rou
   let xl=select(-1.570796326794897,atan((-1.0-x0)/width),warp);
   let xh=select(1.570796326794897,atan((1.0-x0)/width),warp);
   for(var i=0u;i<24u;i++){
-    let u=authored_disk_nodes_x[i];let wx=authored_disk_weights_x[i];
+    let xw=authored_disk_xw(i);let u=xw.x;let wx=xw.y;
     let phi=0.5*(xl+xh)+0.5*(xh-xl)*u;let cs=cos(phi);
     let x=select(sin(phi),x0+width*tan(phi),warp);
     let jac=0.5*(xh-xl)*select(cs,width/(cs*cs),warp);
@@ -194,8 +236,8 @@ fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,rou
         if !all {bounds=authored_disk_clip(n,l,t,b,sr,x,select(-chord,0.0,span==1u),select(0.0,chord,span==1u));}
         if bounds.y<=bounds.x{continue;}
         for(var j=0u;j<8u;j++){
-          let y=0.5*(bounds.x+bounds.y)+0.5*(bounds.y-bounds.x)*authored_disk_nodes_y[j];let ld=authored_disk_direction(l,t,b,sr,x,y);
-          let w=wx*jac*authored_disk_weights_y[j]*0.5*(bounds.y-bounds.x)/(3.141592653589793*dot(l,ld));
+          let yw=authored_disk_yw(j);let y=0.5*(bounds.x+bounds.y)+0.5*(bounds.y-bounds.x)*yw.x;let ld=authored_disk_direction(l,t,b,sr,x,y);
+          let w=wx*jac*yw.y*0.5*(bounds.y-bounds.x)/(3.141592653589793*dot(l,ld));
           if k==0u {df+=w*diffuse*max(dot(nDiffuse,ld),0.0)/3.141592653589793;}
           else {sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}
         }

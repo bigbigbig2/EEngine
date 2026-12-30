@@ -41,10 +41,9 @@ import {
   opaqueDeferredHalfResGiWgsl
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 import {
-  giEdgeStabilizeWgsl,
-  giScreenProbeOctSpatialShWgsl,
-  giScreenProbeScreenResolveWgsl
-} from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+  srcGiSpatialProjectShWgsl,
+  srcGiTraceC1Wgsl
+} from "../../.test-dist/shaders/gi/src_gi.js";
 import { giSurfaceCacheOwnerWgsl } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import {
   detectDirectionalSpecularOcclusion,
@@ -329,7 +328,6 @@ test("H/M5 Track C: V3 closed-cavity energy-conserving metallic bounce albedo & 
   assert.match(GI_SURFACE_CACHE_LEGACY_QUERY_WGSL, /fn gi_surface_cache_bounce_albedo/);
   assert.doesNotMatch(cacheWgsl, /fn gi_surface_cache_bounce_albedo/);
   assert.match(cacheWgsl, /fn gi_surface_cache_eval_albedos/);
-  assert.match(giScreenProbeScreenResolveWgsl(), /let field=gi_current_source_plane_field/);
-  assert.match(giEdgeStabilizeWgsl(), /let dn = geoN - pN;/);
-  assert.match(giScreenProbeOctSpatialShWgsl(8), /probeNearVis/);
+  assert.match(srcGiTraceC1Wgsl(), /gi_screen_trace/);
+  assert.match(srcGiSpatialProjectShWgsl(true), /myNearVisCos/);
 });

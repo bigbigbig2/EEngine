@@ -27,11 +27,11 @@ verifies:
     - engine/src/render/assets/clouds/source.json
     - engine/src/render/gi/GiSceneQuery.ts
     - engine/src/render/gi/GiWorldSdf.ts
-    - engine/src/render/gi/GiScreenProbes.ts
-    - engine/tests/oracle/reference/gi-world-sdf-legacy-trace.mjs (retired independent reference)
-    - engine/src/shaders/gi/gi_screen_probe.ts
+    - engine/src/render/gi/SrcGiRuntime.ts
+    - engine/tests/oracle/reference/gi-world-sdf-legacy-trace.mjs
+    - engine/src/shaders/gi/src_gi.ts
     - engine/src/shaders/gi/gi_watertight.ts
-    - engine/tests/oracle/reference/retired-gi_probe_transport.mjs (independent reference)
+    - engine/tests/oracle/reference/retired-gi_probe_transport.mjs
     - engine/src/gpu/SparseTileClosurePoolAbi.ts
     - engine/src/shaders/native/micro_vis_attr.ts
     - engine/src/shaders/foliage/sw_omm.ts

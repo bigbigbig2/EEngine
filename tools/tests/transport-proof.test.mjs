@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { giForwardPathBytes } from "../../engine/.test-dist/shaders/gi/gi_forward_incident.js";
 import {
   GI_MEDIUM_CERT_HEADER_VEC4S,
   GI_MEDIUM_IDENTITY_VERSION
@@ -26,9 +25,10 @@ test("SECONDARY_CENSUS_SCHEMA matches WGSL FgiPath and GiPathMedium v3 ABI word-
   assert.equal(SECONDARY_CENSUS_SCHEMA.mediumCertHeaderVec4s, GI_MEDIUM_CERT_HEADER_VEC4S);
   for (const dielectric of [false, true]) {
     for (const medium of [false, true]) {
+      const archivedV3Words = 16 + (dielectric ? 36 : 0) + (medium ? 16 : 0);
       assert.equal(
         expectedPackedSecondaryPathWords(dielectric, medium),
-        giForwardPathBytes(dielectric, medium) / 4,
+        archivedV3Words,
         `mismatch for dielectric=${dielectric} medium=${medium}`
       );
     }

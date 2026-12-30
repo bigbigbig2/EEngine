@@ -46,8 +46,9 @@ fn gi_screen_unproject(uv: vec2f, z: f32, invVP: mat4x4f) -> vec3f {
 }
 
 fn gi_screen_linear_depth(z: f32, invProj: mat4x4f) -> f32 {
-  let clip = invProj * vec4f(0.0, 0.0, z, 1.0);
-  return abs(clip.z / clip.w);
+  let cz = fma(invProj[2].z, z, invProj[3].z);
+  let cw = fma(invProj[2].w, z, invProj[3].w);
+  return abs(cz / cw);
 }
 
 fn gi_screen_depth_at_mip(
@@ -163,20 +164,34 @@ fn gi_screen_trace(
         all(origin.xy > vec2f(0.0)) && all(origin.xy < vec2f(1.0)) &&
         origin.z > 0.0 && origin.z < 1.0 && !all(abs(direction.xy) < vec2f(1e-7)) {
       let dims0 = vec2f(ext);
+      let invDims0 = vec2f(1.0) / dims0;
+      let hasDirX = abs(direction.x) > 1e-9;
+      let hasDirY = abs(direction.y) > 1e-9;
+      let hasDirZ = direction.z < -1e-9;
+      let invDirX = select(0.0, 1.0 / direction.x, hasDirX);
+      let invDirY = select(0.0, 1.0 / direction.y, hasDirY);
+      let invDirZ = select(0.0, 1.0 / direction.z, hasDirZ);
       let floorOff = select(vec2f(1.0), vec2f(0.0), direction.xy < vec2f(0.0));
-      let uvOff = (0.005 / dims0) * select(vec2f(1.0), vec2f(-1.0), direction.xy < vec2f(0.0));
-      let initPlane = (floor(origin.xy * dims0) + floorOff) / dims0 + uvOff;
+      let uvOff = (0.005 * invDims0) * select(vec2f(1.0), vec2f(-1.0), direction.xy < vec2f(0.0));
+      let initPlane = (floor(origin.xy * dims0) + floorOff) * invDims0 + uvOff;
       var tInit = vec2f(1e30);
-      if abs(direction.x) > 1e-9 { tInit.x = (initPlane.x - origin.x) / direction.x; }
-      if abs(direction.y) > 1e-9 { tInit.y = (initPlane.y - origin.y) / direction.y; }
+      if hasDirX { tInit.x = (initPlane.x - origin.x) * invDirX; }
+      if hasDirY { tInit.y = (initPlane.y - origin.y) * invDirY; }
       var dist = max(min(tInit.x, tInit.y), 0.0);
       var pos = origin + direction * dist;
       var mip = 0;
       let towardCamera = direction.z > 0.0;
-      let maxSteps = select(24u, 12u, towardCamera);
+      let spanPx = max(abs(direction.x) * dims0.x, abs(direction.y) * dims0.y);
+      let baseSteps = select(24u, 12u, towardCamera);
+      let maxSteps = select(
+        select(baseSteps, select(12u, 8u, towardCamera), maxDistance <= 1.2),
+        0u,
+        spanPx < 2.0
+      );
       let nearestMip0Dims = textureDimensions(nearestDepth, 0);
+      let invNearestMip0Dims = vec2f(1.0) / max(vec2f(nearestMip0Dims), vec2f(1.0));
 
-      missReason = 3u; // exhausted iteration count unless an explicit exit below
+      missReason = select(3u, 12u, spanPx < 2.0); // exhausted iteration count unless an explicit exit below
       for (var iter = 0u; iter < maxSteps; iter++) {
         if !all(pos.xy > vec2f(0.0)) || !all(pos.xy < vec2f(1.0)) ||
             pos.z <= 0.0 || pos.z >= 1.0 || dist >= 1.0 {
@@ -184,16 +199,19 @@ fn gi_screen_trace(
           break;
         }
         steps += 1u;
-        let mipDims = select(max(nearestMip0Dims >> vec2u(u32(max(mip - 1, 0))), vec2u(1u)), ext, mip == 0);
-        let cellF = pos.xy * vec2f(mipDims);
+        let mipShift = u32(max(mip - 1, 0));
+        let mipDims = select(max(nearestMip0Dims >> vec2u(mipShift), vec2u(1u)), ext, mip == 0);
+        let mipDimsF = vec2f(mipDims);
+        let invMipDimsF = select(min(invNearestMip0Dims * f32(1u << mipShift), vec2f(1.0)), invDims0, mip == 0);
+        let cellF = pos.xy * mipDimsF;
         let cell = clamp(vec2i(cellF), vec2i(0), vec2i(mipDims) - vec2i(1));
         let surfZ = gi_screen_depth_at_mip(cell, mip, fullDepth, nearestDepth);
-        let xyPlane = (floor(cellF) + floorOff) / vec2f(mipDims) + uvOff;
+        let xyPlane = (floor(cellF) + floorOff) * invMipDimsF + uvOff;
         var inter = vec3f(1e30);
-        if abs(direction.x) > 1e-9 { inter.x = (xyPlane.x - origin.x) / direction.x; }
-        if abs(direction.y) > 1e-9 { inter.y = (xyPlane.y - origin.y) / direction.y; }
-        if direction.z < -1e-9 && surfZ > 0.0 {
-          inter.z = (surfZ - origin.z) / direction.z;
+        if hasDirX { inter.x = (xyPlane.x - origin.x) * invDirX; }
+        if hasDirY { inter.y = (xyPlane.y - origin.y) * invDirY; }
+        if hasDirZ && surfZ > 0.0 {
+          inter.z = (surfZ - origin.z) * invDirZ;
         }
         let nearest = min(min(inter.x, inter.y), inter.z);
         let above = surfZ < pos.z;

@@ -155,7 +155,6 @@
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "files": [
-            "engine/tests/unit/startup-optical-receipt.test.mjs",
             "engine/tests/contract/frame-completion-evidence.test.mjs"
           ]
         },
@@ -562,16 +561,13 @@
         "engine/src/gpu/LightDatabase.ts",
         "engine/src/render/surface/NativeSurface.ts",
         "engine/src/render/lighting/LocalLightWorkGenerator.ts",
-        "engine/src/render/gi/GiScreenProbes.ts",
+        "engine/src/render/gi/SrcGiRuntime.ts",
         "engine/src/render/reflections/HybridReflectionsRuntime.ts",
         "engine/src/render/lighting/SolidGlassRefractionPass.ts",
         "engine/src/gpu/GPUVolumetrics.ts",
-        "engine/src/render/gi/SecondaryTransport.ts",
         "engine/src/render/gi/GiSceneQuery.ts",
         "engine/src/render/gi/GiExactTrace.ts",
         "engine/src/render/gi/GiSceneMaterials.ts",
-        "engine/src/render/gi/ForwardIncident.ts",
-        "engine/src/render/lighting/GlassSecondaryTransport.ts",
         "engine/src/render/lighting/SunShadowPass.ts",
         "engine/src/render/lighting/OpaqueDeferredLightingPass.ts",
         "engine/src/render/lighting/RefractiveCausticsPass.ts"
@@ -580,12 +576,9 @@
         "engine/src/gpu/GpuLocalLightWorkAbi.ts",
         "engine/src/render/gi/GiSurfaceCache.ts",
         "engine/src/render/reflections/SssrAbi.ts",
-        "engine/src/shaders/gi/gi_screen_probe.ts",
+        "engine/src/shaders/gi/src_gi.ts",
         "engine/src/shaders/gi/gi_cwbvh8.ts",
-        "engine/src/shaders/gi/gi_scene_query.ts",
-        "engine/src/shaders/gi/gi_forward_incident.ts",
-        "engine/src/shaders/gi/gi_forward_secondary.ts",
-        "engine/src/shaders/lighting/glass_secondary_transport.ts"
+        "engine/src/shaders/gi/gi_scene_query.ts"
       ],
       "physicalContracts": [
         {
@@ -1198,8 +1191,8 @@
             "engine/tests/contract/material-closure-v2.test.mjs",
             "engine/tests/contract/local-light-work.test.mjs",
             "engine/tests/contract/sssr.test.mjs",
-            "engine/tests/unit/gi-screen-probe.test.mjs",
-            "engine/tests/contract/secondary-transport-cmu1.test.mjs",
+            "engine/tests/unit/src-gi.test.mjs",
+            "engine/tests/unit/gi-surface-cache-key.test.mjs",
             "tools/tests/transport-proof.test.mjs"
           ]
         },
@@ -1215,21 +1208,7 @@
           "kind": "GPU_ORACLE",
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "p1-refl-hit-light"
-        },
-        {
-          "id": "t-source",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-reflection-directional"
-        },
-        {
-          "id": "t-glass",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "glass-hit-identity"
+          "name": "sssr-production"
         },
         {
           "id": "t-local",
@@ -1237,27 +1216,6 @@
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "name": "local-light-work"
-        },
-        {
-          "id": "t-proof",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-transport-product-proof"
-        },
-        {
-          "id": "t-shader-source",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-transport-shaders"
-        },
-        {
-          "id": "t-source-height",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-source-height-world"
         },
         {
           "id": "t-direct-estimator",
@@ -1281,25 +1239,11 @@
           "name": "core-tc3-dynamic-local-shadow"
         },
         {
-          "id": "t-forward",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-forward-incident"
-        },
-        {
           "id": "t-medium",
           "kind": "GPU_ORACLE",
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "name": "fog-directional-incident"
-        },
-        {
-          "id": "t-alpha-gate",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-reflection-alpha"
         },
         {
           "id": "t-oit",
@@ -1333,39 +1277,11 @@
           "scope": 241
         },
         {
-          "id": "t-receiver-capacity",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-t-receiver-capacity"
-        },
-        {
-          "id": "t-secondary-source",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-secondary-source"
-        },
-        {
           "id": "t-direct-demand",
           "kind": "GPU_ORACLE",
           "availability": "EXISTS",
           "authorization": "STAGE_APPROVAL_REQUIRED",
           "name": "transport-direct-demand"
-        },
-        {
-          "id": "t-glass-shared-source",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-glass-authored-source"
-        },
-        {
-          "availability": "EXISTS",
-          "kind": "GPU_ORACLE",
-          "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-glass-ordered-solid",
-          "id": "t-glass-ordered-solid"
         }
       ],
       "natural": [
@@ -1403,8 +1319,7 @@
         "engine/src/gpu/ResourceAccounting.ts",
         "engine/src/framegraph/CompiledFrameGraphCache.ts",
         "engine/src/render/temporal/GpuRadiometryPass.ts",
-        "engine/src/shaders/sssr/sssr_temporal.ts",
-        "engine/src/render/lighting/GlassSecondaryTransport.ts"
+        "engine/src/shaders/sssr/sssr_temporal.ts"
       ],
       "physicalContracts": [
         {

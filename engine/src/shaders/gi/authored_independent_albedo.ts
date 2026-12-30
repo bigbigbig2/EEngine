@@ -14,13 +14,24 @@ export function authoredIndependentCacheEnergy(kind:number,roughness:number):num
   if(!table)return 0;
   const t=Math.max(0,Math.min(1,roughness))*64,i=Math.min(63,Math.floor(t));return table[i]!+(table[i+1]!-table[i]!)*(t-i);
 }
-export const AUTHORED_INDEPENDENT_CACHE_ENERGY_WGSL=/* wgsl */ `
-const ee_cache_ggx=array<f32,65>(${GGX.map(v=>v.toFixed(7)).join(',')});
-const ee_cache_beckmann=array<f32,65>(${BECKMANN.map(v=>v.toFixed(7)).join(',')});
+function emitZeroSpillCacheLutWgsl(name: string, table: readonly number[]): string {
+  const cases: string[] = [];
+  for (let i = 0; i < table.length; i += 4) {
+    const v0 = (table[i] ?? 1.0).toFixed(7);
+    const v1 = (table[i + 1] ?? table[i] ?? 1.0).toFixed(7);
+    const v2 = (table[i + 2] ?? table[i] ?? 1.0).toFixed(7);
+    const v3 = (table[i + 3] ?? table[i] ?? 1.0).toFixed(7);
+    cases.push(`    case ${i >>> 2}u: { q = vec4f(${v0}, ${v1}, ${v2}, ${v3}); }`);
+  }
+  return `fn ${name}(idx: u32) -> f32 {\n  var q = vec4f(1.0);\n  switch (idx >> 2u) {\n${cases.join("\n")}\n    default: {}\n  }\n  return select(select(q.x, q.y, (idx & 1u) != 0u), select(q.z, q.w, (idx & 1u) != 0u), (idx & 2u) != 0u);\n}`;
+}
+export const AUTHORED_INDEPENDENT_CACHE_ENERGY_WGSL = /* wgsl */ `
+${emitZeroSpillCacheLutWgsl("ee_cache_ggx_at", GGX)}
+${emitZeroSpillCacheLutWgsl("ee_cache_beckmann_at", BECKMANN)}
 fn ee_cache_independent_energy(kind:u32,r:f32)->f32{
   if kind!=1u&&kind!=2u {return 0.0;}
   let t=clamp(r,0.0,1.0)*64.0;let i=min(63u,u32(t));let f=t-f32(i);
-  if kind==1u {return mix(ee_cache_ggx[i],ee_cache_ggx[i+1u],f);}
-  return mix(ee_cache_beckmann[i],ee_cache_beckmann[i+1u],f);
+  if kind==1u {return mix(ee_cache_ggx_at(i),ee_cache_ggx_at(i+1u),f);}
+  return mix(ee_cache_beckmann_at(i),ee_cache_beckmann_at(i+1u),f);
 }
 `;

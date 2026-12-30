@@ -48,40 +48,23 @@ export const SSSR_WORK_SURFACE_BYTES = 16;
 export const REFL_HIT_RECORD_BYTES = 8;
 /** Number of direction-roughness-depth ray-coherence bins (`16` octant × `2` depth × `2` roughness). */
 export const REFL_BIN_COUNT = 64;
-/** Hit kind tags packed in `ReflHitRecord.w1[0..2]`. */
-export const REFL_HIT_KIND = Object.freeze({
-  missOct: 0,
-  screenHiz: 1,
-  cwbvh8Tri: 2,
-  worldSdf: 3,
-  skyEscape: 4
-} as const);
 /** Legacy mirror item size constant preserved for unit contract helpers. */
 export const SSSR_MIRROR_ITEM_BYTES = 32;
 export const SSSR_MIRROR_QUEUE_MAX = 4096;
 
-/** Dynamic world-miss queue capacity (covers full work-pixel count with zero truncation). */
-export function sssrMirrorQueueCapacity(tiles: number): number {
-  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, Math.floor(tiles * 10.5)), 85680);
-}
 /** Counters + 64-bin histogram/offsets/cursors for BOTH primary scatter AND post-Hi-Z miss compaction:
  *  [0]=activeTiles, [1]=cwbvhMissCount, [2]=sdfMissCount, [3]=secTileCount,
  *  [4..67]=binHist[64], [68]=totalTraceRays, [72..135]=binOffsets[64], [136..199]=binCursors[64],
  *  [200..263]=missBinHist[64], [264..327]=missBinOffsets[64], [328..391]=missBinCursors[64] -> 400 u32 = 1600 B. */
 export const SSSR_COUNT_BYTES = 1636; // through actual ordinary coarse fallback count (408)
-/** Actual current-chart estimate subset, disjoint from exact completion. */
-export const REFL_PROVISIONAL_ESTIMATE_OFFSET=400*4;
 /** Actual ordinary coarse query population, accepted scene-radiance hits, exact fallback. */
-export const REFL_COARSE_ATTEMPT_OFFSET=406*4;
-export const REFL_COARSE_ACCEPT_OFFSET=407*4;
-export const REFL_COARSE_FALLBACK_OFFSET=408*4;
-/** Cumulative GPU world-fallback reflection ray demand across primary and secondary batches. */
-export const REFL_WORLD_WORK_COUNT_OFFSET = 392 * 4;
+export const REFL_COARSE_ATTEMPT_OFFSET = 406 * 4;
+export const REFL_COARSE_ACCEPT_OFFSET = 407 * 4;
+export const REFL_COARSE_FALLBACK_OFFSET = 408 * 4;
 /** Actual medium pending samples; not cleared by secondary continuation. */
-export const REFL_MEDIUM_PENDING_OFFSET=396*4;
+export const REFL_MEDIUM_PENDING_OFFSET = 396 * 4;
 /** True compact continuation still owing physical transport after current service. */
-export const REFL_SHARED_TAIL_DEBT_OFFSET=397*4;
-export const SSSR_TRACE_ARGS_BYTES = 16;
+export const REFL_SHARED_TAIL_DEBT_OFFSET = 397 * 4;
 export const REFL_RAY_ENTRY_BYTES = 8;
 /** HitLight chunk size (24,576 = 3 x 8,192):
  *  - Reduces overflow chunk count 3x (72 -> 24 @ 1080p, 36 -> 12 @ 0.67x) to cut empty ExecuteIndirect barriers
@@ -116,7 +99,6 @@ export const REFL_SDF_ARGS_OFFSET = 16;
 export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 32;
 export const SSSR_TRACE_RAYS_ARGS_OFFSET = 48;
 export const REFL_SCATTER_ARGS_OFFSET = 64;
-export const REFL_WORLD_SHADE_ARGS_OFFSET = 80;
 export const REFL_COARSE_ARGS_OFFSET = 96;
 export const REFL_COMPACT_ARGS_OFFSET = 112;
 export const REFL_SEC_DENOISE_ARGS_OFFSET = 128;
@@ -137,17 +119,13 @@ export function selectReflectionWorldRoute(geometryReady: boolean, virtualMateri
  *  - Clearcoat secondary base lobe traced up to `base_alpha < max_alpha` (not hard-cut at r < 0.22). */
 export const REFL_CWBVH8_MAX_ROUGHNESS = 0.55;
 export const REFL_CWBVH8_MAX_ALPHA = Math.fround(REFL_CWBVH8_MAX_ROUGHNESS * REFL_CWBVH8_MAX_ROUGHNESS);
-export const REFL_SECONDARY_MAX_ROUGHNESS = 0.55;
 /** Sentinel packed `r32uint` value (`0u`, matches WebGPU zero-init!) encoding `conf = 0`; valid black encodes as `0x08000000u` (exp=1, rgb=0 -> exact 0.0). */
 export const REFL_RADIANCE_INVALID_U32 = 0;
 /** Compact GPU blue-noise table (`128x128 x 2 u8` = 32 KiB, down from 819,200 B). */
 export const REFL_NOISE_COMPACT_BYTES = 128 * 128 * 2;
 export const REFL_CWBVH_GEO_MAT_BYTES = 16;
-/** 48 B (`3 x vec4u`) shaded HitLight record (mat0..3, direct9e5+coat+bounce2_rad+bounce2_meta, bounce2_pos+n). */
-export const REFL_CWBVH_SHADED_BYTES = 48;
 export const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_NOISE_BYTES = REFL_NOISE_COMPACT_BYTES;
-export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
 const REFL_HITLIGHT_CHUNK_SIZE: u32 = ${REFL_HITLIGHT_CHUNK_SIZE}u;
@@ -571,15 +549,6 @@ fn sssr_work_normal(surface: SssrWorkSurface) -> vec3f {
 }
 `;
 
-export const SSSR_MIRROR_ITEM_WGSL = /* wgsl */ `
-struct SssrMirrorItem {
-  origin: vec3f,
-  packed_tile: u32,
-  direction: vec3f,
-  mask_alpha: u32,
-}
-`;
-
 export interface SssrMemorySettings {
   readonly maxBytes?: number;
   readonly ownerMaxBytes?: number;
@@ -895,9 +864,6 @@ export function planSssrCapacity(
     ownedBytes
   });
 }
-
-export const planHybridReflectionsCapacity = planSssrCapacity;
-export const resolveHybridReflectionsMemorySettings = resolveSssrMemorySettings;
 
 export function resolveReflectionCapacity(
   width: number,

@@ -291,27 +291,23 @@ export class WorldSceneQuery {
   get activeInlineQuery(): GiSceneQuery | null {
     // No consumer may escape the command-local qualification by looking
     // directly at the retained resource owner.
-    const snapshot=this.lastSnapshot;
-    if(this.stopped||snapshot===null||snapshot.command.closed||!snapshot.ready||
-      snapshot.generation!==this.lease?.generation||snapshot.inlineQuery===null||
-      !snapshot.inlineQuery.leasesValid)return null;
+    const snapshot = this.lastSnapshot;
+    if (
+      this.stopped ||
+      snapshot === null ||
+      (snapshot.command.closed && !snapshot.command.wasSubmitted) ||
+      !snapshot.ready ||
+      snapshot.generation !== this.lease?.generation ||
+      snapshot.inlineQuery === null ||
+      !snapshot.inlineQuery.leasesValid
+    ) {
+      return null;
+    }
     return snapshot.inlineQuery;
   }
 
   get materials(): GiSceneMaterials | null {
     return this.stopped ? null : this.materialsOwner;
-  }
-
-  get materialsRevisionCurrent(): number {
-    return this.materialsRevision;
-  }
-
-  get materialsContentRevisionCurrent(): number {
-    return this.materialsContentRevision;
-  }
-
-  get materialsIdentityCurrent(): number {
-    return this.materialsIdentity;
   }
 
   get byteLength(): number {
@@ -324,83 +320,6 @@ export class WorldSceneQuery {
       (this.inlineAlphaBatch?.ownedBytes ?? 0) +
       (this.ordinalOmmBuffer?.size ?? 0)
     );
-  }
-
-  /** The batch grows only to actual consumer-domain admission, constrained by
-   * the existing Native coverage capacity and hardware storage/dispatch limits.
-   * Multiple views and all direct shadow consumers serialize reuse in their
-   * existing frame command, never own a second geometry/material publication. */
-  /** Read-only current already-published alpha capacity. No growth or query
-   * feedback is triggered by a prospective shared reflection workset. */
-  admittedInlineAlphaCapacity(snapshot:WorldSceneQuerySnapshot):number {
-    const batch=this.inlineAlphaBatch,query=snapshot.inlineQuery;
-    if(this.stopped||snapshot!==this.lastSnapshot||snapshot.command.closed||!query||
-       !this.inlineAlphaDemand||!batch?.valid||!snapshot.coverageMaterials)return 0;
-    return batch.withWpo===query.hasWindGeometry&&batch.partial===query.hasMissingSubtrees
-      ?Math.min(batch.capacity,snapshot.coverageMaterials.materials.capacity):0;
-  }
-
-  /** Classifies prospective inline alpha reservation into exact bytes,
-   * temporary snapshot/profile pending-dependency, or permanent capacity limit. */
-  reflectionAlphaReservationQuote(
-    snapshot: WorldSceneQuerySnapshot,
-    wanted: number
-  ): number | "pending-dependency" | "unsupported-capability" {
-    const query = snapshot.inlineQuery;
-    const coverage = snapshot.coverageMaterials;
-    if (
-      this.stopped ||
-      snapshot !== this.lastSnapshot ||
-      !query ||
-      !query.valid ||
-      !coverage ||
-      !coverage.materials.valid ||
-      !this.inlineAlphaDemand
-    ) {
-      return "pending-dependency";
-    }
-    const profile = String(query.hasWindGeometry) + "/" + String(query.hasMissingSubtrees);
-    if (profile !== this.inlineAlphaProfile) {
-      return "pending-dependency";
-    }
-    const lim = this.graphics.device.limits;
-    const cap = Math.ceil(wanted / 64) * 64;
-    if (
-      cap > coverage.materials.capacity ||
-      cap * GI_SCENE_HIT_BYTES > Math.min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) ||
-      cap > lim.maxComputeWorkgroupsPerDimension * 32
-    ) {
-      return "unsupported-capability";
-    }
-    const b = this.inlineAlphaBatch;
-    if (b?.valid && b.withWpo === query.hasWindGeometry && b.partial === query.hasMissingSubtrees && b.capacity >= cap) {
-      return b.anyHitFrontierBytes;
-    }
-    // An in-flight job is charged by the device governor until publication.
-    if (this.inlineAlphaPending) {
-      return 0;
-    }
-    return GiInlineShadowAlphaBatch.allocationBytes(this.graphics.device, cap);
-  }
-
-  /** Actual existing coverage product may prepare its independent alpha
-   * storage before next View command. Never registers old command bindings. */
-  reflectionAlphaReservationBytes(snapshot:WorldSceneQuerySnapshot,wanted:number):number {
-    const quote = this.reflectionAlphaReservationQuote(snapshot, wanted);
-    return typeof quote === "number" ? quote : Infinity;
-  }
-  get reflectionAlphaPreparation():Promise<void>|null{return this.inlineAlphaPending;}
-  reserveReflectionAlpha(
-    snapshot: WorldSceneQuerySnapshot,
-    wanted: number,
-    reservation?: GpuVramGroupReservation
-  ): boolean {
-    if (this.reflectionAlphaReservationBytes(snapshot, wanted) === Infinity) {
-      return false;
-    }
-    const q = snapshot.inlineQuery!;
-    const coverage = snapshot.coverageMaterials!;
-    return (this.ensureInlineAlphaBatch(wanted, coverage, q, reservation)?.capacity ?? 0) >= wanted;
   }
 
   private ensureInlineAlphaBatch(

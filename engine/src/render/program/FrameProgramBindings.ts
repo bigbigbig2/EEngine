@@ -1,6 +1,5 @@
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { GiRendererFrame } from "../gi/GiRenderer.js";
-import type { StartupOpticalReceipt } from "./StartupOpticalReceipt.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { HybridReflectionsRuntime } from "../reflections/HybridReflectionsRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
@@ -26,14 +25,6 @@ import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.
 /** Only physical, frame-local objects belong here; none enter the topology key. */
 export type SceneFrameBindings = Readonly<{
   kind: "scene";
-  /** Allocated only until actual first complete optical frame is committed. */
-  startupOpticalReceipt?: StartupOpticalReceipt;
-  /** Exact first presentation remains the startup eligibility witness. Warm
-   * explicitly provisional products are evaluated by their actual quality. */
-  startupOpticalQualificationRequired?: boolean;
-  /** Actual nonempty strict GPU product already completed in this session;
-   * unrelated pending domains do not force ordinary current work to stay exact. */
-  startupOrdinaryOpticalDomains?:Readonly<{reflection:boolean;glass:boolean}>;
   /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
   gi?: GiRendererFrame | null;
   /** Shared half-res previous-frame lit HDR + depth history consumed by GI & Reflections. */
@@ -58,7 +49,6 @@ export type SceneFrameBindings = Readonly<{
   ambientOcclusionFarRadiusMeters?: number;
   screenSpaceReflections: Readonly<ScreenSpaceReflectionsSettings>;
   reflections: HybridReflectionsRuntime | null;
-  secondaryTransport?:import("../gi/SecondaryTransport.js").SecondaryTransport;
   secondaryMediumBounds?:import("../gi/SecondaryMediumBounds.js").SecondaryMediumBounds;
   /** A ready OFF deferred sibling consumes this exact still-live material publication, not old SSSR. */
   reflectionOffPublication?: object;

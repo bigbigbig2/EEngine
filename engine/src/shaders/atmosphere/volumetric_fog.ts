@@ -520,11 +520,12 @@ fn fog_sharc_find_slot(p: vec3f, axis: u32, lod: u32) -> i32 {
   seed = fog_sharc_combine(seed, lod * 2246822519u);
   let raw_cs = fog_sharc_mix32(seed ^ 0x9e3779b9u) | 1u;
   let checksum = select(raw_cs, 3u, raw_cs == 1u);
-  let primary = seed % FOG_SHARC_CAPACITY;
+  let precise_cap = FOG_SHARC_CAPACITY - 1024u;
+  let primary = seed % precise_cap;
   let cell_meta = (axis & 7u) | ((lod & 7u) << 3u);
   let geom_len = arrayLength(&fog_sharc_geometry);
   for (var probe = 0u; probe < 8u; probe++) {
-    let slot = (primary + probe) % FOG_SHARC_CAPACITY;
+    let slot = 1024u + (primary + probe) % precise_cap;
     let existing = fog_sharc_keys[slot];
     if (existing == FOG_SHARC_KEY_EMPTY) {
       return -1;

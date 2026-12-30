@@ -9,7 +9,7 @@ import {
 } from "../../.test-dist/gpu/PipelineCompilationQueue.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../.test-dist/gpu/PreparedPipeline.js";
 import { GiSurfaceCache } from "../../.test-dist/render/gi/GiSurfaceCache.js";
-import { GiScreenProbes } from "../../.test-dist/render/gi/GiScreenProbes.js";
+import { SrcGiRuntime } from "../../.test-dist/render/gi/SrcGiRuntime.js";
 import { OpaqueDeferredLightingPass } from "../../.test-dist/render/lighting/OpaqueDeferredLightingPass.js";
 import { BloomPass } from "../../.test-dist/render/passes/BloomPass.js";
 import {
@@ -279,18 +279,20 @@ test("R1.02: GiSurfaceCache compiles strictly the active world mode with zero le
   }
 });
 
-test("R1.02: GiScreenProbes compiles strictly the active world-trace path and hot-switches cleanly without missing PSOs", async () => {
+test("R1.02: SrcGiRuntime compiles strictly the active environment mode and hot-switches cleanly without missing PSOs", async () => {
   const { device, labels } = createRecordingDevice(16);
-  const probes = await GiScreenProbes.create(device, undefined, { octSize: 8, physical: true, worldMode: "cwbvh8" });
+  const probes = await SrcGiRuntime.create(device, undefined, { physical: true });
   await drainDeviceQueue(device);
-  assert.ok(labels.some((l) => l.includes("world shade CWBVH-8")), "CWBVH-8 probe shade must compile");
-  assert.ok(!labels.some((l) => l === "GI/screen probe world trace"), "Unreachable SDF probe trace must not compile in Background");
-  assert.equal(probes.isReadyFor("performance", true, true), true);
-  // Hot-toggle to SDF mode: isReadyFor returns false until SDF compiles, then true
-  assert.equal(probes.isReadyFor("performance", true, false), false);
+  assert.ok(labels.includes("SRC-GI/placeProbes"), "SRC-GI placeProbes must compile");
+  assert.ok(labels.includes("SRC-GI/traceC1") && labels.includes("SRC-GI/traceC2") && labels.includes("SRC-GI/traceC3"), "SRC-GI cascade trace PSOs must compile");
+  assert.ok(labels.includes("SRC-GI/spatialProjectSh/phys"), "Active physical SH projection must compile");
+  assert.ok(!labels.includes("SRC-GI/spatialProjectSh/auth"), "Inactive authored SH projection must not compile in cold start");
+  assert.equal(probes.isReadyFor(true), true);
+  // Hot-toggle to authored mode: isReadyFor returns false until authored SH compiles, then true
+  assert.equal(probes.isReadyFor(false), false);
   await drainDeviceQueue(device);
-  assert.equal(probes.isReadyFor("performance", true, false), true);
-  assert.equal(labels.filter((l) => l === "GI/screen probe world trace").length, 1);
+  assert.equal(probes.isReadyFor(false), true);
+  assert.equal(labels.filter((l) => l === "SRC-GI/spatialProjectSh/auth").length, 1);
   await probes.retire();
 });
 
@@ -338,12 +340,12 @@ test("R1.02: OpaqueDeferredLightingPass compiles zero speculative opposite-flag 
   // Only the two needed env variants (GI=1 and GI=0 warmup) with active ambientFill=1 and sunShadows=1:
   const envLabels = labels.filter((l) => l.startsWith("Opaque deferred env-gi/"));
   assert.equal(envLabels.length, 4, `Expected exactly 2 env profiles x (main + wave spill), got: ${envLabels.join(", ")}`);
-  assert.ok(envLabels.every((l) => l.includes("/1/1/0/") && l.includes("/1/0/1/0/0")), "No opposite sunShadows=0 or ambientFill=0 background twins");
+  assert.ok(envLabels.every((l) => l.includes("/1/1/0/") && l.includes("/1/0/0/0/0")), "No opposite sunShadows=0 background twins");
   // Exact VBAO 3:4:0 (directional), never 2:4:0
   assert.ok(labels.some((l) => l.includes("VBAO half-res (3:4:0)")));
   assert.ok(!labels.some((l) => l.includes("VBAO half-res (2:4:0)")));
   // Exact MegaLightsV2: ShadeLitStoch/1/1/0 (no punctual), ZERO DetDirect, ZERO LocalVsmStoch
-  assert.ok(labels.some((l) => l === "Opaque deferred MegaLightsV2 ShadeLitStoch/1/1/0"));
+  assert.ok(labels.some((l) => l.startsWith("Opaque deferred MegaLightsV2 ShadeLitStoch/1/1/0")));
   assert.ok(!labels.some((l) => l.includes("ShadeLitStoch/1/1/1")));
   assert.ok(!labels.some((l) => l.includes("MegaLightsV2 DetDirect")));
   assert.ok(!labels.some((l) => l.includes("LocalVsmStoch")));
