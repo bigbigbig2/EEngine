@@ -137,6 +137,8 @@ export interface HybridReflectionsFrameInput {
   readonly depth: GPUTexture;
   /** Previous frame full-res depth for zero-`work_surface` temporal disocclusion validation. */
   readonly previousDepth?: GPUTexture;
+  /** Previous committed frame linear HDR (Rec.2020 * previousExposure) for crisp on-screen Hi-Z hit shading. */
+  readonly previousHdr?: GPUTexture;
   /** Shared FrameProgram `nearest-depth` (`rg32float`, logical mips 1..6, half extent). */
   readonly nearestDepth: GPUTexture;
   readonly atmosphere?: PhysicalEnvironmentView | null;
@@ -341,6 +343,7 @@ export class HybridReflectionsRuntime {
   private readonly dummyAuthoredEnv: GPUTexture;
   private readonly dummyAuthoredEnvView: GPUTextureView;
   private readonly dummyRt0: GPUTexture;
+  private readonly dummyPrevHdr: GPUTexture;
   private readonly dummyReflectionLobes: GPUTexture;
   private readonly dummyCloudParams: GPUBuffer;
   private readonly dummyCloudBsm: GPUTexture;
@@ -484,6 +487,8 @@ export class HybridReflectionsRuntime {
     this.dummyAuthoredEnvView = this.dummyAuthoredEnv.createView();
     this.dummyRt0 = device.createTexture({ label: "Refl/dummy RT0", size: [1, 1], format: OPAQUE_DEFERRED_RT0_FORMAT, usage: GPUTextureUsage.TEXTURE_BINDING });
     this.track(this.dummyRt0, "texture", 4);
+    this.dummyPrevHdr = device.createTexture({ label: "Refl/dummy prev HDR", size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.track(this.dummyPrevHdr, "texture", 8);
     this.dummyReflectionLobes = device.createTexture({
       label: "Refl/no extended lobes",
       size: [1, 1],
@@ -572,8 +577,11 @@ export class HybridReflectionsRuntime {
           storage(6, false),
           sampled(7, "uint"),
           uniform(8),
+          sampled(9, "unfilterable-float"),
           sampled(10, "unfilterable-float"),
-          storage(12, false)
+          sampled(11, "depth"),
+          storage(12, false),
+          storage(13, false)
         ]
       });
       const traceHizG3Layout = device.createBindGroupLayout({
@@ -1167,7 +1175,11 @@ export class HybridReflectionsRuntime {
       input.diagnostic !== undefined,
       1,
       input.capture !== undefined,
-      settings.reflectionResolution
+      settings.reflectionResolution,
+      false,
+      Boolean(input.secondaryExact),
+      Boolean(input.secondaryExtended),
+      Boolean(input.sharedTransport)
     );
     this.validateInputs(input, capacity);
     const debugBytes =
@@ -1191,6 +1203,9 @@ export class HybridReflectionsRuntime {
       set.capacity.height !== input.height ||
       set.capacity.rate !== capacity.rate ||
       set.capacity.traceMode !== capacity.traceMode ||
+      set.capacity.secondaryExact !== capacity.secondaryExact ||
+      set.capacity.secondaryExtended !== capacity.secondaryExtended ||
+      set.capacity.sharedTransport !== capacity.sharedTransport ||
       set.capacity.secondaryLayout.maxSecondaryTiles !== capacity.secondaryLayout.maxSecondaryTiles
     ) {
       const charge = capacity.activeBytes - SSSR_NOISE_BYTES - debugBytes;
@@ -1918,6 +1933,16 @@ export class HybridReflectionsRuntime {
     classifyPass.dispatchWorkgroupsIndirect(set.args, REFL_SCATTER_ARGS_OFFSET);
     classifyPass.end();
 
+    const prevDepthTex =
+      input.previousDepth &&
+      input.previousDepth.width === input.width &&
+      input.previousDepth.height === input.height
+        ? input.previousDepth
+        : input.depth;
+    const prevHdrTex =
+      input.previousHdr && input.previousDepth
+        ? input.previousHdr
+        : this.dummyPrevHdr;
     const traceHizG0 = this.groups.create(this.device, {
       layout: this.programs.traceHizG0Layout,
       entries: [
@@ -1930,8 +1955,11 @@ export class HybridReflectionsRuntime {
         { binding: 6, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 7, resource: reflectionLobes },
         { binding: 8, resource: { buffer: set.args } },
+        { binding: 9, resource: this.view(prevHdrTex) },
         { binding: 10, resource: this.view(input.gbufRt0 ?? this.dummyRt0) },
-        { binding: 12, resource: { buffer: set.rayAndMissBuf } }
+        { binding: 11, resource: this.view(prevDepthTex) },
+        { binding: 12, resource: { buffer: set.rayAndMissBuf } },
+        { binding: 13, resource: { buffer: input.previousExposure, size: 4 } }
       ]
     });
     const traceHizG3 = this.groups.create(this.device, {
@@ -2013,12 +2041,6 @@ export class HybridReflectionsRuntime {
     };
     encodeTraceAndWorld();
     // ── Pass Scope 4 (Scope 185): Refl/Denoise (Full-Res Temporal + R9 + Secondary Clearcoat Temporal) ──
-    const prevDepthTex =
-      input.previousDepth &&
-      input.previousDepth.width === input.width &&
-      input.previousDepth.height === input.height
-        ? input.previousDepth
-        : input.depth;
     const denoiseG0 = this.groups.create(this.device, {
       layout: this.programs.denoiseG0Layout,
       entries: [
@@ -2180,7 +2202,7 @@ export class HybridReflectionsRuntime {
     // secondary history into the full trace-pixel bank before the next batch can overwrite the pool.
     for (const [batchIndex, batchGroup] of prepareSecondaryGroups.entries()) {
       encoder.clearBuffer(set.counts, 0, 12);
-      encoder.clearBuffer(set.counts, 16, 784);
+      encoder.clearBuffer(set.counts, 16, 1040);
       encoder.clearBuffer(set.counts, 1572, 12);
 
       const secondaryPreparePass = beginNativeComputePass(encoder, 388, { label: "Refl/PrepareSecondaryBatch" });
@@ -2511,6 +2533,7 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummySourceInstances);
       this.releaseResource(this.dummyAuthoredEnv);
       this.releaseResource(this.dummyRt0);
+      this.releaseResource(this.dummyPrevHdr);
 
       this.releaseResource(this.dummyReflectionLobes);
       this.releaseResource(this.dummyCloudParams);

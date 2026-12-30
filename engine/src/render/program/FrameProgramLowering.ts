@@ -2364,6 +2364,7 @@ function compileSceneGraph(
               gbufFrameIndex: frame.frameIndex,
               depth: texture(result.frame.depth),
               previousDepth: frame.previousDepth?.gpu_texture,
+              previousHdr: frame.nativeTaa.lastOutputTexture ?? undefined,
               nearestDepth: texture(builtHzb!),
               atmosphere:request.environmentSource==="physical"||frame.fog?.enabled===true?frame.environment:null,
               environmentSpecular:
@@ -3509,8 +3510,14 @@ function compileSceneGraph(
             preFogOpaqueHdr,
             opaqueDepth,
             outputHdr,
-            skySpecIbl: f.environment?.ibl?.views.specular ?? null,
-            skyDiffIbl: f.environment?.ibl?.views.diffuse ?? null,
+            skySpecIbl:
+              f.environment?.ibl?.views.specular ??
+              f.view.environment.lights.authoredIbl.views.specular ??
+              null,
+            skyDiffIbl:
+              f.environment?.ibl?.views.diffuse ??
+              f.view.environment.lights.authoredIbl.views.diffuse ??
+              null,
             skyScale: 1.0,
             sharedShadow:
               shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,

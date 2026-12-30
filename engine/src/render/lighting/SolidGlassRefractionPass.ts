@@ -485,19 +485,25 @@ export class SolidGlassRefractionPass {
   }
   private ensureTraceRecordsBuffer(command:GPUCommandContext,width:number,height:number,source:GlassSourceDirectory,deltaDirection:boolean,maxTilesHint?:number):{readonly buf:GPUBuffer;readonly maxTiles:number} {
     const fullScreenTiles8 = Math.max(64, Math.ceil(width / 8) * Math.ceil(height / 8));
-    const hint8 = maxTilesHint !== undefined && maxTilesHint > 0 ? Math.min(fullScreenTiles8, maxTilesHint + 128) : fullScreenTiles8;
-    const requested = Math.min(fullScreenTiles8, Math.max(MIN_TRACE_RECORD_TILES, hint8));
-    const fullScreenTiles = fullScreenTiles8;
-    let bucketTiles = Math.min(fullScreenTiles, MIN_TRACE_RECORD_TILES);
-    while (bucketTiles < requested && bucketTiles < fullScreenTiles) {
-      bucketTiles = Math.min(fullScreenTiles, bucketTiles * 2);
+    const maxBindingBytes = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+    const perTileBytes = GLASS_TRACE_TILE_BYTES + (deltaDirection ? GLASS_TRACE_TILE_BYTES / GLASS_TRACE_RECORD_VEC4S : 0);
+    const maxAdmissibleTiles = Math.floor((maxBindingBytes - source.words.byteLength) / perTileBytes);
+    if (maxAdmissibleTiles < 64) {
+      throw new RangeError("Glass actual trace records plus complete source directory exceed admitted storage size");
+    }
+    const maxTilesCap = Math.min(fullScreenTiles8, maxAdmissibleTiles);
+    const hint8 = maxTilesHint !== undefined && maxTilesHint > 0 ? Math.min(maxTilesCap, maxTilesHint + 128) : maxTilesCap;
+    const requested = Math.min(maxTilesCap, Math.max(MIN_TRACE_RECORD_TILES, hint8));
+    let bucketTiles = Math.min(maxTilesCap, MIN_TRACE_RECORD_TILES);
+    while (bucketTiles < requested && bucketTiles < maxTilesCap) {
+      bucketTiles = Math.min(maxTilesCap, bucketTiles * 2);
     }
     const resizeTiles=this.traceRecordsBuf===null||this.traceRecordTiles<bucketTiles||(this.traceRecordTiles>bucketTiles*2&&bucketTiles>=MIN_TRACE_RECORD_TILES);
-    const tileCapacity=resizeTiles?bucketTiles:this.traceRecordTiles;
+    const tileCapacity=Math.min(maxTilesCap, resizeTiles?bucketTiles:this.traceRecordTiles);
     const traceLimit=tileCapacity*GLASS_TRACE_TILE_BYTES;
     const deltaBytes=deltaDirection?traceLimit/GLASS_TRACE_RECORD_VEC4S:0;
     const neededBytes=traceLimit+deltaBytes+source.words.byteLength;
-    if(neededBytes>Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize)){
+    if(neededBytes>maxBindingBytes){
       throw new RangeError("Glass actual trace records plus complete source directory exceed admitted storage size");
     }
     if(resizeTiles||this.traceRecordDeltaDirection!==deltaDirection||this.traceRecordsBuf===null||this.traceRecordsBytes<neededBytes||this.traceRecordsBytes>neededBytes*2){
@@ -1123,9 +1129,19 @@ export class SolidGlassRefractionPass {
 
     const groups16X = Math.max(1, Math.ceil(input.width / 16));
     const maxSliceGroups16 = Math.min(9984, Math.min(groups16X, 256) * 76);
-    // NEVER allow a single slice's worst-case tile count to exceed traceRec.maxTiles; otherwise wide water
-    // planes (e.g. barcelona pool covering >50% of 1080p) overflow active_tiles and drop foreground reflections!
-    const maxSliceTiles8 = Math.min(traceRec.maxTiles, 35840);
+    const fullScreenTiles8 = Math.max(64, Math.ceil(input.width / 8) * Math.ceil(input.height / 8));
+    // When the conservative CPU refractive-tile upper bound fits strictly inside traceRec.maxTiles
+    // (which includes +128 padding + power-of-2 rounding + GPU slot < max_tiles guard), classify the
+    // viewport in a single pass instead of splitting sparse window/crystal scenes into 4-34 slices.
+    // Only slice by traceRec.maxTiles when wide water/glass exceeds the admitted trace-record buffer.
+    const hintFitsInBuffer =
+      input.maxActiveTilesHint !== undefined &&
+      input.maxActiveTilesHint > 0 &&
+      input.maxActiveTilesHint <= traceRec.maxTiles;
+    const maxSliceTiles8 = Math.min(
+      hintFitsInBuffer ? fullScreenTiles8 : traceRec.maxTiles,
+      35840
+    );
     const slices = planSolidGlassTileSlices(
       input.width,
       input.height,

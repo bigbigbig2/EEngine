@@ -165,6 +165,9 @@ fn refl_shade_with_sharc(
   if (slot < 0 && baseLod > 0u) {
     slot = refl_sharc_find_at_lod(p, axis, baseLod - 1u);
   }
+  if (slot < 0 && baseLod + 2u <= 4u) {
+    slot = refl_sharc_find_at_lod(p, axis, baseLod + 2u);
+  }
   var eInd = vec3f(0.0);
   var eLoc = vec3f(0.0);
   var sunV = 0.0;
@@ -1041,8 +1044,11 @@ ${REFL_SHARC_READONLY_WGSL(1, hasSharc)}
 @group(0) @binding(6) var<storage, read> current_exposure: array<f32>;
 @group(0) @binding(7) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(8) var<uniform> work_args: SssrIndirectWork;
+@group(0) @binding(9) var prev_hdr: texture_2d<f32>;
 @group(0) @binding(10) var gbuf_rt0: texture_2d<f32>;
+@group(0) @binding(11) var prev_depth: texture_depth_2d;
 @group(0) @binding(12) var<storage, read> ray_miss_buf: array<vec2u>;
+@group(0) @binding(13) var<storage, read> previous_exposure: array<f32>;
 
 ${air ? `@group(2) @binding(6) var air_aerial_lut: texture_3d<f32>;` : ""}
 ${
@@ -1285,25 +1291,56 @@ fn main(
       if (hit_z > 0.0 && hit_z <= 1.0 && deferred_is_valid_pixel(hit_rt2.y, frame.dimensions.w)) {
         let hp = frame.inv_view_projection * vec4f(huv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit_z, 1.0);
         let p_hit = hp.xyz / max(hp.w, 1.0e-6);
-        let hit_n = deferred_oct_decode(unpack2x16snorm(hit_rt2.x));
-        let d0 = textureLoad(gbuf_rt0, hit_px, 0);
-        let s1 = textureLoad(gbuf_rt1, hit_px, 0);
-        let base_col = d0.rgb * d0.rgb;
-        let hit_f0 = s1.rgb * s1.rgb;
-        let hit_rough = deferred_decode_base_roughness(s1.a);
-        let is_metal = max(hit_f0.r, max(hit_f0.g, hit_f0.b)) > 0.12;
-        let diff_albedo = select(base_col, base_col * 0.12, is_metal);
-        let lit709 = refl_shade_with_sharc(
-          p_hit,
-          hit_n,
-          -world_dir,
-          diff_albedo,
-          hit_f0,
-          hit_rough,
-          chosen_alpha,
-          d0.a,
-          vec3f(0.0)
-        );
+        var lit709 = vec3f(0.0);
+        var used_prev_hdr = false;
+        let has_fog_flag = (frame.work.w & 1u) != 0u;
+        let prev_hdr_dims = textureDimensions(prev_hdr);
+        if (!has_fog_flag && frame.state.z != 0u && prev_hdr_dims.x > 1u) {
+          let prev_exp = previous_exposure[0];
+          if (prev_exp > 1.0e-6) {
+            let pclip = frame.previous_view_projection * vec4f(p_hit, 1.0);
+            if (pclip.w > 1.0e-4) {
+              let pndc = pclip.xy / pclip.w;
+              let puv = pndc * vec2f(0.5, -0.5) + vec2f(0.5);
+              let prz = pclip.z / pclip.w;
+              if (all(puv >= vec2f(0.002)) && all(puv <= vec2f(0.998)) && prz > 0.0 && prz <= 1.0) {
+                let pd_dims = textureDimensions(prev_depth);
+                let pd_px = clamp(vec2i(puv * vec2f(pd_dims)), vec2i(0), vec2i(pd_dims) - vec2i(1));
+                let pd = textureLoad(prev_depth, pd_px, 0);
+                if (pd > 0.0 && pd <= 1.0 && abs(pd - prz) <= max(pd * 0.025, 4.0e-5)) {
+                  let ph_px = clamp(vec2i(puv * vec2f(prev_hdr_dims)), vec2i(0), vec2i(prev_hdr_dims) - vec2i(1));
+                  let prev_rgb2020 = textureLoad(prev_hdr, ph_px, 0).rgb;
+                  let cand709 = sssr_to709(prev_rgb2020 / prev_exp);
+                  if (sssr_finite3(cand709)) {
+                    lit709 = clamp(cand709, vec3f(0.0), vec3f(256.0));
+                    used_prev_hdr = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!used_prev_hdr) {
+          let hit_n = deferred_oct_decode(unpack2x16snorm(hit_rt2.x));
+          let d0 = textureLoad(gbuf_rt0, hit_px, 0);
+          let s1 = textureLoad(gbuf_rt1, hit_px, 0);
+          let base_col = d0.rgb * d0.rgb;
+          let hit_f0 = s1.rgb * s1.rgb;
+          let hit_rough = deferred_decode_base_roughness(s1.a);
+          let is_metal = max(hit_f0.r, max(hit_f0.g, hit_f0.b)) > 0.12;
+          let diff_albedo = select(base_col, base_col * 0.12, is_metal);
+          lit709 = refl_shade_with_sharc(
+            p_hit,
+            hit_n,
+            -world_dir,
+            diff_albedo,
+            hit_f0,
+            hit_rough,
+            chosen_alpha,
+            d0.a,
+            vec3f(0.0)
+          );
+        }
         let med = refl_apply_media(world_origin, p_hit, hit.position.xy, distance, lit709);
         if (med.w > 0.5) {
           rad709 = med.rgb;
@@ -1580,7 +1617,7 @@ ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0), partial)}
 ${giWorldEnvironmentWgsl(air)}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident) : ""}
 ${REFL_SHARC_READONLY_WGSL(3, hasSharc)}
@@ -1681,7 +1718,7 @@ fn main(
     let view_depth = max(-view_origin.z, 0.1);
     ray_o = world_origin + geom_normal * max(0.004, view_depth * 0.0012);
   }
-  let compact_hit = rfr_trace_compact(ray_o, world_dir, 0.004, 1.0e30, 5u, 0xffffffffu, false, false, false, lane);
+  let compact_hit = rfr_trace_compact(ray_o, world_dir, 0.004, 1.0e30, 3u, 0xffffffffu, false, false, false, lane);
   let exp_cur = current_exposure[0];
 
   var rad709 = vec3f(0.0);
@@ -1730,13 +1767,18 @@ fn main(
     out_conf = med.w;
     out_dist = hit.hitT;
     out_ord = compact_hit.y & 0x00ffffffu;
-  } else {
+  } else if (compact_hit.y == 0xffffffffu) {
     let sky709 = max(gi_environment(world_origin, world_dir), vec3f(0.0));
     let med_sky = refl_apply_escape_media(world_origin, world_dir, sky709);
     rad709 = med_sky.rgb;
     out_conf = med_sky.w;
     out_sky = true;
     out_sky_frac = 1.0;
+  } else {
+    // 0xfffffffeu (GI_COMPACT_UNRESOLVED): never fabricate escaped sky on unresolved queries.
+    rad709 = vec3f(0.0);
+    out_conf = 0.0;
+    out_dist = -1.0;
   }
 
   refl_write_raw_output(

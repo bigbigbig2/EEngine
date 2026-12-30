@@ -35,7 +35,7 @@ struct GlassPostHit {
 }
 
 fn glass_decode_world_record(record: vec4u, instance_count: u32, triangle_count: u32) -> GlassPostHit {
-  let valid = gi_compact_hit_valid(record) && record.y < instance_count && record.z < triangle_count;
+  let valid = gi_compact_hit_valid(record) && record.y < instance_count && (((record.z & 0x80000000u) != 0u) || record.z < triangle_count);
   return GlassPostHit(valid, bitcast<f32>(record.x), unpack2x16unorm(record.w), record.y, record.z);
 }
 `;
