@@ -782,9 +782,9 @@ export class SrcGiRuntime {
     }
     const cascadeDirGroups = fullCascadeWarmup
       ? 64
-      : cameraMoved || input.frameIndex < 12
+      : cameraMoved
         ? 8
-        : res.staticFrames < 8
+        : res.staticFrames < 2
           ? 4
           : 2;
 
@@ -937,6 +937,10 @@ export class SrcGiRuntime {
             { binding: 2, resource: { buffer: res.traceHitsBuf } },
             { binding: 3, resource: { buffer: res.c1UnsortedBuf } },
             { binding: 4, resource: { buffer: res.c1SortStateBuf } },
+            { binding: 5, resource: { buffer: input.camera } },
+            { binding: 6, resource: depthView },
+            { binding: 7, resource: nearestView },
+            { binding: 8, resource: rt2View },
           ],
         })
       : null;

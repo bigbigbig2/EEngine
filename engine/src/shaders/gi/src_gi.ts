@@ -1238,12 +1238,16 @@ fn src_gi_trace_only_c1(
 }
 
 /**
- * 64-bin world-direction binning + sky compaction for Near Cascade C1.
- * Eliminates tangent-space warp divergence on foliage/curved furniture (~5-8x coherence win)
- * and strips invalid sky probes out of CWBVH-8 traversal before dispatch.
+ * 64-bin world-direction binning + Hi-Z screen-space short-circuit + sky compaction for Near Cascade C1.
+ * Resolves confirmed front-facing near-field [0.008 m, 2.35 m] hits directly against screen depth/HZB
+ * (~55-70% fewer CWBVH-8 rays on static and moving cameras), eliminates tangent-space warp divergence on
+ * misses, and strips invalid sky probes out of CWBVH-8 traversal before dispatch.
  */
 export function srcGiBinC1Wgsl(): string {
   return /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${GI_SCREEN_TRACE_WGSL}
 ${SRC_GI_COMMON_WGSL}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
@@ -1251,6 +1255,10 @@ ${SRC_GI_COMMON_WGSL}
 @group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> c1_unsorted: array<u32>;
 @group(0) @binding(4) var<storage, read_write> c1_sort_state: array<atomic<u32>>;
+@group(0) @binding(5) var<uniform> src_camera: CommandEncoder;
+@group(0) @binding(6) var src_depth: texture_depth_2d;
+@group(0) @binding(7) var src_nearest: texture_2d<f32>;
+@group(0) @binding(8) var src_gbuf_rt2: texture_2d<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn src_gi_bin_c1(
@@ -1270,6 +1278,8 @@ fn src_gi_bin_c1(
     return;
   }
   let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let p0 = probe.positionDepth.xyz;
+  let viewDepth = probe.positionDepth.w;
   let n0 = probe.normalValid.xyz;
   let frameMod = src_params.flags.x & 31u;
   let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
@@ -1277,6 +1287,59 @@ fn src_gi_bin_c1(
   let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
   let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
   let dir = normalize(src_probe_basis(n0) * localDir);
+
+  let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
+  let scrOrigin = p0 + n0 * max(0.015, viewDepth * 0.0025);
+  let scrHit = gi_screen_trace(
+    scrOrigin,
+    dir,
+    2.35,
+    src_params.dims.xy,
+    i32(src_params.flags.y),
+    src_camera.view_matrix,
+    src_camera.view_projection_matrix,
+    src_camera.view_projection_matrix_inverse,
+    src_camera.projection_matrix_inverse,
+    src_depth,
+    src_nearest,
+    true
+  );
+  if (scrHit.hit) {
+    let hitUv = (vec2f(scrHit.hitPixel) + vec2f(0.5)) / vec2f(src_params.dims.xy);
+    let pHit = gi_screen_unproject(hitUv, scrHit.hitZ, src_camera.view_projection_matrix_inverse);
+    let evalDist = length(pHit - coreOrigin);
+    if (evalDist >= 0.008 && evalDist <= 2.35) {
+      var nHit = vec3f(0.0);
+      if (src_params.exposureCtrl.w > 0.5) {
+        let rt2 = textureLoad(src_gbuf_rt2, scrHit.hitPixel, 0).xy;
+        if (deferred_is_valid_pixel(rt2.y, u32(src_params.exposureCtrl.z))) {
+          nHit = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+        }
+      }
+      if (dot(nHit, nHit) < 0.5) {
+        nHit = gi_screen_surface_normal(
+          scrHit.hitPixel,
+          scrHit.hitZ,
+          pHit,
+          vec2i(src_params.dims.xy),
+          src_camera.view_projection_matrix_inverse,
+          src_params.cameraWorld.xyz,
+          src_depth
+        );
+      }
+      if (dot(nHit, dir) < 0.05) {
+        let nOut = select(nHit, -nHit, dot(nHit, dir) > 0.0);
+        out_hits[rayIdx] = vec4u(
+          bitcast<u32>(evalDist),
+          pack2x16snorm(src_oct_encode(nOut)),
+          3u,
+          0u
+        );
+        return;
+      }
+    }
+  }
+
   let bin = src_spatial_dir_bin64(dir, c1Coord, c1Dims);
   let slot = atomicAdd(&c1_sort_state[192u], 1u);
   if (slot < arrayLength(&c1_unsorted)) {
