@@ -1,6 +1,6 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { captureTapArmed } from "../../devtools/CaptureTaps.js";
-import { nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
+import { isNativeSurfaceRgbDebugMode, nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
 import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isSssrProfile, type SssrProfile } from "../reflections/SssrAbi.js";
 import type { ScreenSpaceReflectionResolution } from "../reflections/ScreenSpaceReflectionsSettings.js";
@@ -1089,12 +1089,13 @@ export function frameUsesDeferredGBuffer(request: {
   activeSets: readonly number[];
   debugView?: RenderDebugView;
 }): boolean {
+  const debugMode = nativeSurfaceDebugMode(request.debugView);
   return (
     request.hasLit &&
     !request.bootstrapShading &&
     (request.hasOpaqueLit ?? request.hasLit) &&
     request.activeSets.length > 0 &&
-    nativeSurfaceDebugMode(request.debugView) === 0
+    (debugMode === 0 || isNativeSurfaceRgbDebugMode(debugMode))
   );
 }
 

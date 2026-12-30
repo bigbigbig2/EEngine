@@ -1168,16 +1168,16 @@ fn tr_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
   return w4.xyz / max(w4.w, 1.0e-7);
 }
 
-// Pure depth-only 12-step exponential crossing (~26 m reach) + 1-step secant screen-space reflection test (returns hit pixel or -1).
+// Pure depth-only 16-step exponential crossing (~45 m reach) + 1-step secant screen-space reflection test (returns hit pixel or -1).
 fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> vec2i {
   var prev_t = 0.04;
   var prev_diff = 1.0;
   var has_prev = false;
   var cur_t = 0.08;
-  // Hoist affine projection outside the 12-step screen-march loop (1 FMA per step instead of 16 FMAs).
+  // Hoist affine projection outside the 16-step screen-march loop (1 FMA per step instead of 16 FMAs).
   let clip_start = params.view_proj * vec4f(p_start, 1.0);
   let clip_dir = params.view_proj * vec4f(refl_dir, 0.0);
-  for (var s = 0u; s < 12u; s++) {
+  for (var s = 0u; s < 16u; s++) {
     let clip = clip_start + clip_dir * cur_t;
     if (clip.w <= 1.0e-4) {
       break;
@@ -1192,10 +1192,10 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
     let s_rz = textureLoad(opaque_depth, spx, 0);
     if (s_rz > 0.0 && s_rz <= 1.0) {
       let diff = ray_rz - s_rz;
-      if (abs(diff) <= max(s_rz * 0.012, 2.5e-5)) {
+      if (abs(diff) <= max(s_rz * 0.014, 3.0e-5)) {
         return spx;
       }
-      if (has_prev && prev_diff > 0.0 && diff <= 0.0 && (-diff) <= max(s_rz * 0.24, 0.0045)) {
+      if (has_prev && prev_diff > 0.0 && diff <= 0.0 && (-diff) <= max(s_rz * 0.28, 0.006)) {
         let alpha = clamp(prev_diff / max(prev_diff - diff, 1.0e-6), 0.0, 1.0);
         let t_hit = mix(prev_t, cur_t, alpha);
         let clip_h = clip_start + clip_dir * t_hit;
@@ -1206,7 +1206,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
           if (all(uv_h >= vec2f(0.003)) && all(uv_h <= vec2f(0.997))) {
             let spx_h = clamp(vec2i(uv_h * vec2f(dims)), vec2i(0), vec2i(dims) - vec2i(1));
             let srz_h = textureLoad(opaque_depth, spx_h, 0);
-            if (srz_h > 0.0 && abs(rz_h - srz_h) <= max(srz_h * 0.018, 4.0e-5)) {
+            if (srz_h > 0.0 && abs(rz_h - srz_h) <= max(srz_h * 0.022, 5.0e-5)) {
               return spx_h;
             }
           }
@@ -1216,7 +1216,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       prev_diff = diff;
       has_prev = true;
     }
-    cur_t = cur_t * 1.62 + 0.06;
+    cur_t = cur_t * 1.48 + 0.05;
   }
   return vec2i(-1, -1);
 }
@@ -1399,22 +1399,20 @@ fn main(
         var need_world_refl = false;
         if ((params.dims_flags.z & 1u) != 0u && (params.dims_flags.z & 16u) == 0u && rough < 0.28) {
           let refl_dir = reflect(-v_dir, n1);
-          let r_f0 = select(f1, (2.0 * f1) / max(1.0 + f1, 1.0e-4), thin0);
           if (delta_glass || shi_core_cfg.offsets2.w != 0u) {
             // Source singular lobe has actual geometric reflection support.
             // No screen/cube substitution when its true ray is required.
             need_world_refl=!delta_glass||dot(ng1,refl_dir)>=0.0;
             if !need_world_refl {refl_code=GLASS_BLOCKED;}
-          } else if (room_v_sky < 0.75 || refl_dir.y < 0.35 || r_f0 >= 0.038) {
-            let refl_origin = p_entry + ng1 * 0.002;
+          } else {
+            // Always try fast screen-space reflection first; on miss, trace exact world CWBVH-8
+            // reflection for all smooth glass & water surfaces (rough < 0.24) so low-IOR water
+            // pools and architectural glass never lose their sky/wall/pavilion mirror reflections.
+            let refl_origin = p_entry + ng1 * 0.004;
             let ssr_px = tr_try_screen_reflection_px(refl_origin, refl_dir, dims);
-            let is_arch_pane0 = !delta_glass && raw_slab <= 0.045;
             if (ssr_px.x >= 0) {
               refl_code = 0x80000000u | ((u32(ssr_px.y) & 0x3fffu) << 15u) | (u32(ssr_px.x) & 0x7fffu);
-            } else if (rough < 0.24 && (r_f0 >= 0.09 || !is_arch_pane0)) {
-              // On thin architectural panes (<= 45 mm) at near-normal incidence (r_f0 < 9%), SSR misses fall back cleanly
-              // to the already-computed 64-probe indoor env cube instead of firing 24 m opaque world CWBVH-8 rays.
-              // Grazing panes (r_f0 >= 9%) and thick/curved solids always trace exact world CWBVH-8 reflections.
+            } else if (rough < 0.24) {
               need_world_refl = true;
             }
           }
@@ -1613,12 +1611,16 @@ fn main(
             let n1_aux = select(n_s_aux, -n_s_aux, dot(n_s_aux, v_d_aux) < 0.0);
             let ng1_aux = select(n_g_aux, -n_g_aux, dot(n_g_aux, v_d_aux) < 0.0);
             if (phase == 2u) {
-              q_o = p_e_aux + ng1_aux * 0.002;
+              q_o = p_e_aux + ng1_aux * 0.004;
               q_d = reflect(-v_d_aux, n1_aux);
-              q_t_min = 0.002;
+              q_t_min = 0.004;
               q_t_max = 1.0e30;
-              q_mask = 7u;
-              q_filter = 0xffffffffu;
+              // Non-delta water/glass reflections query opaque + alpha-tested geometry (3u) and exclude
+              // primary_ordinal so bumped water ripples never self-intersect and pavilion glass panes
+              // don't black out reflections behind them into GLASS_UNRESOLVED.
+              let is_delta_aux = (primary_flags & 256u) != 0u;
+              q_mask = select(3u, 7u, is_delta_aux);
+              q_filter = select(0x80000000u | primary_ordinal, 0xffffffffu, is_delta_aux);
             } else if ((primary_flags & 64u) != 0u) {
               let p_sh = ray_o + ray_d * max(d_internal - 0.006, 0.0);
               q_o = p_sh;
@@ -2976,8 +2978,11 @@ fn main(
         refl_p1 = p_rf;
         refl_resolved = true;
       }
-    } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED || refl_code==GLASS_BLOCKED) {
+    } else if (refl_code == GLASS_BLOCKED) {
       refl_resolved = true;
+    } else if (refl_code == GLASS_UNRESOLVED || refl_code == GLASS_DEFERRED) {
+      // Leave refl_resolved = false so sky/env fallback provides clean radiance instead of pitch-black voids.
+      refl_resolved = false;
     } else if (refl_code == GLASS_WORLD && (params.dims_flags.z & 16u) == 0u) {
       post_r = glass_decode_world_record(trace_records_in[rec_base + 4u], shi_core_cfg.counts.x, shi_core_cfg.offsets1.w << 7u);
       if(!post_r.valid){optical_pending=true;}

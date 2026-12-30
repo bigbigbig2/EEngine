@@ -99,8 +99,8 @@ interface Pending {
   budgetBlocked?:boolean;
 }
 
-export const GI_LEASE_MAX_BYTES_PERFORMANCE = 192 * 1024 * 1024;
-export const GI_LEASE_MAX_BYTES_QUALITY = 256 * 1024 * 1024;
+export const GI_LEASE_MAX_BYTES_PERFORMANCE = 256 * 1024 * 1024;
+export const GI_LEASE_MAX_BYTES_QUALITY = 384 * 1024 * 1024;
 function estimateTopReserveBytes(instanceCount: number): number {
   const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, instanceCount)));
   return leafCount * 64 + 2 * 1024 * 1024;
@@ -412,7 +412,7 @@ export function estimateProductsFitGiInlineCache(
   }
   const maxBinding = device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
   const maxWorkgroups = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
-  const queryBytes = Math.max(16 * 1024 * 1024, Math.min(maxQueryBytes, Math.floor(maxBinding * 0.75)));
+  const queryBytes = Math.max(16 * 1024 * 1024, maxQueryBytes);
   let totalLeafClusters = 0;
   let totalLeafPrimitives = 0;
   for (const product of products) {
@@ -590,10 +590,9 @@ export class GiSceneLease {
       this.failure = undefined;
       throw error;
     }
-    const maxBindingBudget = Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75);
     const queryBytes = Math.max(
       16 * 1024 * 1024,
-      Math.min(input.maxQueryBytes ?? GI_LEASE_MAX_BYTES_PERFORMANCE, maxBindingBudget)
+      input.maxQueryBytes ?? GI_LEASE_MAX_BYTES_PERFORMANCE
     );
     const budgetExpanded=queryBytes>this.lastQueryBytes;
     if (budgetExpanded) {

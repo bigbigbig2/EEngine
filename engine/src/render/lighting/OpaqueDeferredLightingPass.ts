@@ -58,10 +58,13 @@ import {
   MEGALIGHTS_V2_PARAMS_BYTES,
   MEGALIGHTS_V2_RAY_END_BIAS_M,
   MEGALIGHTS_V2_RAY_REQ_BYTES_PER_HALF_PIXEL,
+  MEGALIGHTS_V2_SORT_BINS,
+  megaLightsV2BinScatterWgsl,
   megaLightsV2Cwbvh8TraceWgsl,
   megaLightsV2InlineAlphaResolveWgsl,
   megaLightsV2DetDirectWgsl,
   megaLightsV2LitIndirectFinalizeWgsl,
+  megaLightsV2LocalVsmStochWgsl,
   megaLightsV2ReblurLiteWgsl,
   megaLightsV2WideDiffuseFilterWgsl,
   megaLightsV2ShadeLitStochWgsl,
@@ -180,8 +183,8 @@ interface EnvPipelineEntry {
 }
 
 const COMPUTE = GPUShaderStage.COMPUTE;
-const ML_COUNTS_RESET = new Uint32Array([0, 0, 0, 0]);
-const ML_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
+const ML_COUNTS_RESET = new Uint32Array(4 + MEGALIGHTS_V2_SORT_BINS);
+const ML_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
 const LOCAL_VSM_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 const LOCAL_VSM_MASK_INDIRECT_RESET = new Uint32Array(24);
 LOCAL_VSM_MASK_INDIRECT_RESET[1] = 1;
@@ -253,6 +256,8 @@ export class OpaqueDeferredLightingPass {
   private readonly megaLightsV2DetDirectPipelines = new Map<string, LocalPipelineEntry>();
   private readonly megaLightsV2StochRayGenPipelines = new Map<boolean, LocalPipelineEntry>();
   private megaLightsV2TraceFinalizePipeline: LocalPipelineEntry | null = null;
+  private megaLightsV2BinScatterPipeline: LocalPipelineEntry | null = null;
+  private megaLightsV2LocalVsmStochPipeline: LocalPipelineEntry | null = null;
   private megaLightsV2LitFinalizePipeline: LocalPipelineEntry | null = null;
   private readonly megaLightsV2TracePipelines = new Map<string, LocalPipelineEntry>();
   private readonly megaLightsAlphaResolve = new Map<boolean,LocalPipelineEntry>();
@@ -283,6 +288,7 @@ export class OpaqueDeferredLightingPass {
   private megaV2PrevUnjitteredVp: Float32Array | null = null;
   private megaV2StaticFrames = 0;
   private megaV2FrameCounter = 0;
+  private megaV2LastHasDetWork = false;
   private megaV2ParamsBuffer: GPUBuffer | null = null;
   private readonly megaV2ParamsData = new ArrayBuffer(MEGALIGHTS_V2_PARAMS_BYTES);
   private megaV2PrevPreExposureBuffer: GPUBuffer | null = null;
@@ -655,6 +661,7 @@ export class OpaqueDeferredLightingPass {
         if (compactSort) {
           jobs.push(
             this.prepareMegaLightsV2TraceFinalize(PipelineCompilationPriority.Material),
+            this.prepareMegaLightsV2BinScatter(PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2LitFinalize(PipelineCompilationPriority.Material),
           );
         }
@@ -689,7 +696,10 @@ export class OpaqueDeferredLightingPass {
           hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
         });
         if (routing === "megaLightsV2") {
-          const hasDetWork = false;
+          const hasDetWork =
+            (hasLocalShadows && hasPunctualLights && !hasTransmissive) ||
+            demand?.hasDirectionalLights === true ||
+            demand?.hasUnshadowedRectAreaLights === true;
           jobs.push(
             ...(hasDetWork
               ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, PipelineCompilationPriority.Material)]
@@ -713,8 +723,12 @@ export class OpaqueDeferredLightingPass {
           if (compactSort) {
             jobs.push(
               this.prepareMegaLightsV2TraceFinalize(PipelineCompilationPriority.Material),
+              this.prepareMegaLightsV2BinScatter(PipelineCompilationPriority.Material),
               this.prepareMegaLightsV2LitFinalize(PipelineCompilationPriority.Material)
             );
+          }
+          if (compactSort && hasLocalShadows && hasPunctualLights) {
+            jobs.push(this.prepareMegaLightsV2LocalVsmStoch(PipelineCompilationPriority.Material));
           }
         }
         if (routing === "direct" || (hasTransmissive && knownCount <= 8 && demand?.hasShadowedRectAreaLights !== true)) {
@@ -1456,11 +1470,6 @@ export class OpaqueDeferredLightingPass {
     if (this.megaLightsV2TraceFinalizePipeline !== null) {
       return this.megaLightsV2TraceFinalizePipeline.ready;
     }
-    const read = (binding: number): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: COMPUTE,
-      buffer: { type: "read-only-storage" }
-    });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: COMPUTE,
@@ -1469,7 +1478,7 @@ export class OpaqueDeferredLightingPass {
     const layouts = [
       this.device.createBindGroupLayout({
         label: "MegaLightsV2/TraceFinalize/g0",
-        entries: [read(0), rw(1)]
+        entries: [rw(0), rw(1)]
       })
     ];
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
@@ -1490,6 +1499,116 @@ export class OpaqueDeferredLightingPass {
       });
     Object.assign(entry, { ready });
     this.megaLightsV2TraceFinalizePipeline = entry;
+    return ready;
+  }
+
+  private prepareMegaLightsV2BinScatter(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    if (this.megaLightsV2BinScatterPipeline !== null) {
+      return this.megaLightsV2BinScatterPipeline.ready;
+    }
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "read-only-storage" }
+    });
+    const rw = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "storage" }
+    });
+    const layouts = [
+      this.device.createBindGroupLayout({
+        label: "MegaLightsV2/BinScatter/g0",
+        entries: [read(0), rw(1)]
+      })
+    ];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      "Opaque deferred MegaLightsV2 BinScatter",
+      layouts,
+      megaLightsV2BinScatterWgsl(),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.megaLightsV2BinScatterPipeline === entry) {
+          this.megaLightsV2BinScatterPipeline = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.megaLightsV2BinScatterPipeline = entry;
+    return ready;
+  }
+
+  private prepareMegaLightsV2LocalVsmStoch(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    if (this.megaLightsV2LocalVsmStochPipeline !== null) {
+      return this.megaLightsV2LocalVsmStochPipeline.ready;
+    }
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "uniform" }
+    });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "read-only-storage" }
+    });
+    const rw = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "storage" }
+    });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      texture: { sampleType }
+    });
+    const layouts = [
+      this.device.createBindGroupLayout({
+        label: "MegaLightsV2/LocalVsmStoch/g0",
+        entries: [uniform(0), texture(1, "depth"), texture(2, "uint"), uniform(3), rw(4), read(5), read(6)]
+      }),
+      this.device.createBindGroupLayout({
+        label: "MegaLightsV2/LocalVsmStoch/g1",
+        entries: [
+          read(0),
+          read(2),
+          uniform(9),
+          texture(10, "depth"),
+          {
+            binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING,
+            visibility: COMPUTE,
+            sampler: { type: "comparison" }
+          }
+        ]
+      })
+    ];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      "Opaque deferred MegaLightsV2 LocalVsmStoch",
+      layouts,
+      megaLightsV2LocalVsmStochWgsl(),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.megaLightsV2LocalVsmStochPipeline === entry) {
+          this.megaLightsV2LocalVsmStochPipeline = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.megaLightsV2LocalVsmStochPipeline = entry;
     return ready;
   }
 
@@ -1885,6 +2004,7 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
+    const useRisk = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 9;
     return {
       layouts: [
         this.device.createBindGroupLayout({
@@ -1897,7 +2017,9 @@ export class OpaqueDeferredLightingPass {
             uniform(4),
             texture(5, "uint"),
             rw(6),
-            ...(compactSort ? [rw(7), rw(8), rw(9)] : []),read(11)
+            ...(compactSort ? [rw(7), rw(8), rw(9)] : []),
+            read(11),
+            ...(useRisk ? [read(12)] : [])
           ]
         }),
         this.device.createBindGroupLayout({
@@ -1905,7 +2027,7 @@ export class OpaqueDeferredLightingPass {
           entries: [read(0), uniform(1), read(2), read(3), uniform(4), uniform(9)]
         })
       ],
-      source: megaLightsV2StochRayGenWgsl(compactSort)
+      source: megaLightsV2StochRayGenWgsl(compactSort, false, useRisk)
     };
   }
 
@@ -2180,6 +2302,22 @@ export class OpaqueDeferredLightingPass {
     return null;
   }
 
+  private getReadyMegaLightsV2BinScatterOrKickAsync(): LocalPipelineEntry | null {
+    if (this.megaLightsV2BinScatterPipeline !== null && this.megaLightsV2BinScatterPipeline.pipeline !== undefined) {
+      return this.megaLightsV2BinScatterPipeline;
+    }
+    void this.prepareMegaLightsV2BinScatter(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
+  private getReadyMegaLightsV2LocalVsmStochOrKickAsync(): LocalPipelineEntry | null {
+    if (this.megaLightsV2LocalVsmStochPipeline !== null && this.megaLightsV2LocalVsmStochPipeline.pipeline !== undefined) {
+      return this.megaLightsV2LocalVsmStochPipeline;
+    }
+    void this.prepareMegaLightsV2LocalVsmStoch(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
   private getReadyMegaLightsV2LitFinalizeOrKickAsync(): LocalPipelineEntry | null {
     if (this.megaLightsV2LitFinalizePipeline !== null && this.megaLightsV2LitFinalizePipeline.pipeline !== undefined) {
       return this.megaLightsV2LitFinalizePipeline;
@@ -2301,7 +2439,9 @@ export class OpaqueDeferredLightingPass {
       this.megaV2IndirectBuffer === null ||
       this.megaV2Size[0] !== width ||
       this.megaV2Size[1] !== height ||
-      this.megaV2Compact !== compactSort || this.megaV2Visible!==visible
+      this.megaV2Compact !== compactSort ||
+      this.megaV2Visible !== visible ||
+      (hasDetWork && this.megaV2DetBuffer.size < megaLightsDetRadianceBufferBytes(width * height))
     ) {
       this.destroyMegaLightsV2History();
       const histBufBytes = megaLightsRadianceBufferBytes(width*height);
@@ -2353,13 +2493,18 @@ export class OpaqueDeferredLightingPass {
         "work-cache"
       );
       const idBytes = Math.max(16, samplePixels * 4);
+      const maxSingleBuf = Math.min(
+        this.device.limits?.maxBufferSize ?? 128 * 1024 * 1024,
+        this.device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024
+      );
+      const sortedIdBytes = compactSort && idBytes * 3 <= maxSingleBuf ? idBytes * 3 : idBytes;
       this.megaV2SortedIdsBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "MegaLightsV2/compact tile-sorted ray ids",
-          size: idBytes,
+          size: sortedIdBytes,
           usage: GPUBufferUsage.STORAGE
         }),
-        idBytes,
+        sortedIdBytes,
         "MegaLightsV2/compact tile-sorted ray ids",
         "MegaLightsV2",
         "work-cache"
@@ -2375,24 +2520,26 @@ export class OpaqueDeferredLightingPass {
         "MegaLightsV2",
         "work-cache"
       );
+      const countsBytes = ML_COUNTS_RESET.byteLength;
       this.megaV2CountsBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "MegaLightsV2/compact counters",
-          size: 16,
+          size: countsBytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
         }),
-        16,
+        countsBytes,
         "MegaLightsV2/compact counters",
         "MegaLightsV2",
         "work-cache"
       );
+      const indirectBytes = ML_INDIRECT_RESET.byteLength;
       this.megaV2IndirectBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "MegaLightsV2/compact indirect dispatch",
-          size: 32,
+          size: indirectBytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
         }),
-        32,
+        indirectBytes,
         "MegaLightsV2/compact indirect dispatch",
         "MegaLightsV2",
         "work-cache"
@@ -3478,19 +3625,31 @@ export class OpaqueDeferredLightingPass {
           cwbvhReady &&
           Boolean(frame.shadowQuery?.hasTransparentShadowCasters) &&
           (frame.localLightsOverlapTransparentCasters ?? true);
-        const allStochastic = true;
-        const hasDetWork = false;
         const hasDetRect = hasRectLights;
         const risk=frame.broadUncertainRisk;
         const riskReady=risk!=null&&risk.commandId===frame.command?.id&&risk.lease>0&&risk.size>=16;
         const riskEntry:GPUBindGroupEntry={binding:11,resource:riskReady?{buffer:risk.buffer,size:risk.size}:{buffer:closureCtrlBuffer}};
         const hasPunctualLights = frame.hasPunctualLocalLights ?? true;
-        const compiledDetDirect = hasDetWork
-          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(localShadows, hasDetRect)
+        const hasVsmAtlasEntry = localShadows && frame.lightingEntries.some((entry) => entry.binding === 10);
+        const wantDetWork =
+          !transmissive &&
+          ((hasVsmAtlasEntry && hasPunctualLights) ||
+            frame.hasDirectionalLights === true ||
+            frame.hasUnshadowedRectAreaLights === true);
+        const compiledDetDirect = wantDetWork
+          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(hasVsmAtlasEntry, hasDetRect)
           : null;
+        const hasDetWork = wantDetWork && compiledDetDirect !== null;
+        const allStochastic = !hasDetWork;
         const compiledRayGen = this.getReadyMegaLightsV2StochRayGenOrKickAsync(compactSort);
         const compiledTraceFinalize = compactSort ? this.getReadyMegaLightsV2TraceFinalizeOrKickAsync() : null;
+        const compiledBinScatter = compactSort ? this.getReadyMegaLightsV2BinScatterOrKickAsync() : null;
         const compiledLitFinalize = compactSort ? this.getReadyMegaLightsV2LitFinalizeOrKickAsync() : null;
+        const useRayGenRisk = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 9;
+        const compiledLocalVsmStoch =
+          compactSort && allStochastic && hasVsmAtlasEntry && useRayGenRisk && riskReady
+            ? this.getReadyMegaLightsV2LocalVsmStochOrKickAsync()
+            : null;
         const hasAlphaOmm = cwbvhReady && Boolean(frame.shadowQuery?.hasAlphaOmmShadowCasters);
         const alphaDomain=Math.ceil(frame.width/2)*(compactSort?Math.ceil(frame.height/2):frame.height);
         const alphaSource=cwbvhReady && frame.shadowQuery!.hasAlphaTestedShadowCasters && this.device.limits.maxStorageBuffersPerShaderStage>=16
@@ -3518,7 +3677,7 @@ export class OpaqueDeferredLightingPass {
           compiledTemporalPingPong === null ||
           compiledWideDiffuse === null ||
           compiledReblur === null ||
-          (compactSort && (compiledTraceFinalize === null || compiledLitFinalize === null)) ||
+          (compactSort && (compiledTraceFinalize === null || compiledBinScatter === null || compiledLitFinalize === null)) ||
           (cwbvhReady && compiledTrace === null) ||
           (needsIndependentWorld && (!cwbvhReady || compiledTrace === null)) ||
           (needsAuthoredWorld && frame.shadowQuery?.hasAlphaTestedShadowCasters && !useExactAlpha)
@@ -3547,6 +3706,7 @@ export class OpaqueDeferredLightingPass {
             frame.restirReset === true ||
             frame.temporalSeedView === undefined ||
             runTrace !== this.megaV2LastCwbvhActive ||
+            hasDetWork !== this.megaV2LastHasDetWork ||
             independentSource !== this.megaV2LastIndependentSource ||
             authoredSource !== this.megaV2LastAuthoredSource ||
             (frame.lightTopologyRevision !== undefined &&
@@ -3608,15 +3768,18 @@ export class OpaqueDeferredLightingPass {
           } else {
             this.megaV2StaticFrames = Math.min(this.megaV2StaticFrames + 1, 1024);
           }
-          const staticStep = compactSort ? 4 : 2;
-          const rawStaticAlpha = Math.max(0.008, 1.0 / (1.0 + Math.floor(this.megaV2StaticFrames / staticStep)));
+          const staticStep = compactSort ? 2 : 1;
+          const rawStaticAlpha = Math.max(
+            0.04,
+            1.0 / (1.0 + Math.min(24, Math.floor(this.megaV2StaticFrames / staticStep)))
+          );
           const adaptiveStaticAlpha =
             frame.hasMovingInstances === true ? Math.max(0.08, rawStaticAlpha) : rawStaticAlpha;
           const dynamicLightsOrCasters = lightsMoved;
           const historyAlpha = lightsMoved
             ? compactSort
-              ? 0.65
-              : 0.58
+              ? 0.68
+              : 0.60
             : !cameraStatic
               ? 0.14
               : adaptiveStaticAlpha;
@@ -3632,8 +3795,7 @@ export class OpaqueDeferredLightingPass {
               prevPreExposure,
               frameIndex:encodedFrame,
               cwbvhActive: runTrace,
-              // The deterministic owner already consumed any qualified map.
-              localVsmActive: false,
+              localVsmActive: compiledLocalVsmStoch !== null,
               riskLease:riskReady?risk.lease:0,
               temporalValid: !resetHistory,
               hasPrevDepth,
@@ -3670,7 +3832,7 @@ export class OpaqueDeferredLightingPass {
           const halfGroupsX = Math.ceil(halfW / 8);
           const rayGenGroupsY = compactSort ? Math.ceil(Math.max(1, (frame.height + 1) >> 1) / 8) : groupsY;
 
-          // Stage 1 (Scope 382): [optional DetDirect] + parallel StochRayGen (in-tile 16-bin LDS sort) + TraceIndirectFinalize.
+          // Stage 1 (Scope 382): [optional DetDirect] + parallel StochRayGen + 64-bin global sort.
           const rayGenG0 = this.bindGroups.create(this.device, {
             layout: compiledRayGen.layouts[0]!,
             entries: [
@@ -3681,7 +3843,10 @@ export class OpaqueDeferredLightingPass {
               { binding: 4, resource: { buffer: paramsBuf } },
               { binding: 5, resource: frame.deferredGbuf.reflectionLobesView },
               { binding: 6, resource: { buffer: hist.rayReqBuffer } },
-              {binding:11,resource:{buffer:hist.detBuffer}},
+              { binding: 11, resource: { buffer: hist.detBuffer } },
+              ...(useRayGenRisk
+                ? [{ binding: 12, resource: riskReady ? { buffer: risk!.buffer, size: risk!.size } : { buffer: closureCtrlBuffer } }]
+                : []),
               ...(compactSort
                 ? [
                     { binding: 7, resource: { buffer: hist.sortedIdsBuffer } },
@@ -3727,7 +3892,7 @@ export class OpaqueDeferredLightingPass {
               entries: [
                 ...frame.lightingEntries.filter((entry) => localG1Wanted.has(entry.binding)),
                 ...(hasDetRect ? this.ensureLtcLutEntries() : []),
-                ...(localShadows ? [this.ensureLocalVsmCompareEntry()] : [])
+                ...(hasVsmAtlasEntry ? [this.ensureLocalVsmCompareEntry()] : [])
               ]
             });
             prepPass.setPipeline(compiledDetDirect.pipeline!);
@@ -3740,7 +3905,7 @@ export class OpaqueDeferredLightingPass {
           prepPass.setBindGroup(0, rayGenG0);
           prepPass.setBindGroup(1, rayGenG1);
           prepPass.dispatchWorkgroups(halfGroupsX, rayGenGroupsY);
-          if (compactSort && compiledTraceFinalize !== null) {
+          if (compactSort && compiledTraceFinalize !== null && compiledBinScatter !== null) {
             const traceFinG0 = this.bindGroups.create(this.device, {
               layout: compiledTraceFinalize.layouts[0]!,
               entries: [
@@ -3751,6 +3916,43 @@ export class OpaqueDeferredLightingPass {
             prepPass.setPipeline(compiledTraceFinalize.pipeline!);
             prepPass.setBindGroup(0, traceFinG0);
             prepPass.dispatchWorkgroups(1);
+
+            const binScatterG0 = this.bindGroups.create(this.device, {
+              layout: compiledBinScatter.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: hist.countsBuffer } },
+                { binding: 1, resource: { buffer: hist.sortedIdsBuffer } }
+              ]
+            });
+            prepPass.setPipeline(compiledBinScatter.pipeline!);
+            prepPass.setBindGroup(0, binScatterG0);
+            prepPass.dispatchWorkgroupsIndirect(hist.indirectBuffer, 32);
+          }
+          if (compactSort && compiledLocalVsmStoch !== null) {
+            const localVsmG0 = this.bindGroups.create(this.device, {
+              layout: compiledLocalVsmStoch.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: frame.settings } },
+                { binding: 1, resource: depthView },
+                { binding: 2, resource: frame.deferredGbuf.rt2View },
+                { binding: 3, resource: { buffer: paramsBuf } },
+                { binding: 4, resource: { buffer: hist.rayReqBuffer } },
+                { binding: 5, resource: { buffer: hist.litIdsBuffer } },
+                { binding: 6, resource: { buffer: hist.countsBuffer } }
+              ]
+            });
+            const localVsmWanted = new Set<number>([0, 2, 9, 10]);
+            const localVsmG1 = this.bindGroups.create(this.device, {
+              layout: compiledLocalVsmStoch.layouts[1]!,
+              entries: [
+                ...frame.lightingEntries.filter((entry) => localVsmWanted.has(entry.binding)),
+                this.ensureLocalVsmCompareEntry()
+              ]
+            });
+            prepPass.setPipeline(compiledLocalVsmStoch.pipeline!);
+            prepPass.setBindGroup(0, localVsmG0);
+            prepPass.setBindGroup(1, localVsmG1);
+            prepPass.dispatchWorkgroupsIndirect(hist.indirectBuffer, 16);
           }
           prepPass.end();
 
@@ -3978,6 +4180,7 @@ export class OpaqueDeferredLightingPass {
           }
           this.megaV2HistoryValid = true;
           this.megaV2LastCwbvhActive = runTrace;
+          this.megaV2LastHasDetWork = hasDetWork;
           this.megaV2LastIndependentSource = independentSource;
           this.megaV2LastAuthoredSource = authoredSource;
           if (frame.lightTopologyRevision !== undefined) {
@@ -4774,6 +4977,8 @@ export class OpaqueDeferredLightingPass {
     this.megaLightsV2DetDirectPipelines.clear();
     this.megaLightsV2StochRayGenPipelines.clear();
     this.megaLightsV2TraceFinalizePipeline = null;
+    this.megaLightsV2BinScatterPipeline = null;
+    this.megaLightsV2LocalVsmStochPipeline = null;
     this.megaLightsV2LitFinalizePipeline = null;
     this.megaLightsV2TracePipelines.clear();
     this.megaLightsAlphaResolve.clear();

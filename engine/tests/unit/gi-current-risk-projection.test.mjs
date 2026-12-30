@@ -11,6 +11,7 @@ test("actual TLAS size and missing/dynamic membership are shared, bounded and no
  assert.deepEqual(giCurrentRiskProjectionPlan(163,256*64),{leafLimit:256,nodeCount:512,bytes:16400,maskWords:6,maskBytes:48,allocationBytes:16464});
  assert.deepEqual(giCurrentRiskProjectionPlan(2,128),{leafLimit:2,nodeCount:4,bytes:144,maskWords:1,maskBytes:16,allocationBytes:176});
  assert.deepEqual(giCurrentRiskProjectionPlan(32,32*64),{leafLimit:32,nodeCount:64,bytes:2064,maskWords:1,maskBytes:16,allocationBytes:2096});
+ assert.ok(giCurrentRiskProjectionPlan(20726,262144*64)!==null);
  assert.equal(giCurrentRiskProjectionPlan(257,256*64),null);
  assert.equal(giCurrentRiskProjectionPlan(163,257*64),null);
  assert.deepEqual([...giCurrentRiskSourceMasks(3,Uint32Array.of(1,2,3,1,2,4,1,2,5),new Set(["1:2:4"]),true,Uint32Array.of(4))],[2,4]);
@@ -19,10 +20,10 @@ test("actual TLAS size and missing/dynamic membership are shared, bounded and no
  assert.match(GI_CURRENT_RISK_PROJECTION_WGSL,/let q=top\[n\]/);
  assert.match(GI_CURRENT_RISK_PROJECTION_WGSL,/atomicOr\(&projected\[4u\+p\*8u\+7u\],riskBits\)/);
  const owner=readFileSync(new URL("../../src/render/gi/GiRenderer.ts",import.meta.url),"utf8");
- assert.match(owner,/this\.broadRiskPublication=risk/);
+ assert.match(owner,/this\.broadRiskPublication\s*=\s*risk/);
  assert.doesNotMatch(owner,/allSceneBoundsPublication|currentAllSceneBounds/);
- const secondary=readFileSync(new URL("../../src/render/gi/SecondaryTransport.ts",import.meta.url),"utf8");
- assert.match(secondary,/input\.worldQuery\.owner\.prepareCurrentRisk\(command\)/);
+ const wq=readFileSync(new URL("../../src/render/WorldSceneQuery.ts",import.meta.url),"utf8");
+ assert.match(wq,/prepareCurrentRisk\(command:\s*GPUCommandContext\)/);
  assert.doesNotMatch(owner,/currentBroadUncertainBounds\(|packBroadUncertainRisk\(/);
 });
 
@@ -60,7 +61,9 @@ test("stackless heap risk and exact competitors equal brute force over every act
  }
  const leaf={lo:[-3e30,-3e30,-3e30],hi:[3e30,3e30,3e30],risk:true};
  assert.equal(clear(build([leaf],1),1,[0,0,0],[1,0,0],2),false,"actual unbounded unknown may never prove a miss");
- assert.match(giBroadUncertainRiskWgsl("packet"),/let activeMask=select\(select\(2u,1u,ownSolved\),4u,omittedShadow\)/);
+ const riskSrc=giBroadUncertainRiskWgsl("packet");
+ assert.match(riskSrc,/let activeMask=select\(select\(2u,1u,ownSolved\),4u,omittedShadow\)/);
+ assert.match(riskSrc,/let effMask=select\(select\(activeMask,8u,originOrdinal==0xfffffffcu\),16u,originOrdinal==0xfffffffeu\)/);
 });
 
 test("settled SDF publication belongs to actual geometry generation and current command, not cache step cadence",()=>{

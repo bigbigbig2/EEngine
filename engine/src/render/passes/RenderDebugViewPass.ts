@@ -72,8 +72,29 @@ export class RenderDebugViewPass {
     ambientOcclusion: boolean,
     aoConsumer: AmbientOcclusionConsumer = "scalar"
   ): Promise<void> {
-    await this.graphics.render_pipelines.prepare(
-      this.selectPipeline(view, ambientOcclusion, true, aoConsumer)
+    const candidates = new Set<CachedRenderPipelineDescriptor>();
+    candidates.add(this.selectPipeline(view, ambientOcclusion, true, aoConsumer));
+    if (view === RenderDebugViewValue.AmbientOcclusion) {
+      // FrameProgramLowering inline-VBAO paths bind `ambientOcclusion: null` ("Screen AO inactive"),
+      // while standalone / directional / scalar AO tests bind float or uint visibility textures.
+      // Prepare all three lightweight fullscreen variants so runtime selection never throws unprepared PSO.
+      candidates.add(this.inactiveAmbientOcclusionPipeline);
+      const scalar = this.scalarAoPipelines.get(RenderDebugViewValue.AmbientOcclusion);
+      if (scalar !== undefined) {
+        candidates.add(scalar);
+      }
+      const directional = this.pipelines.get(RenderDebugViewValue.AmbientOcclusion);
+      if (directional !== undefined) {
+        candidates.add(directional);
+      }
+    } else if (
+      view === RenderDebugViewValue.VisibilityKey ||
+      view === RenderDebugViewValue.MaterialId
+    ) {
+      candidates.add(this.selectPipeline(view, ambientOcclusion, false, aoConsumer));
+    }
+    await Promise.all(
+      Array.from(candidates, (descriptor) => this.graphics.render_pipelines.prepare(descriptor))
     );
   }
 

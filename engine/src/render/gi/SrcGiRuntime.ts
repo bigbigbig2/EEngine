@@ -13,7 +13,6 @@ import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
-import type { GiWorldSdf } from "./GiWorldSdf.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
 import {
@@ -57,7 +56,6 @@ export interface SrcGiEncodeInput {
   readonly gbufRt2?: GPUTexture;
   readonly gbufFrameIndex?: number;
   readonly query?: GiSceneQuery | null;
-  readonly worldSdf: GiWorldSdf | null;
   readonly surfaceCache: GiSurfaceCache;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
@@ -71,10 +69,8 @@ interface SrcGiCorePipelines {
   readonly placeG0: GPUBindGroupLayout;
   readonly traceC3: GPUComputePipeline;
   readonly c3G0: GPUBindGroupLayout;
-  readonly c3G1: GPUBindGroupLayout;
   readonly traceC2: GPUComputePipeline;
   readonly c2G0: GPUBindGroupLayout;
-  readonly c2G1: GPUBindGroupLayout;
   readonly traceC1: GPUComputePipeline;
   readonly c1G0: GPUBindGroupLayout;
   readonly c1G1: GPUBindGroupLayout;
@@ -232,10 +228,8 @@ function compileCorePipelines(
       placeG0: placeProbes.getBindGroupLayout(0),
       traceC3,
       c3G0: traceC3.getBindGroupLayout(0),
-      c3G1: traceC3.getBindGroupLayout(1),
       traceC2,
       c2G0: traceC2.getBindGroupLayout(0),
-      c2G1: traceC2.getBindGroupLayout(1),
       traceC1,
       c1G0: traceC1.getBindGroupLayout(0),
       c1G1: traceC1.getBindGroupLayout(1),
@@ -390,10 +384,6 @@ export class SrcGiRuntime {
   private readonly dummyEnvView: GPUTextureView;
   private readonly dummyRt2Tex: GPUTexture;
   private readonly dummyRt2View: GPUTextureView;
-  private readonly dummySdfTex: GPUTexture;
-  private readonly dummySdfView: GPUTextureView;
-  private readonly dummySdfTable: GPUBuffer;
-  private readonly dummySdfWindow: GPUBuffer;
   private readonly atrousStepStride: number;
   private readonly atrousCtrlBuf: GPUBuffer;
   private readonly atrousCtrlBytes: number;
@@ -423,44 +413,19 @@ export class SrcGiRuntime {
     this.dummyRt2View = this.dummyRt2Tex.createView();
     this.trackGlobal(this.dummyRt2Tex, "texture", 8, this.dummyRt2Tex.label);
 
-    this.dummySdfTex = device.createTexture({
-      label: "SRC-GI/dummy sdf 1x1x1",
-      size: [1, 1, 1],
-      dimension: "3d",
-      format: "r8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING,
-    });
-    this.dummySdfView = this.dummySdfTex.createView({ dimension: "3d" });
-    this.trackGlobal(this.dummySdfTex, "texture", 4, this.dummySdfTex.label);
-
-    this.dummySdfTable = device.createBuffer({
-      label: "SRC-GI/dummy sdf table",
-      size: 64,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    this.trackGlobal(this.dummySdfTable, "buffer", 64, this.dummySdfTable.label);
-
-    this.dummySdfWindow = device.createBuffer({
-      label: "SRC-GI/dummy sdf window",
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.trackGlobal(this.dummySdfWindow, "buffer", 32, this.dummySdfWindow.label);
-
     this.atrousStepStride = Math.max(16, device.limits.minUniformBufferOffsetAlignment);
     this.atrousCtrlBytes = this.atrousStepStride * 3;
     this.atrousCtrlBuf = device.createBuffer({
       label: "SRC-GI/probe A-Trous steps",
       size: this.atrousCtrlBytes,
-      usage: GPUBufferUsage.UNIFORM,
-      mappedAtCreation: true,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    const atrousWords = new Uint32Array(this.atrousCtrlBuf.getMappedRange());
+    const atrousWords = new Uint32Array(this.atrousCtrlBytes >>> 2);
     const strideWords = this.atrousStepStride >>> 2;
     atrousWords[0] = 1;
     atrousWords[strideWords] = 2;
     atrousWords[strideWords * 2] = 4;
-    this.atrousCtrlBuf.unmap();
+    device.queue.writeBuffer(this.atrousCtrlBuf, 0, atrousWords);
     this.trackGlobal(this.atrousCtrlBuf, "buffer", this.atrousCtrlBytes, this.atrousCtrlBuf.label);
 
     this.linearSampler = device.createSampler({
@@ -522,7 +487,7 @@ export class SrcGiRuntime {
   }
 
   get byteLength(): number {
-    let sum = 116 + this.atrousCtrlBytes;
+    let sum = 16 + this.atrousCtrlBytes;
     for (const v of this.views.values()) {
       sum += v.byteLength;
     }
@@ -650,14 +615,6 @@ export class SrcGiRuntime {
     const useCore8 =
       core8Entry !== null && core8C3G2 !== null && core8C2G2 !== null && core8C1G2 !== null;
 
-    const sdf = input.worldSdf;
-    const sdfTrace = sdf?.tracingResources;
-    const sdfDiag = sdf?.diagnostics;
-    const sdfReady =
-      sdfTrace !== undefined &&
-      sdfDiag !== undefined &&
-      (sdfDiag.fineMirrorComposed > 0 || sdfDiag.coarseMirrorComposed > 0);
-
     const maxHzbMip = Math.max(0, input.nearest.mipLevelCount);
     const resetHist = input.resetHistory || !res.hasHistory;
 
@@ -682,7 +639,7 @@ export class SrcGiRuntime {
     this.paramsF32[32] = input.cameraPosition[0];
     this.paramsF32[33] = input.cameraPosition[1];
     this.paramsF32[34] = input.cameraPosition[2];
-    this.paramsF32[35] = useCore8 || sdfReady ? 1.0 : 0.0;
+    this.paramsF32[35] = useCore8 ? 1.0 : 0.0;
     this.paramsU32[36] = res.paddedRowVec4s >>> 0;
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SRC_GI_PARAMS_BYTES);
     if (input.preExposureBuffer !== undefined) {
@@ -697,11 +654,6 @@ export class SrcGiRuntime {
     const nearestView = createNativeTextureView(input.nearest);
     const rt2View =
       input.gbufRt2 !== undefined ? createNativeTextureView(input.gbufRt2) : this.dummyRt2View;
-    const fineTable = sdfTrace?.fineTable ?? this.dummySdfTable;
-    const fineAtlasView = sdfTrace?.fineAtlasView ?? this.dummySdfView;
-    const coarseTable = sdfTrace?.coarseTable ?? this.dummySdfTable;
-    const coarseAtlasView = sdfTrace?.coarseAtlasView ?? this.dummySdfView;
-    const sdfWindow = sdfTrace?.window ?? this.dummySdfWindow;
     const sharc = input.surfaceCache.lookupResources;
 
     const makeSharcGroup = (layout: GPUBindGroupLayout): GPUBindGroup =>
@@ -746,100 +698,51 @@ export class SrcGiRuntime {
       ],
     });
 
-    const c3G0 = useCore8
-      ? this.bindGroups.create(this.device, {
-          layout: core8Entry!.c3G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
-            { binding: 6, resource: c3View },
-          ],
-        })
-      : this.bindGroups.create(this.device, {
-          layout: core.c3G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
-            { binding: 2, resource: { buffer: coarseTable } },
-            { binding: 3, resource: coarseAtlasView },
-            { binding: 4, resource: { buffer: sdfWindow } },
-            { binding: 5, resource: this.linearSampler },
-            { binding: 6, resource: c3View },
-          ],
-        });
-    const c3G1 = makeSharcGroup(useCore8 ? core8Entry!.c3G1 : core.c3G1);
+    const c3G0 = this.bindGroups.create(this.device, {
+      layout: useCore8 ? core8Entry!.c3G0 : core.c3G0,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuf } },
+        { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
+        { binding: 6, resource: c3View },
+      ],
+    });
+    const c3G1 = useCore8 ? makeSharcGroup(core8Entry!.c3G1) : null;
 
-    const c2G0 = useCore8
-      ? this.bindGroups.create(this.device, {
-          layout: core8Entry!.c2G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
-            { binding: 11, resource: c3View },
-            { binding: 12, resource: c2View },
-          ],
-        })
-      : this.bindGroups.create(this.device, {
-          layout: core.c2G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 1, resource: { buffer: input.camera } },
-            { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
-            { binding: 4, resource: { buffer: fineTable } },
-            { binding: 5, resource: fineAtlasView },
-            { binding: 6, resource: { buffer: coarseTable } },
-            { binding: 7, resource: coarseAtlasView },
-            { binding: 8, resource: { buffer: sdfWindow } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 10, resource: depthView },
-            { binding: 11, resource: c3View },
-            { binding: 12, resource: c2View },
-          ],
-        });
-    const c2G1 = makeSharcGroup(useCore8 ? core8Entry!.c2G1 : core.c2G1);
+    const c2G0 = this.bindGroups.create(this.device, {
+      layout: useCore8 ? core8Entry!.c2G0 : core.c2G0,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuf } },
+        { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
+        { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
+        { binding: 11, resource: c3View },
+        { binding: 12, resource: c2View },
+      ],
+    });
+    const c2G1 = useCore8 ? makeSharcGroup(core8Entry!.c2G1) : null;
 
-    const c1G0 = useCore8
-      ? this.bindGroups.create(this.device, {
-          layout: core8Entry!.c1G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 13, resource: c2View },
-            { binding: 14, resource: prevMetaView },
-            { binding: 15, resource: prevOctView },
-            { binding: 16, resource: prevNearView },
-            { binding: 17, resource: curOctView },
-            { binding: 18, resource: curNearView },
-          ],
-        })
-      : this.bindGroups.create(this.device, {
-          layout: core.c1G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 1, resource: { buffer: input.camera } },
-            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 4, resource: { buffer: fineTable } },
-            { binding: 5, resource: fineAtlasView },
-            { binding: 6, resource: { buffer: coarseTable } },
-            { binding: 7, resource: coarseAtlasView },
-            { binding: 8, resource: { buffer: sdfWindow } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 10, resource: depthView },
-            { binding: 11, resource: nearestView },
-            { binding: 12, resource: rt2View },
-            { binding: 13, resource: c2View },
-            { binding: 14, resource: prevMetaView },
-            { binding: 15, resource: prevOctView },
-            { binding: 16, resource: prevNearView },
-            { binding: 17, resource: curOctView },
-            { binding: 18, resource: curNearView },
-          ],
-        });
+    const c1G0 = this.bindGroups.create(this.device, {
+      layout: useCore8 ? core8Entry!.c1G0 : core.c1G0,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuf } },
+        ...(!useCore8 ? [{ binding: 1, resource: { buffer: input.camera } }] : []),
+        { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+        { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+        { binding: 9, resource: this.linearSampler },
+        ...(!useCore8
+          ? [
+              { binding: 10, resource: depthView },
+              { binding: 11, resource: nearestView },
+              { binding: 12, resource: rt2View },
+            ]
+          : []),
+        { binding: 13, resource: c2View },
+        { binding: 14, resource: prevMetaView },
+        { binding: 15, resource: prevOctView },
+        { binding: 16, resource: prevNearView },
+        { binding: 17, resource: curOctView },
+        { binding: 18, resource: curNearView },
+      ],
+    });
     const c1G1 = makeSharcGroup(useCore8 ? core8Entry!.c1G1 : core.c1G1);
 
     // SpatialProjectSh writes into scratch SH0/SH1, then 3 A-Trous passes (1, 2, 4) ping-pong into final SH0/SH1.
@@ -963,27 +866,19 @@ export class SrcGiRuntime {
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC3 : core.traceC3);
     computePass.setBindGroup(0, c3G0);
-    computePass.setBindGroup(1, c3G1);
     if (useCore8) {
+      computePass.setBindGroup(1, c3G1!);
       computePass.setBindGroup(2, core8C3G2!);
     }
-    computePass.dispatchWorkgroups(
-      Math.ceil((res.dims.c3W * SRC_GI_WORLD_OCT_SIZE) / 8),
-      Math.ceil((res.dims.c3H * SRC_GI_WORLD_OCT_SIZE) / 8),
-      1
-    );
+    computePass.dispatchWorkgroups(res.dims.c3W, res.dims.c3H, 1);
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC2 : core.traceC2);
     computePass.setBindGroup(0, c2G0);
-    computePass.setBindGroup(1, c2G1);
     if (useCore8) {
+      computePass.setBindGroup(1, c2G1!);
       computePass.setBindGroup(2, core8C2G2!);
     }
-    computePass.dispatchWorkgroups(
-      Math.ceil((res.dims.c2W * SRC_GI_WORLD_OCT_SIZE) / 8),
-      Math.ceil((res.dims.c2H * SRC_GI_WORLD_OCT_SIZE) / 8),
-      1
-    );
+    computePass.dispatchWorkgroups(res.dims.c2W, res.dims.c2H, 1);
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC1 : core.traceC1);
     computePass.setBindGroup(0, c1G0);
@@ -1060,9 +955,6 @@ export class SrcGiRuntime {
     await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
     this.dummyEnvTex.destroy();
     this.dummyRt2Tex.destroy();
-    this.dummySdfTex.destroy();
-    this.dummySdfTable.destroy();
-    this.dummySdfWindow.destroy();
     this.atrousCtrlBuf.destroy();
     for (const handle of this.handles) {
       this.accounting?.destroyed(handle);

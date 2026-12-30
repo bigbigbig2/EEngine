@@ -195,6 +195,7 @@ fn eval_history_tap(
   uv: vec2f,
   curr_id: u32,
   curr_full: vec4u,
+  curr_alpha: f32,
   expected_depth: f32,
   grazing: f32,
   is_virtual: bool,
@@ -211,8 +212,12 @@ fn eval_history_tap(
     return c;
   }
   let pm=history_stats[refl_primary_history_meta_word(vec2u(pixel),frame.work.xy,arrayLength(&history_stats))];
-  // Aggregate metadata stores an observation count, never a hit-source ID.
-  if ((pm&0x40000000u)!=0u||!refl_primary_meta_valid(pm)||refl_primary_meta_lobe(pm)!=curr_lobe||!refl_temporal_same_source(curr_source,refl_primary_meta_source(pm))) {return c;}
+  // Exact hit-object-ID source equality applies ONLY to near-delta mirrors (roughness < 0.05, alpha < 0.0025).
+  // Glossy GGX lobes integrate a cone spanning many hit objects across frames; enforcing same-instance hit ID on
+  // glossy lobes rejected ~95% of temporal history every frame and produced severe mottled speckle blotches!
+  let strict_source = curr_alpha < 0.0025;
+  let source_ok = select(true, refl_temporal_same_source(curr_source, refl_primary_meta_source(pm)), strict_source);
+  if ((pm&0x40000000u)!=0u||!refl_primary_meta_valid(pm)||refl_primary_meta_lobe(pm)!=curr_lobe||!source_ok) {return c;}
   let prev_full_px = vec2i(refl_work_to_full_pixel(vec2u(pixel), refl_primary_meta_sub(pm)));
   let prev_id = textureLoad(previous_identity, prev_full_px, 0).x;
   if (prev_id != curr_id) {
@@ -281,7 +286,7 @@ fn candidate(
     revert_fast_bilinear
   );
   if (prefer_nearest) {
-    let n_tap = eval_history_tap(nearest, uv, curr_id, curr_full, expected_depth, grazing, is_virtual, exp_ratio, rate_u,curr_lobe,curr_source);
+    let n_tap = eval_history_tap(nearest, uv, curr_id, curr_full, curr_alpha, expected_depth, grazing, is_virtual, exp_ratio, rate_u,curr_lobe,curr_source);
     if (n_tap.weight > 0.1) {
       return n_tap;
     }
@@ -294,7 +299,7 @@ fn candidate(
     if (bw <= 1e-4) {
       continue;
     }
-    let t_res = eval_history_tap(pixel, uv, curr_id, curr_full, expected_depth, grazing, is_virtual, exp_ratio, rate_u,curr_lobe,curr_source);
+    let t_res = eval_history_tap(pixel, uv, curr_id, curr_full, curr_alpha, expected_depth, grazing, is_virtual, exp_ratio, rate_u,curr_lobe,curr_source);
     if (t_res.weight > 0.0) {
       let w = bw * t_res.weight;
       result.color += t_res.color * w;
@@ -1002,6 +1007,7 @@ fn main(
           let prev_uv = uv_s - sec_mot_unjit;
           if (sssr_inside(prev_uv)) {
             let exp_ratio = current_exposure[0] / max(previous_exposure[0], 1e-20);
+            let sec_strict_src = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(cur_fpx), 0).a) < 0.05;
             let max_sec_rel = select(0.14, 0.42, use_virt_sec);
             var hist_c = vec3f(0.0);
             var hist_w = 0.0;
@@ -1030,7 +1036,8 @@ fn main(
                     continue;
                   }
                   let pm=refl_secondary_meta_read(p_txy,r_bank);
-                  if(refl_secondary_meta_age(pm)==0u||!refl_temporal_same_source(cur_src,refl_secondary_source_read(p_txy,r_bank))){continue;}
+                  let sec_src_ok = select(true, refl_temporal_same_source(cur_src, refl_secondary_source_read(p_txy, r_bank)), sec_strict_src);
+                  if(refl_secondary_meta_age(pm)==0u||!sec_src_ok){continue;}
                   let p_fpx=vec2i(refl_trace_to_full_pixel(p_txy,refl_secondary_meta_sub(pm)));
                   let pid = textureLoad(previous_identity, p_fpx, 0).x;
                   let pz = textureLoad(previous_depth, p_fpx, 0);
@@ -1057,7 +1064,8 @@ fn main(
               if (prev_word < arrayLength(&secondary_base)) {
                 let prev_p = secondary_base[prev_word];
                 let pm=refl_secondary_meta_read(prev_txy,r_bank);
-                if (prev_p != REFL_RADIANCE_INVALID && refl_secondary_meta_age(pm)>0u && refl_temporal_same_source(cur_src,refl_secondary_source_read(prev_txy,r_bank))) {
+                let sec_src_ok = select(true, refl_temporal_same_source(cur_src, refl_secondary_source_read(prev_txy, r_bank)), sec_strict_src);
+                if (prev_p != REFL_RADIANCE_INVALID && refl_secondary_meta_age(pm)>0u && sec_src_ok) {
                   let p_fpx=vec2i(refl_trace_to_full_pixel(prev_txy,refl_secondary_meta_sub(pm)));
                   let pid = textureLoad(previous_identity, p_fpx, 0).x;
                   let pz = textureLoad(previous_depth, p_fpx, 0);

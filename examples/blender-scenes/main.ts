@@ -254,7 +254,7 @@ async function loadBlenderWorldHdr(url: URL, strength: number, signal: AbortSign
 }
 
 async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL): Promise<void> {
-  const { background, envFile, envStrength, direction, direct, skySunScale } = sourceLighting(info);
+  const { background, envFile, envStrength, direction, direct, sunAngularDiameter, skySunScale } = sourceLighting(info);
   const environment = scene.physical_environment;
   if (envFile) {
     scene.lights.environment = await loadBlenderWorldHdr(new URL(`cooked/${envFile}`, assetBase), envStrength, abort.signal);
@@ -272,6 +272,10 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
   const irradiance: Vec3 = direct ?? [spectrum[0] * skySunScale, spectrum[1] * skySunScale, spectrum[2] * skySunScale];
   environment.setSun(direction ?? environment.sunDirectionWorld, irradiance);
   environment.setSolarEnabled(irradiance.some(channel => channel > 0));
+  if (renderer && sunAngularDiameter !== undefined && sunAngularDiameter > 0) {
+    const sunLightSize = Math.max(0.1, Math.min(16.0, Math.tan(sunAngularDiameter * 0.5) / 0.00465));
+    renderer.setVsmSettings({ lightSize: sunLightSize });
+  }
   for (const lightSpec of info.lights) {
     if (lightSpec.type === "point") {
       const p = new PointLight();

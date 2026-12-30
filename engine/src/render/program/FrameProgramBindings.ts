@@ -100,7 +100,6 @@ export type SceneFrameBindings = Readonly<{
   /** Intentional renderer visibility policy, not the readiness of any VSM/query. */
   forwardVisibilityEnabled?: boolean;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
-  causticWorldBudgetBytes?:()=>number;
   unsupportedWorldCausticCasterCount?:number;
   refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
   refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;

@@ -40,6 +40,7 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
    // TLAS emits an unbounded leaf for missing current query support.
    var risky=k>=params.y||k>=arrayLength(&sources)||k>=arrayLength(&transforms);
    var omittedShadow=risky;
+   var omittedNonTransShadow=risky;
    var omittedAlphaShadow=risky;
    if !risky{
      let source=sources[k];let t=transforms[k];let mw=k>>5u;
@@ -49,9 +50,10 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
      // need the additional segment guard after a *valid* exact result.
      let missing=mw>=params.w||(sourceMasks[mw]&bit)!=0u;
      let unknownTransform=(t.shardGenerationMaskFlags[3]&0x80000000u)!=0u||t.shardGenerationMaskFlags[2]==0u;
-     omittedShadow=(source.flags&${F.CastsShadow}u)!=0u&&(
-       (source.flags&${F.Transparent|F.GeometryPending|F.WindAnimated|F.MotionInvalid|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor}u)!=0u||
+     omittedNonTransShadow=(source.flags&${F.CastsShadow}u)!=0u&&(
+       (source.flags&${F.GeometryPending|F.WindAnimated|F.MotionInvalid|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor}u)!=0u||
        missing||unknownTransform);
+     omittedShadow=omittedNonTransShadow||((source.flags&${F.CastsShadow|F.Transparent}u)==${F.CastsShadow|F.Transparent}u);
      omittedAlphaShadow=omittedShadow||((source.flags&${F.CastsShadow|F.AlphaTested}u)==${F.CastsShadow|F.AlphaTested}u);
      risky=(source.flags&${F.Transparent|F.AlphaTested|F.DynamicShadowCaster|F.MotionNonIdentity|F.MotionInvalid|F.GeometryPending|F.WindAnimated|F.HasImpostor|F.ImpostorProxyFollower|F.ForceImpostor|F.Unlit}u)!=0u||
       source.dynamic_revision!=0u||(t.shardGenerationMaskFlags[3]&0x80000000u)!=0u||t.shardGenerationMaskFlags[2]==0u||
@@ -67,6 +69,7 @@ fn write3(at:u32,v:vec3f){let w=bitcast<vec3u>(v);atomicStore(&projected[at],w.x
    if risky||omittedShadow{flags|=2u;}
    if omittedShadow{flags|=4u;}
    if omittedAlphaShadow{flags|=8u;}
+   if omittedNonTransShadow{flags|=16u;}
  }
  atomicStore(&projected[at+7u],flags);
 }
@@ -93,7 +96,7 @@ var<workgroup> roundingX:atomic<u32>;var<workgroup> roundingY:atomic<u32>;var<wo
  if lid==0u{
   atomicMax(&projected[4],atomicLoad(&roundingX));atomicMax(&projected[5],atomicLoad(&roundingY));atomicMax(&projected[6],atomicLoad(&roundingZ));
  }
- let riskBits=flags&14u;
+ let riskBits=flags&30u;
  if riskBits==0u{return;}
  var p=leaf>>1u;
  while p>0u{

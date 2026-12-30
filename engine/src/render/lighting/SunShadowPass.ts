@@ -1556,20 +1556,22 @@ export class SunShadowPass {
       ? shadowQuery!.resolveInlineShadowAlpha(command, this.alphaBatchLanesForTesting ?? Math.ceil(w/8) * Math.ceil(h/8) * 64)
       : null;
     const alphaStride = Math.max(32, this.device.limits.minUniformBufferOffsetAlignment);
+    const transNeedsAlphaBatch = !primaryCandidate || this.certAuditForceTrace || this.alphaBatchLanesForTesting !== null;
     const alphaPartitionEntry = alphaSource !== null ? this.ensureAlphaPipeline("partition",alphaStride) : null;
     const alphaOpaqueResolveEntry = alphaSource !== null ? this.ensureAlphaPipeline("opaque",alphaStride,auditActive) : null;
-    const alphaTransResolveEntry = alphaSource !== null && transmissive ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
+    const alphaTransResolveEntry = alphaSource !== null && transmissive && transNeedsAlphaBatch ? this.ensureAlphaPipeline("trans",alphaStride,auditActive) : null;
     const alphaReady = alphaSource !== null && alphaPartitionEntry?.pipeline !== undefined &&
-      alphaOpaqueResolveEntry?.pipeline !== undefined && (!transmissive || alphaTransResolveEntry?.pipeline !== undefined);
+      alphaOpaqueResolveEntry?.pipeline !== undefined && (!transmissive || !transNeedsAlphaBatch || alphaTransResolveEntry?.pipeline !== undefined);
     const queryWpo=shadowQuery?.hasWindGeometry===true, queryPartial=shadowQuery?.hasMissingSubtrees===true;
     // Route by immutable actual sampled-ray admission even while the complex
     // pipeline is cold. Pending transmission stays pending; never use the lean
     // opaque variant to complete a lane whose actual sample may enter glass.
     const typedLanes=transparentDemand&&classifyMode==="smrt";
     const exactOpaqueEntry = alphaReady ? this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource,false,queryWpo,queryPartial,false,typedLanes) : null;
-    const exactTransEntry = alphaReady && transmissive ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource,false,queryWpo,queryPartial,false,typedLanes) : null;
+    const exactTransEntry = alphaReady && transmissive && transNeedsAlphaBatch ? this.ensureCwbvhPipeline(true,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,true,independentSource,false,queryWpo,queryPartial,false,typedLanes) : null;
     const useAlphaBatch = alphaReady && exactOpaqueEntry?.pipeline !== undefined &&
-      (!transmissive || exactTransEntry?.pipeline !== undefined);
+      (!transmissive || !transNeedsAlphaBatch || exactTransEntry?.pipeline !== undefined);
+    const transUsesAlphaBatch = useAlphaBatch && transNeedsAlphaBatch;
     const classicOpaqueEntry=shadowQuery!==null?this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,queryWpo,queryPartial,false,typedLanes):null;
     // Same exact shadow source, no change to ray direction/sampling/tap or pending.
     // During async preparation keep the original ready native query, never a lower-quality substitute.
@@ -1578,7 +1580,7 @@ export class SunShadowPass {
     const leanOpaqueEntry=this.leanOpaqueTraversalEnabled&&shadowQuery!==null&&!queryWpo&&!hasAlphaTested&&!queryPartial
       ?this.ensureCwbvhPipeline(false,hasRt2,hasAlphaOmm,auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,false,queryPartial,true,typedLanes):null;
     const cwbvhOpaqueEntry=useAlphaBatch?exactOpaqueEntry:leanOpaqueEntry?.pipeline!==undefined?leanOpaqueEntry:cooperativeOpaqueEntry?.pipeline!==undefined?cooperativeOpaqueEntry:classicOpaqueEntry;
-    const cwbvhTransEntry = useAlphaBatch ? exactTransEntry :
+    const cwbvhTransEntry = transUsesAlphaBatch ? exactTransEntry :
       shadowQuery !== null && transmissive ? this.ensureCwbvhPipeline(true, hasRt2, hasAlphaOmm, auditActive,PipelineCompilationPriority.Normal,false,independentSource,false,queryWpo,queryPartial,false,typedLanes) : null;
     const useCwbvh = shadowQuery !== null && cwbvhOpaqueEntry?.pipeline !== undefined;
     const useTransCwbvh = useCwbvh && transmissive && cwbvhTransEntry?.pipeline !== undefined;
@@ -1883,7 +1885,7 @@ export class SunShadowPass {
       const cwbvhTransG0 = useTransCwbvh && cwbvhTransG1 !== null ? this.bindGroups.create(this.device, {
         label:"SunShadow/cwbvh8-trans-g0",
         layout:cwbvhTransEntry!.layouts![0]!,
-        entries:[...cwbvhBaseG0Entries,{binding:6,resource:{buffer:this.rawTint!}},...alphaBindings]
+        entries:[...cwbvhBaseG0Entries,{binding:6,resource:{buffer:this.rawTint!}},...(transUsesAlphaBatch ? alphaBindings : [])]
       }) : null;
       const pass2 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_CWBVH8, {
         label: "SunShadow/CWBVH-8 active tiles"
@@ -1910,7 +1912,16 @@ export class SunShadowPass {
         ]});
         pass2.setPipeline(partition); pass2.setBindGroup(0,partitionGroup);
         pass2.dispatchWorkgroups(Math.ceil(alphaChunks * 2 / 64));
-        const run = (kind: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolveEntry: PipelineEntry) => {
+        const steadyPrimaryOpaque =
+          primarySmrt &&
+          this.historyValid &&
+          !this.certAuditForceTrace &&
+          this.alphaBatchLanesForTesting === null &&
+          !instancesMoving &&
+          !inputs.wpoActive &&
+          !queryPartial;
+        const opaqueChunks = steadyPrimaryOpaque ? Math.min(alphaChunks, 1) : alphaChunks;
+        const run = (kind: number, maxChunks: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolveEntry: PipelineEntry) => {
           const resolve = resolveEntry.pipeline!;
           const resolveG0 = this.bindGroups.create(this.device, {layout:resolveEntry.layouts![0]!,entries:[
             {binding:0,resource:{buffer:this.rawVisDistBuffer!}},
@@ -1922,7 +1933,7 @@ export class SunShadowPass {
             {binding:1,resource:{buffer:batch.state}},
             {binding:2,resource:{buffer:batch.args,size:16}}
           ]});
-          for(let chunk=0;chunk<alphaChunks;chunk++) {
+          for(let chunk=0;chunk<maxChunks;chunk++) {
             const offset=(kind*alphaChunks+chunk)*alphaStride;
             const chunkResetGate={buffer:this.alphaChunkArgs!,offset:offset+16};
             batch.reset(command,pass2,chunkResetGate);
@@ -1934,9 +1945,17 @@ export class SunShadowPass {
             }
           }
         };
-        run(0,cwbvhOpaqueEntry!.pipeline!,cwbvhOpaqueG0,cwbvhOpaqueG1,alphaOpaqueResolveEntry!);
-        if (cwbvhTransG0 !== null && cwbvhTransG1 !== null)
-          run(1,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!);
+        run(0,opaqueChunks,cwbvhOpaqueEntry!.pipeline!,cwbvhOpaqueG0,cwbvhOpaqueG1,alphaOpaqueResolveEntry!);
+        if (cwbvhTransG0 !== null && cwbvhTransG1 !== null) {
+          if (transUsesAlphaBatch) {
+            run(1,alphaChunks,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!);
+          } else {
+            pass2.setPipeline(cwbvhTransEntry!.pipeline!);
+            pass2.setBindGroup(0,cwbvhTransG0);
+            pass2.setBindGroup(1,cwbvhTransG1);
+            pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,16);
+          }
+        }
       }
       pass2.end();
     }

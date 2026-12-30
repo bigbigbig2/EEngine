@@ -46,7 +46,7 @@ import type { FogFrame } from "../environment/FogView.js";
 import type { GiLightGrid } from "../gi/GiLightGrid.js";
 import type { GiSceneMaterials } from "../gi/GiSceneMaterials.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
-import type { GiSurfaceCache,GiCurrentLightingFieldResources } from "../gi/GiSurfaceCache.js";
+import type { GiSurfaceCache } from "../gi/GiSurfaceCache.js";
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
@@ -120,7 +120,6 @@ export interface HybridReflectionsFrameInput {
   readonly secondaryExact?: boolean;
   readonly secondaryExtended?: boolean;
   readonly sharedTransport?: boolean;
-  readonly secondaryTransport?: unknown;
   /** Private same-frame receiver certificate supplied by the actual View owner. */
   readonly secondaryReceiverBound?: (capacity: SssrCapacity) => SecondaryReceiverBound;
   readonly primaryReceiverBound?: (capacity: SssrCapacity, maxAlpha: number) => PrimaryReflectionReceiverBound;

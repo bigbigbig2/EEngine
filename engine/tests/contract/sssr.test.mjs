@@ -143,13 +143,12 @@ function assertReflectionAllocation(p){
   const rayBytes=rayCap*REFL_RAY_ENTRY_BYTES;
   // One current endpoint/identity receipt; the shared owner holds original rays/materials.
   const hitWork=Math.max(rayBytes,chunkCap*32);
-  const scratch=48;
-  const expected=8*wp+2*(hs+wp)*4+8*p.halfPixels+8*tr+rayBytes+hitWork+scratch+secondaryWords*4+
+  const expected=8*wp+2*(hs+wp)*4+8*p.halfPixels+8*tr+rayBytes+hitWork+secondaryWords*4+
     tiles*4+(p.tiles+Math.ceil(p.tiles/32))*4+(reflectionMirrorArgsOffset(p.ordinaryChunks)+p.ordinaryChunks*16)+
     SSSR_NOISE_BYTES+SSSR_UNIFORM_BYTES+SSSR_COUNT_BYTES+SSSR_INDIRECT_ARGS_BYTES+
     (p.ordinaryChunks+p.secondaryContinuationCount)*p.chunkUniformStride;
   assert.equal(p.ownedBytes,expected);
-  for(const bytes of [secondaryWords*4,(hs+wp)*4,8*tr,rayBytes,hitWork,scratch])assert.ok(bytes<=limits.maxStorageBufferBindingSize);
+  for(const bytes of [secondaryWords*4,(hs+wp)*4,8*tr,rayBytes,hitWork])assert.ok(bytes<=limits.maxStorageBufferBindingSize);
 }
 test("Adaptive reflection grids account for all buffers and honor the requested ceiling", () => {
   assert.equal(SSSR_WORK_SURFACE_BYTES, 16);

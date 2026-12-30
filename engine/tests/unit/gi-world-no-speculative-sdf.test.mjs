@@ -3,16 +3,16 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 const read=p=>readFileSync(new URL('../../src/'+p,import.meta.url),'utf8');
 test('ordinary world/screen/secondary current source owns no SDF allocation, binding, query or readiness',()=>{
- const world=read('render/gi/GiSurfaceCache.ts'),screen=read('render/gi/GiScreenProbes.ts'),renderer=read('render/gi/GiRenderer.ts');
- assert.doesNotMatch(world,/input\.worldSdf|worldTraceGroup|broadProgram\.(indirect|commit)/);
- assert.doesNotMatch(screen,/sdfWorldTracePipeline|input\.worldSdf/);
- assert.match(renderer,/this.worldSdfRequested=input.fogSpatialFieldRequested===true\|\|this.oracleEncodeHook!==null/);
- assert.match(renderer,/if\(!this.worldSdfRequested&&this.worldSdf\).*this.retireAfterNextSubmit/);
- const secondary=renderer.slice(renderer.indexOf('get reflectionWorldFallback'),renderer.indexOf('Test-only oracle hook setter'));
+ const world=read('render/gi/GiSurfaceCache.ts'),screen=read('render/gi/SrcGiRuntime.ts'),renderer=read('render/gi/GiRenderer.ts');
+ assert.doesNotMatch(world,/input\.worldSdf|worldTraceGroup|broadWorldPrograms/);
+ assert.doesNotMatch(screen,/worldSdf|SRC_SDF_/);
+ assert.match(renderer,/this\.worldSdfRequested\s*=\s*input\.fogSpatialFieldRequested\s*===\s*true\s*\|\|\s*this\.oracleEncodeHook\s*!==\s*null/);
+ assert.match(renderer,/if\s*\(!this\.worldSdfRequested\s*&&\s*this\.worldSdf\)[\s\S]*?this\.retireAfterSubmit/);
+ const secondary=renderer.slice(renderer.indexOf('get reflectionWorldFallback'),renderer.indexOf('setOracleHooks('));
  assert.doesNotMatch(secondary,/worldSdf/);
  const readiness=renderer.slice(renderer.indexOf('const worldReady ='),renderer.indexOf('let active = false'));
  assert.doesNotMatch(readiness,/worldSdf/);
- assert.match(read('render/program/FrameProgramLowering.ts'),/fogSpatial=f.fog.froxelEnabled\?f.gi\?\.owner.currentFogSpatialField/);
+ assert.match(read('render/program/FrameProgramLowering.ts'),/fogSpatial=f\.fog\.froxelEnabled\?f\.gi\?\.owner\.currentFogSpatialField/);
  assert.match(read('render/pipeline/RendererCore.ts'),/fogSpatialFieldRequested:froxelFogActive/);
 });
 

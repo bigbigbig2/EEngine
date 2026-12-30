@@ -59,9 +59,8 @@ test("SRC-GI WGSL kernels emit complete 4-cascade hierarchy, Solstice depth anti
   assert.match(shPhys, /@compute\s+@workgroup_size\(8,\s*8,\s*1\)\s*fn\s+src_gi_spatial_project_sh/);
   assert.match(shAuth, /@compute\s+@workgroup_size\(8,\s*8,\s*1\)\s*fn\s+src_gi_spatial_project_sh/);
 
-  // Solstice camera-depth pass-through anti-inflation check in C2 and C1 + C0 HZB contact trace
-  assert.match(c2, /src_c2_camera_sees_through/);
-  assert.match(c1, /src_c1_camera_sees_through/);
+  // Retired 3D-SDF brixel dead weight is completely absent; C1 uses Hi-Z gi_screen_trace C0 short-circuit
+  assert.doesNotMatch(c1 + c2 + c3, /SRC_SDF_|sdf_fine_atlas|sdf_coarse_atlas/);
   assert.match(c1, /gi_screen_trace/);
   // Spatial + SH projection writes unexposed linear diffuse SH-L1, pre-exposed env SH-L1, and 8x8 octFiltered cones
   assert.match(shPhys, /out_sh0/);

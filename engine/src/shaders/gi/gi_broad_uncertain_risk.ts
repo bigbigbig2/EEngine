@@ -43,7 +43,7 @@ fn gi_broad_scene_exit(o:vec3f,d:vec3f,tMax:f32,riskHeader:u32,lease:u32)->GiBro
  if !(tMax>0.0&&tMax<=3.402823466e38)||!all(abs(o)<=vec3f(1e25))||
   !all(abs(d)<=vec3f(3.402823466e38))||!(dot(d,d)>0.0)||riskHeader>arrayLength(&${bufferName})||arrayLength(&${bufferName})-riskHeader<20u{return out;}
  let c=${bufferName}[riskHeader];let lim=${bufferName}[riskHeader+3u];
- if ${bufferName}[riskHeader+1u]!=2u||${bufferName}[riskHeader+2u]!=lease||lease==0u||lim==0u||lim>65536u||(lim&(lim-1u))!=0u||c!=lim*2u||c>(arrayLength(&${bufferName})-riskHeader-4u)/8u{return out;}
+ if ${bufferName}[riskHeader+1u]!=2u||${bufferName}[riskHeader+2u]!=lease||lease==0u||lim==0u||lim>262144u||(lim&(lim-1u))!=0u||c!=lim*2u||c>(arrayLength(&${bufferName})-riskHeader-4u)/8u{return out;}
  let k=riskHeader+12u;
  if (${bufferName}[k+7u]&1u)==0u{return GiBroadSceneExit(true,0.0);}
  let round=bitcast<vec3f>(vec3u(${bufferName}[riskHeader+4u],${bufferName}[riskHeader+5u],${bufferName}[riskHeader+6u]));
@@ -65,9 +65,9 @@ fn gi_broad_scene_exit(o:vec3f,d:vec3f,tMax:f32,riskHeader:u32,lease:u32)->GiBro
 }
 fn gi_broad_uncertain_heap_clear(a:vec3f,b:vec3f,uncertainty:f32,riskHeader:u32,lease:u32,originOrdinal:u32,ownSolved:bool,omittedShadow:bool)->bool{
  let start=riskHeader+4u;let count=${bufferName}[riskHeader];let limit=${bufferName}[riskHeader+3u];
- if limit==0u||limit>65536u||(limit&(limit-1u))!=0u||count!=limit*2u||count>(arrayLength(&${bufferName})-start)/8u||${bufferName}[riskHeader+2u]!=lease{return false;}
+ if limit==0u||limit>262144u||(limit&(limit-1u))!=0u||count!=limit*2u||count>(arrayLength(&${bufferName})-start)/8u||${bufferName}[riskHeader+2u]!=lease{return false;}
  let ray=b-a;let activeMask=select(select(2u,1u,ownSolved),4u,omittedShadow);
- let effMask=select(activeMask,8u,originOrdinal==0xfffffffcu);
+ let effMask=select(select(activeMask,8u,originOrdinal==0xfffffffcu),16u,originOrdinal==0xfffffffeu);
  let round=bitcast<vec3f>(vec3u(${bufferName}[riskHeader+4u],${bufferName}[riskHeader+5u],${bufferName}[riskHeader+6u]));
  if !all(round>=vec3f(0.0))||!all(round<=vec3f(3e30)){return false;}
  var node=1u;

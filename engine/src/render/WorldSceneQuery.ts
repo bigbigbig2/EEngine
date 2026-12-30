@@ -240,6 +240,9 @@ export class WorldSceneQuery {
     if(!this.riskProjectionPending){
       const plan=giCurrentRiskProjectionPlan(count,topBytes);
       if(!plan){this.riskReason="actual-tlas-layout-unavailable";return null;}
+      if(this.graphics.vram_governor.transportAvailableBytes<plan.allocationBytes){
+        this.graphics.vram_governor.reclaimForAdmission(plan.allocationBytes);
+      }
       if(this.graphics.vram_governor.transportAvailableBytes<plan.allocationBytes){this.riskReason="projection-resource-unavailable";return null;}
       if(this.riskFailure?.topBytes===topBytes&&this.riskFailure.count===count){this.riskReason=this.riskFailure.reason;return null;}
       this.riskReason="projection-pending";

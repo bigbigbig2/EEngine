@@ -215,7 +215,7 @@ export class NativeTransparency {
   get separateCompositeTelemetry() {
     return this.lastSeparateTelemetry;
   }
-  constructor(private readonly graphics: GraphicsContext, _secondaryTransport?: unknown) {
+  constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
       entries: [

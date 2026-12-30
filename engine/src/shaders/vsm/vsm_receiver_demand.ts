@@ -232,12 +232,33 @@ fn record_receiver_planes(pair: vec2u) {
 // pages. Gutter-covered taps need no neighbour residency; larger kernels expand demand.
 fn record_receiver_footprint(id: vec3u, pair: vec2u) {
   record_receiver_planes(pair);
-  if (constants.viewport.w != 0.0) {
-    return;
-  }
-  if (all(pair == vec2u(VSM_INVALID_SLOT)) || constants.footprint.x <= constants.footprint.w) { return; }
+  if (all(pair == vec2u(VSM_INVALID_SLOT))) { return; }
   let light = receiver_light_xy;
   let pages = constants.dimensions.w;
+  if (constants.viewport.w != 0.0) {
+    // PCSS / SMRT mode: solar-disk oblique rays drift across 1 adjacent light-space page over long
+    // blocker distances (e.g. barcelona tall trees / classroom roof). Request the immediate 4-neighbor
+    // cross pages around pair.x at low priority so SMRT stays on VSM_QUERY_FINE instead of falling back
+    // to mip-5 coarse pages / expensive full-scene software CWBVH-8!
+    let p0 = pair.x;
+    if (p0 != VSM_INVALID_SLOT) {
+      let c0 = vsm_page_entry_coordinates(p0, pages);
+      let level = c0.x;
+      let clip = constants.clip_origin_extent[level];
+      let base_w = vsm_world_page(light, clip, 0u, pages);
+      let offs = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+      for (var k = 0u; k < 4u; k++) {
+        let nb = base_w + offs[k];
+        if (!vsm_world_in_window(nb, clip, 0u, pages)) { continue; }
+        let nb_page = vsm_world_page_entry_index(level, 0u, nb, pages);
+        if (nb_page != p0 && (constants.viewport.w == 2.0 || receiver_page_may_filter(nb_page))) {
+          record_receiver_page(nb_page, 1u);
+        }
+      }
+    }
+    return;
+  }
+  if (constants.footprint.x <= constants.footprint.w) { return; }
   for (var endpoint = 0u; endpoint < 2u; endpoint++) {
     if (pair[endpoint] == VSM_INVALID_SLOT) { continue; }
     let level = vsm_page_entry_coordinates(pair[endpoint], pages).x;

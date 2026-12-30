@@ -68,6 +68,7 @@ export interface BlenderSceneMeta {
     readonly directionToSun: Vec3;
     readonly color: Vec3;
     readonly energy: number;
+    readonly angularDiameter?: number;
   } | null;
   readonly world?: {
     readonly kind: string;
@@ -185,5 +186,9 @@ export function sourceLighting(info: BlenderSceneMeta) {
   const skySunScale = sky ? (world.sunIntensity ?? 1) * (world.bgStrength ?? 1) * skyUnitScale : 0;
   if (!Number.isFinite(skySunScale) || skySunScale < 0) throw new RangeError("Invalid sky intensity");
   if (!Number.isFinite(envStrength) || envStrength < 0) throw new RangeError("Invalid environment strength");
-  return { background, envFile, envStrength, direction, direct, skySunScale, differences, sourceDisplay: "offline-only", viewSettings: info.viewSettings };
+  const sunAngularDiameter =
+    info.sun && Number.isFinite(info.sun.angularDiameter) && info.sun.angularDiameter! > 0
+      ? info.sun.angularDiameter!
+      : undefined;
+  return { background, envFile, envStrength, direction, direct, sunAngularDiameter, skySunScale, differences, sourceDisplay: "offline-only", viewSettings: info.viewSettings };
 }

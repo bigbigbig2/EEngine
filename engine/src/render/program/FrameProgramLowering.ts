@@ -1811,7 +1811,6 @@ function compileSceneGraph(
           tanSunAngularRadius:sceneSunTanAngularRadius(frame),
           sourceVisibilityEnabled: frame.forwardVisibilityEnabled,
           sourceFog: frame.fog ?? null,
-          causticProduct: null,
           sourceMediumBounds: frame.secondaryMediumBounds,
           needWorldSdf: Boolean(request.fog && request.physicalEnvironment && frame.fog?.enabled && frame.fog.froxelEnabled)
         });

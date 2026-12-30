@@ -1123,14 +1123,9 @@ export class SolidGlassRefractionPass {
 
     const groups16X = Math.max(1, Math.ceil(input.width / 16));
     const maxSliceGroups16 = Math.min(9984, Math.min(groups16X, 256) * 76);
-    const hasBoundedActiveTiles =
-      input.maxActiveTilesHint !== undefined &&
-      input.maxActiveTilesHint > 0 &&
-      input.maxActiveTilesHint <= traceRec.maxTiles &&
-      traceRec.maxTiles <= 35840;
-    const maxSliceTiles8 = hasBoundedActiveTiles
-      ? 35840
-      : Math.min(traceRec.maxTiles, 35840);
+    // NEVER allow a single slice's worst-case tile count to exceed traceRec.maxTiles; otherwise wide water
+    // planes (e.g. barcelona pool covering >50% of 1080p) overflow active_tiles and drop foreground reflections!
+    const maxSliceTiles8 = Math.min(traceRec.maxTiles, 35840);
     const slices = planSolidGlassTileSlices(
       input.width,
       input.height,

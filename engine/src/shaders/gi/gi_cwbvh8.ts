@@ -181,7 +181,7 @@ fn gi_cwbvh8_key_less(first: vec3u, second: vec3u) -> bool {
 export const GI_CWBVH8_CLUSTER_HEADER_WORDS = 8;
 export const GI_CWBVH8_CLUSTER_HEADER_BYTES = 32;
 export const GI_CLUSTER_HOT_CACHED_BIT = 0x20000000;
-export const GI_HOT_TRIANGLE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+export const GI_HOT_TRIANGLE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 export const GI_HOT_TRIANGLE_CACHE_MAX_TRIS = Math.floor(
   GI_HOT_TRIANGLE_CACHE_MAX_BYTES / GI_CWBVH8_TRIANGLE_BYTES
 );
@@ -6038,7 +6038,8 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   alphaFrontier = false,
   exactZeroNear = false,
   bankCount = 1,
-  canonicalOrdinary = false
+  canonicalOrdinary = false,
+  coneClusterLodMinT = 0
 ): string {
   if(canonicalOrdinary&&(!withAlphaCandidateHit||withWpo||alphaFrontier))throw new Error("Canonical raw ordinary requires complete zero-Alpha static geometry");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
@@ -6711,6 +6712,33 @@ fn rfr_trace_with_alpha_candidate(
                   if (rootNode == 0xffffffffu || !trValid) {
                     unresT = min(unresT, worldBox.x);
                   } else if (rootNode < 0xfffffffeu) {
+                    ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
+                    if (!anyHit && !isAlpha && !isTransparent && worldBox.x >= ${coneClusterLodMinT.toFixed(3)}) {
+                      let instExt = topN.high - topN.low;
+                      let maxInstExt = max(instExt.x, max(instExt.y, instExt.z));
+                      if (maxInstExt <= worldBox.x * 0.42) {
+                        let lodInstT = max(tMin, worldBox.x);
+                        if (lodInstT < bestT) {
+                          let tSlab0 = (topN.low - rayOrigin) * worldInvDir;
+                          let tSlab1 = (topN.high - rayOrigin) * worldInvDir;
+                          let tMin3 = min(tSlab0, tSlab1);
+                          let slabAxis = select(select(2u, 1u, tMin3.y >= tMin3.x && tMin3.y >= tMin3.z), 0u, tMin3.x >= tMin3.y && tMin3.x >= tMin3.z);
+                          let slabNeg = select(0u, 1u, rayDir[slabAxis] > 0.0);
+                          let proxyCode = 0x80000000u | (slabAxis << 1u) | slabNeg;
+                          best = RfrQueryResult(vec3u(bitcast<u32>(lodInstT), ordinal, proxyCode), RFR_QUERY_HIT, vec2f(0.3333, 0.3333), 0u, 0u, 0u);
+                          bestT = lodInstT;
+                          if (tlasBitstack == 0u) {
+                            runLoop = false;
+                            break;
+                          }
+                          let tzLod = countTrailingZeros(tlasBitstack);
+                          tlasNode = (tlasNode >> tzLod) ^ 1u;
+                          tlasBitstack = (tlasBitstack >> tzLod) ^ 1u;
+                          continue;
+                        }
+                      }
+                    }
+                    ` : ""}
                     let r0 = vec4f(shi_w2o_elem(ordinal, 0u), shi_w2o_elem(ordinal, 4u), shi_w2o_elem(ordinal, 8u), shi_w2o_elem(ordinal, 3u));
                     let r1 = vec4f(shi_w2o_elem(ordinal, 1u), shi_w2o_elem(ordinal, 5u), shi_w2o_elem(ordinal, 9u), shi_w2o_elem(ordinal, 7u));
                     let r2 = vec4f(shi_w2o_elem(ordinal, 2u), shi_w2o_elem(ordinal, 6u), shi_w2o_elem(ordinal, 10u), shi_w2o_elem(ordinal, 11u));
@@ -7049,6 +7077,29 @@ fn rfr_trace_with_alpha_candidate(
                   hitPacked = (hitPacked & 0x0000ffffu) | (off << 16u);
                 }
               } else {
+                ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
+                if (!anyHit && (curInstPack & 0x80000000u) == 0u && tn >= ${coneClusterLodMinT.toFixed(3)} && (tf - tn) <= tn * 0.45) {
+                  let leafAt = (shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu) + off;
+                  if (leafAt < arrayLength(&shi_cwbvh8_leaves)) {
+                    let leafVal = shi_cwbvh8_leaves[leafAt];
+                    if (leafVal.directoryBase != 0x7ffffffdu) {
+                      let lodT = max(tMin, 0.5 * (tn + tf));
+                      if (lodT < bestT) {
+                        let localAxis = select(select(2u, 1u, ty0 >= tx0 && ty0 >= tz0), 0u, tx0 >= ty0 && tx0 >= tz0);
+                        let localNeg = select(0u, 1u, localDir[localAxis] > 0.0);
+                        let proxyCode = 0x80000008u | (localAxis << 1u) | localNeg;
+                        let lodKey = vec3u(bitcast<u32>(lodT), curInstPack & 0x3fffffffu, proxyCode);
+                        best = RfrQueryResult(lodKey, RFR_QUERY_HIT, vec2f(0.3333, 0.3333), leafVal.directoryBase, leafVal.row, 0u);
+                        bestT = lodT;
+                        bBounds.y = min(bBounds.y, bestT);
+                        remSlots >>= 8u;
+                        sh += 8u;
+                        continue;
+                      }
+                    }
+                  }
+                }
+                ` : ""}
                 hitPacked |= (1u << (off + 8u));
               }
             }
@@ -7142,6 +7193,33 @@ fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8R
   result.worldGeomNormal = vec3f(0.0, 1.0, 0.0);
   if (hitFound) {
     let ord = bestOrdinal;
+    ${coneClusterLodMinT > 0 ? /* wgsl */ `
+    if ((bestTriIdx & 0x80000000u) != 0u) {
+      result.matSlot = shi_inst_mat_slot(ord);
+      result.frontFacing = true;
+      let proxyAxis = (bestTriIdx >> 1u) & 3u;
+      let proxySign = select(1.0, -1.0, (bestTriIdx & 1u) != 0u);
+      var proxyN = vec3f(0.0, 1.0, 0.0);
+      if ((bestTriIdx & 8u) == 0u) {
+        proxyN = select(select(vec3f(0.0, 0.0, proxySign), vec3f(0.0, proxySign, 0.0), proxyAxis == 1u), vec3f(proxySign, 0.0, 0.0), proxyAxis == 0u);
+      } else {
+        let baseElem = min(proxyAxis, 2u);
+        let col = vec3f(
+          shi_w2o_elem(ord, baseElem),
+          shi_w2o_elem(ord, 4u + baseElem),
+          shi_w2o_elem(ord, 8u + baseElem)
+        ) * proxySign;
+        let colLen2 = dot(col, col);
+        proxyN = select(-rayDir, col * inverseSqrt(colLen2), colLen2 > 1.0e-18);
+      }
+      if (dot(proxyN, rayDir) > 0.0) {
+        proxyN = -proxyN;
+      }
+      result.worldGeomNormal = proxyN;
+      result.worldNormal = proxyN;
+      return result;
+    }
+    ` : ""}
     let bestClusterIdx = bestTriIdx >> 7u;
     let bestOrigLane = bestTriIdx & 127u;
     let hitTri = shi_core_load_cluster_tri(bestClusterIdx, bestOrigLane);

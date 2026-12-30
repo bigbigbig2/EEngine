@@ -745,7 +745,6 @@ export function planSssrCapacity(
   // already charged to the shared physical transport owner.
   const hitWorkBytes = Math.max(rayAndMissBytes,texChunkCap*32);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
-  const secondaryTransportBytes=48;
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (
     !Number.isSafeInteger(pixels) ||
@@ -758,7 +757,6 @@ export function planSssrCapacity(
       rawAndAuxBytes,
       hitWorkBytes,
       rayAndMissBytes,
-      secondaryTransportBytes,
       secondaryLayout.totalBytes,
       statisticsBankBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
@@ -809,7 +807,6 @@ export function planSssrCapacity(
     8 * halfPixels +
     rawAndAuxBytes +
     rayQueueBytes +
-    secondaryTransportBytes +
     secondaryLayout.totalBytes +
     Math.max(1, traceTiles) * 4 +
     (Math.max(1, tiles) + glossyBitmaskWords) * 4 +

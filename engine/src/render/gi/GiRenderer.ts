@@ -32,7 +32,6 @@ import {
   GiSurfaceCache,
   type GiSunVsmInputs,
   type GiWorldTraceMode,
-  type GiCurrentLightingFieldResources,
 } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 import { SrcGiRuntime } from "./SrcGiRuntime.js";
@@ -567,8 +566,6 @@ export class GiRenderer {
           GiSurfaceCache.create(device, accounting, initialPhysical, {
             worldMode,
             sunVsm: initialSunVsm,
-            worldCausticField: false,
-            sourceCount: input.runtime.instanceCount,
           })
       );
       if (stage.jobIds.length > 0) {
@@ -655,11 +652,9 @@ export class GiRenderer {
         readonly stateKey: number;
       } | null;
       readonly needWorldSdf?: boolean;
-      readonly sourceExactTransport?: unknown;
       readonly sourceVisibilityEnabled?: boolean;
       readonly tanSunAngularRadius?: number;
       readonly sourceFog?: Parameters<GiSurfaceCache["step"]>[2]["sourceFog"];
-      readonly causticProduct?: import("../lighting/RefractiveCausticsPass.js").CausticWorldPhotonProduct | null;
       readonly sourceEnvironment?: {
         readonly physical: PhysicalEnvironmentView | null;
         readonly authoredEnvironment: GPUTextureView | null;
@@ -892,7 +887,6 @@ export class GiRenderer {
               }
             }
             surfaceCache.step(command, generation, {
-              worldCards: null,
               query: generation.query,
               sourceOptics: wq.shadowOpticsBuffer,
               materials,
@@ -905,18 +899,12 @@ export class GiRenderer {
               authoredEnvironment: input.authoredEnvironment,
               frameIndex: frame.sampleFrameIndex,
               tanSunAngularRadius: resources.tanSunAngularRadius,
-              causticProduct: resources.causticProduct ?? null,
               sourceFog: resources.sourceFog ?? null,
               sourceMediumPhysical:
                 resources.sourceEnvironment !== undefined
                   ? resources.sourceEnvironment.physical
                   : input.physical,
               broadUncertainRisk: this.currentBroadUncertainRisk(command) ?? undefined,
-              opticalBroadphase: {
-                active: input.runtime.transparentInstanceCount > 0,
-                complete: true,
-                boxes: [],
-              },
               sourceFogEnabled: resources.sourceFog?.enabled === true,
               sourceFogRevision: resources.sourceFog?.revision ?? 0,
               sceneSurfaceDemand: null,
@@ -929,31 +917,6 @@ export class GiRenderer {
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               preferCwbvh8: this.resolveWorldMode(input) !== "sdf",
               feedback,
-              sourcePrimaryBudget: () => {
-                const governor = this.graphics.vram_governor;
-                if (!governor || governor.budgetBytes === null || governor.softWatermarkBytes === null) {
-                  return null;
-                }
-                return {
-                  ceiling: Math.min(governor.budgetBytes, governor.softWatermarkBytes),
-                  currentBytes: this.graphics.resource_accounting.totalBytes,
-                  underPressure: governor.underPressure,
-                };
-              },
-            });
-          } else {
-            surfaceCache.publishCurrentLightingField(command, generation.serial, {
-              referenceCamera: refCam,
-              sunDirection: input.sunDirection,
-              sunIrradiance: input.sunIrradiance,
-              sunEpoch: this.changeSources.sunEpoch,
-              frameIndex: frame.sampleFrameIndex,
-              tanSunAngularRadius: resources.tanSunAngularRadius,
-              sourceFogEnabled: resources.sourceFog?.enabled === true,
-              sourceFogRevision: resources.sourceFog?.revision ?? 0,
-              hasActiveSceneMotion: false,
-              hasDynamicOccluders: hasDynamicInstances,
-              causticProduct: resources.causticProduct ?? null,
             });
           }
         }
@@ -1029,7 +992,6 @@ export class GiRenderer {
         gbufRt2: resources.gbufRt2,
         gbufFrameIndex: resources.gbufFrameIndex,
         query: wq.inlineQuery,
-        worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
@@ -1042,14 +1004,6 @@ export class GiRenderer {
 
   get currentLocalLightGrid(): GiLightGrid["resources"] | null {
     return this.stopped ? null : (this.lightGrid?.resources ?? null);
-  }
-
-  currentLightingFieldResources(command: GPUCommandContext): GiCurrentLightingFieldResources | null {
-    return this.stopped ? null : (this.surfaceCache?.currentLightingFieldResources(command) ?? null);
-  }
-
-  currentSceneFieldPrimaryDirect(_command: GPUCommandContext, _lightPublicationRevision: number) {
-    return null;
   }
 
   get reflectionWorldFallback(): {

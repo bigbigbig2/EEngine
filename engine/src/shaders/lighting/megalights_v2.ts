@@ -64,7 +64,8 @@ import {
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
   OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
-  OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW
+  OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT
 } from "../deferred_surface_read.js";
 import {
   GI_CWBVH8_MASK_ALPHA_OMM,
@@ -125,7 +126,7 @@ export function selectLocalLightRouting(demand: LocalLightRoutingDemand): LocalL
 }
 
 export const MEGALIGHTS_V2_PARAMS_BYTES = 48;
-export const MEGALIGHTS_V2_SORT_BINS = 16;
+export const MEGALIGHTS_V2_SORT_BINS = 64;
 /** Default ray-end bias (0.08 m, aligned with LocalVsmDirector near=0.08 m) prevents recessed fixture self-shadowing. */
 export const MEGALIGHTS_V2_RAY_END_BIAS_M = 0.08;
 /** Persistent demodulated history budget: 4 x r32uint RGB9E5 (diffA/B + specA/B) = 16.00 B/px. */
@@ -168,7 +169,9 @@ export const MEGALIGHTS_V2_REQ_FLAGS = Object.freeze({
   localVsm: 1 << 20,
   misSpec: 1 << 21,
   visibilityPending: 1 << 22,
-  alphaResolved: 1 << 23
+  alphaResolved: 1 << 23,
+  opaqueOnlyRay: 1 << 24,
+  noTransRay: 1 << 25
 } as const);
 
 export interface MegaLightsV2ParamsInput {
@@ -521,6 +524,8 @@ const ML_REQ_LOCAL_VSM: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.localVsm}u;
 const ML_REQ_MIS_SPEC: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.misSpec}u;
 const ML_REQ_VIS_PENDING: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.visibilityPending}u;
 const ML_REQ_ALPHA_RESOLVED: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.alphaResolved}u;
+const ML_REQ_OPAQUE_ONLY: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.opaqueOnlyRay}u;
+const ML_REQ_NO_TRANS: u32 = ${MEGALIGHTS_V2_REQ_FLAGS.noTransRay}u;
 
 fn ml_pack_rgb9e5_vis(rgb: vec3f) -> u32 {
   let c = clamp(rgb, vec3f(0.0), vec3f(1.0));
@@ -801,6 +806,7 @@ fn ml_vsm_omitted_clear(shadowId:u32,light:vec3f,radius:f32,p:vec3f,camera:vec3f
 var<private> ml_replay_partition:u32;
 var<private> ml_replay_partition_active:bool;
 fn ml_vsm_qualified(shadowId:u32,light:vec3f,radius:f32,p:vec3f,camera:vec3f)->bool{
+ if (ml_params.flags_frame.y & ML_FLAG_LIGHTS_MOVED) != 0u { return false; }
  if ml_replay_partition_active{return shadowId<8u&&(ml_replay_partition&0x8000u)!=0u&&(ml_replay_partition&(1u<<shadowId))!=0u;}
  return local_vsm_primary_qualified(shadowId,light,p,camera)&&ml_vsm_omitted_clear(shadowId,light,radius,p,camera);
 }
@@ -811,10 +817,11 @@ fn ml_vsm_qualified(shadowId:u32,light:vec3f,radius:f32,p:vec3f,camera:vec3f)->b
 @group(0) @binding(11) var<storage,read> ml_det_partition_in:array<u32>;
 var<private> ml_active_partition:u32;
 fn ml_vsm_qualified(shadowId:u32,light:vec3f,radius:f32,p:vec3f,camera:vec3f)->bool{
+ if (ml_params.flags_frame.y & ML_FLAG_LIGHTS_MOVED) != 0u { return false; }
  return shadowId<8u&&(ml_active_partition&0x8000u)!=0u&&(ml_active_partition&(1u<<shadowId))!=0u;
 }
 fn ml_tile_may_need_exact(shadowId:u32,light:vec3f,radius:f32,bmin:vec3f,bmax:vec3f)->bool{
- return shadowId>=8u||(atomicLoad(&wg_map_det_all)&(1u<<min(shadowId,7u)))==0u;
+ return (ml_params.flags_frame.y & ML_FLAG_LIGHTS_MOVED) != 0u || shadowId>=8u||(atomicLoad(&wg_map_det_all)&(1u<<min(shadowId,7u)))==0u;
 }
 `}
 var<private> ml_px_receives_shadow: bool = true;
@@ -854,8 +861,8 @@ fn ml_stoch_may_contribute(tuple:u32,p:vec3f,n:vec3f,extended:bool)->bool{
 fn ml_independent_requires_sample(tuple:u32)->bool {
   let kind=tuple>>24u; let slot=tuple&0xffffffu;
   if kind==2u { return true; }
-  if kind==0u { let s=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u; }
-  let s=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
+  if kind==0u { let s=${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.25 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u; }
+  let s=${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node,slot);return s.radius>0.25 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u;
 }
 `;}
 
@@ -1820,7 +1827,11 @@ fn main(
  *     and direction — eliminates global `BinScatter` completely!).
  *   - ABBA baseline (`compactSort = false`, `revert.m2-megalights-roofline`): legacy dense `W/2 x H`.
  */
-export function megaLightsV2StochRayGenWgsl(compactSort = true): string {
+export function megaLightsV2StochRayGenWgsl(
+  compactSort = true,
+  useHiz = false,
+  useRisk = false
+): string {
   const compactBindings = compactSort
     ? /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> ml_sorted_ids: array<u32>;
@@ -1828,11 +1839,13 @@ export function megaLightsV2StochRayGenWgsl(compactSort = true): string {
 @group(0) @binding(9) var<storage, read_write> ml_counts: array<atomic<u32>>;
 `
     : "";
+  const extraBindings = /* wgsl */ `${useHiz ? "@group(0) @binding(10) var ml_depth_pyramid: texture_2d<f32>;\n" : ""}${useRisk ? "@group(0) @binding(12) var<storage, read> ml_risk: array<u32>;\n" : ""}`;
 
   const compactLds = compactSort
     ? /* wgsl */ `
 var<workgroup> wg_bin_hist: array<atomic<u32>, ${MEGALIGHTS_V2_SORT_BINS}>;
 var<workgroup> wg_bin_off: array<u32, ${MEGALIGHTS_V2_SORT_BINS}>;
+var<workgroup> wg_tile_bin_off: array<u32, ${MEGALIGHTS_V2_SORT_BINS}>;
 var<workgroup> wg_trace_base: u32;
 var<workgroup> wg_lit_cnt: atomic<u32>;
 var<workgroup> wg_lit_base: u32;
@@ -1850,9 +1863,9 @@ var<workgroup> wg_lit_base: u32;
 
   const compactEmit = compactSort
     ? /* wgsl */ `
-  // In-tile 16-bin LDS counting sort: preserves 100% 16x16 screen-tile L1 spatial locality in
-  // Cwbvh8Trace & ShadeLitStoch while grouping rays by (light_bucket[4] x dir_quadrant[4])
-  // with ZERO global BinScatter pass and only 1 global atomicAdd per workgroup!
+  // Global 64-bin (light_slot[16] x dir_quadrant[4]) coherent counting sort when ml_counts >= 68 words
+  // (with seamless in-tile fallback): groups every 32-lane Cwbvh8Trace warp onto spatially-adjacent
+  // rays targeting the exact same light & direction octant!
   var bin_rank = 0u;
   var lit_rank = 0u;
   if (emit_trace) {
@@ -1862,11 +1875,19 @@ var<workgroup> wg_lit_base: u32;
   }
   workgroupBarrier();
 
+  let global_bin_sort = arrayLength(&ml_counts) >= 68u && arrayLength(&ml_sorted_ids) >= 3u;
+  if (global_bin_sort && lid < ${MEGALIGHTS_V2_SORT_BINS}u) {
+    let bc = atomicLoad(&wg_bin_hist[lid]);
+    wg_bin_off[lid] = select(0u, atomicAdd(&ml_counts[4u + lid], bc), bc > 0u);
+  }
   if (lid == 0u) {
     var acc = 0u;
     for (var b = 0u; b < ${MEGALIGHTS_V2_SORT_BINS}u; b++) {
+      wg_tile_bin_off[b] = acc;
       acc += atomicLoad(&wg_bin_hist[b]);
-      wg_bin_off[b] = acc;
+      if (!global_bin_sort) {
+        wg_bin_off[b] = acc;
+      }
     }
     wg_trace_base = select(0u, atomicAdd(&ml_counts[0], acc), acc > 0u);
     let lc = atomicLoad(&wg_lit_cnt);
@@ -1875,8 +1896,17 @@ var<workgroup> wg_lit_base: u32;
   workgroupBarrier();
 
   if (emit_trace) {
-    let bin_base = select(0u, wg_bin_off[ray_bin - 1u], ray_bin > 0u);
-    ml_sorted_ids[wg_trace_base + bin_base + bin_rank] = half_idx;
+    if (global_bin_sort) {
+      let cap = arrayLength(&ml_sorted_ids) / 3u;
+      let stg = wg_trace_base + wg_tile_bin_off[ray_bin] + bin_rank;
+      if (stg < cap) {
+        ml_sorted_ids[cap + stg] = half_idx;
+        ml_sorted_ids[2u * cap + stg] = (ray_bin << 26u) | ((wg_bin_off[ray_bin] + bin_rank) & 0x03ffffffu);
+      }
+    } else {
+      let bin_base = select(0u, wg_bin_off[ray_bin - 1u], ray_bin > 0u);
+      ml_sorted_ids[wg_trace_base + bin_base + bin_rank] = half_idx;
+    }
   } else if (emit_lit) {
     ml_lit_ids[wg_lit_base + lit_rank] = half_idx;
   }
@@ -1907,6 +1937,7 @@ ${SSSR_SURFACE_LOBES_WGSL}
 ${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
 ${HEITZ_VNDF_WGSL}
 ${LOCAL_VSM_QUALIFICATION_WGSL}
+${useRisk ? giBroadUncertainRiskWgsl("ml_risk") : ""}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
@@ -1916,6 +1947,7 @@ ${LOCAL_VSM_QUALIFICATION_WGSL}
 @group(0) @binding(5) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read_write> ml_ray_req_out: array<vec4u>;
 ${compactBindings}
+${extraBindings}
 
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 @group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
@@ -1998,7 +2030,7 @@ fn ml_light_stoch_tile_importance(
   }
   if (kind == 1u) {
     let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    if (!all_stoch && !(tile_independent && (s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || (s.shadow_id < local_shadow_cnt && !ml_tile_may_need_exact(s.shadow_id,s.position,s.radius,tile_min,tile_max)))) {
+    if (!all_stoch && !(tile_independent && (s.radius>0.25 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || (s.shadow_id < local_shadow_cnt && !ml_tile_may_need_exact(s.shadow_id,s.position,s.radius,tile_min,tile_max)))) {
       return -1.0;
     }
     let lum = ml_luma(s.color);
@@ -2035,7 +2067,7 @@ fn ml_light_stoch_tile_importance(
     return lum / max(d2, 0.25);
   }
   let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-  if (!all_stoch && !(tile_independent && (s.radius>0.0 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || (s.shadow_id < local_shadow_cnt && !ml_tile_may_need_exact(s.shadow_id,s.position,s.radius,tile_min,tile_max)))) {
+  if (!all_stoch && !(tile_independent && (s.radius>0.25 || (s.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u)) && s.quadratic_smooth<=0.0 && ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) == 0u || (s.shadow_id < local_shadow_cnt && !ml_tile_may_need_exact(s.shadow_id,s.position,s.radius,tile_min,tile_max)))) {
     return -1.0;
   }
   let lum = ml_luma(s.color);
@@ -2778,13 +2810,14 @@ fn main(
         let cwbvh_on = (ml_flags & ML_FLAG_CWBVH) != 0u;
         let local_vsm_on = (ml_flags & ML_FLAG_LOCAL_VSM) != 0u;
         let use_local_vsm =
-          receives_shadow && casts_shadow && kind != 2u && !smooth_punctual && !independent && local_vsm_on && light_shid < local_shadow_cnt && ml_vsm_qualified(light_shid,l_pos,l_rad,world_pos,cam_pos);
+          receives_shadow && casts_shadow && kind != 2u && !smooth_punctual && !independent && local_vsm_on && (ml_flags & ML_FLAG_LIGHTS_MOVED) == 0u && light_shid < local_shadow_cnt && ml_vsm_qualified(light_shid,l_pos,l_rad,world_pos,cam_pos)${useRisk ? " && (ml_params.flags_frame.w == 0u || gi_broad_exact_shadow_omitted_clear(world_pos, l_pos, max(l_rad, 0.0), 0u, ml_params.flags_frame.w))" : ""};
         let want_cwbvh = receives_shadow && casts_shadow && !use_local_vsm && cwbvh_on;
         var visibility_unresolved = receives_shadow && casts_shadow && !use_local_vsm && !cwbvh_on;
 
         var trace_ray = false;
         var use_mis_spec = false;
         var mis_miss = false;
+        var ray_mask_flags = 0u;
         var ray_dir = vec3f(0.0, 1.0, 0.0);
         var ray_dist = 0.0;
 
@@ -2902,6 +2935,14 @@ fn main(
               }else{mis_miss=true;}
             }
           }
+          ${useRisk ? `if (trace_ray && ml_params.flags_frame.w != 0u) {
+            let ray_end = ray_orig + ray_dir * max(0.002, ray_dist - ml_params.params0.x);
+            if (gi_broad_uncertain_clear_from_source(ray_orig, ray_end, 0.0, 0u, ml_params.flags_frame.w, 0xfffffffcu)) {
+              ray_mask_flags = ML_REQ_OPAQUE_ONLY | ML_REQ_NO_TRANS;
+            } else if (gi_broad_exact_shadow_omitted_clear(ray_orig, ray_end, 0.0, 0u, ml_params.flags_frame.w)) {
+              ray_mask_flags = ML_REQ_NO_TRANS;
+            }
+          }` : ""}
         }
 
         if (visibility_unresolved) {
@@ -2912,6 +2953,7 @@ fn main(
           let dist_f16 = pack2x16float(vec2f(clamp(ray_dist, 0.0, 65000.0), 0.0)) & 0xffffu;
           let req_flags =
             base_flags |
+            ray_mask_flags |
             select(0u, ML_REQ_TRACE_RAY, trace_ray) |
             select(0u, ML_REQ_LOCAL_VSM, use_local_vsm) |
             select(0u, ML_REQ_MIS_SPEC, use_mis_spec);
@@ -2929,7 +2971,7 @@ fn main(
           if (trace_ray) {
             emit_trace = true;
             let oct2 = select(0u, 1u, ray_dir.x >= 0.0) | select(0u, 2u, ray_dir.z >= 0.0);
-            ray_bin = ((st_tuple & 3u) << 2u) | oct2;
+            ray_bin = (((st_tuple & 15u) << 2u) | oct2) & (${MEGALIGHTS_V2_SORT_BINS}u - 1u);
           } else {
             emit_lit = true;
           }
@@ -2943,23 +2985,74 @@ fn main(
 }
 
 /**
- * Kernel 1C (`MegaLights/TraceIndirectFinalize`, 1 thread, < 0.002 ms):
- * Initializes indirect dispatch descriptors for `Cwbvh8Trace` (`ml_indirect[0]`) and initial
- * non-CWBVH `LocalVsmStoch` / `ShadeLitStoch` (`ml_indirect[1]`) directly from `ml_counts`.
+ * Kernel 1C (`MegaLights/TraceIndirectFinalize`, 1 WG of 64 lanes, < 0.002 ms):
+ * Computes the global 64-bin exclusive prefix sum of `ml_counts[4..67]` in-place and initializes
+ * indirect dispatch descriptors for `Cwbvh8Trace` (`ml_indirect[0]`), initial non-CWBVH
+ * `LocalVsmStoch` / `ShadeLitStoch` (`ml_indirect[1]`), and `BinScatter` (`ml_indirect[2]`).
  */
 export function megaLightsV2TraceIndirectFinalizeWgsl(): string {
   return /* wgsl */ `
-@group(0) @binding(0) var<storage, read> ml_counts: array<u32>;
+@group(0) @binding(0) var<storage, read_write> ml_counts: array<u32>;
 @group(0) @binding(1) var<storage, read_write> ml_indirect: array<vec4u>;
 
-@compute @workgroup_size(1)
-fn main() {
+var<workgroup> wg_bin_cnt: array<u32, ${MEGALIGHTS_V2_SORT_BINS}>;
+
+@compute @workgroup_size(${MEGALIGHTS_V2_SORT_BINS})
+fn main(@builtin(local_invocation_index) lid: u32) {
+  let has_bins = arrayLength(&ml_counts) >= ${4 + MEGALIGHTS_V2_SORT_BINS}u;
+  if (has_bins) {
+    wg_bin_cnt[lid] = ml_counts[4u + lid];
+  } else {
+    wg_bin_cnt[lid] = 0u;
+  }
+  workgroupBarrier();
+
+  if (lid == 0u) {
+    let trace_cnt = ml_counts[0];
+    let lit_cnt = ml_counts[1];
+    // Cwbvh8Trace runs @workgroup_size(32) (1 NVIDIA warp = 0 cross-warp tail stall);
+    // ShadeLitStoch / LocalVsmStoch run @workgroup_size(64); BinScatter runs @workgroup_size(256).
+    ml_indirect[0] = vec4u((trace_cnt + 31u) >> 5u, 1u, 1u, 0u);
+    ml_indirect[1] = vec4u((lit_cnt + 63u) >> 6u, 1u, 1u, 0u);
+    if (arrayLength(&ml_indirect) >= 3u) {
+      ml_indirect[2] = vec4u((trace_cnt + 255u) >> 8u, 1u, 1u, 0u);
+    }
+    if (has_bins) {
+      var prefix = 0u;
+      for (var b = 0u; b < ${MEGALIGHTS_V2_SORT_BINS}u; b++) {
+        ml_counts[4u + b] = prefix;
+        prefix += wg_bin_cnt[b];
+      }
+    }
+  }
+}
+`;
+}
+
+/**
+ * Kernel 1D (`MegaLights/BinScatter`, Indirect WG 256, < 0.03 ms):
+ * Scatters staging ray IDs into `ml_sorted_ids[0..trace_cnt-1]` ordered globally by
+ * `(light_slot[16] x dir_quadrant[4])` while preserving tile-arrival spatial locality within each bin.
+ */
+export function megaLightsV2BinScatterWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> ml_counts: array<u32>;
+@group(0) @binding(1) var<storage, read_write> ml_sorted_ids: array<u32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
   let trace_cnt = ml_counts[0];
-  let lit_cnt = ml_counts[1];
-  // Cwbvh8Trace runs @workgroup_size(32) (1 NVIDIA warp = 0 cross-warp tail stall);
-  // ShadeLitStoch / LocalVsmStoch run @workgroup_size(64).
-  ml_indirect[0] = vec4u((trace_cnt + 31u) >> 5u, 1u, 1u, 0u);
-  ml_indirect[1] = vec4u((lit_cnt + 63u) >> 6u, 1u, 1u, 0u);
+  let cap = arrayLength(&ml_sorted_ids) / 3u;
+  if (gid.x >= trace_cnt || cap == 0u || gid.x >= cap || arrayLength(&ml_counts) < ${4 + MEGALIGHTS_V2_SORT_BINS}u) {
+    return;
+  }
+  let half_idx = ml_sorted_ids[cap + gid.x];
+  let key = ml_sorted_ids[2u * cap + gid.x];
+  let bin = (key >> 26u) & (${MEGALIGHTS_V2_SORT_BINS}u - 1u);
+  let dst = ml_counts[4u + bin] + (key & 0x03ffffffu);
+  if (dst < cap) {
+    ml_sorted_ids[dst] = half_idx;
+  }
 }
 `;
 }
@@ -3051,7 +3144,12 @@ fn main(
     t_max = max(0.002, unpack2x16float(req_y & 0xffffu).x - ml_params.params0.x);
   }
 
-  let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid);
+  let eff_mask_noncompact = select(
+    select(${rayMask}, (${rayMask}) & ~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, (req_y & ML_REQ_NO_TRANS) != 0u),
+    ${GI_CWBVH8_MASK_OPAQUE}u,
+    (req_y & ML_REQ_OPAQUE_ONLY) != 0u
+  );
+  let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, eff_mask_noncompact, lid);
   if vis.w < 0.0 {
     ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;
     ml_ray_req[half_idx].x = 0u;
@@ -3132,7 +3230,12 @@ fn main(
           ray_dir = deferred_oct_decode(unpack2x16snorm(ml_ray_req[half_idx].x));
           t_max = max(0.002, unpack2x16float(req_y & 0xffffu).x - ml_params.params0.x);
         }
-        let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, ${rayMask}, lid);
+        let eff_mask_noncompact = select(
+    select(${rayMask}, (${rayMask}) & ~${GI_CWBVH8_MASK_TRANSPARENT_TINT}u, (req_y & ML_REQ_NO_TRANS) != 0u),
+    ${GI_CWBVH8_MASK_OPAQUE}u,
+    (req_y & ML_REQ_OPAQUE_ONLY) != 0u
+  );
+  let vis = sh_trace_shadow_ray(ray_orig, ray_dir, 0.002, t_max, eff_mask_noncompact, lid);
         if vis.w < 0.0 {
           ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;
           ml_ray_req[half_idx].x = 0u;
@@ -3290,7 +3393,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     l_pos = s.position;
   }
   let vsm_result=vsm_sample_local_shadow_qualified(l_shid,l_pos,world_pos,surf_n,normal,vec2f(pixel)+vec2f(0.5),true,local_vsm_primary_world_pixel(world_pos,settings.camera_position_exposure.xyz));
-  if(!vsm_result.valid){ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;ml_ray_req[half_idx].x=0u;return;}
+  if(!vsm_result.valid){
+    if ((ml_params.flags_frame.y & ML_FLAG_LIGHTS_MOVED) != 0u) {
+      ml_ray_req[half_idx].x = ml_pack_rgb9e5_vis(vec3f(1.0));
+      return;
+    }
+    ml_ray_req[half_idx].y |= ML_REQ_VIS_PENDING;ml_ray_req[half_idx].x=0u;return;
+  }
   ml_ray_req[half_idx].x=ml_pack_rgb9e5_vis(vec3f(vsm_result.visibility));
 }
 `;
@@ -3980,8 +4089,8 @@ ${shadeBody}
   // bits and carry the actual two signed sample scales into TemporalAccum.
   ml_ray_req[half_idx].y=(req.y&0xffff0000u)|ml_scale_pair(st_packed_d,st_packed_s);
   if(st_packed_d.x==ML_VIS_PENDING_SENTINEL||st_packed_s.x==ML_VIS_PENDING_SENTINEL){ml_ray_req[half_idx].y|=ML_REQ_VIS_PENDING;}
-  ml_ray_req[half_idx].z=st_packed_d.x;
-  ml_ray_req[half_idx].w=st_packed_s.x;
+  ml_ray_req[half_idx].z = st_packed_d.x;
+  ml_ray_req[half_idx].w = st_packed_s.x;
 }
 `;
 }
@@ -4053,16 +4162,54 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ml_current_partition = ml_partition_read(ml_det_demand[ml_partition_index(px_idx, dims.x * dims.y)], px_idx);
   }
   if ml_has_receiver_demand(flags) && (ml_det_demand[ml_det_demand_index(px_idx,dims.x*dims.y)]&ml_det_demand_bit(px_idx))==0u {ml_hist_invalidate_partition(px_idx,dims.x*dims.y);return;}
-  // In-place static updates only the actual selected receiver; inactive
-  // receivers retain their own independent history (including any pending tag).
+  // In-place static updates the selected receiver and fills disoccluded/cold 2x2 quad siblings from
+  // the coplanar active pixel so frames 0..2 never leave 2x2 checkerboard holes in temporal history.
   if (!is_active) {
-    if !ml_partition_compatible(ml_hist_read(px_idx,dims.x*dims.y).w,ml_current_partition){ml_hist_write(px_idx,dims.x*dims.y,vec2u(ML_HOLE_SENTINEL,0u),vec2u(ML_HOLE_SENTINEL,0u));return;}
-    if (z_raw > 0.0 && z_raw <= 1.0 && has_prev_depth) {
+    let cur_h = ml_hist_read(px_idx, dims.x * dims.y);
+    let part_ok = ml_partition_compatible(cur_h.w, ml_current_partition);
+    var depth_still_ok = part_ok;
+    if (depth_still_ok && z_raw > 0.0 && z_raw <= 1.0 && has_prev_depth) {
       let prev_rz = textureLoad(prev_depth, p, 0);
-      if (!(prev_rz > 0.0 && abs(prev_rz - z_raw) / max(z_raw, 1.0e-5) < 0.04)) {
-        ml_hist_write(px_idx,dims.x*dims.y,vec2u(ML_HOLE_SENTINEL,0u),vec2u(ML_HOLE_SENTINEL,0u));
+      depth_still_ok = prev_rz > 0.0 && abs(prev_rz - z_raw) / max(z_raw, 1.0e-5) < 0.04;
+    }
+    let has_d = depth_still_ok && ml_history_has_radiance(cur_h.x);
+    let has_s = depth_still_ok && ml_history_has_radiance(cur_h.y);
+    if (has_d && has_s) {
+      return;
+    }
+    if (!(z_raw > 0.0 && z_raw <= 1.0)) {
+      ml_hist_write(px_idx, dims.x * dims.y, vec2u(0u), vec2u(0u));
+      return;
+    }
+    var fill_d = select(vec2u(ML_HOLE_SENTINEL, 0u), vec2u(cur_h.x, cur_h.z & 0xffu), has_d);
+    var fill_s = select(vec2u(ML_HOLE_SENTINEL, 0u), vec2u(cur_h.y, (cur_h.z >> 8u) & 0xffu), has_s);
+    let half_w_i = (dims.x + 1u) >> 1u;
+    let act_x = (id.x & 0xfffffffeu) | ((frame_idx ^ (id.y >> 1u)) & 1u);
+    let act_y = (id.y & 0xfffffffeu) | (((frame_idx >> 1u) ^ (id.x >> 1u)) & 1u);
+    let act_u = min(vec2u(act_x, act_y), dims - vec2u(1u));
+    let act_rz = textureLoad(scene_depth, vec2i(act_u), 0);
+    let ap = act_u.y * dims.x + act_u.x;
+    var act_part = 0x8000u;
+    if ((flags & ML_FLAG_HAS_DET) != 0u) {
+      act_part = ml_partition_read(ml_det_demand[ml_partition_index(ap, dims.x * dims.y)], ap);
+    }
+    if (ml_partition_compatible(act_part, ml_current_partition) && act_rz > 0.0 && abs(act_rz - z_raw) / max(z_raw, 1.0e-5) < 0.04) {
+      let n_curr = deferred_oct_decode(unpack2x16snorm(textureLoad(deferred_rt2, p, 0).x));
+      let n_act = deferred_oct_decode(unpack2x16snorm(textureLoad(deferred_rt2, vec2i(act_u), 0).x));
+      let nd = dot(n_curr, n_act);
+      if (nd > 0.88) {
+        let req_q = ml_ray_req_in[(id.y >> 1u) * half_w_i + (id.x >> 1u)];
+        let q_pending = (req_q.y & ML_REQ_VIS_PENDING) != 0u;
+        let q_lit = req_q.x != 0u;
+        if (!has_d && (req_q.y & ML_REQ_UPD_DIFF) != 0u && !q_pending) {
+          fill_d = ml_pack_radiance(select(vec3f(0.0), ml_unpack_radiance(req_q.z, req_q.y), q_lit));
+        }
+        if (!has_s && nd > 0.94 && (req_q.y & ML_REQ_UPD_SPEC) != 0u && !q_pending) {
+          fill_s = ml_pack_radiance(select(vec3f(0.0), ml_unpack_radiance(req_q.w, req_q.y >> 8u), q_lit));
+        }
       }
     }
+    ml_hist_write(px_idx, dims.x * dims.y, fill_d, fill_s);
     return;
   }
 
@@ -4111,12 +4258,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var d_pk=vec2u(select(ML_HOLE_SENTINEL,ML_VIS_PENDING_SENTINEL,ml_hist_read(px_idx,dims.x*dims.y).x==ML_VIS_PENDING_SENTINEL && depth_ok&&ml_partition_compatible(ml_hist_read(px_idx,dims.x*dims.y).w,ml_current_partition)),0u);
   if (visibility_pending && (upd_diff || !(upd_diff||upd_spec))) {d_pk=vec2u(ML_VIS_PENDING_SENTINEL,0u);}
   else if (upd_diff) {
-    let st_d = select(
+    var st_d = select(
       vec3f(0.0),
       ml_unpack_radiance(req.z,req.y) ,
       lit_active
     );
     let diff_alpha = select(base_alpha, half_rate_alpha, is_split_lobe);
+    if (prev_d_ok && diff_alpha <= 0.25) {
+      // Soft log-shoulder outlier compression above 6x converged temporal mean prevents isolated 1/p RIS
+      // fireflies from stamping bright dots while preserving smooth energy convergence over time.
+      let knee = max(prev_d * 6.0 + vec3f(0.50), vec3f(4.0));
+      let excess = max(st_d - knee, vec3f(0.0));
+      st_d = min(st_d, knee + log(vec3f(1.0) + excess));
+    }
     let od = select(st_d, mix(prev_d, st_d, diff_alpha), prev_d_ok);
     d_pk = ml_pack_radiance(od);
   } else if (prev_d_ok) {
@@ -4380,9 +4534,9 @@ fn main(
   if (visibility_pending && (upd_diff || share_diff || (is_active && !(req_upd_diff || req_upd_spec)))) {
     d_pk = vec2u(ML_VIS_PENDING_SENTINEL, 0u);
   } else if (upd_diff || share_diff) {
-    let st_d = select(vec3f(0.0), ml_unpack_radiance(req.z,req.y), req_lit);
+    var st_d = clamp(select(vec3f(0.0), ml_unpack_radiance(req.z,req.y), req_lit), vec3f(0.0), vec3f(65000.0));
     let steady_d_alpha = select(base_alpha, half_rate_alpha, is_split_lobe);
-    let share_d_alpha = select(base_alpha * 0.45, base_alpha * 0.90, lights_moved);
+    let share_d_alpha = select(base_alpha * 0.50, base_alpha * 0.90, lights_moved);
     let d_alpha = select(select(share_d_alpha, base_alpha, upd_diff), steady_d_alpha, is_static_steady && upd_diff);
     let od = select(st_d, mix(prev_d, st_d, d_alpha), prev_d_ok);
     d_pk = ml_pack_radiance(od);
@@ -4413,12 +4567,13 @@ fn main(
 }
 
 /**
- * Kernel 3A.5 (`MegaLights/WideDiffuseFilter`, Scope 374, 16x16 WG = 28x28 LDS = 12.5 KiB, 0 B extra VRAM):
- *   - Variance-guided SVGF / ReBLUR strided À-Trous (`stride = 3 px`, `5x5` = `+-6 px`) demodulated diffuse pre-filter
- *     writing into the idle half of the history ping-pong buffer (`spatialScratchHistBuffer`), never feeding back into
- *     persistent temporal history (`0` multi-frame spatial diffusion / `0` dynamic ghosting).
- *   - Workgroup-uniform fast exit (`< 0.12 ms` at 1080p) skips clean/converged tiles completely (`0` blur on clean scenes),
- *     while high-variance narrow-aperture/Venetian-blind stipple integrates linearly with plane-slope + `nd^6` stopping.
+ * Kernel 3A.5 (`MegaLights/WideDiffuseFilter`, Scope 374, 16x16 WG = 28x28 LDS = 14.5 KiB, 0 B extra VRAM):
+ *   - Two-level fused SVGF / ReBLUR variance-guided B-spline À-Trous wavelet denoiser (`step = 1` over `24x24`
+ *     in LDS -> `step = 2` over `16x16` core -> `scratch_hist_out`, followed by `step = 4` in `ReBlurLite`),
+ *     never feeding back into persistent temporal history (`0` recursive multi-frame blur / `0` dynamic trails).
+ *   - Eliminates `stride = 3`-only polka-dot gaps behind narrow-aperture Venetian blinds by covering every
+ *     integer offset `-6..+6` continuously with plane-slope + `nd^6` + luminance-variance (`phi_l`) edge stopping
+ *     while conserving 100% linear portal irradiance.
  */
 export function megaLightsV2WideDiffuseFilterWgsl(): string {
   return /* wgsl */ `
@@ -4440,6 +4595,7 @@ var<workgroup> wg_wf_z: array<f32, 784>;
 var<workgroup> wg_wf_oct: array<u32, 784>;
 var<workgroup> wg_wf_diff: array<u32, 784>;
 var<workgroup> wg_wf_meta: array<u32, 784>;
+var<workgroup> wg_wf_var: array<f32, 576>;
 var<workgroup> wg_wf_any: atomic<u32>;
 var<workgroup> wg_wf_uniform: u32;
 
@@ -4448,6 +4604,151 @@ fn ml_wf_passthrough(pi: u32) {
   scratch_hist_out[base] = curr_hist_in[base];
   scratch_hist_out[base + 1u] = curr_hist_in[base + 1u];
   scratch_hist_out[base + 2u] = curr_hist_in[base + 2u];
+}
+
+fn ml_atrous_b1d(offset: i32) -> f32 {
+  let a = abs(offset);
+  return select(select(0.0625, 0.25, a == 1), 0.375, a == 0);
+}
+
+fn ml_atrous_step1_eval(lx24: i32, ly24: i32) -> vec3u {
+  let cx = lx24 + 2;
+  let cy = ly24 + 2;
+  let cidx = u32(cy * 28 + cx);
+  let rz = wg_wf_z[cidx];
+  let c_meta = wg_wf_meta[cidx];
+  let c_pk = wg_wf_diff[cidx];
+  if (!(rz > 0.0)) {
+    return vec3u(c_pk, c_meta, 0u);
+  }
+  let c_part = c_meta >> 16u;
+  if ((c_part & 0x8000u) != 0u && c_pk == ML_VIS_PENDING_SENTINEL) {
+    return vec3u(c_pk, c_meta, 0u);
+  }
+  let c_hole = (c_part & 0x8000u) == 0u || !ml_history_has_radiance(c_pk);
+  let c_normal = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[cidx]));
+  let c_val = select(ml_unpack_radiance(c_pk, c_meta), vec3f(0.0), c_hole);
+  let c_lum = dot(c_val, vec3f(0.2126, 0.7152, 0.0722));
+
+  let z_l = wg_wf_z[cidx - 1u];
+  let z_r = wg_wf_z[cidx + 1u];
+  let z_u = wg_wf_z[cidx - 28u];
+  let z_d = wg_wf_z[cidx + 28u];
+  let slope_cap = rz * 0.04;
+  var dz_dx = 0.0;
+  if (z_l > 0.0 && z_r > 0.0 && abs(z_r - rz) <= slope_cap && abs(rz - z_l) <= slope_cap) {
+    dz_dx = 0.5 * (z_r - z_l);
+  }
+  var dz_dy = 0.0;
+  if (z_u > 0.0 && z_d > 0.0 && abs(z_d - rz) <= slope_cap && abs(rz - z_u) <= slope_cap) {
+    dz_dy = 0.5 * (z_d - z_u);
+  }
+  let inv_plane_tol = 1.0 / max(rz * 0.030, 2.0e-5);
+  let nd_min_base = select(0.84, 0.50, c_hole);
+  let z_err_max = select(2.4, 5.0, c_hole);
+
+  // First pass over 3x3 (step = 1): estimate local coplanar variance & cross-quad hole support.
+  var m1 = 0.0;
+  var m2 = 0.0;
+  var cnt = 0u;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let nidx = u32((cy + dy) * 28 + (cx + dx));
+      let nz = wg_wf_z[nidx];
+      let nm = wg_wf_meta[nidx];
+      let npk = wg_wf_diff[nidx];
+      if (!(nz > 0.0) || !ml_history_has_radiance(npk)) {
+        continue;
+      }
+      if ((c_part & 0x8000u) != 0u && !ml_partition_compatible(nm >> 16u, c_part)) {
+        continue;
+      }
+      let z_err = abs(nz - (rz + dz_dx * f32(dx) + dz_dy * f32(dy))) * inv_plane_tol;
+      if (z_err > z_err_max) {
+        continue;
+      }
+      let nn = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[nidx]));
+      if (dot(c_normal, nn) < nd_min_base) {
+        continue;
+      }
+      let nl = dot(ml_unpack_radiance(npk, nm), vec3f(0.2126, 0.7152, 0.0722));
+      m1 += nl;
+      m2 += nl * nl;
+      cnt += 1u;
+    }
+  }
+  if (cnt == 0u) {
+    return vec3u(c_pk, c_meta, 0u);
+  }
+  let inv_c = 1.0 / f32(cnt);
+  let mean3 = m1 * inv_c;
+  let var3 = max(0.0, m2 * inv_c - mean3 * mean3);
+  let sigma3 = sqrt(var3);
+  if (!c_hole && sigma3 <= 0.14 * max(mean3, 1.0e-3) && sigma3 <= 0.006) {
+    return vec3u(c_pk, c_meta, bitcast<u32>(var3 * 0.25));
+  }
+  // Variance-guided luminance stopping: wide phi_l under high Bernoulli variance (Venetian blinds) so
+  // lit and unlit quad samples integrate linearly without blotching, tightening automatically as var3 -> 0!
+  let rel_var = sigma3 / max(mean3, 1.0e-3);
+  let phi_l = max(3.5 * sigma3 + mean3 * min(rel_var * 1.5, 3.0), 0.05);
+  // Only suppress extreme >8-sigma outliers when local mean is genuinely positive (NEVER black-crush zero quads!).
+  let firefly_cap = select(65504.0, mean3 + max(6.0 * sigma3, mean3 * 4.0) + 1.0, cnt >= 5u && mean3 > 0.08);
+  let nd_min = select(nd_min_base, 0.72, !c_hole && rel_var > 0.65);
+
+  var acc_d = vec3f(0.0);
+  var w_sum = 0.0;
+  var acc_var = 0.0;
+  for (var sy = -2; sy <= 2; sy++) {
+    let wy = ml_atrous_b1d(sy);
+    for (var sx = -2; sx <= 2; sx++) {
+      let is_center = sx == 0 && sy == 0;
+      if (is_center && c_hole) {
+        continue;
+      }
+      let nidx = u32((cy + sy) * 28 + (cx + sx));
+      let nz = wg_wf_z[nidx];
+      let nm = wg_wf_meta[nidx];
+      let npk = wg_wf_diff[nidx];
+      if (!(nz > 0.0) || !ml_history_has_radiance(npk)) {
+        continue;
+      }
+      var eff_part = c_part;
+      if ((eff_part & 0x8000u) == 0u) {
+        eff_part = nm >> 16u;
+      }
+      if ((eff_part & 0x8000u) == 0u || !ml_partition_compatible(nm >> 16u, eff_part)) {
+        continue;
+      }
+      let z_pred = rz + dz_dx * f32(sx) + dz_dy * f32(sy);
+      let z_err = abs(nz - z_pred) * inv_plane_tol;
+      if (z_err > z_err_max) {
+        continue;
+      }
+      let nn = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[nidx]));
+      let nd = dot(c_normal, nn);
+      if (nd < nd_min) {
+        continue;
+      }
+      let nv = min(ml_unpack_radiance(npk, nm), vec3f(firefly_cap));
+      let nl = dot(nv, vec3f(0.2126, 0.7152, 0.0722));
+      let wl = select(1.0 / (1.0 + abs(nl - c_lum) / phi_l), 1.0, c_hole || rel_var > 0.65);
+      let nd2 = nd * nd;
+      let kw = (ml_atrous_b1d(sx) * wy) * (nd2 * nd2 * nd2) * wl / (1.0 + z_err * z_err * 1.5);
+      acc_d += nv * kw;
+      acc_var += var3 * (kw * kw);
+      w_sum += kw;
+    }
+  }
+  if (w_sum <= 1.0e-5) {
+    return vec3u(c_pk, c_meta, bitcast<u32>(var3));
+  }
+  let inv_w = 1.0 / w_sum;
+  let filt_d = clamp(acc_d * inv_w, vec3f(0.0), vec3f(65504.0));
+  let filt_var = acc_var * (inv_w * inv_w);
+  let d_out_pk = ml_pack_radiance(filt_d);
+  let out_part = select(0x8000u, c_part, (c_part & 0x8000u) != 0u);
+  let out_meta = (out_part << 16u) | (c_meta & 0x0000ff00u) | (d_out_pk.y & 0xffu);
+  return vec3u(d_out_pk.x, out_meta, bitcast<u32>(filt_var));
 }
 
 @compute @workgroup_size(16, 16)
@@ -4505,6 +4806,7 @@ fn main(
 
   let dims_i = vec2i(dims);
   let tile_origin = vec2i(group_id.xy * 16u) - vec2i(6);
+  var tile_has_signal = 0u;
   for (var idx = lid; idx < 784u; idx += 256u) {
     let ly = i32(idx / 28u);
     let lx = i32(idx) - ly * 28;
@@ -4518,6 +4820,9 @@ fn main(
       let base = 3u * tp_i;
       d_pk = curr_hist_in[base];
       meta_u = curr_hist_in[base + 2u];
+      if (d_pk != 0u) {
+        tile_has_signal = 1u;
+      }
       let z_raw = textureLoad(scene_depth, p, 0);
       if (z_raw > 0.0 && z_raw <= 1.0) {
         let rt2_raw = textureLoad(deferred_rt2, p, 0).xy;
@@ -4532,63 +4837,7 @@ fn main(
     wg_wf_diff[idx] = d_pk;
     wg_wf_meta[idx] = meta_u;
   }
-  workgroupBarrier();
-
-  let cx = i32(local_id.x) + 6;
-  let cy = i32(local_id.y) + 6;
-  let cidx = u32(cy * 28 + cx);
-  let rz = wg_wf_z[cidx];
-  var center_partition = 0x8000u;
-  if (in_bounds && (flags & ML_FLAG_HAS_DET) != 0u) {
-    center_partition = ml_partition_read(ml_det_in[ml_partition_index(pi, dims.x * dims.y)], pi);
-  }
-  let c_meta = wg_wf_meta[cidx];
-  let c_diff_pk = wg_wf_diff[cidx];
-  let center_current = ml_partition_compatible(c_meta >> 16u, center_partition);
-  let center_d_pending = center_current && c_diff_pk == ML_VIS_PENDING_SENTINEL;
-  let center_d_hole = !center_current || !ml_history_has_radiance(c_diff_pk);
-  let c_normal = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[cidx]));
-  let c_diff = select(ml_unpack_radiance(c_diff_pk, c_meta), vec3f(0.0), center_d_hole);
-
-  var m1_3x3 = 0.0;
-  var m2_3x3 = 0.0;
-  var cnt_3x3 = 0u;
-  var need_wide = false;
-  if (in_bounds && (!skip || pixel_demand) && rz > 0.0 && !center_d_pending) {
-    let inv_z3 = 1.0 / max(rz * 0.045, 2.0e-5);
-    for (var dy = -1; dy <= 1; dy++) {
-      for (var dx = -1; dx <= 1; dx++) {
-        let nidx = u32((cy + dy) * 28 + (cx + dx));
-        let nz = wg_wf_z[nidx];
-        let nm = wg_wf_meta[nidx];
-        let npk = wg_wf_diff[nidx];
-        if (!(nz > 0.0) || !ml_partition_compatible(nm >> 16u, center_partition) || !ml_history_has_radiance(npk)) {
-          continue;
-        }
-        if (abs(nz - rz) * inv_z3 > 2.2) {
-          continue;
-        }
-        let nn = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[nidx]));
-        if (dot(c_normal, nn) < 0.86) {
-          continue;
-        }
-        let nv = ml_unpack_radiance(npk, nm);
-        let nl = dot(nv, vec3f(0.2126, 0.7152, 0.0722));
-        m1_3x3 += nl;
-        m2_3x3 += nl * nl;
-        cnt_3x3 += 1u;
-      }
-    }
-    if (center_d_hole) {
-      need_wide = true;
-    } else if (cnt_3x3 >= 3u) {
-      let inv_c = 1.0 / f32(cnt_3x3);
-      let mean3 = m1_3x3 * inv_c;
-      let sigma3 = sqrt(max(0.0, m2_3x3 * inv_c - mean3 * mean3));
-      need_wide = sigma3 > 0.22 * max(mean3, 1.0e-3) && sigma3 > 0.010;
-    }
-  }
-  if (need_wide) {
+  if (tile_has_signal != 0u) {
     atomicOr(&wg_wf_any, 1u);
   }
   workgroupBarrier();
@@ -4602,11 +4851,83 @@ fn main(
     return;
   }
 
+  // Level 1 À-Trous (step = 1, 5x5 B-spline +-2 px) across the 24x24 inner LDS halo (576 cells = <= 3 cells/lane).
+  let r0 = ml_atrous_step1_eval(i32(lid % 24u), i32(lid / 24u));
+  let idx1 = lid + 256u;
+  let r1 = ml_atrous_step1_eval(i32(idx1 % 24u), i32(idx1 / 24u));
+  var r2 = vec3u(0u);
+  let idx2 = lid + 512u;
+  if (idx2 < 576u) {
+    r2 = ml_atrous_step1_eval(i32(idx2 % 24u), i32(idx2 / 24u));
+  }
+  workgroupBarrier();
+
+  {
+    let lx0 = i32(lid % 24u) + 2;
+    let ly0 = i32(lid / 24u) + 2;
+    let c0 = u32(ly0 * 28 + lx0);
+    wg_wf_diff[c0] = r0.x;
+    wg_wf_meta[c0] = r0.y;
+    wg_wf_var[lid] = bitcast<f32>(r0.z);
+
+    let lx1 = i32(idx1 % 24u) + 2;
+    let ly1 = i32(idx1 / 24u) + 2;
+    let c1 = u32(ly1 * 28 + lx1);
+    wg_wf_diff[c1] = r1.x;
+    wg_wf_meta[c1] = r1.y;
+    wg_wf_var[idx1] = bitcast<f32>(r1.z);
+
+    if (idx2 < 576u) {
+      let lx2 = i32(idx2 % 24u) + 2;
+      let ly2 = i32(idx2 / 24u) + 2;
+      let c2 = u32(ly2 * 28 + lx2);
+      wg_wf_diff[c2] = r2.x;
+      wg_wf_meta[c2] = r2.y;
+      wg_wf_var[idx2] = bitcast<f32>(r2.z);
+    }
+  }
+  workgroupBarrier();
+
   if (!in_bounds) {
     return;
   }
-  if (!need_wide) {
+  if (skip && !pixel_demand) {
     ml_wf_passthrough(pi);
+    return;
+  }
+
+  // Level 2 À-Trous (step = 2, 5x5 B-spline +-4 px) over the 16x16 workgroup core reading Level 1 LDS!
+  let cx = i32(local_id.x) + 6;
+  let cy = i32(local_id.y) + 6;
+  let cidx = u32(cy * 28 + cx);
+  let rz = wg_wf_z[cidx];
+  if (!(rz > 0.0)) {
+    ml_wf_passthrough(pi);
+    return;
+  }
+  var center_partition = 0x8000u;
+  if ((flags & ML_FLAG_HAS_DET) != 0u) {
+    center_partition = ml_partition_read(ml_det_in[ml_partition_index(pi, dims.x * dims.y)], pi);
+  }
+  let c_meta = wg_wf_meta[cidx];
+  let c_diff_pk = wg_wf_diff[cidx];
+  let center_current = ml_partition_compatible(c_meta >> 16u, center_partition);
+  let center_d_pending = center_current && c_diff_pk == ML_VIS_PENDING_SENTINEL;
+  if (center_d_pending) {
+    ml_wf_passthrough(pi);
+    return;
+  }
+  let center_d_hole = !center_current || !ml_history_has_radiance(c_diff_pk);
+  let c_normal = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[cidx]));
+  let c_diff = select(ml_unpack_radiance(c_diff_pk, c_meta), vec3f(0.0), center_d_hole);
+  let c_lum = dot(c_diff, vec3f(0.2126, 0.7152, 0.0722));
+  let c_var = wg_wf_var[u32((cy - 2) * 24 + (cx - 2))];
+  let c_sigma = sqrt(max(c_var, 0.0));
+  if (!center_d_hole && c_sigma <= 0.08 * max(c_lum, 1.0e-3) && c_sigma <= 0.004) {
+    let base = 3u * pi;
+    scratch_hist_out[base] = c_diff_pk;
+    scratch_hist_out[base + 1u] = curr_hist_in[base + 1u];
+    scratch_hist_out[base + 2u] = (curr_hist_in[base + 2u] & 0xffffff00u) | (c_meta & 0xffu);
     return;
   }
 
@@ -4624,55 +4945,18 @@ fn main(
     dz_dy = 0.5 * (z_d - z_u);
   }
   let inv_plane_tol = 1.0 / max(rz * 0.032, 2.0e-5);
-  let nd_min = select(0.86, 0.50, center_d_hole);
-  let z_err_max = select(2.2, 5.0, center_d_hole);
-
-  var wm1 = 0.0;
-  var wm2 = 0.0;
-  var wcnt = 0u;
-  for (var sy = -2; sy <= 2; sy++) {
-    let oy = sy * 3;
-    for (var sx = -2; sx <= 2; sx++) {
-      let ox = sx * 3;
-      let nidx = u32((cy + oy) * 28 + (cx + ox));
-      let nz = wg_wf_z[nidx];
-      let nm = wg_wf_meta[nidx];
-      let npk = wg_wf_diff[nidx];
-      if (!(nz > 0.0) || !ml_partition_compatible(nm >> 16u, center_partition) || !ml_history_has_radiance(npk)) {
-        continue;
-      }
-      let z_pred = rz + dz_dx * f32(ox) + dz_dy * f32(oy);
-      let z_err = abs(nz - z_pred) * inv_plane_tol;
-      if (z_err > z_err_max) {
-        continue;
-      }
-      let nn = deferred_oct_decode(unpack2x16snorm(wg_wf_oct[nidx]));
-      if (dot(c_normal, nn) < nd_min) {
-        continue;
-      }
-      let nv = ml_unpack_radiance(npk, nm);
-      let nl = max(nv.r, max(nv.g, nv.b));
-      wm1 += nl;
-      wm2 += nl * nl;
-      wcnt += 1u;
-    }
-  }
-
-  if (wcnt == 0u) {
-    ml_wf_passthrough(pi);
-    return;
-  }
-  let inv_wcnt = 1.0 / f32(wcnt);
-  let wide_mean = wm1 * inv_wcnt;
-  let wide_sigma = sqrt(max(0.0, wm2 * inv_wcnt - wide_mean * wide_mean));
-  let wide_cap = wide_mean + max(2.5 * wide_sigma, wide_mean * 1.5) + 0.05;
+  let nd_min = select(0.85, 0.50, center_d_hole);
+  let z_err_max = select(2.4, 5.0, center_d_hole);
+  let rel_sigma = c_sigma / max(c_lum, 1.0e-3);
+  let phi_l = max(3.5 * c_sigma + c_lum * min(rel_sigma * 1.4, 2.5), 0.04);
 
   var acc_d = vec3f(0.0);
   var w_sum = 0.0;
   for (var sy = -2; sy <= 2; sy++) {
-    let oy = sy * 3;
+    let oy = sy * 2;
+    let wy = ml_atrous_b1d(sy);
     for (var sx = -2; sx <= 2; sx++) {
-      let ox = sx * 3;
+      let ox = sx * 2;
       let is_center = sx == 0 && sy == 0;
       if (is_center && center_d_hole) {
         continue;
@@ -4694,10 +4978,11 @@ fn main(
       if (nd < nd_min) {
         continue;
       }
+      let nv = ml_unpack_radiance(npk, nm);
+      let nl = dot(nv, vec3f(0.2126, 0.7152, 0.0722));
+      let wl = select(1.0 / (1.0 + abs(nl - c_lum) / phi_l), 1.0, center_d_hole || rel_sigma > 0.55);
       let nd2 = nd * nd;
-      let spatial_w = select(exp(-0.28 * f32(sx * sx + sy * sy)), 0.35, is_center);
-      let kw = spatial_w * (nd2 * nd2 * nd2) / (1.0 + z_err * z_err * 1.5);
-      let nv = min(ml_unpack_radiance(npk, nm), vec3f(wide_cap));
+      let kw = (ml_atrous_b1d(sx) * wy) * (nd2 * nd2 * nd2) * wl / (1.0 + z_err * z_err * 1.5);
       acc_d += nv * kw;
       w_sum += kw;
     }
@@ -4707,16 +4992,12 @@ fn main(
     ml_wf_passthrough(pi);
     return;
   }
-  let wide_avg = acc_d / w_sum;
-  let mean3_safe = max(m1_3x3 / f32(max(cnt_3x3, 1u)), 1.0e-3);
-  let sigma3_safe = sqrt(max(0.0, m2_3x3 / f32(max(cnt_3x3, 1u)) - mean3_safe * mean3_safe));
-  let var_t = select(saturate((sigma3_safe / mean3_safe - 0.22) * 0.95), 1.0, center_d_hole);
-  let out_d = select(mix(c_diff, wide_avg, var_t * 0.88), wide_avg, center_d_hole);
-  let d_out_pk = ml_pack_radiance(clamp(out_d, vec3f(0.0), vec3f(65504.0)));
+  let out_d = clamp(acc_d / w_sum, vec3f(0.0), vec3f(65504.0));
+  let d_out_pk = ml_pack_radiance(out_d);
   let base = 3u * pi;
   scratch_hist_out[base] = d_out_pk.x;
   scratch_hist_out[base + 1u] = curr_hist_in[base + 1u];
-  scratch_hist_out[base + 2u] = (c_meta & 0xffffff00u) | (d_out_pk.y & 0xffu);
+  scratch_hist_out[base + 2u] = (curr_hist_in[base + 2u] & 0xffffff00u) | (d_out_pk.y & 0xffu);
 }
 `;
 }
@@ -4747,52 +5028,52 @@ ${ML_EXTENDED_RADIANCE_WGSL}
 @group(0) @binding(8) var<storage, read> ml_det_in: array<u32>;
 @group(0) @binding(9) var<uniform> shading_view: NativeShadingView;${T("\n@group(0) @binding(10) var local_terms_out: texture_storage_2d<rgba32uint, write>;")}
 
-// 22x22 halo for 16x16 WG (7x7 checkerboard-alternating 14-tap lockstep bilateral, 28-tap on holes):
-// Unit normals & decoded roughness are packed into 32-bit bank-conflict-free LDS words (no vec4f 4-way
-// bank conflicts, 0 rsqrt / 0 exp / 0 exp2 in pixel loop).
-// LDS = 484 * (4 z + 4 nxy + 4 nzr + 4 d + 4 s) + 256 * 4 = 10,704 B (<= 16,384 B, 100% occupancy!).
-var<workgroup> wg_ml_z: array<f32, 484>;
-var<workgroup> wg_ml_nxy: array<u32, 484>;
-var<workgroup> wg_ml_nzr: array<u32, 484>;
-var<workgroup> wg_ml_diff: array<u32, 484>;
-var<workgroup> wg_ml_spec: array<u32, 484>;
-var<workgroup> wg_ml_scale: array<u32,484>;
+// 24x24 halo for 16x16 WG (+-4 px halo -> Level 3 step=4 B-spline À-Trous + inner detail preservation):
+// LDS = 576 * (4 z + 4 nxy + 4 nzr + 4 d + 4 s + 4 scale) + 256 * 4 + 28 * 8 = 15,072 B (<= 16,384 B!).
+var<workgroup> wg_ml_z: array<f32, 576>;
+var<workgroup> wg_ml_nxy: array<u32, 576>;
+var<workgroup> wg_ml_nzr: array<u32, 576>;
+var<workgroup> wg_ml_diff: array<u32, 576>;
+var<workgroup> wg_ml_spec: array<u32, 576>;
+var<workgroup> wg_ml_scale: array<u32, 576>;
 var<workgroup> wg_ml_coat: array<u32, 256>;
 var<workgroup> wg_reblur_off: array<i32, 28>;
 var<workgroup> wg_reblur_w: array<f32, 28>;
 
 fn ml_init_reblur_tap_lds(t: u32) {
+  // Stride = 24. Taps 0..7 + 14..21 cover inner +-1..2 px detail + specular; taps 8..13 + 22..27 cover
+  // Level-3 step=4 (+-4 px) B-spline À-Trous wavelet ring so diffuse spans +-10 px total seamlessly!
   var off = 0;
   var w = 0.0;
   switch (t) {
     case 0u: { off = -1; w = 0.88692044; }
     case 1u: { off = 1; w = 0.88692044; }
-    case 2u: { off = -22; w = 0.88692044; }
-    case 3u: { off = 22; w = 0.88692044; }
-    case 4u: { off = -46; w = 0.38289289; }
-    case 5u: { off = -42; w = 0.38289289; }
-    case 6u: { off = 42; w = 0.38289289; }
-    case 7u: { off = 46; w = 0.38289289; }
-    case 8u: { off = -24; w = 0.54881164; }
-    case 9u: { off = 24; w = 0.54881164; }
-    case 10u: { off = 43; w = 0.54881164; }
-    case 11u: { off = -43; w = 0.54881164; }
-    case 12u: { off = -3; w = 0.33959553; }
-    case 13u: { off = 3; w = 0.33959553; }
-    case 14u: { off = -23; w = 0.78662786; }
-    case 15u: { off = -21; w = 0.78662786; }
-    case 16u: { off = 21; w = 0.78662786; }
-    case 17u: { off = 23; w = 0.78662786; }
+    case 2u: { off = -24; w = 0.88692044; }
+    case 3u: { off = 24; w = 0.88692044; }
+    case 4u: { off = -50; w = 0.45; }
+    case 5u: { off = -46; w = 0.45; }
+    case 6u: { off = 46; w = 0.45; }
+    case 7u: { off = 50; w = 0.45; }
+    case 8u: { off = -4; w = 0.50; }
+    case 9u: { off = 4; w = 0.50; }
+    case 10u: { off = -96; w = 0.50; }
+    case 11u: { off = 96; w = 0.50; }
+    case 12u: { off = -3; w = 0.40; }
+    case 13u: { off = 3; w = 0.40; }
+    case 14u: { off = -25; w = 0.78662786; }
+    case 15u: { off = -23; w = 0.78662786; }
+    case 16u: { off = 23; w = 0.78662786; }
+    case 17u: { off = 25; w = 0.78662786; }
     case 18u: { off = -2; w = 0.61878339; }
     case 19u: { off = 2; w = 0.61878339; }
-    case 20u: { off = -44; w = 0.61878339; }
-    case 21u: { off = 44; w = 0.61878339; }
-    case 22u: { off = -45; w = 0.54881164; }
-    case 23u: { off = 45; w = 0.54881164; }
-    case 24u: { off = -20; w = 0.54881164; }
-    case 25u: { off = 20; w = 0.54881164; }
-    case 26u: { off = -66; w = 0.33959553; }
-    default: { off = 66; w = 0.33959553; }
+    case 20u: { off = -48; w = 0.61878339; }
+    case 21u: { off = 48; w = 0.61878339; }
+    case 22u: { off = -100; w = 0.28; }
+    case 23u: { off = -92; w = 0.28; }
+    case 24u: { off = 92; w = 0.28; }
+    case 25u: { off = 100; w = 0.28; }
+    case 26u: { off = -72; w = 0.40; }
+    default: { off = 72; w = 0.40; }
   }
   wg_reblur_off[t] = off;
   wg_reblur_w[t] = w;
@@ -4848,7 +5129,7 @@ fn main(
     }
   }
   let dims_i = vec2i(dims);
-  let tile_origin = vec2i(group_id.xy * 16u) - vec2i(3);
+  let tile_origin = vec2i(group_id.xy * 16u) - vec2i(4);
   if (lid < 28u) {
     ml_init_reblur_tap_lds(lid);
   }
@@ -4857,9 +5138,9 @@ fn main(
   }
   workgroupBarrier();
   var any_signal = 0u;
-  for (var idx = lid; idx < 484u; idx += 256u) {
-    let ly = i32(idx / 22u);
-    let lx = i32(idx) - ly * 22;
+  for (var idx = lid; idx < 576u; idx += 256u) {
+    let ly = i32(idx / 24u);
+    let lx = i32(idx) - ly * 24;
     let p = tile_origin + vec2i(lx, ly);
     var d_pk = 0u;
     var s_pk = 0u;
@@ -4892,10 +5173,10 @@ fn main(
       return;
     }
   }
-  for (var idx = lid; idx < 484u; idx += 256u) {
-    let ly = i32(idx / 22u);
-    let lx = i32(idx) - ly * 22;
-    let is_core = lx >= 3 && lx <= 18 && ly >= 3 && ly <= 18;
+  for (var idx = lid; idx < 576u; idx += 256u) {
+    let ly = i32(idx / 24u);
+    let lx = i32(idx) - ly * 24;
+    let is_core = lx >= 4 && lx <= 19 && ly >= 4 && ly <= 19;
     let p = tile_origin + vec2i(lx, ly);
 
     var z_val = 0.0;
@@ -4920,7 +5201,7 @@ fn main(
     wg_ml_nxy[idx] = pack2x16snorm(n_dec.xy);
     wg_ml_nzr[idx] = pack2x16snorm(vec2f(n_dec.z, r_dec));
     if (is_core) {
-      wg_ml_coat[u32((ly - 3) * 16 + (lx - 3))] = coat_b;
+      wg_ml_coat[u32((ly - 4) * 16 + (lx - 4))] = coat_b;
     }
   }
   workgroupBarrier();
@@ -4930,9 +5211,9 @@ fn main(
   }
   if skip && !pixel_demand{ml_store_det_only(id.xy,dims);return;}
   let pixel = vec2i(id.xy);
-  let cx = i32(local_id.x) + 3;
-  let cy = i32(local_id.y) + 3;
-  let cidx = u32(cy * 22 + cx);
+  let cx = i32(local_id.x) + 4;
+  let cy = i32(local_id.y) + 4;
+  let cidx = u32(cy * 24 + cx);
   let rz = wg_ml_z[cidx];
   if (!(rz > 0.0)) {
     textureStore(local_direct_out, pixel, vec4f(0.0));${T("\n    textureStore(local_terms_out, pixel, vec4u(0u));")}
@@ -4973,21 +5254,20 @@ fn main(
   let spec_gain = select(spec_spatial_w, 1.0, center_s_hole);
   let do_spec = spec_gain > 0.0;
 
-  // Local coplanar 3x3 diffuse variance & plane slope from LDS (0 extra global reads):
-  // - Converged / low-variance pixels keep fast 10-tap checkerboard bilateral with exact linear mean.
-  // - High-variance narrow-aperture / Venetian-blind pixels expand to all 28 taps in linear irradiance space
-  //   (preserving 100% physical portal energy without Karis harmonic black-crush) while clamping isolated fireflies.
+  // Level 3 À-Trous (step = 4 + inner detail) coplanar variance over both +-1 px AND +-4 px rings:
+  // Eliminates the old 5-pixel (in_mean == 0 -> d_firefly_cap = 0.05) black-crush bug that carved black
+  // Dalmatian spots and threw away 80% of Venetian-blind portal irradiance!
   var in_m1 = select(max(c_diff.r, max(c_diff.g, c_diff.b)), 0.0, center_d_hole);
   var in_m2 = in_m1 * in_m1;
   var in_cnt = select(1u, 0u, center_d_hole);
   if (!center_d_pending) {
-    for (var ik = 0u; ik < 4u; ik++) {
+    for (var ik = 0u; ik < 12u; ik++) {
       let in_idx = u32(i32(cidx) + wg_reblur_off[ik]);
       let in_z = wg_ml_z[in_idx];
       if (!ml_partition_compatible(wg_ml_scale[in_idx] >> 16u, center_partition) || !(in_z > 0.0)) {
         continue;
       }
-      if (abs(in_z - rz) * inv_z_tol > 2.4) {
+      if (abs(in_z - rz) * inv_z_tol > 2.6) {
         continue;
       }
       let in_nxy = unpack2x16snorm(wg_ml_nxy[in_idx]);
@@ -5007,10 +5287,11 @@ fn main(
   }
   let in_mean = select(0.0, in_m1 / f32(max(in_cnt, 1u)), in_cnt > 0u);
   let in_sigma = select(0.0, sqrt(max(0.0, in_m2 / f32(max(in_cnt, 1u)) - in_mean * in_mean)), in_cnt >= 2u);
-  let high_d_var = !revert_m2f_ml && (center_d_hole || (in_cnt >= 2u && in_sigma > 0.32 * max(in_mean, 0.015) && in_sigma > 0.012));
-  let d_firefly_cap = select(65504.0, in_mean + max(2.5 * in_sigma, in_mean * 1.5) + 0.05, in_cnt >= 2u);
+  let high_d_var = !revert_m2f_ml && (center_d_hole || (in_cnt >= 2u && in_sigma > 0.16 * max(in_mean, 0.01) && in_sigma > 0.006));
+  // Never black-clamp lit neighbors when center neighborhood is dark (in_mean <= 0.08): preserve 100% portal energy!
+  let d_firefly_cap = select(65504.0, in_mean + max(5.0 * in_sigma, in_mean * 3.5) + 1.0, in_cnt >= 6u && in_mean > 0.08);
 
-  var w_d = select(select(1.0, 0.40, high_d_var), 0.0, center_d_hole);
+  var w_d = select(select(1.0, 0.375, high_d_var), 0.0, center_d_hole);
   var w_s = select(1.0, 0.0, center_s_hole);
   let c_s_lum = max(c_spec.r, max(c_spec.g, c_spec.b));
   var acc_d = min(c_diff, vec3f(d_firefly_cap)) * w_d;
@@ -5021,7 +5302,7 @@ fn main(
   let relax_hole = !revert_m2f_ml && is_hole;
   let parity = (id.x ^ id.y ^ ml_params.flags_frame.x) & 1u;
   let t_start = select(parity * 14u, 0u, use_full_taps);
-  let tap_count = select(10u, 22u, use_full_taps);
+  let tap_count = select(14u, 28u, use_full_taps);
   for (var k = 0u; k < tap_count; k++) {
     let t = t_start + k;
     let nidx = u32(i32(cidx) + wg_reblur_off[t]);
@@ -5033,7 +5314,7 @@ fn main(
     let n_nzr = unpack2x16snorm(wg_ml_nzr[nidx]);
     let nd = dot(normal, vec3f(n_nxy, n_nzr.x));
     let is_inner = (t < 4u) || (t >= 14u && t < 18u);
-    let nd_min = select(select(0.90, 0.78, is_inner), 0.45, relax_hole && is_inner);
+    let nd_min = select(select(select(0.90, 0.80, high_d_var), select(0.78, 0.70, high_d_var), is_inner), 0.45, relax_hole && is_inner);
     if (nd < nd_min) {
       continue;
     }

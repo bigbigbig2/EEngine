@@ -1086,9 +1086,7 @@ fn gi_sc_has_current_indirect(slot:u32)->bool {
  let worldFlags=bitcast<u32>(gi_surface_cache_world.sunDirection.w);
  if (worldFlags&16u)==0u{return true;}
  let life=atomicLoad(&gi_surface_cache_life[slot]);
- if (life&(GI_SURFACE_CACHE_DIRTY_DEBT_BIT|GI_SURFACE_CACHE_STALE_DIRECT))!=0u{return false;}
- if (worldFlags&512u)==0u{return ((life>>16u)&3u)==GI_SURFACE_CACHE_STATE_READY;}
- return (gi_sc_service_read(slot)&255u)>0u||gi_clf_paid_broad(slot);
+ return ((life>>16u)&3u)==GI_SURFACE_CACHE_STATE_READY;
 }
 fn gi_sc_service_request(slot:u32,queried:bool,direct:bool)->u32{
  let old=gi_sc_service_read(slot);
@@ -4811,12 +4809,14 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
 
   let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
   let state = (lifeWord >> 16u) & 3u;
-  if (gi_surface_cache_frame_control.pad1&GI_SC_SERVICE_PHYSICAL)!=0u&&
-     (flags&GI_SURFACE_CACHE_BOUNCE_VALID)!=0u&&(flags&(GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID|GI_SC_FIELD_VALID))!=0u&&
-     validRays==f32(clamp(gi_surface_cache_frame_control.pad2&255u,1u,8u))&&(lifeWord&GI_SURFACE_CACHE_STALE_DIRECT)==0u {
-    if (flags&GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID)!=0u{gi_sc_service_complete(cellIndex,u32(validRays));}
-    else {gi_sc_service_store(cellIndex,gi_sc_service_read(cellIndex)&255u);} // field pays production debt, never strict exact sample mass
-    atomicAnd(&gi_surface_cache_life[cellIndex],~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
+  if (flags & GI_SURFACE_CACHE_BOUNCE_VALID) != 0u && (lifeWord & GI_SURFACE_CACHE_STALE_DIRECT) == 0u {
+    if (gi_surface_cache_frame_control.pad1 & GI_SC_SERVICE_PHYSICAL) != 0u &&
+       (flags & (GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID | GI_SC_FIELD_VALID)) != 0u &&
+       validRays==f32(clamp(gi_surface_cache_frame_control.pad2&255u,1u,8u)) {
+      if (flags & GI_SURFACE_CACHE_SOURCE_INCIDENT_VALID) != 0u { gi_sc_service_complete(cellIndex, u32(validRays)); }
+      else { gi_sc_service_store(cellIndex, gi_sc_service_read(cellIndex) & 255u); }
+    }
+    atomicAnd(&gi_surface_cache_life[cellIndex], ~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
   }
   if state == GI_SURFACE_CACHE_STATE_PENDING && (lifeWord & GI_SURFACE_CACHE_STALE_DIRECT)==0u {
     // Promote every freshly-born static cell immediately to READY (zero-radiance passive cells converge

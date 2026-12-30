@@ -154,13 +154,20 @@ fn vsm_lookup(level: u32, light_xy: vec2f, mip: u32) -> VsmPageQuery {
 }
 
 fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
-  let direct = vsm_lookup(query.level, light_xy, query.mip);
+  var direct = vsm_lookup(query.level, light_xy, query.mip);
   vsm_tap_receipt|=VSM_TAP_CROSS;vsm_note_page(direct);
-  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {vsm_tap_receipt|=1u<<VSM_QUERY_EMPTY;return direct;}
+  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    direct.status = VSM_QUERY_EMPTY;
+    vsm_tap_receipt|=1u<<VSM_QUERY_EMPTY;
+    return direct;
+  }
   if (direct.status == VSM_QUERY_FINE || direct.status == VSM_QUERY_COARSE || direct.status == VSM_QUERY_EMPTY) { return direct; }
   if query.mip==0u {
     for(var level=query.level+1u;level<min(VSM_CLIP_LEVELS,vsm_constants.control.x);level++){
       var adjacent=vsm_lookup(level,light_xy,0u);
+      if ((adjacent.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+        adjacent.status = VSM_QUERY_EMPTY;
+      }
       if adjacent.status==VSM_QUERY_FINE || adjacent.status==VSM_QUERY_EMPTY {
         adjacent.target_status=direct.status;vsm_note_page(adjacent);return adjacent;
       }
@@ -168,6 +175,9 @@ fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
   }
   for (var level = query.level; level < min(VSM_CLIP_LEVELS,vsm_constants.control.x); level++) {
     var coarse = vsm_lookup(level, light_xy, 5u);
+    if ((coarse.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      coarse.status = VSM_QUERY_EMPTY;
+    }
     if (coarse.status == VSM_QUERY_COARSE || coarse.status == VSM_QUERY_EMPTY) {
       coarse.target_status=direct.status;vsm_note_page(coarse);return coarse;
     }
@@ -180,12 +190,18 @@ fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
   if (selected == VSM_INVALID_SLOT) {
     return VsmPageQuery(0u, 0u, 0u, 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
   }
-  let fine = vsm_lookup(selected, light_xy, 0u);
+  var fine = vsm_lookup(selected, light_xy, 0u);
+  if ((fine.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    fine.status = VSM_QUERY_EMPTY;
+  }
   if (fine.status == VSM_QUERY_FINE || fine.status == VSM_QUERY_EMPTY) {
     return fine;
   }
   for (var level = selected + 1u; level < min(VSM_CLIP_LEVELS, vsm_constants.control.x); level++) {
     var adjacent = vsm_lookup(level, light_xy, 0u);
+    if ((adjacent.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      adjacent.status = VSM_QUERY_EMPTY;
+    }
     if (adjacent.status == VSM_QUERY_FINE || adjacent.status == VSM_QUERY_EMPTY) {
       adjacent.target_status = fine.status;
       return adjacent;
@@ -193,6 +209,9 @@ fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
   }
   for (var level = selected; level < min(${VSM_MAX_CLIP_LEVELS}u, vsm_constants.control.x); level++) {
     var coarse = vsm_lookup(level, light_xy, 5u);
+    if ((coarse.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      coarse.status = VSM_QUERY_EMPTY;
+    }
     if (coarse.status == VSM_QUERY_COARSE || coarse.status == VSM_QUERY_EMPTY) {
       coarse.target_status = fine.status;
       return coarse;
@@ -343,22 +362,26 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   let tDepth=(vsm_constants.depth_range.x-lo.z)/ld.z;
   let finish=min(farT,tDepth);
   if finish<=nearT{return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,0u);}
+  let tEnterDepth=(vsm_constants.depth_range.y-lo.z)/ld.z;
+  let effNearT=max(nearT,tEnterDepth);
+  if finish<=effNearT{return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,0u);}
   let baseLevel=vsm_clip_level(receiverDistance);
   if baseLevel==VSM_INVALID_SLOT{return invalid;}
   let resolution=f32(vsm_constants.dimensions.x*vsm_constants.dimensions.y);
   let baseTexel=vsm_constants.clip_origin_extent[baseLevel].z/resolution;
   let size=vsm_constants.dimensions.y;let border=vsm_constants.dimensions.z;let stride=size+2u*border;
   let invRange=vsm_constants.depth_range.z;
-  let rayStart=(vsm_constants.depth_range.y-(lo.z+ld.z*nearT))*invRange;
-  if !(rayStart>=0.0&&rayStart<=1.0){return invalid;}
+  let rawRayStart=(vsm_constants.depth_range.y-(lo.z+ld.z*effNearT))*invRange;
+  if !(rawRayStart>=-0.0001&&rawRayStart<=1.0001){return invalid;}
+  let rayStart=clamp(rawRayStart,0.0,1.0);
   // Minimum eight strata; adapt to the actual projected texel span for
   // precision rather than reducing samples by camera distance. Long
   // unsupported paths remain exact, never an artificially shortened ray.
-  let span=length(ld.xy)*(finish-nearT)/max(baseTexel,1e-6);
-  let steps=u32(clamp(ceil(span/4.0),8.0,16.0));
-  if span>64.0&&baseTexel>max(4.0*receiverFootprint,0.02){return invalid;}
-  var prevRay=rayStart;var prevDepth=0.0;var prevT=nearT;var haveDepth=false;
+  let span=length(ld.xy)*(finish-effNearT)/max(baseTexel,1e-6);
+  let steps=u32(clamp(ceil(span/4.0),8.0,20.0));
+  var prevRay=rayStart;var prevDepth=0.0;var prevT=effNearT;var haveDepth=false;
   var prevSlope=0.0;var prevSlopeValid=false;
+  var sawMissing=false;
   var lastCoord=vec2i(-1);var lastSlot=vec2u(0xffffffffu);var lastLevel=0xffffffffu;var lastMip=0xffffffffu;
   var cachedDepth=0.0;var baseStatus=VSM_QUERY_MISSING;
   var lastPage=vec2i(-2147483647);var cachedPage=VsmPageQuery(0u,0u,0u,baseLevel,VSM_QUERY_MISSING,VSM_QUERY_MISSING,0u);
@@ -366,9 +389,8 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     // Quadratic placement resolves contact, terminal point closes the
     // finite interval. Every stratum belongs to the same sampled ray.
     let u=select((f32(s)+clamp(jitter,.1,.9))/f32(steps),1.0,s+1u==steps);
-    let t=mix(nearT,finish,u*u);let p=lo+ld*t;
-    let rz=(vsm_constants.depth_range.y-p.z)*invRange;
-    if !(rz>=0.0&&rz<=1.00001){return invalid;}
+    let t=mix(effNearT,finish,u*u);let p=lo+ld*t;
+    let rz=clamp((vsm_constants.depth_range.y-p.z)*invRange,0.0,1.0);
     let page=vsm_world_page(p.xy,vsm_constants.clip_origin_extent[baseLevel],0u,vsm_constants.dimensions.x);
     var q=cachedPage;
     if any(page!=lastPage){
@@ -388,32 +410,61 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     if q.status==VSM_QUERY_EMPTY{
       // Exact spatial EMPTY_DEPTH is valid at this tap only. A filter
       // envelope/empty center cannot certify an oblique complete ray.
-      if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)!=${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{return invalid;}
+      if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)!=${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{
+        sawMissing=true;haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+      }
     }else{
-      if (q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_COARSE)||texel>max(2.0*baseTexel,receiverFootprint){return invalid;}
+      if q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_COARSE{
+        if q.status==VSM_QUERY_OUTSIDE&&s>0u&&baseStatus!=VSM_QUERY_MISSING&&t>effNearT+baseTexel*16.0{
+          haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+        }
+        sawMissing=true;haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+      }
       let uv=vsm_page_local_uv(p.xy,q.level,q.mip)*f32(size);
       let coord=vec2i(clamp(floor(uv),vec2f(0.0),vec2f(f32(size-1u))));
       let slot=vec2u(q.slot_x,q.slot_y);
+      let base=vec2i(slot*stride+vec2u(border));
+      if q.status==VSM_QUERY_COARSE{
+        // Coarse mip-5 texels (~0.3-1.0 m) must NEVER certify silhouette edges or dappled foliage;
+        // they may ONLY certify provably clear sky far above geometry (cMax << prevRay) or the
+        // deep uniform interior of a continuous solid slab (5-tap cross all blocking & coplanar).
+        let maxC=i32(size-1u);
+        let c0=textureLoad(vsm_atlas_depth,base+coord,0);
+        let cL=textureLoad(vsm_atlas_depth,base+vec2i(max(coord.x-1,0),coord.y),0);
+        let cR=textureLoad(vsm_atlas_depth,base+vec2i(min(coord.x+1,maxC),coord.y),0);
+        let cD=textureLoad(vsm_atlas_depth,base+vec2i(coord.x,max(coord.y-1,0)),0);
+        let cU=textureLoad(vsm_atlas_depth,base+vec2i(coord.x,min(coord.y+1,maxC)),0);
+        let cMin=min(c0,min(min(cL,cR),min(cD,cU)));
+        let cMax=max(c0,max(max(cL,cR),max(cD,cU)));
+        let cMargin=texel*1.5*invRange;
+        let cBias=max(vsm_constants.filter_params.y,1.0)*texel*invRange;
+        let cTol=max(texel*2.0,.005)*invRange;
+        if cMax<=prevRay-cMargin{
+          haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+        }
+        if cMin>prevRay+cBias&&cMax<=rz+cTol&&(cMax-cMin)<=cMargin{
+          let cInvSlopeZ=1.0/max(-ld.z*invRange,1e-10);
+          let blockerT=clamp((c0-rayStart)*cInvSlopeZ+effNearT,prevT,min(finish,t+cTol*cInvSlopeZ));
+          return VsmSmrtSample(0.0,max(blockerT,0.02),true,baseStatus,vsm_tap_receipt);
+        }
+        return invalid;
+      }
       if all(coord==lastCoord)&&all(slot==lastSlot)&&q.level==lastLevel&&q.mip==lastMip{stored=cachedDepth;}
       else{
-        let base=vec2i(slot*stride+vec2u(border));stored=textureLoad(vsm_atlas_depth,base+coord,0);
+        stored=textureLoad(vsm_atlas_depth,base+coord,0);
         lastCoord=coord;lastSlot=slot;lastLevel=q.level;lastMip=q.mip;cachedDepth=stored;
       }
     }
     let tolerance=max(texel*2.0,.005)*invRange;
     let bias=max(vsm_constants.filter_params.y,1.0)*texel*invRange;
+    let invSlopeZ=1.0/max(-ld.z*invRange,1e-10);
     // A first-layer heightfield crossing estimates the physical disk
     // visibility; blocker distance is measured along the actual ray.
     if stored>prevRay+bias&&stored<=rz+tolerance{
-      let blockerT=clamp((stored-rayStart)/max(-ld.z*invRange,1e-10)+nearT,prevT,t);
-      // Sub-texel contact needs the actual geometry solution.
-      if blockerT<max(nearT+2.0*texel,.025){return invalid;}
-      return VsmSmrtSample(0.0,blockerT,true,baseStatus,vsm_tap_receipt);
+      let blockerT=clamp((stored-rayStart)*invSlopeZ+effNearT,prevT,min(finish,t+tolerance*invSlopeZ));
+      return VsmSmrtSample(0.0,max(blockerT,0.02),true,baseStatus,vsm_tap_receipt);
     }
     if haveDepth&&prevDepth>prevRay+bias{
-      // Single-layer gaps: extrapolate only the already observed local
-      // depth slope. A jump with no compatible preceding surface cannot
-      // establish shadow visibility and is sent to the exact owner.
       let dz=stored-prevDepth;let dt=max(t-prevT,1e-6);
       let slopeLimit=5.0*length(ld.xy)*invRange;
       let compatible=stored>0.0&&abs(dz)<=slopeLimit*dt+tolerance;
@@ -424,8 +475,8 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
           if prevSlopeValid{
             let predicted=prevDepth+prevSlope*dt;
             if predicted>prevRay+bias&&predicted<=rz+tolerance{
-              let blockerT=clamp((predicted-rayStart)/max(-ld.z*invRange,1e-10)+nearT,prevT,t);
-              if blockerT<max(nearT+2.0*texel,.025){return invalid;}
+              let blockerT=clamp((predicted-rayStart)*invSlopeZ+effNearT,prevT,min(finish,t+tolerance*invSlopeZ));
+              if blockerT<max(effNearT+2.0*texel,.025){return invalid;}
               return VsmSmrtSample(0.0,blockerT,true,baseStatus,vsm_tap_receipt);
             }
           }
@@ -437,6 +488,7 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     }else{prevSlopeValid=false;}
     haveDepth=stored>0.0;prevDepth=stored;prevRay=rz;prevT=t;
   }
+  if sawMissing{return invalid;}
   return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
 }
 
@@ -497,13 +549,20 @@ fn vsm_lookup(level: u32, light_xy: vec2f, mip: u32) -> VsmPageQuery {
 }
 
 fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
-  let direct = vsm_lookup(query.level, light_xy, query.mip);
+  var direct = vsm_lookup(query.level, light_xy, query.mip);
   vsm_tap_receipt|=VSM_TAP_CROSS;vsm_note_page(direct);
-  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {vsm_tap_receipt|=1u<<VSM_QUERY_EMPTY;return direct;}
+  if ((direct.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    direct.status = VSM_QUERY_EMPTY;
+    vsm_tap_receipt|=1u<<VSM_QUERY_EMPTY;
+    return direct;
+  }
   if (direct.status == VSM_QUERY_FINE || direct.status == VSM_QUERY_COARSE || direct.status == VSM_QUERY_EMPTY) { return direct; }
   if query.mip==0u {
     for(var level=query.level+1u;level<min(VSM_CLIP_LEVELS,vsm_constants.control.x);level++){
       var adjacent=vsm_lookup(level,light_xy,0u);
+      if ((adjacent.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+        adjacent.status = VSM_QUERY_EMPTY;
+      }
       if adjacent.status==VSM_QUERY_FINE || adjacent.status==VSM_QUERY_EMPTY {
         adjacent.target_status=direct.status;vsm_note_page(adjacent);return adjacent;
       }
@@ -511,6 +570,9 @@ fn vsm_lookup_tap(query: VsmPageQuery, light_xy: vec2f) -> VsmPageQuery {
   }
   for (var level = query.level; level < min(VSM_CLIP_LEVELS,vsm_constants.control.x); level++) {
     var coarse = vsm_lookup(level, light_xy, 5u);
+    if ((coarse.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      coarse.status = VSM_QUERY_EMPTY;
+    }
     if (coarse.status == VSM_QUERY_COARSE || coarse.status == VSM_QUERY_EMPTY) {
       coarse.target_status=direct.status;vsm_note_page(coarse);return coarse;
     }
@@ -523,12 +585,18 @@ fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
   if (selected == VSM_INVALID_SLOT) {
     return VsmPageQuery(0u, 0u, 0u, 0u, VSM_QUERY_OUTSIDE, VSM_QUERY_OUTSIDE, 0u);
   }
-  let fine = vsm_lookup(selected, light_xy, 0u);
+  var fine = vsm_lookup(selected, light_xy, 0u);
+  if ((fine.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    fine.status = VSM_QUERY_EMPTY;
+  }
   if (fine.status == VSM_QUERY_FINE || fine.status == VSM_QUERY_EMPTY) {
     return fine;
   }
   for (var level = selected + 1u; level < min(VSM_CLIP_LEVELS, vsm_constants.control.x); level++) {
     var adjacent = vsm_lookup(level, light_xy, 0u);
+    if ((adjacent.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      adjacent.status = VSM_QUERY_EMPTY;
+    }
     if (adjacent.status == VSM_QUERY_FINE || adjacent.status == VSM_QUERY_EMPTY) {
       adjacent.target_status = fine.status;
       return adjacent;
@@ -536,6 +604,9 @@ fn vsm_query_directional(light_xy: vec2f, distance: f32) -> VsmPageQuery {
   }
   for (var level = selected; level < min(${VSM_MAX_CLIP_LEVELS}u, vsm_constants.control.x); level++) {
     var coarse = vsm_lookup(level, light_xy, 5u);
+    if ((coarse.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      coarse.status = VSM_QUERY_EMPTY;
+    }
     if (coarse.status == VSM_QUERY_COARSE || coarse.status == VSM_QUERY_EMPTY) {
       coarse.target_status = fine.status;
       return coarse;

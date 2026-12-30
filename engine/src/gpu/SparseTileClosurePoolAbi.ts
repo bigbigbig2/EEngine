@@ -257,7 +257,6 @@ export function planSparseTileClosurePool(
   const observedDualSlab =
     hasSlab1 &&
     hasSlab2 &&
-    !hasF90Tail &&
     explicitS1 === undefined &&
     explicitS2 === undefined &&
     dualObs !== undefined &&

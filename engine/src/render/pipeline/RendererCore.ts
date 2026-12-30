@@ -896,10 +896,7 @@ export class Renderer {
           this._vsmInvalidation.preparePipelines()
         );
       }
-      const opaqueUsesInlineCwbvh =
-        nativeSurfaceDebugMode(debug) === 0 &&
-        (this.device.limits.maxStorageBuffersPerShaderStage ?? 8) >= 14;
-      if (localLightDemand.localShadowCasters && (!opaqueUsesInlineCwbvh || hasOit || hasSeparateTranslucency)) {
+      if (localLightDemand.localShadowCasters && localLightDemand.hasPunctualLocalLights !== false) {
         jobs.push(
           this._localVsmPass.preparePipelines({
             hierarchyMaxDepth: runtime.hierarchyMaxDepth,
@@ -1643,19 +1640,8 @@ export class Renderer {
         );
       }
     }
-    const prewarmOpaqueUsesInlineCwbvh =
-      nativeSurfaceDebugMode(this._render_debug_view) === 0 &&
-      (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 14;
-    let prewarmHasForwardMapReceiver = false;
-    for (const mesh of scene.instances.instances) {
-      const m = mesh.material as import("../../material/StandardMaterial.js").StandardMaterial | undefined;
-      if (m && m.transparent && !(Number(m.transmission_factor ?? 0) > 0)) {
-        prewarmHasForwardMapReceiver = true;
-        break;
-      }
-    }
     const prewarmNeedsLocalVsm =
-      prewarmLightDemand.localShadowCasters && (!prewarmOpaqueUsesInlineCwbvh || prewarmHasForwardMapReceiver);
+      prewarmLightDemand.localShadowCasters && prewarmLightDemand.hasPunctualLocalLights !== false;
     if (shadowEnabled) {
       jobs.push(
         this._vsmDepthBounds.preparePipelines(),
@@ -6019,10 +6005,7 @@ export class Renderer {
             ((route.order === "oit" && runtime.oitInstanceCount > 0) ||
               (route.order === "separate" && runtime.separateTranslucencyCount > 0))
         );
-        const opaqueUsesInlineCwbvh =
-          nativeSurfaceDebugMode(this._render_debug_view) === 0 &&
-          (this.device.limits.maxStorageBuffersPerShaderStage ?? 8) >= 14;
-        const hasOpaqueMapReceiver = runtime.nativeMaterials!.hasOpaqueLit && !opaqueUsesInlineCwbvh;
+        const hasOpaqueMapReceiver = runtime.nativeMaterials!.hasOpaqueLit;
         const hasLocalVsmConsumer = activeShadowedPunctualCount > 0 && (hasOpaqueMapReceiver || hasForwardMapReceiver);
         const hasFogShadowConsumer =
           froxelFogActive && scene.volumetrics.heightFog.localLighting && scene.volumetrics.heightFog.shadows;
@@ -6763,6 +6746,113 @@ export class Renderer {
         }> = [];
 
         const secondaryMediumBounds=currentSecondaryMediumBounds(runtime,this._graphics.gpu_scene);
+        const projectVisibleRefractiveBox = (
+          x0: number,
+          y0: number,
+          z0: number,
+          x1: number,
+          y1: number,
+          z1: number,
+          meshConvex: boolean
+        ): void => {
+          hasVisibleRefractiveSurface = true;
+          if (!hasVp) {
+            visibleRefractiveTileBudget = fullTiles;
+            multiSlabColsMask = 0xffffffff;
+            return;
+          }
+          let sxMin = Infinity;
+          let sxMax = -Infinity;
+          let syMin = Infinity;
+          let syMax = -Infinity;
+          const nearW = 0.02;
+          const cornersX = [x0, x1, x0, x1, x0, x1, x0, x1];
+          const cornersY = [y0, y0, y1, y1, y0, y0, y1, y1];
+          const cornersZ = [z0, z0, z0, z0, z1, z1, z1, z1];
+          const clipX = [0, 0, 0, 0, 0, 0, 0, 0];
+          const clipY = [0, 0, 0, 0, 0, 0, 0, 0];
+          const clipW = [0, 0, 0, 0, 0, 0, 0, 0];
+          for (let ci = 0; ci < 8; ci++) {
+            const px = cornersX[ci]!;
+            const py = cornersY[ci]!;
+            const pz = cornersZ[ci]!;
+            const cx = vp[0]! * px + vp[4]! * py + vp[8]! * pz + vp[12]!;
+            const cy = vp[1]! * px + vp[5]! * py + vp[9]! * pz + vp[13]!;
+            const cw = vp[3]! * px + vp[7]! * py + vp[11]! * pz + vp[15]!;
+            clipX[ci] = cx;
+            clipY[ci] = cy;
+            clipW[ci] = cw;
+            if (cw >= nearW) {
+              const invW = 1.0 / cw;
+              const nx = cx * invW;
+              const ny = cy * invW;
+              if (nx < sxMin) sxMin = nx;
+              if (nx > sxMax) sxMax = nx;
+              if (ny < syMin) syMin = ny;
+              if (ny > syMax) syMax = ny;
+            }
+          }
+          const edges = [
+            0, 1, 2, 3, 4, 5, 6, 7,
+            0, 2, 1, 3, 4, 6, 5, 7,
+            0, 4, 1, 5, 2, 6, 3, 7
+          ];
+          for (let ei = 0; ei < 24; ei += 2) {
+            const a = edges[ei]!;
+            const b = edges[ei + 1]!;
+            const wa = clipW[a]!;
+            const wb = clipW[b]!;
+            if ((wa < nearW) !== (wb < nearW)) {
+              const t = (nearW - wa) / (wb - wa);
+              const invW = 1.0 / nearW;
+              const nx = (clipX[a]! + t * (clipX[b]! - clipX[a]!)) * invW;
+              const ny = (clipY[a]! + t * (clipY[b]! - clipY[a]!)) * invW;
+              if (nx < sxMin) sxMin = nx;
+              if (nx > sxMax) sxMax = nx;
+              if (ny < syMin) syMin = ny;
+              if (ny > syMax) syMax = ny;
+            }
+          }
+          if (sxMin <= sxMax && sxMax >= -1.0 && sxMin <= 1.0 && syMax >= -1.0 && syMin <= 1.0) {
+            const u0 = Math.max(0, Math.min(1, sxMin * 0.5 + 0.5));
+            const u1 = Math.max(0, Math.min(1, sxMax * 0.5 + 0.5));
+            const v0 = Math.max(0, Math.min(1, 0.5 - syMax * 0.5));
+            const v1 = Math.max(0, Math.min(1, 0.5 - syMin * 0.5));
+            if (visibleRefractiveTileBudget < fullTiles) {
+              if (refrCoveredTileBits !== null) {
+                const tx0 = Math.max(0, Math.floor(u0 * tilesW) - 1);
+                const tx1 = Math.min(tilesW - 1, Math.ceil(u1 * tilesW) + 1);
+                const ty0 = Math.max(0, Math.floor(v0 * tilesH) - 1);
+                const ty1 = Math.min(tilesH - 1, Math.ceil(v1 * tilesH) + 1);
+                for (let ty = ty0; ty <= ty1; ty++) {
+                  const rowBase = ty * tilesW;
+                  for (let tx = tx0; tx <= tx1; tx++) {
+                    const idx = rowBase + tx;
+                    const wIdx = idx >>> 5;
+                    const bit = (1 << (idx & 31)) >>> 0;
+                    if ((refrCoveredTileBits[wIdx]! & bit) === 0) {
+                      refrCoveredTileBits[wIdx] = (refrCoveredTileBits[wIdx]! | bit) >>> 0;
+                      visibleRefractiveTileBudget++;
+                    }
+                  }
+                }
+              } else {
+                const tw = Math.min(tilesW, Math.ceil((u1 - u0) * tilesW) + 2);
+                const th = Math.min(tilesH, Math.ceil((v1 - v0) * tilesH) + 2);
+                visibleRefractiveTileBudget = Math.min(
+                  fullTiles,
+                  visibleRefractiveTileBudget + Math.max(0, tw * th)
+                );
+              }
+            }
+            if (!meshConvex) {
+              markColsRange(u0 - 0.03, u1 + 0.03);
+            }
+            visRefrScreenBoxes.push({ u0, u1, v0, v1, convex: meshConvex });
+          }
+        };
+        let visitedRefractiveMeshes = 0;
+        let visitedTransparentCasters = 0;
         for (const mesh of scene.instances.instances) {
           const bb = mesh.bounding_box;
           const bbValid =
@@ -6801,111 +6891,21 @@ export class Renderer {
               }
             | undefined;
           const isRefractive = Boolean(mat && Number(mat.transmission_factor) > 0);
+          if (isRefractive) {
+            visitedRefractiveMeshes++;
+          }
           const isOpaqueShadow = Boolean(mesh.castShadow && mat && !mat.transparent && !isRefractive);
           if (sceneHasRefractive && isOpaqueShadow) {
             opaqueShadowBoxes.push([x0, y0, z0, x1, y1, z1]);
           }
           if (sceneHasRefractive && isRefractive && inFrustum) {
-            hasVisibleRefractiveSurface = true;
             const meshConvex = mesh.geometry?.isConvexSolid() === true;
-            if (!hasVp) {
-              visibleRefractiveTileBudget = fullTiles;
-              multiSlabColsMask = 0xffffffff;
-            } else {
-              let sxMin = Infinity;
-              let sxMax = -Infinity;
-              let syMin = Infinity;
-              let syMax = -Infinity;
-              const nearW = 0.02;
-              const cornersX = [x0, x1, x0, x1, x0, x1, x0, x1];
-              const cornersY = [y0, y0, y1, y1, y0, y0, y1, y1];
-              const cornersZ = [z0, z0, z0, z0, z1, z1, z1, z1];
-              const clipX = [0, 0, 0, 0, 0, 0, 0, 0];
-              const clipY = [0, 0, 0, 0, 0, 0, 0, 0];
-              const clipW = [0, 0, 0, 0, 0, 0, 0, 0];
-              for (let ci = 0; ci < 8; ci++) {
-                const px = cornersX[ci]!;
-                const py = cornersY[ci]!;
-                const pz = cornersZ[ci]!;
-                const cx = vp[0]! * px + vp[4]! * py + vp[8]! * pz + vp[12]!;
-                const cy = vp[1]! * px + vp[5]! * py + vp[9]! * pz + vp[13]!;
-                const cw = vp[3]! * px + vp[7]! * py + vp[11]! * pz + vp[15]!;
-                clipX[ci] = cx;
-                clipY[ci] = cy;
-                clipW[ci] = cw;
-                if (cw >= nearW) {
-                  const invW = 1.0 / cw;
-                  const nx = cx * invW;
-                  const ny = cy * invW;
-                  if (nx < sxMin) sxMin = nx;
-                  if (nx > sxMax) sxMax = nx;
-                  if (ny < syMin) syMin = ny;
-                  if (ny > syMax) syMax = ny;
-                }
-              }
-              const edges = [
-                0, 1, 2, 3, 4, 5, 6, 7,
-                0, 2, 1, 3, 4, 6, 5, 7,
-                0, 4, 1, 5, 2, 6, 3, 7
-              ];
-              for (let ei = 0; ei < 24; ei += 2) {
-                const a = edges[ei]!;
-                const b = edges[ei + 1]!;
-                const wa = clipW[a]!;
-                const wb = clipW[b]!;
-                if ((wa < nearW) !== (wb < nearW)) {
-                  const t = (nearW - wa) / (wb - wa);
-                  const invW = 1.0 / nearW;
-                  const nx = (clipX[a]! + t * (clipX[b]! - clipX[a]!)) * invW;
-                  const ny = (clipY[a]! + t * (clipY[b]! - clipY[a]!)) * invW;
-                  if (nx < sxMin) sxMin = nx;
-                  if (nx > sxMax) sxMax = nx;
-                  if (ny < syMin) syMin = ny;
-                  if (ny > syMax) syMax = ny;
-                }
-              }
-              if (sxMin <= sxMax && sxMax >= -1.0 && sxMin <= 1.0 && syMax >= -1.0 && syMin <= 1.0) {
-                const u0 = Math.max(0, Math.min(1, sxMin * 0.5 + 0.5));
-                const u1 = Math.max(0, Math.min(1, sxMax * 0.5 + 0.5));
-                const v0 = Math.max(0, Math.min(1, 0.5 - syMax * 0.5));
-                const v1 = Math.max(0, Math.min(1, 0.5 - syMin * 0.5));
-                if (visibleRefractiveTileBudget < fullTiles) {
-                  if (refrCoveredTileBits !== null) {
-                    const tx0 = Math.max(0, Math.floor(u0 * tilesW) - 1);
-                    const tx1 = Math.min(tilesW - 1, Math.ceil(u1 * tilesW) + 1);
-                    const ty0 = Math.max(0, Math.floor(v0 * tilesH) - 1);
-                    const ty1 = Math.min(tilesH - 1, Math.ceil(v1 * tilesH) + 1);
-                    for (let ty = ty0; ty <= ty1; ty++) {
-                      const rowBase = ty * tilesW;
-                      for (let tx = tx0; tx <= tx1; tx++) {
-                        const idx = rowBase + tx;
-                        const wIdx = idx >>> 5;
-                        const bit = (1 << (idx & 31)) >>> 0;
-                        if ((refrCoveredTileBits[wIdx]! & bit) === 0) {
-                          refrCoveredTileBits[wIdx] = (refrCoveredTileBits[wIdx]! | bit) >>> 0;
-                          visibleRefractiveTileBudget++;
-                        }
-                      }
-                    }
-                  } else {
-                    const tw = Math.min(tilesW, Math.ceil((u1 - u0) * tilesW) + 2);
-                    const th = Math.min(tilesH, Math.ceil((v1 - v0) * tilesH) + 2);
-                    visibleRefractiveTileBudget = Math.min(
-                      fullTiles,
-                      visibleRefractiveTileBudget + Math.max(0, tw * th)
-                    );
-                  }
-                }
-                if (!meshConvex) {
-                  markColsRange(u0 - 0.03, u1 + 0.03);
-                }
-                visRefrScreenBoxes.push({ u0, u1, v0, v1, convex: meshConvex });
-              }
-            }
+            projectVisibleRefractiveBox(x0, y0, z0, x1, y1, z1, meshConvex);
           }
           if (!mesh.castShadow || !mat || (!mat.transparent && !isRefractive)) {
             continue;
           }
+          visitedTransparentCasters++;
           const matThick = Number(mat.thickness_factor ?? 0);
           const matRough = Number(mat.roughness_factor ?? mat.roughness ?? 0);
           // All shadow-casting transparent/refractive instances are excluded from VSM/LocalVSM depth raster
@@ -6976,6 +6976,59 @@ export class Renderer {
                 max: [x1, y1, z1] as const
               });
             }
+          }
+        }
+
+        // Cooked asset releases (attachAssetRelease -> GpuRenderWorld) do not populate scene.instances.instances!
+        // Project active thin + solid GPU refractive/transparent boundaries from secondaryMediumBounds directly so
+        // RefractiveFrontGbuf, SolidGlassRefractionPass, and transmissive sun/local shadows run identically on cooked scenes.
+        if (sceneHasRefractive && visitedRefractiveMeshes === 0) {
+          const bnd = secondaryMediumBounds.boundary;
+          const bndBoxes = bnd?.boxes ?? [];
+          for (let bi = 0; bi < bndBoxes.length; bi++) {
+            const box = bndBoxes[bi]!;
+            const x0 = box.min[0], y0 = box.min[1], z0 = box.min[2];
+            const x1 = box.max[0], y1 = box.max[1], z1 = box.max[2];
+            if (boxInFrustum(x0, y0, z0, x1, y1, z1)) {
+              projectVisibleRefractiveBox(x0, y0, z0, x1, y1, z1, false);
+            }
+            if (visitedTransparentCasters === 0) {
+              const dropH = Math.max(0.5, y1 - groundY);
+              const sunTMax = Math.min(64.0, dropH / Math.max(sy, 0.08) + 2.0);
+              straightTintBoxes.push(box);
+              foundAnyTransCaster = true;
+              if (boxInSunCone(x0, y0, z0, x1, y1, z1, sunTMax)) {
+                if (x0 < minX) minX = x0;
+                if (y0 < minY) minY = y0;
+                if (z0 < minZ) minZ = z0;
+                if (x1 > maxX) maxX = x1;
+                if (y1 > maxY) maxY = y1;
+                if (z1 > maxZ) maxZ = z1;
+                sunTintBoxes.push(box);
+                foundTransCaster = true;
+              }
+            }
+          }
+          if (!foundRefractiveBounds && secondaryMediumBounds.boxes.length > 0) {
+            for (const box of secondaryMediumBounds.boxes) {
+              if (box.min[0] < rCastMinX) rCastMinX = box.min[0];
+              if (box.min[1] < rCastMinY) rCastMinY = box.min[1];
+              if (box.min[2] < rCastMinZ) rCastMinZ = box.min[2];
+              if (box.max[0] > rCastMaxX) rCastMaxX = box.max[0];
+              if (box.max[1] > rCastMaxY) rCastMaxY = box.max[1];
+              if (box.max[2] > rCastMaxZ) rCastMaxZ = box.max[2];
+              foundRefractiveBounds = true;
+            }
+          }
+          const src = secondaryMediumBounds.source;
+          if (
+            !bnd ||
+            !bnd.complete ||
+            (src !== undefined && (src.pending > 0 || src.uncertified > 0))
+          ) {
+            hasVisibleRefractiveSurface = true;
+            visibleRefractiveTileBudget = fullTiles;
+            multiSlabColsMask = 0xffffffff;
           }
         }
 
@@ -7668,7 +7721,6 @@ export class Renderer {
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         refractiveCausticsOwner: state.refractiveCaustics,
-        causticWorldBudgetBytes:()=>this._graphics.vram_governor.transportAvailableBytes,
         hasVisibleRefractiveSurface: viewVisibility.hasVisibleRefractiveSurface,
         maxVisibleRefractiveTilesHint: viewVisibility.maxVisibleRefractiveTilesHint,
         multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,

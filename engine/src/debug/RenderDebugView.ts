@@ -59,6 +59,10 @@ export const RenderDebugView = {
   Reactive: "reactive",
   IndirectDiffuse: "indirect-diffuse",
   IndirectSpecular: "indirect-specular",
+  DirectSun: "direct-sun",
+  SunShadowVisibility: "sun-shadow-visibility",
+  DirectLocal: "direct-local",
+  LightingTotalSplit: "lighting-total-split",
   LinearHdr: "linear-hdr",
   GiDiffuse: "gi-diffuse",
   GiValidity: "gi-validity",
@@ -160,14 +164,14 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   descriptor(
     RenderDebugView.Metallic,
     "Metallic",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native metallic / specular F0 response derived from G-Buffer RT0 & RT1"
   ),
   descriptor(
     RenderDebugView.Occlusion,
     "Occlusion",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native combined occlusion (authored material AO × screen-space VBAO)"
   ),
   descriptor(
     RenderDebugView.AmbientOcclusion,
@@ -228,8 +232,8 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   descriptor(
     RenderDebugView.Emissive,
     "Emissive",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque native emissive radiance (exposure-normalized sRGB)"
   ),
   descriptor(
     RenderDebugView.ScreenSpaceReflectionHitMiss,
@@ -284,14 +288,38 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   descriptor(
     RenderDebugView.IndirectDiffuse,
     "Diffuse IBL",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque final indirect diffuse radiance (GI + Sky IBL × albedo, exposure-normalized sRGB)"
   ),
   descriptor(
     RenderDebugView.IndirectSpecular,
     "Specular IBL",
-    "unsupported",
-    "当前 fused native path 未产生此独立产品；Stage 5 接入真实 debug-only producer 后开放"
+    "supported",
+    "Opaque final indirect specular radiance (SSSR + GI/Sky specular + clearcoat, exposure-normalized sRGB)"
+  ),
+  descriptor(
+    RenderDebugView.DirectSun,
+    "Direct · Sun",
+    "supported",
+    "Isolated direct sun radiance (diffuse + specular + subsurface/coat, exposure-normalized sRGB)"
+  ),
+  descriptor(
+    RenderDebugView.SunShadowVisibility,
+    "Direct · Sun Shadow Vis",
+    "supported",
+    "Direct sun shadow visibility [0..1] (subtle green tint where N·L > 0, dark blue where back-facing N·L <= 0)"
+  ),
+  descriptor(
+    RenderDebugView.DirectLocal,
+    "Direct · Local / MegaLights",
+    "supported",
+    "Isolated local light / MegaLights direct radiance (exposure-normalized sRGB)"
+  ),
+  descriptor(
+    RenderDebugView.LightingTotalSplit,
+    "Lighting · Direct vs Indirect RGB",
+    "supported",
+    "False-color energy split: R = direct sun, G = direct local, B = indirect GI + specular"
   ),
   descriptor(
     RenderDebugView.LinearHdr,
