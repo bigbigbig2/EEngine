@@ -533,10 +533,17 @@ export class VsmReceiverDemandPass {
         !this.demandDiagnostics && !input.resources.spatialUpdated(command) && !input.resources.spatialDelta(command);
       const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
       const minStaticPhases = useStridedDemand ? 4 : 2;
-      const reusable = unchanged && (knownPhase || priorDemand.phases.length >= minStaticPhases);
+      const reusable = unchanged && (knownPhase || priorDemand.fullCovered || priorDemand.phases.length >= minStaticPhases);
       input.resources.recordDemandReuse(command, reusable);
       if (reusable) {
         return;
+      }
+      // Static confirmation pass: when a strided domain holds unchanged for 1 frame, run one full-res
+      // demand pass (100% pixel coverage in 1 shot) instead of 3 more quarter-res phases that each
+      // trickle new edge pages and re-trigger full shadow BVH traversal.
+      const runStaticFullRes = useStridedDemand && unchanged && !priorDemand.fullCovered;
+      if (runStaticFullRes) {
+        command.writeBuffer(this.constants, (VSM_CONTROL_WORD + 3) * 4, this.zeroStrideWord.buffer, 0, 4);
       }
       if (!input.accumulate && !unchanged) {
         command.clearBuffer(resources.get(minimumDepth) as GPUBuffer);
@@ -596,8 +603,9 @@ export class VsmReceiverDemandPass {
       let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      const dispatchW = useStridedDemand ? Math.ceil(input.width / 2) : input.width;
-      const dispatchH = useStridedDemand ? Math.ceil(input.height / 2) : input.height;
+      const effectiveStrided = useStridedDemand && !runStaticFullRes;
+      const dispatchW = effectiveStrided ? Math.ceil(input.width / 2) : input.width;
+      const dispatchH = effectiveStrided ? Math.ceil(input.height / 2) : input.height;
       pass.dispatchWorkgroups(...vsmReceiverDispatch(dispatchW, dispatchH));
       pass.end();
       if (input.transparentExecution) {
@@ -759,8 +767,9 @@ export class VsmReceiverDemandPass {
       const owner = demandBuffer;
       const committedState = state?.slice();
       const committedPhases = unchanged ? [...priorDemand.phases, phase.slice()] : [phase.slice()];
+      const committedFullCovered = runStaticFullRes || (!useStridedDemand && unchanged);
       command.onFinished.addOne(() => {
-        this.commitDemand(owner, eligible ? view : undefined, committedState, committedPhases);
+        this.commitDemand(owner, eligible ? view : undefined, committedState, committedPhases, committedFullCovered);
       });
     });
     produce.read(currentConstants);
@@ -809,20 +818,23 @@ export class VsmReceiverDemandPass {
     this.diagnosticWorkgroups?.destroy();
   }
 
+  private readonly zeroStrideWord = new Uint32Array([0]);
   private readonly committedDemand = new WeakMap<GPUBuffer, {
     view: object;
     state: readonly number[];
     phases: readonly (readonly number[])[];
+    fullCovered: boolean;
   }>();
 
   private commitDemand(
     buffer: GPUBuffer | null,
     view: object | undefined,
     state: readonly number[] | undefined,
-    phases: readonly (readonly number[])[]
+    phases: readonly (readonly number[])[],
+    fullCovered = false
   ): void {
     if (!buffer) return;
-    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state, phases });
+    if (view !== undefined && state !== undefined) this.committedDemand.set(buffer, { view, state, phases, fullCovered });
     else this.committedDemand.delete(buffer);
   }
 }

@@ -24,10 +24,16 @@ import {
   srcGiPlaceProbesWgsl,
   srcGiProbeAtrousShWgsl,
   srcGiReprojectC1Wgsl,
+  srcGiShadeC1Wgsl,
+  srcGiShadeC2Wgsl,
+  srcGiShadeC3Wgsl,
   srcGiSpatialProjectShWgsl,
   srcGiTraceC1Wgsl,
   srcGiTraceC2Wgsl,
   srcGiTraceC3Wgsl,
+  srcGiTraceOnlyC1Wgsl,
+  srcGiTraceOnlyC2Wgsl,
+  srcGiTraceOnlyC3Wgsl,
   type SrcGiGridDims,
 } from "../../shaders/gi/src_gi.js";
 
@@ -77,6 +83,15 @@ interface SrcGiCorePipelines {
   readonly c1G1: GPUBindGroupLayout;
   readonly reprojectC1: GPUComputePipeline;
   readonly reprojectC1G0: GPUBindGroupLayout;
+  readonly shadeC3: GPUComputePipeline;
+  readonly shadeC3G0: GPUBindGroupLayout;
+  readonly shadeC3G1: GPUBindGroupLayout;
+  readonly shadeC2: GPUComputePipeline;
+  readonly shadeC2G0: GPUBindGroupLayout;
+  readonly shadeC2G1: GPUBindGroupLayout;
+  readonly shadeC1: GPUComputePipeline;
+  readonly shadeC1G0: GPUBindGroupLayout;
+  readonly shadeC1G1: GPUBindGroupLayout;
   readonly atrousSh: GPUComputePipeline;
   readonly atrousG0: GPUBindGroupLayout;
 }
@@ -85,15 +100,12 @@ interface SrcGiCore8Pipelines {
   readonly traceC3: GPUComputePipeline;
   readonly c3G0: GPUBindGroupLayout;
   readonly c3G1: GPUBindGroupLayout;
-  readonly c3G2: GPUBindGroupLayout;
   readonly traceC2: GPUComputePipeline;
   readonly c2G0: GPUBindGroupLayout;
   readonly c2G1: GPUBindGroupLayout;
-  readonly c2G2: GPUBindGroupLayout;
   readonly traceC1: GPUComputePipeline;
   readonly c1G0: GPUBindGroupLayout;
   readonly c1G1: GPUBindGroupLayout;
-  readonly c1G2: GPUBindGroupLayout;
 }
 
 interface SrcGiShPipelineEntry {
@@ -123,6 +135,7 @@ interface SrcGiViewResources {
   readonly c1ProbeGeometry: GPUBuffer;
   readonly c2ProbeGeometry: GPUBuffer;
   readonly c3ProbeGeometry: GPUBuffer;
+  readonly traceHitsBuf: GPUBuffer;
   readonly envSh0Buf: GPUBuffer;
   readonly envSh1Buf: GPUBuffer;
   readonly envSh0ScratchBuf: GPUBuffer;
@@ -142,7 +155,7 @@ const core8PipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SrcGiCore
 const shPipelinesCache = new WeakMap<GPUDevice, Map<boolean, Promise<SrcGiShPipelineEntry>>>();
 
 function canDeviceUseSrcGiCore8(device: GPUDevice): boolean {
-  return (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 13;
+  return (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 9;
 }
 
 function core8VariantKey(withWpo: boolean, partial: boolean): string {
@@ -175,6 +188,18 @@ function compileCorePipelines(
     const reprojectC1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI reproject C1",
       code: srcGiReprojectC1Wgsl(),
+    }));
+    const shadeC3Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI shade C3",
+      code: srcGiShadeC3Wgsl(),
+    }));
+    const shadeC2Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI shade C2",
+      code: srcGiShadeC2Wgsl(),
+    }));
+    const shadeC1Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI shade C1",
+      code: srcGiShadeC1Wgsl(),
     }));
     const atrousMod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI probe A-Trous SH",
@@ -234,6 +259,36 @@ function compileCorePipelines(
       queue.run(
         () =>
           device.createComputePipelineAsync({
+            label: "SRC-GI/shadeC3",
+            layout: "auto",
+            compute: { module: shadeC3Mod(), entryPoint: "src_gi_shade_c3" },
+          }),
+        "SRC-GI/shadeC3",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "SRC-GI/shadeC2",
+            layout: "auto",
+            compute: { module: shadeC2Mod(), entryPoint: "src_gi_shade_c2" },
+          }),
+        "SRC-GI/shadeC2",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "SRC-GI/shadeC1",
+            layout: "auto",
+            compute: { module: shadeC1Mod(), entryPoint: "src_gi_shade_c1" },
+          }),
+        "SRC-GI/shadeC1",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
             label: "SRC-GI/probeAtrousSh",
             layout: "auto",
             compute: { module: atrousMod(), entryPoint: "src_gi_probe_atrous_sh" },
@@ -241,7 +296,7 @@ function compileCorePipelines(
         "SRC-GI/probeAtrousSh",
         priority
       ),
-    ]).then(([placeProbes, traceC3, traceC2, traceC1, reprojectC1, atrousSh]) => ({
+    ]).then(([placeProbes, traceC3, traceC2, traceC1, reprojectC1, shadeC3, shadeC2, shadeC1, atrousSh]) => ({
       placeProbes,
       placeG0: placeProbes.getBindGroupLayout(0),
       traceC3,
@@ -253,6 +308,15 @@ function compileCorePipelines(
       c1G1: traceC1.getBindGroupLayout(1),
       reprojectC1,
       reprojectC1G0: reprojectC1.getBindGroupLayout(0),
+      shadeC3,
+      shadeC3G0: shadeC3.getBindGroupLayout(0),
+      shadeC3G1: shadeC3.getBindGroupLayout(1),
+      shadeC2,
+      shadeC2G0: shadeC2.getBindGroupLayout(0),
+      shadeC2G1: shadeC2.getBindGroupLayout(1),
+      shadeC1,
+      shadeC1G0: shadeC1.getBindGroupLayout(0),
+      shadeC1G1: shadeC1.getBindGroupLayout(1),
       atrousSh,
       atrousG0: atrousSh.getBindGroupLayout(0),
     }));
@@ -281,61 +345,58 @@ function compileCore8Pipelines(
     const queue = PipelineCompilationQueue.forDevice(device);
     const suffix = `${withWpo ? "wpo" : "static"}/${partial ? "partial" : "full"}`;
     const c3Mod = lazyPipelineShaderModule(device, () => ({
-      label: `SRC-GI trace C3 Core8 (${suffix})`,
-      code: giMissingLeafFeedbackWgsl(srcGiTraceC3Wgsl(true, withWpo), partial),
+      label: `SRC-GI traceOnly C3 Core8 (${suffix})`,
+      code: giMissingLeafFeedbackWgsl(srcGiTraceOnlyC3Wgsl(withWpo), partial),
     }));
     const c2Mod = lazyPipelineShaderModule(device, () => ({
-      label: `SRC-GI trace C2 Core8 (${suffix})`,
-      code: giMissingLeafFeedbackWgsl(srcGiTraceC2Wgsl(true, withWpo), partial),
+      label: `SRC-GI traceOnly C2 Core8 (${suffix})`,
+      code: giMissingLeafFeedbackWgsl(srcGiTraceOnlyC2Wgsl(withWpo), partial),
     }));
     const c1Mod = lazyPipelineShaderModule(device, () => ({
-      label: `SRC-GI trace C1 Core8 (${suffix})`,
-      code: giMissingLeafFeedbackWgsl(srcGiTraceC1Wgsl(true, withWpo), partial),
+      label: `SRC-GI traceOnly C1 Core8 (${suffix})`,
+      code: giMissingLeafFeedbackWgsl(srcGiTraceOnlyC1Wgsl(withWpo), partial),
     }));
     pending = Promise.all([
       queue.run(
         () =>
           device.createComputePipelineAsync({
-            label: `SRC-GI/traceC3/Core8/${suffix}`,
+            label: `SRC-GI/traceOnlyC3/Core8/${suffix}`,
             layout: "auto",
-            compute: { module: c3Mod(), entryPoint: "src_gi_trace_c3" },
+            compute: { module: c3Mod(), entryPoint: "src_gi_trace_only_c3" },
           }),
-        `SRC-GI/traceC3/Core8/${suffix}`,
+        `SRC-GI/traceOnlyC3/Core8/${suffix}`,
         priority
       ),
       queue.run(
         () =>
           device.createComputePipelineAsync({
-            label: `SRC-GI/traceC2/Core8/${suffix}`,
+            label: `SRC-GI/traceOnlyC2/Core8/${suffix}`,
             layout: "auto",
-            compute: { module: c2Mod(), entryPoint: "src_gi_trace_c2" },
+            compute: { module: c2Mod(), entryPoint: "src_gi_trace_only_c2" },
           }),
-        `SRC-GI/traceC2/Core8/${suffix}`,
+        `SRC-GI/traceOnlyC2/Core8/${suffix}`,
         priority
       ),
       queue.run(
         () =>
           device.createComputePipelineAsync({
-            label: `SRC-GI/traceC1/Core8/${suffix}`,
+            label: `SRC-GI/traceOnlyC1/Core8/${suffix}`,
             layout: "auto",
-            compute: { module: c1Mod(), entryPoint: "src_gi_trace_c1" },
+            compute: { module: c1Mod(), entryPoint: "src_gi_trace_only_c1" },
           }),
-        `SRC-GI/traceC1/Core8/${suffix}`,
+        `SRC-GI/traceOnlyC1/Core8/${suffix}`,
         priority
       ),
     ]).then(([traceC3, traceC2, traceC1]) => ({
       traceC3,
       c3G0: traceC3.getBindGroupLayout(0),
       c3G1: traceC3.getBindGroupLayout(1),
-      c3G2: traceC3.getBindGroupLayout(2),
       traceC2,
       c2G0: traceC2.getBindGroupLayout(0),
       c2G1: traceC2.getBindGroupLayout(1),
-      c2G2: traceC2.getBindGroupLayout(2),
       traceC1,
       c1G0: traceC1.getBindGroupLayout(0),
       c1G1: traceC1.getBindGroupLayout(1),
-      c1G2: traceC1.getBindGroupLayout(2),
     }));
     byKey.set(key, pending);
     void pending.catch(() => {
@@ -620,23 +681,34 @@ export class SrcGiRuntime {
       query !== null && query.shadowInlineReady && canDeviceUseSrcGiCore8(this.device)
         ? (this.core8Pipelines.get(core8VariantKey(query.hasWindGeometry, query.hasMissingSubtrees)) ?? null)
         : null;
-    const core8C3G2 =
+    const core8C3G1 =
       core8Entry !== null && query !== null
-        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c3G2, { smoothNormals: false })
+        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c3G1, { smoothNormals: false })
         : null;
-    const core8C2G2 =
+    const core8C2G1 =
       core8Entry !== null && query !== null
-        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c2G2, { smoothNormals: false })
+        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c2G1, { smoothNormals: false })
         : null;
-    const core8C1G2 =
+    const core8C1G1 =
       core8Entry !== null && query !== null
-        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c1G2, { smoothNormals: false })
+        ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c1G1, { smoothNormals: false })
         : null;
     const useCore8 =
-      core8Entry !== null && core8C3G2 !== null && core8C2G2 !== null && core8C1G2 !== null;
+      core8Entry !== null && core8C3G1 !== null && core8C2G1 !== null && core8C1G1 !== null;
 
     const maxHzbMip = Math.max(0, input.nearest.mipLevelCount);
     const resetHist = input.resetHistory || !res.hasHistory;
+
+    let cameraMoved = !res.hasHistory;
+    if (!cameraMoved) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(res.prevViewProj[i]! - input.viewProjectionMatrix[i]!) > 5e-4) {
+          cameraMoved = true;
+          break;
+        }
+      }
+    }
+    const isStaticCamera = !cameraMoved && !resetHist && input.lightingResponse === 0;
 
     this.paramsF32.fill(0);
     this.paramsF32.set(res.prevViewProj, 0);
@@ -661,6 +733,7 @@ export class SrcGiRuntime {
     this.paramsF32[34] = input.cameraPosition[2];
     this.paramsF32[35] = useCore8 ? 1.0 : 0.0;
     this.paramsU32[36] = res.paddedRowVec4s >>> 0;
+    this.paramsU32[37] = isStaticCamera ? 1 : 0;
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SRC_GI_PARAMS_BYTES);
     if (input.preExposureBuffer !== undefined) {
       const prevExpBuf = resetHist
@@ -720,49 +793,106 @@ export class SrcGiRuntime {
 
     const c3G0 = this.bindGroups.create(this.device, {
       layout: useCore8 ? core8Entry!.c3G0 : core.c3G0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
-        { binding: 6, resource: c3View },
-      ],
+      entries: useCore8
+        ? [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
+            { binding: 2, resource: { buffer: res.traceHitsBuf } },
+          ]
+        : [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
+            { binding: 6, resource: c3View },
+          ],
     });
-    const c3G1 = useCore8 ? makeSharcGroup(core8Entry!.c3G1) : null;
+    const shadeC3G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.shadeC3G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c3ProbeGeometry } },
+            { binding: 2, resource: { buffer: res.traceHitsBuf } },
+            { binding: 6, resource: c3View },
+          ],
+        })
+      : null;
+    const shadeC3G1 = useCore8 ? makeSharcGroup(core.shadeC3G1) : null;
 
     const c2G0 = this.bindGroups.create(this.device, {
       layout: useCore8 ? core8Entry!.c2G0 : core.c2G0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
-        { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
-        { binding: 11, resource: c3View },
-        { binding: 12, resource: c2View },
-      ],
+      entries: useCore8
+        ? [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 2, resource: { buffer: res.traceHitsBuf } },
+          ]
+        : [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
+            { binding: 11, resource: c3View },
+            { binding: 12, resource: c2View },
+          ],
     });
-    const c2G1 = useCore8 ? makeSharcGroup(core8Entry!.c2G1) : null;
+    const shadeC2G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.shadeC2G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 2, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 3, resource: { buffer: res.c3ProbeGeometry } },
+            { binding: 4, resource: { buffer: res.traceHitsBuf } },
+            { binding: 11, resource: c3View },
+            { binding: 12, resource: c2View },
+          ],
+        })
+      : null;
+    const shadeC2G1 = useCore8 ? makeSharcGroup(core.shadeC2G1) : null;
 
     const c1G0 = this.bindGroups.create(this.device, {
       layout: useCore8 ? core8Entry!.c1G0 : core.c1G0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        ...(!useCore8 ? [{ binding: 1, resource: { buffer: input.camera } }] : []),
-        { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-        { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-        { binding: 9, resource: this.linearSampler },
-        ...(!useCore8
-          ? [
-              { binding: 10, resource: depthView },
-              { binding: 11, resource: nearestView },
-              { binding: 12, resource: rt2View },
-            ]
-          : []),
-        { binding: 13, resource: c2View },
-        { binding: 14, resource: prevMetaView },
-        { binding: 15, resource: prevOctView },
-        { binding: 16, resource: prevNearView },
-        { binding: 17, resource: curOctView },
-        { binding: 18, resource: curNearView },
-      ],
+      entries: useCore8
+        ? [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c1ProbeGeometry } },
+            { binding: 2, resource: { buffer: res.traceHitsBuf } },
+          ]
+        : [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: input.camera } },
+            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 9, resource: this.linearSampler },
+            { binding: 10, resource: depthView },
+            { binding: 11, resource: nearestView },
+            { binding: 12, resource: rt2View },
+            { binding: 13, resource: c2View },
+            { binding: 14, resource: prevMetaView },
+            { binding: 15, resource: prevOctView },
+            { binding: 16, resource: prevNearView },
+            { binding: 17, resource: curOctView },
+            { binding: 18, resource: curNearView },
+          ],
     });
+    const shadeC1G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.shadeC1G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 4, resource: { buffer: res.traceHitsBuf } },
+            { binding: 9, resource: this.linearSampler },
+            { binding: 13, resource: c2View },
+            { binding: 14, resource: prevMetaView },
+            { binding: 15, resource: prevOctView },
+            { binding: 16, resource: prevNearView },
+            { binding: 17, resource: curOctView },
+            { binding: 18, resource: curNearView },
+          ],
+        })
+      : null;
+    const shadeC1G1 = useCore8 ? makeSharcGroup(core.shadeC1G1) : makeSharcGroup(core.c1G1);
     const reprojectC1G0 = useCore8
       ? this.bindGroups.create(this.device, {
           layout: core.reprojectC1G0,
@@ -780,7 +910,6 @@ export class SrcGiRuntime {
           ],
         })
       : null;
-    const c1G1 = makeSharcGroup(useCore8 ? core8Entry!.c1G1 : core.c1G1);
 
     // SpatialProjectSh writes into scratch SH0/SH1, then 3 A-Trous passes (1, 2, 4) ping-pong into final SH0/SH1.
     const shG0 = this.bindGroups.create(this.device, {
@@ -895,21 +1024,12 @@ export class SrcGiRuntime {
     const probeGroupsY = Math.ceil(res.dims.c1H / 8);
 
     const computePass = beginNativeComputePass(command.gpu_encoder, 241, {
-      label: "GI/SplitRadianceCascades",
+      label: "GI/SRC-GI Place+C3+C2",
     });
     computePass.setPipeline(core.placeProbes);
     computePass.setBindGroup(0, placeG0);
     computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
 
-    let cameraMoved = !res.hasHistory;
-    if (!cameraMoved) {
-      for (let i = 0; i < 16; i++) {
-        if (Math.abs(res.prevViewProj[i]! - input.viewProjectionMatrix[i]!) > 5e-4) {
-          cameraMoved = true;
-          break;
-        }
-      }
-    }
     const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
     if (fullCascadeWarmup || cameraMoved) {
       res.staticFrames = 0;
@@ -931,46 +1051,70 @@ export class SrcGiRuntime {
     computePass.setPipeline(useCore8 ? core8Entry!.traceC3 : core.traceC3);
     computePass.setBindGroup(0, c3G0);
     if (useCore8) {
-      computePass.setBindGroup(1, c3G1!);
-      computePass.setBindGroup(2, core8C3G2!);
+      computePass.setBindGroup(1, core8C3G1!);
     }
     computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, cascadeDirGroups);
+    if (useCore8) {
+      computePass.setPipeline(core.shadeC3);
+      computePass.setBindGroup(0, shadeC3G0!);
+      computePass.setBindGroup(1, shadeC3G1!);
+      computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, cascadeDirGroups);
+    }
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC2 : core.traceC2);
     computePass.setBindGroup(0, c2G0);
     if (useCore8) {
-      computePass.setBindGroup(1, c2G1!);
-      computePass.setBindGroup(2, core8C2G2!);
+      computePass.setBindGroup(1, core8C2G1!);
     }
     computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, cascadeDirGroups);
-
-    if (useCore8 && !fullCascadeWarmup && reprojectC1G0 !== null) {
-      computePass.setPipeline(core.reprojectC1);
-      computePass.setBindGroup(0, reprojectC1G0);
-      computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
-    }
-
-    computePass.setPipeline(useCore8 ? core8Entry!.traceC1 : core.traceC1);
-    computePass.setBindGroup(0, c1G0);
-    computePass.setBindGroup(1, c1G1);
     if (useCore8) {
-      computePass.setBindGroup(2, core8C1G2!);
-      computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
-    } else {
-      computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
-    }
-
-    computePass.setPipeline(shPipeline);
-    computePass.setBindGroup(0, shG0);
-    computePass.setBindGroup(1, shG1);
-    computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
-
-    computePass.setPipeline(core.atrousSh);
-    for (let i = 0; i < 3; i++) {
-      computePass.setBindGroup(0, atrousG0s[i]!);
-      computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
+      computePass.setPipeline(core.shadeC2);
+      computePass.setBindGroup(0, shadeC2G0!);
+      computePass.setBindGroup(1, shadeC2G1!);
+      computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, cascadeDirGroups);
     }
     computePass.end();
+
+    const c1Pass = beginNativeComputePass(command.gpu_encoder, 241, {
+      label: "GI/SRC-GI Reproj+C1",
+    });
+    if (useCore8 && !fullCascadeWarmup && reprojectC1G0 !== null) {
+      c1Pass.setPipeline(core.reprojectC1);
+      c1Pass.setBindGroup(0, reprojectC1G0);
+      c1Pass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
+    }
+
+    if (useCore8) {
+      c1Pass.setPipeline(core8Entry!.traceC1);
+      c1Pass.setBindGroup(0, c1G0);
+      c1Pass.setBindGroup(1, core8C1G1!);
+      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+      c1Pass.setPipeline(core.shadeC1);
+      c1Pass.setBindGroup(0, shadeC1G0!);
+      c1Pass.setBindGroup(1, shadeC1G1);
+      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+    } else {
+      c1Pass.setPipeline(core.traceC1);
+      c1Pass.setBindGroup(0, c1G0);
+      c1Pass.setBindGroup(1, shadeC1G1);
+      c1Pass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
+    }
+    c1Pass.end();
+
+    const shPass = beginNativeComputePass(command.gpu_encoder, 241, {
+      label: "GI/SRC-GI Project+Atrous",
+    });
+    shPass.setPipeline(shPipeline);
+    shPass.setBindGroup(0, shG0);
+    shPass.setBindGroup(1, shG1);
+    shPass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
+
+    shPass.setPipeline(core.atrousSh);
+    for (let i = 0; i < 3; i++) {
+      shPass.setBindGroup(0, atrousG0s[i]!);
+      shPass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
+    }
+    shPass.end();
 
     command.gpu_encoder.copyBufferToTexture(
       {
@@ -1179,6 +1323,11 @@ export class SrcGiRuntime {
       dims.c3Count * SRC_GI_PROBE_GEOMETRY_BYTES,
       bufUsage
     );
+    const traceHitsBuf = makeBuf(
+      "SRC-GI/trace hits scratch",
+      Math.max(256, dims.c1Count * 64 * 16),
+      GPUBufferUsage.STORAGE
+    );
 
     const paddedRowBytes = Math.ceil((dims.c1W * 16) / 256) * 256;
     const paddedRowVec4s = paddedRowBytes / 16;
@@ -1210,6 +1359,7 @@ export class SrcGiRuntime {
       c1ProbeGeometry,
       c2ProbeGeometry,
       c3ProbeGeometry,
+      traceHitsBuf,
       envSh0Buf,
       envSh1Buf,
       envSh0ScratchBuf,
@@ -1248,6 +1398,7 @@ export class SrcGiRuntime {
       res.c1ProbeGeometry.destroy();
       res.c2ProbeGeometry.destroy();
       res.c3ProbeGeometry.destroy();
+      res.traceHitsBuf.destroy();
       res.envSh0Buf.destroy();
       res.envSh1Buf.destroy();
       res.envSh0ScratchBuf.destroy();

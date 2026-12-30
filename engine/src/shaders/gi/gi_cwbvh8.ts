@@ -6026,7 +6026,8 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   exactZeroNear = false,
   bankCount = 1,
   canonicalOrdinary = false,
-  coneClusterLodMinT = 0
+  coneClusterLodMinT = 0,
+  coneAlphaClusterLod = false
 ): string {
   if(canonicalOrdinary&&(!withAlphaCandidateHit||withWpo||alphaFrontier))throw new Error("Canonical raw ordinary requires complete zero-Alpha static geometry");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
@@ -7065,7 +7066,7 @@ fn rfr_trace_with_alpha_candidate(
                 }
               } else {
                 ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
-                if (!anyHit && (curInstPack & 0x80000000u) == 0u && tn >= ${coneClusterLodMinT.toFixed(3)} && (tf - tn) <= tn * 0.45) {
+                if (!anyHit && ${coneAlphaClusterLod ? "true" : "(curInstPack & 0x80000000u) == 0u"} && tn >= ${coneClusterLodMinT.toFixed(3)} && (tf - tn) <= tn * 0.45) {
                   let leafAt = (shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu) + off;
                   if (leafAt < arrayLength(&shi_cwbvh8_leaves)) {
                     let leafVal = shi_cwbvh8_leaves[leafAt];

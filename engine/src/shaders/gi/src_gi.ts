@@ -166,6 +166,31 @@ fn src_pack_sh1(shB: vec4f, skyVis: f32, confidence: f32, reactivity: f32, histo
     pack2x16float(vec2f(clamp(reactivity, 0.0, 1.0), clamp(historyNorm, 0.0, 1.0)))
   );
 }
+
+fn src_dir_major_oct_cell(gidZ: u32, numWgsZ: u32, frameIdx: u32) -> vec2u {
+  let phase = frameIdx & 7u;
+  if (numWgsZ <= 2u) {
+    let phase32 = frameIdx & 31u;
+    return vec2u((gidZ << 2u) | (phase32 & 3u), phase32 >> 2u);
+  }
+  if (numWgsZ <= 4u) {
+    let phase16 = frameIdx & 15u;
+    let bx = gidZ & 1u;
+    let by = gidZ >> 1u;
+    return vec2u((bx << 2u) | (phase16 & 3u), (by << 2u) | (phase16 >> 2u));
+  }
+  if (numWgsZ <= 8u) {
+    let bx = gidZ & 1u;
+    let by = gidZ >> 1u;
+    return vec2u((bx << 2u) | (phase & 3u), (by << 1u) | (phase >> 2u));
+  }
+  if (numWgsZ <= 16u) {
+    let qx = gidZ & 3u;
+    let qy = gidZ >> 2u;
+    return vec2u((qx << 1u) | (phase & 1u), (qy << 1u) | ((phase >> 1u) & 1u));
+  }
+  return vec2u(gidZ & 7u, gidZ >> 3u);
+}
 `;
 
 /**
@@ -870,9 +895,9 @@ fn src_gi_place_probes(
 `;
 }
 
-function srcCore8HelperWgsl(withWpo: boolean, coneLodMinT = 0): string {
+function srcCore8HelperWgsl(withWpo: boolean, coneLodMinT = 0, groupIndex = 2, coneAlphaClusterLod = false): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(64, 2, 14, false, withWpo, false, false, 1, false, coneLodMinT)}
+${giCwbvh8RefractTraceCore8InlineWgsl(64, groupIndex, 14, false, withWpo, false, false, 1, false, coneLodMinT, coneAlphaClusterLod)}
 
 struct SrcCore8Hit {
   hit: bool,
@@ -895,6 +920,494 @@ fn src_core8_trace(origin: vec3f, dir: vec3f, tMin: f32, tMax: f32, lid: u32) ->
     }
   }
   return out;
+}
+`;
+}
+
+/** Pure CWBVH-8 trace for Far Cascade C3 (~50 VGPRs, 0 SHaRC spill, cluster-leaf cone LOD). */
+export function srcGiTraceOnlyC3Wgsl(withWpo = false): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${srcCore8HelperWgsl(withWpo, 12.0, 1, true)}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c3_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_trace_only_c3(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) localId: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c3Dims = src_params.cascadeDims.zw;
+  let c3Coord = gid.xy;
+  if (any(c3Coord >= c3Dims)) {
+    return;
+  }
+  let rayIdx = gid.z * (c3Dims.x * c3Dims.y) + c3Coord.y * c3Dims.x + c3Coord.x;
+  let anchor = c3_probes[c3Coord.y * c3Dims.x + c3Coord.x];
+  if (anchor.normalValid.w <= 0.5) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let nAnchor = anchor.normalValid.xyz;
+  let dir = src_world_oct_decode_uv((vec2f(octCell) + vec2f(0.5)) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0));
+  if (dot(dir, nAnchor) < -0.35) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 8u, 0u);
+    return;
+  }
+  let lid = localId.y * 8u + localId.x;
+  let origin = anchor.positionDepth.xyz + nAnchor * 0.05;
+  let hit = src_core8_trace(origin, dir, 13.6, 140.0, lid);
+  if (hit.hit) {
+    out_hits[rayIdx] = vec4u(
+      bitcast<u32>(hit.hitT),
+      pack2x16snorm(src_oct_encode(hit.normal)),
+      1u | select(0u, 2u, hit.frontFacing),
+      0u
+    );
+  } else {
+    out_hits[rayIdx] = vec4u(0u, 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/** Pure SHaRC shade for Far Cascade C3 (~40 VGPRs, 0 CWBVH-8). */
+export function srcGiShadeC3Wgsl(): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${SRC_SHARC_SLIM_LOOKUP_WGSL}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c3_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read> in_hits: array<vec4u>;
+@group(0) @binding(6) var out_c3_tex: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_shade_c3(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c3Dims = src_params.cascadeDims.zw;
+  let c3Coord = gid.xy;
+  if (any(c3Coord >= c3Dims)) {
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let outPx = vec2i(c3Coord * ${SRC_GI_WORLD_OCT_SIZE}u + octCell);
+  let rayIdx = gid.z * (c3Dims.x * c3Dims.y) + c3Coord.y * c3Dims.x + c3Coord.x;
+  let h = in_hits[rayIdx];
+  if ((h.z & 12u) != 0u) {
+    textureStore(out_c3_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
+    return;
+  }
+  if ((h.z & 1u) != 0u) {
+    var lo = vec3f(0.0);
+    if ((h.z & 2u) != 0u) {
+      let anchor = c3_probes[c3Coord.y * c3Dims.x + c3Coord.x];
+      let nAnchor = anchor.normalValid.xyz;
+      let dir = src_world_oct_decode_uv((vec2f(octCell) + vec2f(0.5)) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0));
+      let hitT = bitcast<f32>(h.x);
+      let hitN = src_oct_decode(unpack2x16snorm(h.y));
+      let pEval = anchor.positionDepth.xyz + nAnchor * 0.05 + dir * hitT + hitN * 0.02;
+      let rad = gi_world_radiance_probe_cone(pEval, hitN, -dir, 0.55, hitT * 0.25, 1u);
+      let steadyC3 = src_params.flags.w == 0u && src_params.flags.z == 0u && src_params.flags.x >= 4u;
+      if (!rad.ready && steadyC3) {
+        return;
+      }
+      lo = clamp(select(vec3f(0.0), rad.Lo, rad.ready), vec3f(0.0), vec3f(65000.0));
+    }
+    textureStore(out_c3_tex, outPx, vec4f(lo, 0.0));
+    return;
+  }
+  textureStore(out_c3_tex, outPx, vec4f(0.0, 0.0, 0.0, 1.0));
+}
+`;
+}
+
+/** Pure CWBVH-8 trace for Mid Cascade C2 (~50 VGPRs, 0 SHaRC spill, cluster-leaf cone LOD). */
+export function srcGiTraceOnlyC2Wgsl(withWpo = false): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${srcCore8HelperWgsl(withWpo, 4.5, 1, true)}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c2_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_trace_only_c2(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) localId: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c2Dims = src_params.cascadeDims.xy;
+  let c2Coord = gid.xy;
+  if (any(c2Coord >= c2Dims)) {
+    return;
+  }
+  let rayIdx = gid.z * (c2Dims.x * c2Dims.y) + c2Coord.y * c2Dims.x + c2Coord.x;
+  let anchor = c2_probes[c2Coord.y * c2Dims.x + c2Coord.x];
+  if (anchor.normalValid.w <= 0.5) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let p2 = anchor.positionDepth.xyz;
+  let n2 = anchor.normalValid.xyz;
+  let r2Idx2 = (src_params.flags.x + octCell.x * 7u + octCell.y * 13u) & 15u;
+  let jitter2 = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx2) + vec2f(0.5)) - vec2f(0.5)) * 0.85;
+  let octUv2 = clamp((vec2f(octCell) + vec2f(0.5) + jitter2) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0), vec2f(0.005), vec2f(0.995));
+  let dir = src_world_oct_decode_uv(octUv2);
+  if (dot(dir, n2) < -0.35) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 8u, 0u);
+    return;
+  }
+  let lid = localId.y * 8u + localId.x;
+  let origin = p2 + n2 * 0.025;
+  let hit = src_core8_trace(origin, dir, 2.25, 14.2, lid);
+  if (hit.hit) {
+    out_hits[rayIdx] = vec4u(
+      bitcast<u32>(hit.hitT),
+      pack2x16snorm(src_oct_encode(hit.normal)),
+      1u | select(0u, 2u, hit.frontFacing),
+      0u
+    );
+  } else {
+    out_hits[rayIdx] = vec4u(0u, 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/** Pure SHaRC shade + C3 merge for Mid Cascade C2 (~42 VGPRs, 0 CWBVH-8). */
+export function srcGiShadeC2Wgsl(): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${SRC_SHARC_SLIM_LOOKUP_WGSL}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(2) var<storage, read> c2_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(3) var<storage, read> c3_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(4) var<storage, read> in_hits: array<vec4u>;
+@group(0) @binding(11) var c3_tex: texture_2d<f32>;
+@group(0) @binding(12) var out_c2_tex: texture_storage_2d<rgba16float, write>;
+
+fn src_s2_merge_c3_probe(c2Coord: vec2u, anchor: SrcGiProbeGeometry, octCell: vec2u) -> vec4f {
+  let c3Dims = vec2i(src_params.cascadeDims.zw);
+  let gridF = (vec2f(c2Coord) + vec2f(0.5)) * 0.5 - vec2f(0.5);
+  let base = vec2i(floor(gridF));
+  let frac = gridF - floor(gridF);
+  let cellI = vec2i(octCell);
+  var sum = vec4f(0.0);
+  var wSum = 0.0;
+  for (var k = 0u; k < 4u; k++) {
+    let dx = i32(k & 1u);
+    let dy = i32(k >> 1u);
+    let bw = select(1.0 - frac.x, frac.x, dx == 1) * select(1.0 - frac.y, frac.y, dy == 1);
+    if (bw <= 1.0e-4) { continue; }
+    let tc = clamp(base + vec2i(dx, dy), vec2i(0), c3Dims - vec2i(1));
+    let p3 = c3_probes[u32(tc.y * c3Dims.x + tc.x)];
+    if (p3.normalValid.w <= 0.5) { continue; }
+    let tap = textureLoad(c3_tex, tc * ${SRC_GI_WORLD_OCT_SIZE} + cellI, 0);
+    if (tap.a < 0.0) { continue; }
+    let dp = p3.positionDepth.xyz - anchor.positionDepth.xyz;
+    let geomW = exp(-dot(dp, dp) * 0.025) * max(0.15, 0.5 + 0.5 * dot(p3.normalValid.xyz, anchor.normalValid.xyz));
+    let w = bw * geomW;
+    sum += tap * w;
+    wSum += w;
+  }
+  if (wSum > 1.0e-5) { return sum / wSum; }
+  return vec4f(0.0, 0.0, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_shade_c2(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c2Dims = src_params.cascadeDims.xy;
+  let c2Coord = gid.xy;
+  if (any(c2Coord >= c2Dims)) {
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let outPx = vec2i(c2Coord * ${SRC_GI_WORLD_OCT_SIZE}u + octCell);
+  let rayIdx = gid.z * (c2Dims.x * c2Dims.y) + c2Coord.y * c2Dims.x + c2Coord.x;
+  let h = in_hits[rayIdx];
+  if ((h.z & 12u) != 0u) {
+    textureStore(out_c2_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
+    return;
+  }
+  let anchor = c2_probes[c2Coord.y * c2Dims.x + c2Coord.x];
+  if ((h.z & 1u) != 0u) {
+    var lo = vec3f(0.0);
+    if ((h.z & 2u) != 0u) {
+      let r2Idx2 = (src_params.flags.x + octCell.x * 7u + octCell.y * 13u) & 15u;
+      let jitter2 = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx2) + vec2f(0.5)) - vec2f(0.5)) * 0.85;
+      let octUv2 = clamp((vec2f(octCell) + vec2f(0.5) + jitter2) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0), vec2f(0.005), vec2f(0.995));
+      let dir = src_world_oct_decode_uv(octUv2);
+      let hitT = bitcast<f32>(h.x);
+      let hitN = src_oct_decode(unpack2x16snorm(h.y));
+      let pEval = anchor.positionDepth.xyz + anchor.normalValid.xyz * 0.025 + dir * hitT + hitN * 0.012;
+      let rad = gi_world_radiance_probe_cone(pEval, hitN, -dir, 0.45, hitT * 0.24, 1u);
+      let steadyC2 = src_params.flags.w == 0u && src_params.flags.z == 0u && src_params.flags.x >= 4u;
+      if (!rad.ready && steadyC2) {
+        return;
+      }
+      lo = clamp(select(vec3f(0.0), rad.Lo, rad.ready), vec3f(0.0), vec3f(65000.0));
+    }
+    textureStore(out_c2_tex, outPx, vec4f(lo, 0.0));
+    return;
+  }
+  let merged = src_s2_merge_c3_probe(c2Coord, anchor, octCell);
+  textureStore(out_c2_tex, outPx, merged);
+}
+`;
+}
+
+/** Pure CWBVH-8 trace for Near Cascade C1 (~50 VGPRs, 0 SHaRC/History/C2 spill, cluster-leaf cone LOD). */
+export function srcGiTraceOnlyC1Wgsl(withWpo = false): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${srcCore8HelperWgsl(withWpo, 1.6, 1, true)}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_trace_only_c1(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) localId: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c1Dims = src_params.dims.zw;
+  let c1Coord = gid.xy;
+  if (any(c1Coord >= c1Dims)) {
+    return;
+  }
+  let rayIdx = gid.z * (c1Dims.x * c1Dims.y) + c1Coord.y * c1Dims.x + c1Coord.x;
+  let probe = c1_probes[c1Coord.y * c1Dims.x + c1Coord.x];
+  if (probe.normalValid.w <= 0.5) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let p0 = probe.positionDepth.xyz;
+  let viewDepth = probe.positionDepth.w;
+  let n0 = probe.normalValid.xyz;
+  let frameMod = src_params.flags.x & 31u;
+  let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
+  let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.92;
+  let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
+  let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
+  let dir = normalize(src_probe_basis(n0) * localDir);
+  let lid = localId.y * 8u + localId.x;
+  let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
+  let hit = src_core8_trace(coreOrigin, dir, 0.008, 2.35, lid);
+  if (hit.hit) {
+    out_hits[rayIdx] = vec4u(
+      bitcast<u32>(hit.hitT),
+      pack2x16snorm(src_oct_encode(hit.normal)),
+      1u | select(0u, 2u, hit.frontFacing),
+      0u
+    );
+  } else {
+    out_hits[rayIdx] = vec4u(0u, 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/** Pure SHaRC shade + C2 merge + temporal stabilization for Near Cascade C1 (~46 VGPRs, 0 CWBVH-8). */
+export function srcGiShadeC1Wgsl(): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${SRC_SHARC_SLIM_LOOKUP_WGSL}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(2) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(3) var<storage, read> c2_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(4) var<storage, read> in_hits: array<vec4u>;
+@group(0) @binding(9) var sdf_sampler: sampler;
+@group(0) @binding(13) var c2_tex: texture_2d<f32>;
+@group(0) @binding(14) var prev_meta_tex: texture_2d<f32>;
+@group(0) @binding(15) var prev_oct_tex: texture_2d<f32>;
+@group(0) @binding(16) var prev_near_tex: texture_2d<f32>;
+@group(0) @binding(17) var out_oct_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(18) var out_near_tex: texture_storage_2d<rgba8unorm, write>;
+
+fn src_s1_merge_c2(c1Coord: vec2u, p0: vec3f, viewDepth: f32, n0: vec3f, worldDir: vec3f) -> vec4f {
+  let c2Dims = vec2i(src_params.cascadeDims.xy);
+  let invC2TexDims = vec2f(1.0) / max(vec2f(textureDimensions(c2_tex)), vec2f(1.0));
+  let gridF = (vec2f(c1Coord) + vec2f(0.5)) * 0.5 - vec2f(0.5);
+  let base = vec2i(floor(gridF));
+  let frac = gridF - floor(gridF);
+  let octUv = src_world_oct_encode_uv(worldDir);
+  let localPx = clamp(octUv * ${SRC_GI_WORLD_OCT_SIZE}.0, vec2f(0.5), vec2f(${SRC_GI_WORLD_OCT_SIZE - 0.5}));
+  let planeScale = 1.0 / max(0.15, viewDepth * 0.08);
+  var sum = vec4f(0.0);
+  var wSum = 0.0;
+  for (var k = 0u; k < 4u; k++) {
+    let dx = i32(k & 1u);
+    let dy = i32(k >> 1u);
+    let bw = select(1.0 - frac.x, frac.x, dx == 1) * select(1.0 - frac.y, frac.y, dy == 1);
+    if (bw <= 1.0e-4) { continue; }
+    let tc = clamp(base + vec2i(dx, dy), vec2i(0), c2Dims - vec2i(1));
+    let p2 = c2_probes[u32(tc.y * c2Dims.x + tc.x)];
+    if (p2.normalValid.w <= 0.5) { continue; }
+    let planeDist = abs(dot(p2.positionDepth.xyz - p0, n0));
+    let planeW = exp(-planeDist * planeScale * 2.5);
+    let normW = max(0.08, 0.35 + 0.65 * max(dot(p2.normalValid.xyz, n0), 0.0));
+    let dirW = select(0.25, 1.0, dot(worldDir, p2.normalValid.xyz) >= -0.18);
+    let tap = textureSampleLevel(c2_tex, sdf_sampler, (vec2f(tc * ${SRC_GI_WORLD_OCT_SIZE}) + localPx) * invC2TexDims, 0.0);
+    if (tap.a < 0.0) { continue; }
+    let effW = bw * planeW * normW * dirW;
+    sum += tap * effW;
+    wSum += effW;
+  }
+  if (wSum > 1.0e-5) { return sum / wSum; }
+  return vec4f(0.0, 0.0, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_shade_c1(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c1Dims = src_params.dims.zw;
+  let c1Coord = gid.xy;
+  if (any(c1Coord >= c1Dims)) {
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + octCell);
+  let rayIdx = gid.z * (c1Dims.x * c1Dims.y) + c1Coord.y * c1Dims.x + c1Coord.x;
+  let h = in_hits[rayIdx];
+  if ((h.z & 4u) != 0u) {
+    textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
+    textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    return;
+  }
+  let probe = c1_probes[c1Coord.y * c1Dims.x + c1Coord.x];
+  let p0 = probe.positionDepth.xyz;
+  let viewDepth = probe.positionDepth.w;
+  let n0 = probe.normalValid.xyz;
+  let resetHist = src_params.flags.w != 0u || src_params.flags.z == 1u;
+  let isImpulse = src_params.flags.z != 0u;
+  let preExp = src_params.exposureCtrl.x;
+  let expRatio = preExp / max(src_params.exposureCtrl.y, 1.0e-5);
+
+  let frameMod = src_params.flags.x & 31u;
+  let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
+  let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.92;
+  let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
+  let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
+  let dir = normalize(src_probe_basis(n0) * localDir);
+
+  var histOct = vec4f(0.0);
+  var histNear = 0.0;
+  var histW = 0.0;
+  if (!resetHist) {
+    var staticHit = false;
+    if (src_params.envRowStride.y != 0u) {
+      let pm0 = textureLoad(prev_meta_tex, vec2i(c1Coord), 0);
+      if (pm0.a > 0.5 && pm0.b > 0.0) {
+        let relD0 = abs(pm0.b - viewDepth) / max(viewDepth, 0.1);
+        let nDot0 = dot(src_oct_decode(pm0.xy), n0);
+        if (relD0 <= 0.08 && nDot0 >= 0.88) {
+          let po0 = textureLoad(prev_oct_tex, outPx, 0);
+          if (po0.a >= 0.0) {
+            histOct = vec4f(po0.rgb * expRatio, po0.a);
+            histNear = textureLoad(prev_near_tex, outPx, 0).x;
+            histW = 1.0;
+            staticHit = true;
+          }
+        }
+      }
+    }
+    if (!staticHit) {
+      let prevClip = src_params.prevViewProj * vec4f(p0, 1.0);
+      if (prevClip.w > 0.05) {
+        let prevNdc = prevClip.xyz / prevClip.w;
+        let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+        if (all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0))) {
+          let prevMetaDims = vec2i(textureDimensions(prev_meta_tex, 0));
+          let prevGrid = prevUv * vec2f(prevMetaDims) - vec2f(0.5);
+          let pBase = vec2i(floor(prevGrid));
+          let pFrac = prevGrid - floor(prevGrid);
+          let localPx = vec2i(octCell);
+          for (var k = 0u; k < 4u; k++) {
+            let dx = i32(k & 1u);
+            let dy = i32(k >> 1u);
+            let hbw = select(1.0 - pFrac.x, pFrac.x, dx == 1) * select(1.0 - pFrac.y, pFrac.y, dy == 1);
+            if (hbw <= 1.0e-4) { continue; }
+            let pc = clamp(pBase + vec2i(dx, dy), vec2i(0), prevMetaDims - vec2i(1));
+            let pm = textureLoad(prev_meta_tex, pc, 0);
+            if (pm.a <= 0.5 || pm.b <= 0.0) { continue; }
+            let relD = abs(pm.b - prevClip.w) / max(prevClip.w, 0.1);
+            let nDot = dot(src_oct_decode(pm.xy), n0);
+            if (relD > 0.10 || nDot < 0.82) { continue; }
+            let w = hbw * exp(-relD * 12.0) * saturate((nDot - 0.82) * (1.0 / 0.18));
+            let tapPx = pc * ${SRC_GI_OCT_SIZE} + localPx;
+            let po = textureLoad(prev_oct_tex, tapPx, 0);
+            if (po.a < 0.0) { continue; }
+            let pn = textureLoad(prev_near_tex, tapPx, 0).x;
+            histOct += vec4f(po.rgb * expRatio, po.a) * w;
+            histNear += pn * w;
+            histW += w;
+          }
+        }
+      }
+    }
+  }
+  let hasHist = histW > 1.0e-3;
+  let invHistW = 1.0 / max(histW, 1.0e-5);
+  let hOct = select(vec4f(0.0), histOct * invHistW, hasHist);
+  let hNear = select(1.0, histNear * invHistW, hasHist);
+
+  var radLocal = vec3f(0.0);
+  var skyVis = 1.0;
+  var nearVis = 1.0;
+  if ((h.z & 1u) != 0u) {
+    let hitT = bitcast<f32>(h.x);
+    nearVis = clamp(hitT / 0.35, 0.0, 1.0);
+    skyVis = 0.0;
+    if ((h.z & 2u) != 0u) {
+      let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
+      let hitN = src_oct_decode(unpack2x16snorm(h.y));
+      let evalPoint = coreOrigin + dir * hitT + hitN * 0.008;
+      let earlyNom = src_params.flags.x < 16u || resetHist;
+      let createMask = select(3u, 0u, earlyNom);
+      let createFlag = select(0u, 1u, ((octCell.x + octCell.y * 5u + c1Coord.x * 3u + src_params.flags.x) & createMask) == 0u);
+      let sharc = gi_world_radiance_probe_cone(evalPoint, hitN, -dir, 0.35, hitT * 0.18, createFlag);
+      let fallbackHist = select(vec3f(0.0), hOct.rgb / max(preExp, 1.0e-5), hasHist && !isImpulse);
+      radLocal = clamp(select(fallbackHist, sharc.Lo, sharc.ready), vec3f(0.0), vec3f(65000.0));
+    }
+  } else {
+    let c2Val = src_s1_merge_c2(c1Coord, p0, viewDepth, n0, dir);
+    radLocal = max(c2Val.rgb, vec3f(0.0));
+    skyVis = clamp(c2Val.a, 0.0, 1.0);
+  }
+  var outRad = clamp(radLocal * preExp, vec3f(0.0), vec3f(65000.0));
+  var outSky = skyVis;
+  var outNear = nearVis;
+  if (hasHist) {
+    let steadyAlpha = mix(0.32, 0.14, clamp(histW, 0.0, 1.0));
+    let alpha = select(steadyAlpha, 0.55, isImpulse);
+    let maxHistoryRgb = select(max(outRad * 4.0, vec3f(2.0)), outRad * 3.5 + vec3f(0.5), isImpulse);
+    outRad = mix(min(hOct.rgb, maxHistoryRgb), outRad, alpha);
+    outSky = mix(clamp(hOct.a, 0.0, 1.0), outSky, alpha);
+    outNear = mix(clamp(hNear, 0.0, 1.0), outNear, alpha);
+  }
+  let realHistConf = select(0.0, clamp(histW, 0.0, 1.0), hasHist && !isImpulse && !resetHist);
+  let realHistRej = select(1.0 - realHistConf, 1.0, !hasHist || isImpulse || resetHist);
+  textureStore(out_oct_tex, outPx, vec4f(outRad, outSky));
+  textureStore(out_near_tex, outPx, vec4f(outNear, realHistConf, realHistRej, 1.0));
 }
 `;
 }
@@ -1225,6 +1738,7 @@ var<workgroup> wg_rp_hist_pc: array<vec2i, 4>;
 var<workgroup> wg_rp_hist_w: array<f32, 4>;
 var<workgroup> wg_rp_hist_any: u32;
 var<workgroup> wg_rp_probe_valid: u32;
+var<workgroup> wg_rp_static_ok: u32;
 
 fn src_rp_sample_c2_tile(c2Tile: vec2i, worldDir: vec3f, invC2TexDims: vec2f) -> vec4f {
   let octUv = src_world_oct_encode_uv(worldDir);
@@ -1268,6 +1782,47 @@ fn src_gi_reproject_c1(
   let viewDepth = probe.positionDepth.w;
   let n0 = probe.normalValid.xyz;
   let resetHist = src_params.flags.w != 0u || src_params.flags.z == 1u;
+  let staticCam = src_params.envRowStride.y != 0u && !resetHist;
+
+  if (lid == 0u) {
+    var sOk = 0u;
+    if (probeValid && staticCam) {
+      let pm0 = textureLoad(prev_meta_tex, vec2i(c1Coord), 0);
+      if (pm0.a > 0.5 && pm0.b > 0.0) {
+        let relD0 = abs(pm0.b - viewDepth) / max(viewDepth, 0.1);
+        let nDot0 = dot(src_oct_decode(pm0.xy), n0);
+        if (relD0 <= 0.08 && nDot0 >= 0.88) {
+          sOk = 1u;
+        }
+      }
+    }
+    wg_rp_static_ok = sOk;
+    wg_rp_probe_valid = select(0u, 1u, probeValid);
+  }
+  workgroupBarrier();
+
+  if (!inBounds) { return; }
+  if (workgroupUniformLoad(&wg_rp_probe_valid) == 0u) {
+    textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
+    textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    return;
+  }
+  if (workgroupUniformLoad(&wg_rp_static_ok) != 0u) {
+    let preExpS = src_params.exposureCtrl.x;
+    let expRatioS = preExpS / max(src_params.exposureCtrl.y, 1.0e-5);
+    let poS = textureLoad(prev_oct_tex, outPx, 0);
+    if (poS.a >= 0.0) {
+      let pnS = textureLoad(prev_near_tex, outPx, 0).x;
+      let isImpS = src_params.flags.z != 0u;
+      let confS = select(1.0, 0.0, isImpS);
+      textureStore(out_oct_tex, outPx, vec4f(clamp(poS.rgb * expRatioS, vec3f(0.0), vec3f(65000.0)), clamp(poS.a, 0.0, 1.0)));
+      textureStore(out_near_tex, outPx, vec4f(clamp(pnS, 0.0, 1.0), confS, 1.0 - confS, 1.0));
+    } else {
+      textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
+      textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    }
+    return;
+  }
 
   if (lid < 4u) {
     wg_rp_c2_norm[lid] = vec4f(0.0);
@@ -1329,16 +1884,8 @@ fn src_gi_reproject_c1(
   if (lid == 0u) {
     let anyH = (wg_rp_hist_w[0] + wg_rp_hist_w[1] + wg_rp_hist_w[2] + wg_rp_hist_w[3]) > 1.0e-4;
     wg_rp_hist_any = select(0u, 1u, anyH);
-    wg_rp_probe_valid = select(0u, 1u, probeValid);
   }
   workgroupBarrier();
-
-  if (!inBounds) { return; }
-  if (workgroupUniformLoad(&wg_rp_probe_valid) == 0u) {
-    textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
-    textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
-    return;
-  }
 
   let preExp = src_params.exposureCtrl.x;
   let isImpulse = src_params.flags.z != 0u;
@@ -1942,8 +2489,8 @@ var<workgroup> wg_env_r: array<vec4f, 64>;
 var<workgroup> wg_env_g: array<vec4f, 64>;
 var<workgroup> wg_env_b: array<vec4f, 64>;
 var<workgroup> wg_aux: array<vec4f, 64>;
-var<workgroup> wg_sp_tile: array<vec2i, 9>;
-var<workgroup> wg_sp_w: array<f32, 9>;
+var<workgroup> wg_sp_tile: array<vec2i, 5>;
+var<workgroup> wg_sp_w: array<f32, 5>;
 
 @compute @workgroup_size(8, 8, 1)
 fn src_gi_spatial_project_sh(
@@ -1967,27 +2514,25 @@ fn src_gi_spatial_project_sh(
   wg_env_b[lid] = vec4f(0.0);
   wg_aux[lid] = vec4f(0.0);
 
-  if (lid < 9u) {
+  if (lid < 5u) {
     var nw = 0.0;
-    let dx = i32(lid % 3u) - 1;
-    let dy = i32(lid / 3u) - 1;
-    let nc = probeCoord + vec2i(dx, dy);
+    let offs5 = array<vec2i, 5>(vec2i(0, 0), vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+    let off = offs5[lid];
+    let nc = probeCoord + off;
     wg_sp_tile[lid] = nc * ${SRC_GI_OCT_SIZE};
     if (probeValid && all(nc >= vec2i(0)) && all(nc < vec2i(c1Dims))) {
-      let nGeom = c1_probes[u32(nc.y) * c1Dims.x + u32(nc.x)];
-      if (nGeom.normalValid.w > 0.5) {
-        if (dx == 0 && dy == 0) {
-          nw = 1.0;
-        } else {
+      if (lid == 0u) {
+        nw = 1.0;
+      } else {
+        let nGeom = c1_probes[u32(nc.y) * c1Dims.x + u32(nc.x)];
+        if (nGeom.normalValid.w > 0.5) {
           let cPos = cGeom.positionDepth.xyz;
           let cN = cGeom.normalValid.xyz;
           let maxPlaneDist = max(0.05, cGeom.positionDepth.w * 0.04);
           let nDot = dot(nGeom.normalValid.xyz, cN);
           let planeD = abs(dot(nGeom.positionDepth.xyz - cPos, cN));
           if (nDot >= 0.85 && planeD <= maxPlaneDist) {
-            let r2 = f32(dx * dx + dy * dy);
-            let spatialKernel = exp(-0.36 * r2);
-            nw = spatialKernel * saturate((nDot - 0.85) * (1.0 / 0.15)) * (1.0 - planeD / maxPlaneDist);
+            nw = 0.6976763 * saturate((nDot - 0.85) * (1.0 / 0.15)) * (1.0 - planeD / maxPlaneDist);
           }
         }
       }
@@ -2018,12 +2563,12 @@ fn src_gi_spatial_project_sh(
     let localPx = vec2i(localId.xy);
     var diffRadSum = vec3f(0.0);
     var diffSkySum = 0.0;
-    var nearSum = 0.0;
     var diffW = 0.0;
+    let centerNear = clamp(textureLoad(cur_near_tex, wg_sp_tile[0] + localPx, 0).x, 0.0, 1.0);
 
-    // Single-pass 3x3 coplanar probe reuse (9 probes instead of 25 -> -64% texture loads;
+    // Single-pass 5-tap coplanar cross probe reuse + center near-vis (-67% texture loads vs 3x3x2;
     // subsequent 3-pass 15x15 coplanar probe A-Trous SH-L1 wavelet handles wide diffuse smoothing).
-    for (var k = 0u; k < 9u; k++) {
+    for (var k = 0u; k < 5u; k++) {
       let w = wg_sp_w[k];
       if (w <= 1.0e-4) {
         continue;
@@ -2033,12 +2578,10 @@ fn src_gi_spatial_project_sh(
       if (tapOct.a < 0.0) {
         continue;
       }
-      let tapNear = textureLoad(cur_near_tex, tapCoord, 0).x;
       let tr = max(tapOct.rgb, vec3f(0.0));
       let ts = clamp(tapOct.a, 0.0, 1.0);
       diffRadSum += tr * w;
       diffSkySum += ts * w;
-      nearSum += clamp(tapNear, 0.0, 1.0) * w;
       diffW += w;
     }
 
@@ -2046,7 +2589,7 @@ fn src_gi_spatial_project_sh(
       let invDiffW = 1.0 / diffW;
       let diffRad = clamp(diffRadSum * invDiffW, vec3f(0.0), vec3f(65000.0));
       let diffSky = clamp(diffSkySum * invDiffW, 0.0, 1.0);
-      let cellNear = clamp(nearSum * invDiffW, 0.0, 1.0);
+      let cellNear = centerNear;
       octOutVal = vec4f(diffRad, diffSky);
       if (diffSky > 1.0e-4) {
         myEnvRad = max(gi_environment(cPos, dCenter), vec3f(0.0)) * (diffSky * src_params.exposureCtrl.x);

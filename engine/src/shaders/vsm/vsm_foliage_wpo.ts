@@ -28,8 +28,8 @@ export const VSM_MIN_ADAPTIVE_DIRTY_PAGE_BUDGET = 8;
  * Replaces the legacy low-caster-count bypass so low-instance high-poly
  * meshes and dense forests are both bounded on the same physical triangle metric.
  */
-export const VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED = 384_000;
-export const VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH = 768_000;
+export const VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED = 4_000_000;
+export const VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH = 8_000_000;
 /** Cold-frame prior triangles per dirty page before first GPU `VsmRasterStatus.incidences` measurement (64 x 6k = 384k). */
 export const VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE = 6_000;
 

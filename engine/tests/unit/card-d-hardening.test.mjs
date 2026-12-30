@@ -214,11 +214,11 @@ test("Card D3: zero synchronous pipeline creations in main-loop renderer passes,
 
 test("Card D4: VSM triangle-incidence budget removes <=4096 bypass and streaming abolishes fixed 60 Hz target", () => {
   assert.equal(VSM_RESIDENCY_CONSTANT_BYTES, 320);
-  assert.equal(VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED, 384_000);
-  assert.equal(VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH, 768_000);
+  assert.equal(VSM_TRIANGLE_INCIDENCE_BUDGET_BOUNDED, 4_000_000);
+  assert.equal(VSM_TRIANGLE_INCIDENCE_BUDGET_HIGH, 8_000_000);
   assert.equal(VSM_DEFAULT_SLOT_TRIANGLE_ESTIMATE, 6_000);
-  assert.equal(resolveVsmTriangleIncidenceBudget("vsm-directional-bounded", true), 384_000);
-  assert.equal(resolveVsmTriangleIncidenceBudget("vsm-directional-high", true), 768_000);
+  assert.equal(resolveVsmTriangleIncidenceBudget("vsm-directional-bounded", true), 4_000_000);
+  assert.equal(resolveVsmTriangleIncidenceBudget("vsm-directional-high", true), 8_000_000);
   assert.equal(resolveVsmTriangleIncidenceBudget("vsm-directional-high", false), 0);
   assert.ok(VSM_ALLOCATE_PAGES_WGSL.includes("raster_status: VsmRasterStatus"));
   assert.ok(VSM_ALLOCATE_PAGES_WGSL.includes("constants.budget.x"));
