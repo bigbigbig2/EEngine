@@ -398,6 +398,8 @@ export class NativeSurface {
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentVbaoParams: InlineVbaoParamsInput | undefined;
+  private currentGiWorldCandidate = false;
+  private currentGiFade: number | undefined;
   private currentSunShadowMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
@@ -2279,6 +2281,8 @@ export class NativeSurface {
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentVbaoParams = frame.vbaoParams;
+      this.currentGiWorldCandidate = frame.giWorldCandidate === true;
+      this.currentGiFade = frame.giFade;
       this.currentSunShadowMask = frame.sunShadowMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
@@ -3620,6 +3624,8 @@ export class NativeSurface {
         giEnvVisibility: resolve?.giEnvVisibility,
         disableProvisionalGiGapFill:
           resolve?.disableProvisionalGiGapFill ?? this.currentDisableProvisionalGiGapFill,
+        giWorldCandidate: this.currentGiWorldCandidate,
+        giFade: this.currentGiFade,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)

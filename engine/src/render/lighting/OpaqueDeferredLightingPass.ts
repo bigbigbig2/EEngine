@@ -3797,6 +3797,8 @@ export class OpaqueDeferredLightingPass {
       readonly giEnvDiffuse?: GPUTexture;
       readonly giEnvVisibility?: GPUTexture;
       readonly disableProvisionalGiGapFill?: boolean;
+      readonly giWorldCandidate?: boolean;
+      readonly giFade?: number;
       readonly vbaoParams?: InlineVbaoParamsInput;
     }
   ): OpaqueDeferredWaveSpillContext | null {
@@ -4945,11 +4947,26 @@ export class OpaqueDeferredLightingPass {
     }
     if (hasAo) {
       const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
+      const giFadeBits =
+        frame.giWorldCandidate === true
+          ? Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535)))
+          : 0;
+      const vbaoConsumedByEnv =
+        !envProfile.globalIllumination ||
+        debugView ||
+        (envProfile.physicalSun && !envProfile.sunShadows) ||
+        frame.giWorldCandidate !== true ||
+        (giFadeBits !== 0 && giFadeBits < 65535) ||
+        captureAmortizationOff("revert.comp-single-diff") ||
+        captureAmortizationOff("revert.comp-single-spec") ||
+        captureAmortizationOff("revert.half-gi-plane-upsample-f6");
       const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
       const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
       const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
       const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
-      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao);
+      const compiledVbaoHalf = vbaoConsumedByEnv
+        ? this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao)
+        : null;
       if (compiledVbaoHalf !== null) {
         const vbaoInput: InlineVbaoParamsInput = {
           ...(frame.vbaoParams ?? {
