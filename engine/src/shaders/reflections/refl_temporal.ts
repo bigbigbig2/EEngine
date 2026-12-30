@@ -653,28 +653,40 @@ fn main(
         let curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
         let expected_depth = reproj.expected_depth;
         let surface_uv = uv - reproj_unjit;
-        let surface_history = candidate(surface_uv, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, false,curr_lobe,curr_source);
-        var hit_history: Candidate;
-        let skip_virt_probe =
-          !has_own_sample &&
-          curr_alpha < 0.0064 &&
-          v_eff_px < 0.15 &&
-          !target_moved &&
-          surface_history.weight > 0.1 &&
-          surface_history.statistics.y >= 4.0;
         let revert_m4_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-primary-motion"]}u) != 0u;
-        let virt_thresh = select(0.25, 0.05, !revert_m4_mov && curr_alpha < 0.0225);
-        // Coarse/current incident is an approximation of a complete rough
-        // observation, not a precise endpoint. Surface reprojection only.
-        if (!displayHistory && !skip_virt_probe && has_valid_virt && curr_alpha <= 0.18 &&
-            any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(virt_thresh))) {
+        let force_sharp_virt = !revert_m4_mov && curr_alpha < 0.0225;
+        let virt_thresh = select(0.25, 0.05, force_sharp_virt);
+        let virt_diverged =
+          !displayHistory &&
+          has_valid_virt &&
+          curr_alpha <= 0.18 &&
+          any(abs(hit_uv_unjit - surface_uv) * vec2f(frame.work.xy) > vec2f(virt_thresh));
+        var surface_history: Candidate;
+        var hit_history: Candidate;
+        if (force_sharp_virt && virt_diverged) {
           hit_history = candidate(hit_uv_unjit, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, true,curr_lobe,curr_source);
+          if (hit_history.weight <= 0.1) {
+            surface_history = candidate(surface_uv, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, false,curr_lobe,curr_source);
+          }
+        } else {
+          surface_history = candidate(surface_uv, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, false,curr_lobe,curr_source);
+          let skip_virt_probe =
+            !has_own_sample &&
+            curr_alpha < 0.0064 &&
+            v_eff_px < 0.15 &&
+            !target_moved &&
+            surface_history.weight > 0.1 &&
+            surface_history.statistics.y >= 4.0;
+          // Coarse/current incident is an approximation of a complete rough
+          // observation, not a precise endpoint. Surface reprojection only.
+          if (!skip_virt_probe && virt_diverged) {
+            hit_history = candidate(hit_uv_unjit, curr_id, curr_full, curr_alpha, expected_depth, grazing, v_eff_px, true,curr_lobe,curr_source);
+          }
         }
         var selected = surface_history;
         reason = 6u;
         // On sharp planar mirrors (r < 0.15) with valid virtual reprojection, ALWAYS prefer hit_history over
         // surface_history so periodic reflected textures never let wrong-velocity surface_history bend stripes sideways.
-        let force_sharp_virt = !revert_m4_mov && curr_alpha < 0.0225;
         if (hit_history.weight > 0.1 && (surface_history.weight <= 0.1 ||
             target_moved ||
             force_sharp_virt ||
@@ -1228,6 +1240,9 @@ ${REFL_TILE_TO_WORK_XY_WGSL}
 @group(0) @binding(7) var reflection_lobes: texture_2d<u32>;
 @group(0) @binding(8) var<storage, read> stats_curr: array<u32>;
 fn refl_current_work_sub(p:vec2u)->u32{
+  if (refl_work_rate() == 1u) {
+    return 0u;
+  }
   return refl_primary_meta_sub(stats_curr[refl_primary_history_meta_word(p,frame.work.xy,arrayLength(&stats_curr))]);
 }
 
@@ -1399,9 +1414,6 @@ fn main(
         wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
         wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
         if (curr_r > 0.04 || is_stoch_b2) {
-          if (curr_r > 0.065) {
-            atomicStore(&wg_any_glossy, 1u);
-          }
           let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
           let h_dims = refl_half_dims();
           let h_c = min(h_xy, h_dims - vec2u(1u));
@@ -1418,9 +1430,13 @@ fn main(
           grazing = 1.0 - saturate(abs(dot(view_n, view_dir_v)));
           let cone_px = (hit_dist * (2.2 * surf.alpha) / max(d_s + hit_dist, 0.1)) * f32(frame.work.y) * 0.5;
           let whip_boost = select(0.0, 1.0, cur_age < 5.0 && curr_r >= 0.045);
+          let l23_cone_px = max(cone_px, whip_boost * 2.4);
+          if (curr_r > 0.065 && l23_cone_px >= 1.25) {
+            atomicStore(&wg_any_glossy, 1u);
+          }
           // Sharp mirrors reflecting a stochastic rough metallic 2nd bounce (r_hit >= 0.12) get a tight L1-only
           // coplanar 3x3 LDS denoise without touching sharp deterministic bars (is_stoch_b2 == false) or L2/L3!
-          eff_cone_px = max(max(cone_px, whip_boost * 2.4), select(0.0, 1.6, is_stoch_b2));
+          eff_cone_px = max(l23_cone_px, select(0.0, 1.6, is_stoch_b2));
           if (eff_cone_px >= min_cone_for_stride) {
             needs_filter = true;
             atomicStore(&wg_any_filter, 1u);
@@ -1580,14 +1596,14 @@ fn main(
           }
           let n_rgb = deferred_unpack_rgb9e5(n_packed);
           let pd = d_plane / plane_tol;
-          let w_z = exp(-pd * pd);
-          let w_n = pow(max(n_dot, 0.0), lobe_exp);
-          let w_r = exp(-dr / sigma_r);
+          let w_z = exp2(-pd * pd * 1.44269504);
+          let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
+          let w_r = exp2((-dr / sigma_r) * 1.44269504);
           var w_l = 1.0;
           if (luma_stop_w > 1e-3) {
             let n_l = sssr_luma(n_rgb, exp_cur);
             let dl = abs(log(1.0 + n_l) - center_log);
-            w_l = mix(1.0, exp(-dl / max(phi_l, 0.05)), luma_stop_w);
+            w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
           }
           let w = (wx * wy) * w_z * w_n * w_r * w_l;
           acc += n_rgb * w;
@@ -1767,14 +1783,14 @@ fn main(
                 }
                 let n_rgb = deferred_unpack_rgb9e5(n_packed);
                 let pd = d_plane / plane_tol;
-                let w_z = exp(-pd * pd);
-                let w_n = pow(max(n_dot, 0.0), lobe_exp);
-                let w_r = exp(-dr / sigma_r);
+                let w_z = exp2(-pd * pd * 1.44269504);
+                let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
+                let w_r = exp2((-dr / sigma_r) * 1.44269504);
                 var w_l = 1.0;
                 if (luma_stop_w > 1e-3) {
                   let n_l = sssr_luma(n_rgb, exp_cur);
                   let dl = abs(log(1.0 + n_l) - center_log);
-                  w_l = mix(1.0, exp(-dl / max(phi_l, 0.05)), luma_stop_w);
+                  w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
                 }
                 let w = (wx * wy) * w_z * w_n * w_r * w_l;
                 acc += n_rgb * w;

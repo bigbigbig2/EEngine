@@ -219,7 +219,7 @@ const GI_SC_MAX_RAYS: u32 = ${GI_SC_SPLIT_MAX_RAYS}u;
 
 fn gi_sc_budget_cap(raw: u32) -> u32 {
   let capRaw = raw & 0xffffu;
-  return select(clamp(capRaw, ${GI_SURFACE_CACHE_U_CELLS_STEADY}u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
+  return select(clamp(capRaw, 256u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
     ${GI_SURFACE_CACHE_U_CELLS}u, capRaw == 0u);
 }
 
@@ -1191,7 +1191,7 @@ fn gi_sc_split_cwbvh8_trace(
             let toCenter = cellCenter - hitP;
             let tanToCenter = toCenter - dot(toCenter, hitN) * hitN;
             let tanLen = length(tanToCenter);
-            if lod < 2u && tanLen > max(0.015, s * 0.04) {
+            if lod == 0u && tanLen > max(0.05, s * 0.35) {
               stepIsWallCheck = true;
               savedHitP = hitP;
               savedHitN = hitN;
@@ -1304,7 +1304,7 @@ const GI_SC_SENTINEL: u32 = 0xffffffffu;
 
 fn gi_sc_budget_cap(raw: u32) -> u32 {
   let capRaw = raw & 0xffffu;
-  return select(clamp(capRaw, ${GI_SURFACE_CACHE_U_CELLS_STEADY}u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
+  return select(clamp(capRaw, 256u, ${GI_SURFACE_CACHE_U_CELLS_RESPONSE}u),
     ${GI_SURFACE_CACHE_U_CELLS}u, capRaw == 0u);
 }
 

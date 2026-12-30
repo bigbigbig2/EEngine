@@ -2167,7 +2167,11 @@ fn main(
         let vf_px = select(0u, 1u, vis > 0.001) | select(0u, 2u, vis < 0.999);
         atomicOr(&wg_tile_vis_flags, select(vf_px,3u,component_pending));
       }
-      if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
+      ${
+        primarySmrt && !certPixelAudit
+          ? `let px_is_dyn = moving_hit || moving_unbounded || (cam_dist > sun_params.range_params.z && (flags & SUN_FLAG_MOVING_BOUNDED) != 0u) || sun_params.jitter_contact_params.w <= 1.5;
+      atomicOr(&wg_tile_vis_flags, 16u | select(0u, 32u, px_is_dyn));`
+          : `if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
         let st_bits =
           4u |
           select(0u, 1u, px_cert_state == SUN_CERT_ALL_LIT) |
@@ -2179,6 +2183,7 @@ fn main(
         th_cert_packed |= st_bits | ((px_cert_reasons & 0xffu) << 8u);
         th_min_blk = max(px_blk_min, 0.0);
         th_max_blk = max(px_blk_max, 0.0);
+      }`
       }
       raw_vis_dist[pixel_idx] = sun_pack_raw(vis, blocker_dist, needs_cwbvh||component_pending)|select(0u,SUN_RAW_VSM_UNQUALIFIED,vsm_pending||distance_approx);
       ${certPixelAudit?`
@@ -2203,7 +2208,10 @@ fn main(
 
   ${
     isSmrt
-      ? `if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
+      ? `${
+          primarySmrt && !certPixelAudit
+            ? `workgroupBarrier();`
+            : `if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u) {
     wg_r_packed[lid] = th_cert_packed;
     wg_r_bounds[lid] = vec4f(th_min_blk, -th_max_blk, th_min_rz, -th_max_rz);
     workgroupBarrier();
@@ -2216,7 +2224,8 @@ fn main(
     }
   } else {
     workgroupBarrier();
-  }
+  }`
+        }
   if (lid == 0u) {
     let tiles_x = (dims.x + 7u) >> 3u;
     let tidx = wg_id.y * tiles_x + wg_id.x;
@@ -2234,6 +2243,7 @@ fn main(
     }`:`// An existing opaque list entry must also be able to resolve any later
     // promoted glass lane. A tile is still appended only once.
     let cb_mask = (cb_receipt&3u)|select(0u,2u,(cb_receipt&3u)!=0u&&has_approx_trans);`}
+    let raw_vf_flags = atomicLoad(&wg_tile_vis_flags);
     var out_vf = 3u;
     if (cb_mask != 0u) {
       let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
@@ -2246,10 +2256,44 @@ fn main(
         out_vf = 3u;
       }
     } else if (tidx < max_tiles) {
-      let vf = atomicLoad(&wg_tile_vis_flags) & 3u;
+      let vf = raw_vf_flags & 3u;
       out_vf = select(3u, vf, vf != 0u);
     }
-    if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < max_tiles && tidx < arrayLength(&tile_evidence)) {
+    ${
+      primarySmrt && !certPixelAudit
+        ? `if (tidx < max_tiles) {
+      let any_surf = (raw_vf_flags & 16u) != 0u;
+      let any_dyn = (raw_vf_flags & 32u) != 0u;
+      let min_blk_d14 = sun_encode_d14(SUN_NO_HIT_DIST);
+      if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < arrayLength(&tile_evidence)) {
+        let meta_bits =
+          ((out_vf & 3u) << 2u) |
+          ((SUN_CERT_REASON_BLOCKERS_AMBIGUOUS & 0xffu) << 4u) |
+          select(0u, 1u << 20u, any_surf) |
+          select(0u, 1u << 21u, cb_mask != 0u) |
+          select(0u, 1u << 22u, any_dyn) |
+          select(0u, 1u << 23u, (cb_mask & 2u) != 0u) |
+          select(0u, 1u << 24u, (cb_receipt & 16u) != 0u) |
+          select(0u, 1u << 25u, (cb_receipt & 32u) != 0u);
+        tile_evidence[tidx] = SunShadowTileEvidence(meta_bits, SUN_NO_HIT_DIST, SUN_NO_HIT_DIST, 0.0);
+        tile_flags[tidx] =
+          (out_vf & 3u) |
+          select(0u, 16u, any_surf) |
+          select(0u, 32u, any_dyn) |
+          select(0u, 64u, (cb_mask & 2u) != 0u) |
+          select(0u, 128u, cb_mask != 0u) |
+          ((min_blk_d14 & 0x3fffu) << 8u) |
+          select(0u, 0x00400000u, has_approx) |
+          select(0u, 0x00800000u, has_approx_trans)${typedLanes?"|select(0u,SUN_TILE_OPAQUE_WORK,(cb_mask&1u)!=0u)":""};
+      } else {
+        tile_flags[tidx] =
+          (out_vf & 3u) |
+          32u |
+          select(0u, 64u, (cb_mask & 2u) != 0u) |
+          select(0u, 128u, cb_mask != 0u)${typedLanes?"|select(0u,SUN_TILE_OPAQUE_WORK,(cb_mask&1u)!=0u)":""};
+      }
+    }`
+        : `if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < max_tiles && tidx < arrayLength(&tile_evidence)) {
       let p = wg_r_packed[0];
       let b = wg_r_bounds[0];
       let states = p & 0xffu;
@@ -2312,6 +2356,7 @@ fn main(
         32u |
         select(0u, 64u, (cb_mask & 2u) != 0u) |
         select(0u, 128u, cb_mask != 0u)${typedLanes?"|select(0u,SUN_TILE_OPAQUE_WORK,(cb_mask&1u)!=0u)":""};
+    }`
     }
   }`
       : ""
@@ -2930,6 +2975,14 @@ fn sun_s0_hard_cls(w: u32) -> u32 {
   return 0u;
 }
 
+fn sun_s0_vf_hard_cls(w: u32) -> u32 {
+  if ((w & (128u | 64u | 32u)) != 0u) {
+    return 0u;
+  }
+  let vf = w & 3u;
+  return select(0u, vf, vf == 1u || vf == 2u);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(
   @builtin(global_invocation_id) id: vec3u,
@@ -2983,6 +3036,33 @@ fn main(
             }
           }
           fast_mode = select(3u, 2u, all_dark_3x3);
+        } else if ((flags & SUN_FLAG_TEMPORAL_VALID) != 0u) {
+          let vhc = sun_s0_vf_hard_cls(s0_center);
+          if (vhc != 0u && prev_tf_c == vhc) {
+            var uniform_3x3 = true;
+            let tx_i = i32(group_id.x);
+            let ty_i = i32(group_id.y);
+            let max_tx = i32(tiles_x) - 1;
+            let max_ty = i32(tiles_y) - 1;
+            for (var dy = -1; dy <= 1 && uniform_3x3; dy++) {
+              let ny = u32(clamp(ty_i + dy, 0, max_ty));
+              for (var dx = -1; dx <= 1 && uniform_3x3; dx++) {
+                let nx = u32(clamp(tx_i + dx, 0, max_tx));
+                let nidx = ny * tiles_x + nx;
+                if (nidx >= max_tiles || (tile_flags[prev_tbase + nidx] & 3u) != vhc) {
+                  uniform_3x3 = false;
+                } else if (vhc == 2u) {
+                  let nw = tile_flags[nidx];
+                  if (sun_s0_hard_cls(nw) != 2u && sun_s0_vf_hard_cls(nw) != 2u) {
+                    uniform_3x3 = false;
+                  }
+                }
+              }
+            }
+            if (uniform_3x3) {
+              fast_mode = vhc;
+            }
+          }
         }
       }
     }

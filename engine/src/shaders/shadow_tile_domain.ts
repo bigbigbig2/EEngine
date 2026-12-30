@@ -64,15 +64,15 @@ fn shadow_domain_clip_count() -> u32 {
 }
 fn shadow_domain_hit_layer(light: vec2f, radius: vec2f, level: u32, coarse: bool, layer_offset: u32) -> bool {
   if any(light != light) || any(radius != radius) || any(radius < vec2f(0.0)) { return true; }
+  let clip_base = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
+  let root_word = clip_base + select(170u, 172u, coarse);
+  if ((shadow_tile_row(root_word) & (1u << 20u)) == 0u) { return false; }
   let cell = shadow_tiles.clips[level].z / select(64.0, 2.0, coarse);
   let rounding = (abs(light) + radius + vec2f(1.0)) * 0.000004;
   let padded_radius = radius + vec2f(cell * (4.0 / 64.0)) + rounding;
   let domain_axis = select(64.0, 4.0, coarse);
-  let clip_base = layer_offset + level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
   if max(padded_radius.x, padded_radius.y) * 2.0 >= cell * domain_axis {
-    let root_bit = select(5460u, 20u, coarse);
-    let root_word = clip_base + select(root_bit >> 5u, 172u, coarse);
-    return (shadow_tile_row(root_word) & (1u << (root_bit & 31u))) != 0u;
+    return true;
   }
   let diameter = max(padded_radius.x, padded_radius.y) * 2.0 / cell;
   let mip = u32(clamp(ceil(log2(max(diameter, 1.0))), 0.0, select(6.0, 2.0, coarse)));
@@ -109,14 +109,20 @@ fn hierarchy_shadow_texel_layer(sphere: EEngineWorldSphere, static_only: bool) -
     length(vec3f(shadow_tiles.light_view[0].x, shadow_tiles.light_view[1].x, shadow_tiles.light_view[2].x)),
     length(vec3f(shadow_tiles.light_view[0].y, shadow_tiles.light_view[1].y, shadow_tiles.light_view[2].y)));
   var finest = 3.402823466e38;
-  let slot_count = shadow_domain_clip_count() * 2u;
-  for (var slot = 0u; slot < slot_count; slot++) {
-    let level = slot >> 1u;
-    let coarse = (slot & 1u) != 0u;
+  let clip_count = shadow_domain_clip_count();
+  for (var level = 0u; level < clip_count; level++) {
     let clip = shadow_tiles.clips[level];
-    if clip.z <= 0.0 { continue; }
-    if shadow_domain_hit_layer(light, radius, level, coarse, layer_offset) {
-      if coarse { finest = min(finest, clip.w * 32.0); } else { finest = min(finest, clip.w); }
+    if clip.z <= 0.0 || clip.w >= finest { continue; }
+    if shadow_domain_hit_layer(light, radius, level, false, layer_offset) {
+      finest = clip.w;
+    }
+  }
+  for (var level = 0u; level < clip_count; level++) {
+    let clip = shadow_tiles.clips[level];
+    let coarse_texel = clip.w * 32.0;
+    if clip.z <= 0.0 || coarse_texel >= finest { continue; }
+    if shadow_domain_hit_layer(light, radius, level, true, layer_offset) {
+      finest = coarse_texel;
     }
   }
   return finest;

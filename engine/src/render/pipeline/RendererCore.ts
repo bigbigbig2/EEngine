@@ -507,7 +507,7 @@ export class Renderer {
       native.hasWindAnimated &&
       windActive &&
       windSnapshot.maxDisplacement > 0;
-    const separateStaticDynamic = shadow && this._vsmSettings.separateStaticDynamicCache;
+    const separateStaticDynamic = shadow && windWpoActive && this._vsmSettings.separateStaticDynamicCache;
     const vsmRasterMode: VsmGeometryRasterMode = separateStaticDynamic
       ? "separated"
       : windWpoActive
@@ -6504,7 +6504,7 @@ export class Renderer {
           (world.lastVsmWindRevision < 0 || world.lastVsmWindRevision !== windSnapshot.revision);
         const vsmWpo: VsmFoliageWpoFrame = Object.freeze({
           enabled: windWpoActive,
-          separateStaticDynamic: vsmEnabled && this._vsmSettings.separateStaticDynamicCache,
+          separateStaticDynamic: vsmEnabled && windWpoActive && this._vsmSettings.separateStaticDynamicCache,
           origin: wpoOrigin,
           disableDistance: windWpoActive ? wpoDisableDistance : 0,
           fadeRatio: VSM_WPO_FADE_RATIO,
@@ -6531,7 +6531,7 @@ export class Renderer {
           windGeneration: windSnapshot.revision,
           windMaxDisplacement: windWpoActive ? windSnapshot.maxDisplacement : 0,
           wpoDisableDistance: windWpoActive ? wpoDisableDistance : 0,
-          separateStaticDynamicCache: vsmEnabled && this._vsmSettings.separateStaticDynamicCache,
+          separateStaticDynamicCache: vsmEnabled && windWpoActive && this._vsmSettings.separateStaticDynamicCache,
           wpoOriginKey: windWpoActive ? wpoOriginKey : "",
           impostorShadowActive: vsmEnabled && runtime.hasImpostors &&
             this._graphics.impostorAtlas.hasLayers && scene.impostorSwitchPixels > 0 &&

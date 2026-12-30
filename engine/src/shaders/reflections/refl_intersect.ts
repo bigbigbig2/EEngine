@@ -162,12 +162,6 @@ fn refl_shade_with_sharc(
   if (slot < 0 && baseLod < 4u) {
     slot = refl_sharc_find_at_lod(p, axis, baseLod + 1u);
   }
-  if (slot < 0 && baseLod > 0u) {
-    slot = refl_sharc_find_at_lod(p, axis, baseLod - 1u);
-  }
-  if (slot < 0 && baseLod + 2u <= 4u) {
-    slot = refl_sharc_find_at_lod(p, axis, baseLod + 2u);
-  }
   var eInd = vec3f(0.0);
   var eLoc = vec3f(0.0);
   var sunV = 0.0;
@@ -1295,7 +1289,7 @@ fn main(
         var used_prev_hdr = false;
         let has_fog_flag = (frame.work.w & 1u) != 0u;
         let prev_hdr_dims = textureDimensions(prev_hdr);
-        if (!has_fog_flag && frame.state.z != 0u && prev_hdr_dims.x > 1u) {
+        if (frame.state.z != 0u && prev_hdr_dims.x > 1u && (!has_fog_flag${fog && air ? " || fog_is_enabled(fog_params)" : ""})) {
           let prev_exp = previous_exposure[0];
           if (prev_exp > 1.0e-6) {
             let pclip = frame.previous_view_projection * vec4f(p_hit, 1.0);
@@ -1310,8 +1304,36 @@ fn main(
                 if (pd > 0.0 && pd <= 1.0 && abs(pd - prz) <= max(pd * 0.025, 4.0e-5)) {
                   let ph_px = clamp(vec2i(puv * vec2f(prev_hdr_dims)), vec2i(0), vec2i(prev_hdr_dims) - vec2i(1));
                   let prev_rgb2020 = textureLoad(prev_hdr, ph_px, 0).rgb;
-                  let cand709 = sssr_to709(prev_rgb2020 / prev_exp);
-                  if (sssr_finite3(cand709)) {
+                  var cand709 = sssr_to709(prev_rgb2020 / prev_exp);
+                  var fog_unwound = !has_fog_flag;
+                  ${
+                    fog && air
+                      ? `if (has_fog_flag && fog_is_enabled(fog_params)) {
+                    let cam_w = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+                    let cam_hit_dist = length(p_hit - cam_w);
+                    if (atmosphere.aerial_disabled != 0u || cam_hit_dist < 12.0) {
+                      let cam_fog = fog_evaluate_off_axis_qualified(
+                        cam_w,
+                        p_hit,
+                        frame.view_projection,
+                        fog_params,
+                        atmosphere,
+                        fog_scatter_3d,${rgbExtinction ? "fog_extinction_3d," : ""}
+                        transmittance,
+                        sky_irradiance_lut,
+                        ${directionalIncident ? "sky_view," : ""}
+                        atmosphere_sampler
+                      );
+                      let min_t = min(cam_fog.optical.transmittance.r, min(cam_fog.optical.transmittance.g, cam_fog.optical.transmittance.b));
+                      if (cam_fog.valid && min_t > 0.25) {
+                        cand709 = max((cand709 - cam_fog.optical.inscattering) / cam_fog.optical.transmittance, vec3f(0.0));
+                        fog_unwound = true;
+                      }
+                    }
+                  }`
+                      : ""
+                  }
+                  if (fog_unwound && sssr_finite3(cand709)) {
                     lit709 = clamp(cand709, vec3f(0.0), vec3f(256.0));
                     used_prev_hdr = true;
                   }

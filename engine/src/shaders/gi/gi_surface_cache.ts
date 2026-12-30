@@ -2837,7 +2837,7 @@ const GI_SURFACE_CACHE_DUAL_RESET_COUNT: f32 = ${GI_SURFACE_CACHE_DUAL_RESET_COU
 /** M1 R7: the one budget rule (was copied into decay, update_trace and apply). */
 fn gi_surface_cache_budget_cap(raw: u32) -> u32 {
   let capRaw = raw & 0xffffu;
-  return select(clamp(capRaw, GI_SURFACE_CACHE_U_CELLS_STEADY, GI_SURFACE_CACHE_U_CELLS_RESPONSE),
+  return select(clamp(capRaw, 256u, GI_SURFACE_CACHE_U_CELLS_RESPONSE),
     GI_SURFACE_CACHE_U_CELLS, capRaw == 0u);
 }
 
