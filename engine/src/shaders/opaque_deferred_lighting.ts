@@ -43,6 +43,7 @@ import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL } from "./authored_independent_directional_energy.js";
 import { INLINE_VBAO_MATH_WGSL, inlineVbaoPass2BWgsl } from "./ao/inline_vbao.js";
 import {
+  CLOSURE_PIXEL_FLAG_INDEPENDENT,
   CLOSURE_PIXEL_FLAG_SLAB2,
   CLOSURE_PIXEL_FLAG_THIN_FILM,
   SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET,
@@ -130,6 +131,8 @@ export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
 export const OPAQUE_DEFERRED_REFL_SECONDARY_BINDING = 17;
 /** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass (disjoint from refl_secondary=17). */
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
+/** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
+export const OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING = 21;
 /** Capture-only half-res GI EnvDirect diffuse/specular split textures inside Group 1 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING = 27;
 export const OPAQUE_DEFERRED_GI_GAP_STATS_BINDING = 26;
@@ -3225,12 +3228,15 @@ fn deferred_composite_secondary(
 export function opaqueDeferredEnvGiWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
   _giDiffuseWgsl = "",
-  useF16 = false
+  useF16 = false,
+  envSplitMode: "none" | "fast" | "ext" = "none"
 ): string {
+  const fastSplit = envSplitMode === "fast";
+  const extSplit = envSplitMode === "ext";
   const gi = profile.globalIllumination;
   const reflections = profile.reflections !== "off";
-  const independentSource = profile.hasIndependentSourceClosures === true;
-  const hasDebugView = profile.debugView === true;
+  const independentSource = !fastSplit && profile.hasIndependentSourceClosures === true;
+  const hasDebugView = !fastSplit && profile.debugView === true;
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
   const hasAo = profile.ambientOcclusion !== "off";
@@ -3240,13 +3246,12 @@ export function opaqueDeferredEnvGiWgsl(
   // for production profiles, so production WGSL stays byte-identical (guarded by a hash dump of the profile matrix).
   // Terms are taken from the same statements that build `direct` / `env`, so the terms sum to the HDR pixel by
   // construction; the folded rect-light ambient fill belongs to `local` (composition contract §6).
-  const terms = profile.lightingTerms === true && !hasDebugView;
+  const terms = !fastSplit && profile.lightingTerms === true && !hasDebugView;
   const T = (wgsl: string): string => (terms ? wgsl : "");
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
-override HAS_COAT: bool = true;
-override HAS_TRANSLUCENCY: bool = true;
-${reflections ? "override HAS_COAT_SSSR: bool = false;\n" : ""}${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${fastSplit ? "const HAS_COAT: bool = false;\nconst HAS_TRANSLUCENCY: bool = false;" : "override HAS_COAT: bool = true;\noverride HAS_TRANSLUCENCY: bool = true;"}
+${reflections ? (fastSplit ? "const HAS_COAT_SSSR: bool = false;\n" : "override HAS_COAT_SSSR: bool = false;\n") : ""}${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
 const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
 const EPSILON: f32 = 1e-6;
@@ -3570,8 +3575,9 @@ fn deferred_sample_reflection(
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
+${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;` : ""}
 
-override CLOSURE_WAVE_SPILL: bool = false;
+${fastSplit || extSplit ? "const CLOSURE_WAVE_SPILL: bool = false;" : "override CLOSURE_WAVE_SPILL: bool = false;"}
 
 // Group 1: Environment IBL, 1-tap Hybrid Sun Shadow Mask, and GI SH-L1 (zero standalone AO texture)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -4023,6 +4029,8 @@ var<workgroup> wg_env_spill_lo: u32;
 var<workgroup> wg_env_spill_hi: u32;
 var<workgroup> wg_env_s1_active: u32;
 var<workgroup> wg_env_eon_active: u32;
+${fastSplit ? "var<workgroup> wg_env_ext_lo: atomic<u32>;\nvar<workgroup> wg_env_ext_hi: atomic<u32>;" : ""}
+${extSplit ? "var<workgroup> wg_env_ext_valid: u32;\nvar<workgroup> wg_env_ext_tile: u32;\nvar<workgroup> wg_env_ext_lo_r: u32;\nvar<workgroup> wg_env_ext_hi_r: u32;" : ""}
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -4036,7 +4044,31 @@ fn main(
   var wave_active = true;
   var spill_lo = 0u;
   var spill_hi = 0u;
-  if (CLOSURE_WAVE_SPILL) {
+  ${
+    extSplit
+      ? `if (lid == 0u) {
+    let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
+    let base = 4u + linear_wg * 3u;
+    if (linear_wg < env_ext_jobs[3u] && base + 2u < arrayLength(&env_ext_jobs)) {
+      wg_env_ext_valid = 1u;
+      wg_env_ext_tile = env_ext_jobs[base];
+      wg_env_ext_lo_r = env_ext_jobs[base + 1u];
+      wg_env_ext_hi_r = env_ext_jobs[base + 2u];
+    } else {
+      wg_env_ext_valid = 0u;
+      wg_env_ext_tile = 0u;
+      wg_env_ext_lo_r = 0u;
+      wg_env_ext_hi_r = 0u;
+    }
+  }
+  if (workgroupUniformLoad(&wg_env_ext_valid) == 0u) {
+    return;
+  }
+  let packed_ext_tile = wg_env_ext_tile;
+  tile_xy = vec2u(packed_ext_tile & 0xffffu, packed_ext_tile >> 16u);
+  let ext_mask_lo = wg_env_ext_lo_r;
+  let ext_mask_hi = wg_env_ext_hi_r;`
+      : `if (CLOSURE_WAVE_SPILL) {
     let tiles_x = deferred_closure_pool[0u].x;
     let wave_count = deferred_closure_ctrl[3u];
     let linear_wg = wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x;
@@ -4071,6 +4103,7 @@ fn main(
     if (spill_lo == 0xffffffffu && spill_hi == 0xffffffffu) {
       return;
     }
+  }`
   }
   if (lid == 0u) {
     let tx_e = deferred_closure_pool[0u].x;
@@ -4085,6 +4118,7 @@ fn main(
     }
     wg_env_s1_active = s1_on;
     wg_env_eon_active = select(0u, 1u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
+    ${fastSplit ? "atomicStore(&wg_env_ext_lo, 0u);\n    atomicStore(&wg_env_ext_hi, 0u);" : ""}
   }
   let tile_s1_active = workgroupUniformLoad(&wg_env_s1_active) != 0u;
   let tile_eon_active = workgroupUniformLoad(&wg_env_eon_active) != 0u;
@@ -4166,15 +4200,77 @@ fn main(
   workgroupBarrier();`
       : ""
   }
-  let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
-  if (!wave_active || any(pixel >= dims)) {
+  let pixel = ${extSplit ? "tile_xy * 8u + local_id.xy" : "select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL)"};
+  ${
+    fastSplit
+      ? `var run_env_px = wave_active && all(pixel < dims);
+  let tbit_fast = (local_id.y << 3u) | local_id.x;
+  if (run_env_px && (spill_lo | spill_hi) != 0u && closure_mask_has_bit(spill_lo, spill_hi, tbit_fast)) {
+    run_env_px = false;
+  }
+  var reverse_z = 0.0;
+  if (run_env_px) {
+    reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+    if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+      textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
+      run_env_px = false;
+    }
+  }
+  var rt2 = vec2u(0u);
+  if (run_env_px) {
+    rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+    if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+      run_env_px = false;
+    }
+  }
+  var env_s1 = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
+  if (run_env_px) {
+    if (tile_s1_active) {
+      env_s1 = closure_pool_load_slab1(pixel);
+    }
+    let flags_chk = rt2.y;
+    let is_ext_px =
+      ((flags_chk & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) ||
+      (env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM | CLOSURE_PIXEL_FLAG_SLAB2 | CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u);
+    if (is_ext_px) {
+      if (tbit_fast < 32u) {
+        atomicOr(&wg_env_ext_lo, 1u << tbit_fast);
+      } else {
+        atomicOr(&wg_env_ext_hi, 1u << (tbit_fast - 32u));
+      }
+      run_env_px = false;
+    }
+  }
+  if (run_env_px) {
+  let flags = rt2.y;
+  let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
+  let rt0_packed = pack4x8unorm(diff_occ);
+  let rt1_packed = pack4x8unorm(f0_r);
+  let mat_occ = diff_occ.a;
+  let mat_roughness = deferred_decode_base_roughness(f0_r.a);
+  var base_f90 = closure_slab1_f90(env_s1, deferred_base_f90(f0_r.a));
+  let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  let revert_m1_openpbr = (settings.source_payload.x & 256u) != 0u;
+  let has_ext = false;
+  let has_coat = false;
+  let has_translucent = false;`
+      : `if (!wave_active || any(pixel >= dims)) {
     return;
   }
-  if (!CLOSURE_WAVE_SPILL && (spill_lo | spill_hi) != 0u) {
+  ${
+    extSplit
+      ? `let tbit_ext = (local_id.y << 3u) | local_id.x;
+  if (!closure_mask_has_bit(ext_mask_lo, ext_mask_hi, tbit_ext)) {
+    return;
+  }`
+      : `if (!CLOSURE_WAVE_SPILL && (spill_lo | spill_hi) != 0u) {
     let tbit = (local_id.y << 3u) | local_id.x;
     if (closure_mask_has_bit(spill_lo, spill_hi, tbit)) {
       return;
     }
+  }`
   }
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
@@ -4213,7 +4309,8 @@ fn main(
   let independent_glossy_n=closure_slab1_independent_normal(env_s1,normal);` : ""}
   let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u &&
     (env_s1.valid || deferred_is_water_coat(flags));
-  let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;
+  let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;`
+  }
   let lighting_mode = shading_view.lighting_mode;
   ${
     hasAo
@@ -4356,7 +4453,29 @@ fn main(
       let h = normalize(sun_dir + direction);
       let vo_h = saturate(dot(direction, h));
       let no_h = saturate(dot(normal, h));
-      var base_atten_sun = vec3f(1.0);
+      let eon_rough_sun = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && !revert_m1_openpbr);
+      ${
+        fastSplit
+          ? `let base_atten_sun = vec3f(1.0);
+      let coat_factor_sun = 0.0;
+      let coat_ior_sun = 1.5;
+      let coat_dark_sun = 1.0;
+      let coat_no_l = 0.0;
+      let coat_brdf = 0.0;
+      let coat_fuzz_atten_sun = 1.0;
+      let fuzz_brdf_sun = vec3f(0.0);
+      let f82_tint_sun = vec3f(1.0);
+      let tf_weight_sun = 0.0;
+      let tf_nm_sun = 0.0;
+      let tf_ior_sun = 1.3;
+      let aniso_str_sun = 0.0;
+      let aniso_tan_sun = vec3f(0.0);
+      let has_sub = false;
+      let sub_val = 0.0;
+      let sub_thick = 0.35;
+      let sub_tint = vec3f(0.0);
+      let canopy_sun = 1.0;`
+          : `var base_atten_sun = vec3f(1.0);
       var coat_factor_sun = 0.0;
       var coat_ior_sun = 1.5;
       var coat_dark_sun = 1.0;
@@ -4364,7 +4483,6 @@ fn main(
       var coat_brdf = 0.0;
       var coat_fuzz_atten_sun = 1.0;
       var fuzz_brdf_sun = vec3f(0.0);
-      let eon_rough_sun = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && !revert_m1_openpbr);
       var f82_tint_sun = vec3f(1.0);
       var tf_weight_sun = 0.0;
       var tf_nm_sun = 0.0;
@@ -4395,8 +4513,6 @@ fn main(
             let coat_tint_s = select(closure_slab1_coat_tint(s1_s), vec3f(1.0), revert_m1_openpbr);
             let coat_no_h = saturate(dot(cn, h));
             coat_no_l = saturate(dot(cn, sun_dir));
-            // Exact 1D half-vector variance of uniform 0.53 deg solar disk (theta_r = 0.00465 rad):
-            // (1/4) * (theta_r / 2)^2 = (theta_r / 4)^2 = 1.35140625e-6; prevents r=0.002 Inf/NaN and matches Cycles.
             let coat_a_raw = cr * cr;
             let coat_a = sqrt(coat_a_raw * coat_a_raw + 1.35140625e-6);
             let coat_a2 = coat_a * coat_a;
@@ -4406,8 +4522,6 @@ fn main(
             let c_fres = select(F_Dielectric_Exact(coat_ior_sun, vo_h), c_f0 + (1.0 - c_f0) * (om2 * om2 * om), revert_m1_openpbr) * cf;
             let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
             coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
-            // OpenPBR 1.1 / Cycles Principled v2 outgoing coat transmission: base layer beneath clearcoat is
-            // attenuated by 1 - coat_weight * E_coat(NoV, cr) along the view exit angle (not half-vector VoH).
             let coat_no_v = saturate(dot(cn, direction));
             let coat_base_f = select(F_Dielectric_Exact(coat_ior_sun, mix(max(coat_no_v, 0.001), 0.5, cr * cr)) * cf, c_fres, revert_m1_openpbr);
             base_atten_sun = vec3f(1.0 - coat_base_f) * mix(vec3f(1.0), coat_tint_s, cf);
@@ -4462,6 +4576,7 @@ fn main(
         coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
         let coat_base_f = F_Dielectric_Exact(1.333, mix(max(no_v, 0.001), 0.5, cr * cr)) * cf;
         base_atten_sun = vec3f(1.0 - coat_base_f);
+      }`
       }
       if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
         let mat_micro = deferred_micro_aperture(no_l_raw, mat_occ);
@@ -4495,11 +4610,21 @@ fn main(
           let mat_diffuse_s = d_sun * d_sun;
           let mat_f0_s = f0_sun * f0_sun;
           var sun_f = F_OpenPBR_Direct(mat_f0_s, f82_tint_sun, base_f90, vo_h, revert_m1_openpbr);
-          if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5) {
+          ${fastSplit ? "" : `if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5) {
             sun_f = F_ThinFilm_Airy(vo_h, tf_ior_sun, tf_nm_sun, sun_f, mat_f0_s, tf_weight_sun);
-          }
+          }`}
           var dv_sun = 0.0;
-          if (aniso_str_sun > 1.0e-3) {
+          ${
+            fastSplit
+              ? `{
+            let alpha2_s = base_a * base_a;
+            let denom_s = no_h * no_h * (alpha2_s - 1.0) + 1.0;
+            let d_ggx_s = alpha2_s / (PI * denom_s * denom_s);
+            let lv_s = no_l * sqrt(fma(no_v * no_v, 1.0 - alpha2_s, alpha2_s));
+            let ll_s = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha2_s, alpha2_s));
+            dv_sun = (0.5 / max(lv_s + ll_s, EPSILON)) * d_ggx_s;
+          }`
+              : `if (aniso_str_sun > 1.0e-3) {
             let t_s = openpbr_orthonormal_tangent(normal, aniso_tan_sun);
             let b_s = cross(normal, t_s);
             let aa_s = openpbr_aniso_alphas(base_a, aniso_str_sun);
@@ -4513,20 +4638,17 @@ fn main(
             let lv_s = no_l * sqrt(fma(no_v * no_v, 1.0 - alpha2_s, alpha2_s));
             let ll_s = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha2_s, alpha2_s));
             dv_sun = (0.5 / max(lv_s + ll_s, EPSILON)) * d_ggx_s;
+          }`
           }
           let spec_b = sun_f * dv_sun * environment_dfg_energy_compensation(sun_dfg, mat_f0_s);
-          let sun_coat_tir_alb = clamp(mat_diffuse_s + max(mat_f0_s - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0));
-          let sun_coat_tir = environment_coat_tir_ratio_ex(sun_coat_tir_alb, coat_factor_sun, coat_ior_sun, coat_dark_sun);
+          let sun_coat_tir = ${fastSplit ? "vec3f(1.0)" : "environment_coat_tir_ratio_ex(clamp(mat_diffuse_s + max(mat_f0_s - vec3f(0.04), vec3f(0.0)) * (1.0 / 0.96), vec3f(0.0), vec3f(1.0)), coat_factor_sun, coat_ior_sun, coat_dark_sun)"};
           let eon_diff_s = openpbr_eon_diffuse_brdf_pi(mat_diffuse_s, eon_rough_sun, no_l, no_v, dot(sun_dir, direction));
-          // OpenPBR 1.1 / Cycles Principled v2 rough-dielectric diffuse transmittance using the already-sampled
-          // height-correlated Smith GGX sun_dfg LUT (0 extra texture reads, matches Phase 2 IBL & Cycles main.glossCol
-          // to <0.0015 across grazing rough dielectrics; partial metals cap dielectric F0 at 0.04).
           let f0_max_s = max(mat_f0_s.r, max(mat_f0_s.g, mat_f0_s.b));
           let diff_f0_s = mix(mat_f0_s, min(mat_f0_s, vec3f(0.04)), smoothstep(0.08, 0.12, f0_max_s));
           var sun_diff_spec_e = select(vec3f(0.0),environment_dfg_multi_scatter_f90(sun_dfg, diff_f0_s,base_f90),base_f90>0.0);
-          if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5 && f0_max_s <= 0.12) {
+          ${fastSplit ? "" : `if (tf_weight_sun > 0.0 && tf_nm_sun > 0.5 && f0_max_s <= 0.12) {
             sun_diff_spec_e = F_ThinFilm_Airy(no_v, tf_ior_sun, tf_nm_sun, sun_diff_spec_e, diff_f0_s, tf_weight_sun);
-          }
+          }`}
           let sun_diff_trans = select(
             environment_ibl_diffuse_energy(sun_diff_spec_e),
             clamp(vec3f(1.0) - sun_f, vec3f(0.0), vec3f(1.0)),
@@ -4535,12 +4657,12 @@ fn main(
           let diff_brdf = eon_diff_s * sun_coat_tir * sun_diff_trans * RECIPROCAL_PI;
           var diff_term = diff_brdf * (no_l * vis);
           var transmitted = vec3f(0.0);
-          if (has_sub && vis > 0.0) {
+          ${fastSplit ? "" : `if (has_sub && vis > 0.0) {
             let scattered = sub_tint * (sub_val * RECIPROCAL_PI);
             let v2 = vis * vis;
             diff_term = mix(scattered, diff_brdf, v2 * v2) * (no_l * vis);
             transmitted = incident * scattered * mix(vis, 1.0, 0.15 * (1.0 - sub_thick)) * base_atten_sun;
-          }
+          }`}
           let fuzz_sun_rad = incident * (no_l * vis) * fuzz_brdf_sun;
           let coat_sun_rad = select(vec3f(0.0), incident * (coat_no_l * vis * coat_fuzz_atten_sun) * coat_brdf, has_coat);
           let contrib = (incident * diff_term + incident * (no_l * vis) * spec_b) * base_atten_sun +
@@ -4590,13 +4712,17 @@ fn main(
     var diffuse = vec3f(0.0);${T("\n    var diffuse_env = vec3f(0.0);")}
     let n_dot_v = saturate(dot(normal, direction));
     var reflection = reflect(-direction, ${independentSource ? "independent_glossy_n" : "normal"});
-    if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+    ${
+      fastSplit
+        ? ""
+        : `if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
       let s2_aniso = closure_pool_load_slab2(env_s1);
       let aniso_s = closure_slab2_anisotropy_strength(s2_aniso);
       if (aniso_s > 1.0e-3) {
         aniso_s_p3 = aniso_s;
         aniso_t_p3 = openpbr_orthonormal_tangent(normal, closure_slab2_aniso_tangent(s2_aniso, vec3f(0.0)));
       }
+    }`
     }
     let inv_half_gi_scale = 1.0 / clamp(settings.camera_position_exposure.w, 1.0e-4, 1.0e4);
 
@@ -4742,9 +4868,10 @@ fn main(
       let gi_has_spec = gi_active && gi_valid > 1.0e-4;
       if (gi_has_spec) {
         radiance = vec3f(half_gi.spec_sky.rgb) * inv_half_gi_scale;${T("\n        t_rad_env = min(vec3f(half_gi.env_spec.rgb) * inv_half_gi_scale, radiance);")}
-        if (aniso_s_p3 > 1.0e-3) {
-          // 5-tap Cauchy-quantile anisotropic GGX IBL streak along major rough tangent T at minor roughness sqrt(alpha_y):
-          // replaces distorted 1-tap bent_n retro-reflection while fusing sky taps (r.y >= 0) with GI bounce (r.y < 0).
+        ${
+          fastSplit
+            ? ""
+            : `if (aniso_s_p3 > 1.0e-3) {
           let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
           let sigma_t = sqrt(max(aa_aniso.x * aa_aniso.x - aa_aniso.y * aa_aniso.y, 0.0));
           let r_minor = clamp(sqrt(aa_aniso.y), 0.02, 1.0);
@@ -4765,13 +4892,18 @@ fn main(
           let env_aniso_rad = aniso_acc / max(aniso_w, 1.0e-4);
           let aniso_blend = clamp(aniso_s_p3 * 0.92, 0.0, 0.95);
           radiance = mix(radiance, env_aniso_rad, aniso_blend);${T("\n          t_rad_env = mix(t_rad_env, env_aniso_rad, aniso_blend);")}
+        }`
         }
         if (gi_fade < 0.9999) {
           let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
           radiance = mix(env_rad*base_screen_spec, radiance, gi_fade);${T("\n          t_rad_env = mix(env_rad*base_screen_spec, t_rad_env, gi_fade);")}
         }
       } else {
-        if (aniso_s_p3 > 1.0e-3) {
+        ${
+          fastSplit
+            ? `let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+        radiance = env_rad * select(base_screen_spec, max(gi_spec_vis-(1.0-base_screen_spec)*(1.0-gi_fade),0.0), gi_active);`
+            : `if (aniso_s_p3 > 1.0e-3) {
           let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
           let sigma_t = sqrt(max(aa_aniso.x * aa_aniso.x - aa_aniso.y * aa_aniso.y, 0.0));
           let r_minor = clamp(sqrt(aa_aniso.y), 0.02, 1.0);
@@ -4789,6 +4921,7 @@ fn main(
         } else {
           let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
           radiance = env_rad * select(base_screen_spec, max(gi_spec_vis-(1.0-base_screen_spec)*(1.0-gi_fade),0.0), gi_active);${T("\n          t_rad_env = radiance;")}
+        }`
         }
       }
     } else {
@@ -4864,7 +4997,10 @@ fn main(
     // matching Cycles Principled BSDF without double-subtracting metallic reflectance (revert bit 5 = old mat_f0).
     let diff_f0 = select(min(mat_f0, vec3f(0.04)), mat_f0, (settings.source_payload.x & 32u) != 0u);
     var diff_spec_e_p2 = select(vec3f(0.0),environment_dfg_multi_scatter_f90(dfg_p2, diff_f0,base_f90),base_f90>0.0);
-    if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u) {
+    ${
+      fastSplit
+        ? ""
+        : `if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u) {
       let tf_nm_p2 = closure_slab1_thin_film_nm(env_s1);
       if (tf_nm_p2 > 0.5) {
         let s2_tf_p2 = closure_pool_load_slab2(env_s1);
@@ -4874,9 +5010,10 @@ fn main(
           diff_spec_e_p2 = F_ThinFilm_Airy(n_dot_v, tf_ior_p2, tf_nm_p2, diff_spec_e_p2, diff_f0, tf_w_p2);
         }
       }
+    }`
     }
     var diff_energy_p2 = environment_ibl_diffuse_energy(diff_spec_e_p2);
-    if (!revert_m1_openpbr) {
+    if (!revert_m1_openpbr${fastSplit ? " && tile_eon_active" : ""}) {
       let eon_r_p2 = closure_pool_eon_roughness(pixel);
       if (eon_r_p2 > 1.0e-4) {
         diff_energy_p2 *= environment_eon_diffuse_ratio(mat_diffuse, n_dot_v, eon_r_p2);
@@ -4885,7 +5022,10 @@ fn main(
     ${independentSource ? "if (independent_kind!=0u) {diff_energy_p2=vec3f(1.0);}" : ""}
     diffuse *= diff_energy_p2;${T("\n    diffuse_env *= diff_energy_p2;")}
 
-    if ((HAS_COAT && has_coat) || (HAS_TRANSLUCENCY && has_translucent && env_s1.valid)) {
+    ${
+      fastSplit
+        ? `let fuzz_ibl_p2 = vec3f(0.0);`
+        : `if ((HAS_COAT && has_coat) || (HAS_TRANSLUCENCY && has_translucent && env_s1.valid)) {
       let s1_p2 = env_s1;
       if (HAS_COAT && has_coat) {
         let wc_p2 = deferred_decode_water_coat(flags);
@@ -5001,14 +5141,11 @@ fn main(
         let e_fz_p2 = openpbr_fuzz_directional_albedo(n_dot_v, fr_p2);
         let fz_max_p2 = max(fc_p2.r, max(fc_p2.g, fc_p2.b));
         fuzz_atten_p3 = clamp(1.0 - fw_p2 * fz_max_p2 * e_fz_p2, 0.0, 1.0);
-        // Zeltner et al. (SIGGRAPH 2022) / OpenPBR 1.1 microfiber sheen hemispherical IBL:
-        // preserves exact 1.000 White Furnace while attenuating base by reduce_max(weight * color * R).
-        // Same geometry visibility ownership as the base diffuse lobe: screen AO
-        // only unconditioned analytic environment; sampled incident GI remains unmodified by screen AO.
         let fuzz_irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
         let fuzz_env_rad = ${gi ? "mix(fuzz_irr_env * (ao_fallback_unconditioned*native_diffuse_multi_bounce(ao,fc_p2)+ao_fallback_conditioned*native_diffuse_multi_bounce(mat_occ,fc_p2)), gi_diffuse_rgb * native_diffuse_multi_bounce(mat_occ,fc_p2), gi_weight)" : "fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2)"};
         fuzz_ibl_p2 = fc_p2 * (fw_p2 * e_fz_p2) * fuzz_env_rad;
       }
+    }`
     }
     if (lighting_mode == 2u) {
       let diff_total_p2 = diffuse * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2;
@@ -5125,7 +5262,10 @@ fn main(
     var tf_w_p3 = 0.0;
     var tf_nm_p3 = 0.0;
     var tf_ior_p3 = 1.3;
-    if (!revert_m1_openpbr && env_s1.valid) {
+    ${
+      fastSplit
+        ? ""
+        : `if (!revert_m1_openpbr && env_s1.valid) {
       tf_nm_p3 = closure_slab1_thin_film_nm(env_s1);
       let s2_p3 = closure_pool_load_slab2(env_s1);
       tf_w_p3 = closure_slab2_thin_film_weight(env_s1, s2_p3);
@@ -5133,11 +5273,12 @@ fn main(
       if (s2_p3.valid) {
         f82_p3 = closure_slab2_f82_tint(s2_p3);
       }
+    }`
     }
     var spec_weight_p3 = select(vec3f(0.0),environment_dfg_f82_multi_scatter_f90(dfg, mat_f0_p3, f82_p3, n_dot_v_p3, mat_roughness,base_f90),base_f90>0.0);
-    if (tf_w_p3 > 0.0 && tf_nm_p3 > 0.5) {
+    ${fastSplit ? "" : `if (tf_w_p3 > 0.0 && tf_nm_p3 > 0.5) {
       spec_weight_p3 = F_ThinFilm_Airy(n_dot_v_p3, tf_ior_p3, tf_nm_p3, spec_weight_p3, mat_f0_p3, tf_w_p3);
-    }
+    }`}
     ${independentSource ? `if (independent_kind!=0u) {
       // True single-scatter no-Fresnel directional albedo for the original
       // independently weighted Glossy closure. Directional incident reconstruction
@@ -5351,6 +5492,28 @@ fn main(
 ${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, t_sun_spec, t_env_diff, t_gi_diff, t_env_spec, t_gi_spec, select(0.0,1.0,local_visibility_complete));
 `)}  // Display HDR is not an incident-lighting cache. Alpha retains opaque coverage.
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
+  ${
+    fastSplit
+      ? `}
+  workgroupBarrier();
+  if (lid == 0u) {
+    let elo = atomicLoad(&wg_env_ext_lo);
+    let ehi = atomicLoad(&wg_env_ext_hi);
+    if ((elo | ehi) != 0u) {
+      let job = atomicAdd(&env_ext_jobs[3u], 1u);
+      let base = 4u + job * 3u;
+      if (base + 2u < arrayLength(&env_ext_jobs)) {
+        atomicStore(&env_ext_jobs[base], (tile_xy.x & 0xffffu) | ((tile_xy.y & 0xffffu) << 16u));
+        atomicStore(&env_ext_jobs[base + 1u], elo);
+        atomicStore(&env_ext_jobs[base + 2u], ehi);
+        let cnt = job + 1u;
+        atomicMax(&env_ext_jobs[0u], min(cnt, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
+        atomicMax(&env_ext_jobs[1u], (cnt + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE - 1}u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u);
+      }
+    }
+  }`
+      : ""
+  }
 }
 `;
 }

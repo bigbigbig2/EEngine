@@ -29,6 +29,7 @@ import {
 import {
   DEFERRED_SUN_SHADOW_MASK_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
+  OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
   OPAQUE_DEFERRED_GI_GAP_STATS_BINDING,
   OPAQUE_DEFERRED_GI_GAP_STATS_BYTES,
   OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING,
@@ -181,8 +182,12 @@ interface LocalPipelineEntry {
 
 interface EnvPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
+  readonly fastLayouts?: readonly GPUBindGroupLayout[];
+  readonly extLayouts?: readonly GPUBindGroupLayout[];
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
+  fastPipeline?: GPUComputePipeline;
+  extPipeline?: GPUComputePipeline;
   wavePipeline?: GPUComputePipeline;
 }
 
@@ -345,6 +350,8 @@ export class OpaqueDeferredLightingPass {
   private lightingTermsBuffer: GPUBuffer | null = null;
   private lightingTermsExtBuffer: GPUBuffer | null = null;
   private giGapStatsBuffer: GPUBuffer | null = null;
+  private envExtJobsBuffer: GPUBuffer | null = null;
+  private envExtJobsSize: [number, number] = [0, 0];
   lastGiGapStats: Readonly<{
     readonly commandId: number;
     readonly unresolvedGapPixels: number;
@@ -3112,6 +3119,41 @@ export class OpaqueDeferredLightingPass {
     this.destroyHalfGiEnvTargets(immediate);
   }
 
+  private ensureEnvExtJobsBuffer(groupsX: number, groupsY: number): GPUBuffer {
+    const bytes = Math.max(64, (4 + Math.max(1, groupsX * groupsY) * 3) * 4);
+    if (
+      this.envExtJobsBuffer === null ||
+      this.envExtJobsBuffer.size < bytes ||
+      this.envExtJobsSize[0] !== groupsX ||
+      this.envExtJobsSize[1] !== groupsY
+    ) {
+      this.releaseTracked(this.envExtJobsBuffer);
+      this.envExtJobsBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "Opaque deferred/env-gi extended-closure tile jobs",
+          size: bytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        }),
+        bytes,
+        "Opaque deferred/env-gi extended-closure tile jobs",
+        "OpaqueDeferredLighting",
+        "work-cache"
+      );
+      this.envExtJobsSize = [groupsX, groupsY];
+      this.bindGroups.clear();
+    }
+    return this.envExtJobsBuffer;
+  }
+
+  private destroyEnvExtJobsBuffer(immediate = false): void {
+    if (this.envExtJobsBuffer !== null) {
+      this.releaseTracked(this.envExtJobsBuffer, immediate);
+      this.envExtJobsBuffer = null;
+      this.envExtJobsSize = [0, 0];
+      this.bindGroups.clear();
+    }
+  }
+
   private prepareEnv(
     profile: OpaqueDeferredLightingDescriptorProfile,
     priority = PipelineCompilationPriority.Normal
@@ -3121,12 +3163,16 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, source, constants } = this.buildEnvResources(profile);
+    const built = this.buildEnvResources(profile);
+    const { layouts, fastLayouts, extLayouts, source, fastSource, extSource, constants } = built;
+    const useSplit = fastLayouts !== undefined && extLayouts !== undefined && fastSource !== undefined && extSource !== undefined;
     const entry: EnvPipelineEntry = {
       layouts,
+      ...(fastLayouts !== undefined ? { fastLayouts } : {}),
+      ...(extLayouts !== undefined ? { extLayouts } : {}),
       ready: Promise.resolve()
     };
-    const ready = Promise.all([
+    const jobs: Promise<GPUComputePipeline | undefined>[] = [
       this.compileComputePipeline(
         `Opaque deferred env-gi/${key}`,
         layouts,
@@ -3140,11 +3186,31 @@ export class OpaqueDeferredLightingPass {
         source,
         priority,
         { ...constants, CLOSURE_WAVE_SPILL: 1 }
-      )
-    ])
-      .then(([pipeline, wavePipeline]) => {
+      ),
+      ...(useSplit
+        ? [
+            this.compileComputePipeline(
+              `Opaque deferred env-gi-fast/${key}`,
+              fastLayouts,
+              fastSource,
+              priority
+            ),
+            this.compileComputePipeline(
+              `Opaque deferred env-gi-ext/${key}`,
+              extLayouts,
+              extSource,
+              priority,
+              constants
+            )
+          ]
+        : [])
+    ];
+    const ready = Promise.all(jobs)
+      .then(([pipeline, wavePipeline, fastPipeline, extPipeline]) => {
         entry.pipeline = pipeline;
         entry.wavePipeline = wavePipeline;
+        entry.fastPipeline = fastPipeline;
+        entry.extPipeline = extPipeline;
       })
       .catch((error) => {
         if (this.envPipelines.get(key) === entry) {
@@ -3234,7 +3300,11 @@ export class OpaqueDeferredLightingPass {
 
   private buildEnvResources(profile: OpaqueDeferredLightingDescriptorProfile): {
     readonly layouts: GPUBindGroupLayout[];
+    readonly fastLayouts?: GPUBindGroupLayout[];
+    readonly extLayouts?: GPUBindGroupLayout[];
     readonly source: string;
+    readonly fastSource?: string;
+    readonly extSource?: string;
     readonly constants: Record<string, GPUPipelineConstantValue>;
   } {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
@@ -3322,11 +3392,31 @@ export class OpaqueDeferredLightingPass {
     const allowCoat = profile.hasCoat !== false;
     const allowTranslucency = profile.hasTranslucency !== false;
     const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
+    const useSplit = profile.lightingTerms !== true && profile.debugView !== true;
+    const g1Layout = this.device.createBindGroupLayout({ entries: envG1 });
     return {
       layouts: [
         this.device.createBindGroupLayout({ entries: envG0 }),
-        this.device.createBindGroupLayout({ entries: envG1 })
+        g1Layout
       ],
+      ...(useSplit
+        ? {
+            fastLayouts: [
+              this.device.createBindGroupLayout({
+                entries: [...envG0, rw(OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING)]
+              }),
+              g1Layout
+            ],
+            extLayouts: [
+              this.device.createBindGroupLayout({
+                entries: [...envG0, read(OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING)]
+              }),
+              g1Layout
+            ],
+            fastSource: opaqueDeferredEnvGiWgsl(profile, "", this.useF16, "fast"),
+            extSource: opaqueDeferredEnvGiWgsl(profile, "", this.useF16, "ext")
+          }
+        : {}),
       source: opaqueDeferredEnvGiWgsl(profile, "", this.useF16),
       constants: {
         HAS_COAT: allowCoat ? 1 : 0,
@@ -5057,14 +5147,46 @@ export class OpaqueDeferredLightingPass {
       layout: compiledEnv.layouts[1]!,
       entries: envG1Entries
     });
-    const pass = beginNativeComputePass(encoder, 345, {
-      label: "Opaque deferred/GI & environment"
-    });
-    pass.setPipeline(compiledEnv.pipeline!);
-    pass.setBindGroup(0, envG0);
-    pass.setBindGroup(1, envG1);
-    pass.dispatchWorkgroups(groupsX, groupsY);
-    pass.end();
+    const canSplitEnv =
+      !lightingTerms &&
+      !debugView &&
+      compiledEnv.fastPipeline !== undefined &&
+      compiledEnv.extPipeline !== undefined &&
+      compiledEnv.fastLayouts !== undefined &&
+      compiledEnv.extLayouts !== undefined;
+    if (canSplitEnv) {
+      const envExtBuf = this.ensureEnvExtJobsBuffer(groupsX, groupsY);
+      this.device.queue.writeBuffer(envExtBuf, 0, LOCAL_VSM_INDIRECT_RESET);
+      const envFastG0 = this.bindGroups.create(this.device, {
+        layout: compiledEnv.fastLayouts![0]!,
+        entries: [...envG0Entries, { binding: OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING, resource: { buffer: envExtBuf } }]
+      });
+      const envExtG0 = this.bindGroups.create(this.device, {
+        layout: compiledEnv.extLayouts![0]!,
+        entries: [...envG0Entries, { binding: OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING, resource: { buffer: envExtBuf } }]
+      });
+      const pass = beginNativeComputePass(encoder, 345, {
+        label: "Opaque deferred/GI & environment"
+      });
+      pass.setPipeline(compiledEnv.fastPipeline!);
+      pass.setBindGroup(0, envFastG0);
+      pass.setBindGroup(1, envG1);
+      pass.dispatchWorkgroups(groupsX, groupsY);
+      pass.setPipeline(compiledEnv.extPipeline!);
+      pass.setBindGroup(0, envExtG0);
+      pass.setBindGroup(1, envG1);
+      pass.dispatchWorkgroupsIndirect(envExtBuf, 0);
+      pass.end();
+    } else {
+      const pass = beginNativeComputePass(encoder, 345, {
+        label: "Opaque deferred/GI & environment"
+      });
+      pass.setPipeline(compiledEnv.pipeline!);
+      pass.setBindGroup(0, envG0);
+      pass.setBindGroup(1, envG1);
+      pass.dispatchWorkgroups(groupsX, groupsY);
+      pass.end();
+    }
     if (lightingTerms) {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
     }
@@ -5195,6 +5317,7 @@ export class OpaqueDeferredLightingPass {
     this.dummyDepthPyramidView = null;
     this.destroyHalfGiTargets(true);
     this.destroyGiGapStatsBuffer(true);
+    this.destroyEnvExtJobsBuffer(true);
     this.releaseTracked(this.dummyGiOctTexture, true);
     this.dummyGiOctTexture = null;
     this.dummyGiOctView = null;
