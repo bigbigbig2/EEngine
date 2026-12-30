@@ -147,6 +147,7 @@ export interface RefractiveCausticsEncodeInput {
   readonly disableDemandCulling?: boolean;
   readonly preCulledCasterCount?: number;
   readonly preCulledEmitterCount?: number;
+  readonly staticCacheKey?: string;
 }
 
 export interface CausticWorldPhotonProduct {
@@ -283,6 +284,7 @@ export class RefractiveCausticsPass {
   private alphaContinuation: RefractiveCausticsAlphaContinuation | null = null;
   private alphaContinuationPending: Promise<void> | null = null;
   private alphaContinuationKey = "";
+  private lastStaticPhotonKey: string | null = null;
   private alphaTelemetry: CausticsAlphaContinuationTelemetry = {
     active: false,
     maxPhotons: 0,
@@ -539,6 +541,7 @@ export class RefractiveCausticsPass {
 
   /** Strictly releases all GPU buffers (`0 B`) when no refractive casters are active. */
   releaseResources(immediate = false): void {
+    this.lastStaticPhotonKey = null;
     this.retireAlphaContinuation();
     this.releaseTracked(this.zeroClosurePool,immediate);this.zeroClosurePool=null;
     this.releaseTracked(this.zeroFog,immediate);this.releaseTracked(this.zeroAir,immediate);this.releaseTracked(this.zeroAirTexture,immediate);this.zeroFog=null;this.zeroAir=null;this.zeroAirTexture=null;this.zeroAirSampler=null;
@@ -1390,15 +1393,43 @@ export class RefractiveCausticsPass {
     }
 
     const emitterChunks = Math.max(1, Math.ceil(emitters.length / REFRACTIVE_CAUSTICS_MAX_EMITTERS));
+    const prevAccumBuf = this.accumBuf;
     const { accumBuf, tileWordsBuf, indirectBuf, activeTilesView, paramsBuf, paramStride, fallbackRt2Tex } =
       this.ensureResources(input.width, input.height, emitterChunks);
+    if (accumBuf !== prevAccumBuf) {
+      this.lastStaticPhotonKey = null;
+    }
     const hasNormalRt2 = input.deferredRt2 != null && !input.revertSingleUnionGrid;
-    input.command.writeBuffer(indirectBuf, 0, CAUSTIC_INDIRECT_INIT.buffer, 0, CAUSTIC_INDIRECT_BYTES);
-
-    input.command.gpu_encoder.clearBuffer(accumBuf, 0, this.accumBytes);
-    input.command.gpu_encoder.clearBuffer(tileWordsBuf, 0, this.tileWordsBytes);
     const sourceLease=input.worldSourceLease??0;
     const worldRequested=sourceLease>0&&input.deferResolve===true;
+    const anyRectEmitter = emitters.some((emitter) => emitter.rectNormal !== undefined);
+    const canCacheStaticPhotons =
+      !worldRequested &&
+      !anyRectEmitter &&
+      input.staticCacheKey !== undefined &&
+      input.staticCacheKey.length > 0 &&
+      !withWpo &&
+      !partial;
+    let fullStaticPhotonKey: string | null = null;
+    if (canCacheStaticPhotons) {
+      const parts: string[] = [
+        input.staticCacheKey!,
+        String(input.width),
+        String(input.height),
+        String(finalGridDim),
+        String(Number(hasNormalRt2)),
+        String(Number(input.hasMaskedMaterials === true || input.coverageMaterials != null)),
+        String(input.preExposure),
+        String(emitters.length)
+      ];
+      for (const e of emitters) {
+        parts.push(
+          `${e.origin[0]},${e.origin[1]},${e.origin[2]},${e.basisDir[0]},${e.basisDir[1]},${e.basisDir[2]},${e.spanU},${e.spanV},${e.maxTraceOrRangeM},${e.radiometry[0]},${e.radiometry[1]},${e.radiometry[2]},${Number(e.isPunctual)}`
+        );
+      }
+      fullStaticPhotonKey = parts.join("|");
+    }
+    const staticPhotonCacheHit = fullStaticPhotonKey !== null && this.lastStaticPhotonKey === fullStaticPhotonKey;
     const worldArena=this.ensureWorldArena(input.command,emitters,finalGridDim,sourceLease,input.worldPhotonBudgetBytes??0,thresholdCulledEmitterCount+culledIlluminatedCasterCount+(input.unsupportedWorldCasterCount??0));
     const mediumEntries=this.mediumBindings(input);
 
@@ -1415,6 +1446,33 @@ export class RefractiveCausticsPass {
         ? this.ensureAlphaContinuation(totalPhotons, coverage.materials.capacity, geometry.bankCount, withWpo, partial,physicalWorld)
         : null;
     let totalAlphaSlices = 0;
+    if (staticPhotonCacheHit) {
+      const batch = emitters.slice(0, Math.min(REFRACTIVE_CAUSTICS_MAX_EMITTERS, emitters.length));
+      const packed = packRefractiveCausticsParams(
+        {
+          viewProjection: input.viewProjection,
+          inverseViewProjection: input.inverseViewProjection,
+          cameraPosition: input.cameraPosition,
+          preExposure: input.preExposure,
+          width: input.width,
+          height: input.height,
+          gridDim: finalGridDim,
+          flags: (hasNormalRt2 ? 1 : 0) | (((input.receiverFrameIndex ?? 0) & 127) << 16),
+          sampleSeed: 0,
+          sourceLease,
+          sourceJobBase: 0,
+          sunTanRadius: input.sunTanRadius,
+          sourceHasAir: !!input.sourceAir,
+          sourceClouds: input.sourceClouds,
+          emitters: batch
+        },
+        this.paramsData
+      );
+      input.command.writeBuffer(paramsBuf, 0, packed, 0, REFRACTIVE_CAUSTICS_PARAMS_BYTES);
+    } else {
+    input.command.writeBuffer(indirectBuf, 0, CAUSTIC_INDIRECT_INIT.buffer, 0, CAUSTIC_INDIRECT_BYTES);
+    input.command.gpu_encoder.clearBuffer(accumBuf, 0, this.accumBytes);
+    input.command.gpu_encoder.clearBuffer(tileWordsBuf, 0, this.tileWordsBytes);
     if (alphaOwner === null && !hasMask) {
       this.alphaTelemetry = {
         active: false,
@@ -1555,6 +1613,22 @@ export class RefractiveCausticsPass {
           };
         }
       }
+    }
+    if (fullStaticPhotonKey !== null) {
+      const committedKey = fullStaticPhotonKey;
+      this.lastStaticPhotonKey = committedKey;
+      (
+        input.command as {
+          readonly onAborted?: { addOne(cb: () => void): void };
+        }
+      ).onAborted?.addOne(() => {
+        if (this.lastStaticPhotonKey === committedKey) {
+          this.lastStaticPhotonKey = null;
+        }
+      });
+    } else {
+      this.lastStaticPhotonKey = null;
+    }
     }
 
     const pendingRecord = Object.freeze({

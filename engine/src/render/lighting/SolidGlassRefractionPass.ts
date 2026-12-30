@@ -164,6 +164,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly coverageMaterials?: ActiveCoverageMaterials | null;
   /** True when the active scene publication contains alpha-tested materials. */
   readonly hasMaskedMaterials?: boolean;
+  /** Monotonic frame index for temporal 2x1 checkerboard off-screen glass tracing. */
+  readonly frameIndex?: number;
 }
 
 export class SolidGlassRefractionPass {
@@ -1190,7 +1192,8 @@ export class SolidGlassRefractionPass {
         revertSingleLayer: revert,
         prevViewProjection: input.prevViewProjection ?? null,
         hasReflVirtualMotionIn: input.reflectionVirtualMotion != null,
-        revertOpticalVmotion: input.revertOpticalVmotion === true
+        revertOpticalVmotion: input.revertOpticalVmotion === true,
+        frameIndex: input.frameIndex
       } as const;
     const packed = packSolidGlassParams(
       {
@@ -1491,6 +1494,7 @@ export class SolidGlassRefractionPass {
         tracePass.setBindGroup(0, traceG0);
         tracePass.setBindGroup(1, traceG1);
         tracePass.dispatchWorkgroupsIndirect(res.indirectArgsBuf, 0);
+        tracePass.end();
         if (
           reflCompactBufs !== null &&
           reflSortEntry?.prefixPipeline !== undefined &&
@@ -1501,18 +1505,21 @@ export class SolidGlassRefractionPass {
           reflTraceG0 !== null &&
           reflTraceG1 !== null
         ) {
-          tracePass.setPipeline(reflSortEntry.prefixPipeline);
-          tracePass.setBindGroup(0, reflPrefixG0);
-          tracePass.dispatchWorkgroups(1);
-          tracePass.setPipeline(reflSortEntry.scatterPipeline);
-          tracePass.setBindGroup(0, reflScatterG0);
-          tracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_SCATTER_ARGS_OFFSET);
-          tracePass.setPipeline(reflCompactEntry.pipeline);
-          tracePass.setBindGroup(0, reflTraceG0);
-          tracePass.setBindGroup(1, reflTraceG1);
-          tracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_TRACE_ARGS_OFFSET);
+          const reflTracePass = beginNativeComputePass(input.command.gpu_encoder, 386, {
+            label: "Transparency/SolidGlassReflCompact"
+          });
+          reflTracePass.setPipeline(reflSortEntry.prefixPipeline);
+          reflTracePass.setBindGroup(0, reflPrefixG0);
+          reflTracePass.dispatchWorkgroups(1);
+          reflTracePass.setPipeline(reflSortEntry.scatterPipeline);
+          reflTracePass.setBindGroup(0, reflScatterG0);
+          reflTracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_SCATTER_ARGS_OFFSET);
+          reflTracePass.setPipeline(reflCompactEntry.pipeline);
+          reflTracePass.setBindGroup(0, reflTraceG0);
+          reflTracePass.setBindGroup(1, reflTraceG1);
+          reflTracePass.dispatchWorkgroupsIndirect(reflCompactBufs.indirectBuf, SOLID_GLASS_REFL_TRACE_ARGS_OFFSET);
+          reflTracePass.end();
         }
-        tracePass.end();
       }
 
       const shadePass = beginNativeComputePass(input.command.gpu_encoder, 386, {

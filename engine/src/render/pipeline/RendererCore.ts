@@ -7383,18 +7383,11 @@ export class Renderer {
       ];
       if (!bootstrapShading && (hasLit || scene.volumetrics.enabled)) {
         const publication = localLightPublication(environment.lights);
-        // Use direct linear list (mode = 1, 0 GPU cluster dispatches!) for <= 2 lights, unshadowed
-        // <= 16 direct lights, or MegaLightsV2 <= 128 lights (StochRayGen already reads linear list
-        // directly for n <= 128, eliminating 0.57 ms dead 3D cluster binning on 64-light halls!).
         const lightCount = publication.ids.length;
-        const megaLightsUsesLinear =
-          !captureAmortizationOff("revert.m2-megalights-roofline") &&
-          !scene.volumetrics.enabled &&
-          lightCount <= 128 &&
-          (lightCount > 16 || environment.lights.hasShadowedRectAreaLights);
-        const modeADirect = lightCount <= 16 && !scene.volumetrics.enabled;
+        // Linear list (mode = 1, 0 GPU cluster dispatches) for <= 16 lights; 3D clustered frustum binning
+        // (mode = 2) for > 16 lights so dense multi-light scenes cull out-of-range lights per 32x32x24 cluster.
         const localLightMode: 0 | 1 | 2 =
-          lightCount === 0 ? 0 : lightCount <= 2 || modeADirect || megaLightsUsesLinear ? 1 : 2;
+          lightCount === 0 ? 0 : lightCount <= 16 && !scene.volumetrics.enabled ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled

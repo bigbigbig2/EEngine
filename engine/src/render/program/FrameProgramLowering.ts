@@ -2982,7 +2982,12 @@ function compileSceneGraph(
             sourceClouds: request.clouds === true,
             sunSourceRevision: pe.celestialRevision,
             receiverFrameIndex: f.frameIndex,
-            unsupportedWorldCasterCount: f.unsupportedWorldCausticCasterCount ?? 0
+            unsupportedWorldCasterCount: f.unsupportedWorldCausticCasterCount ?? 0,
+            staticCacheKey:
+              !f.hasMovingInstances &&
+              f.view.environment.scene.physical_environment.weather.snapshot().enabled !== true
+                ? `${f.sceneRevision}/${f.instanceRevision}/${f.runtime.shadingPublication.revision}/${f.camera.viewMatrix.join(",")}/${f.camera.projectionMatrix.join(",")}`
+                : undefined
           });
           encoded = causticResult.encoded;
         }
@@ -3540,7 +3545,8 @@ function compileSceneGraph(
             enableStaticOpticalHistory:captureAmortizationOff("transport.enable-static-optical-history"),
             reflectionVirtualMotion: reflVmotionTex,
             opticalVirtualMotionOut: opticalVmotionOutTex,
-            revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion")
+            revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion"),
+            frameIndex: f.frameIndex
           }) ?? false;
         if (!encoded) {
           command.gpu_encoder.copyTextureToTexture(

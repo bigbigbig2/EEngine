@@ -1647,9 +1647,7 @@ fn ml_eval_rect_analytic_fast_src(
   normal: vec3f,
   view_dir: vec3f,
   mat_diff: vec3f,
-  mat_f0: vec3f,
-  roughness: f32,
-  ltc_s: LtcSample,
+  rect_inv_m: vec4f,
   diff_trans_cached: vec3f,
   spec_f_cached: vec3f,
   rough_diel: bool,
@@ -1658,16 +1656,19 @@ fn ml_eval_rect_analytic_fast_src(
 ) {
   let d_center = -to_point;
   let behind = dot(d_center, cross(src.right_half, src.up_half)) < 0.0;
+  let f_diff = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, vec4f(1.0, 0.0, 0.0, 1.0), behind, true), 0.0);
+  var f_spec = f_diff;
+  if (!rough_diel) {
+    f_spec = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, rect_inv_m, behind, false), 0.0);
+  }
+  if (f_diff <= 0.0 && f_spec <= 0.0) {
+    return;
+  }
   ${authoredLeFast}
   let vis_dir = native_safe_normal(closest_q - world_pos, normal);
   let light_col = rect_le_f * range_window * light_quadratic_smooth_factor(dot(d_center, d_center), src.quadratic_smooth) * ml_direct_visibility(normal, vis_dir);
-  let f_diff = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, vec4f(1.0, 0.0, 0.0, 1.0), behind, true), 0.0);
   if (f_diff > 0.0) {
     *diff_acc += light_col * (mat_diff * diff_trans_cached) * f_diff;
-  }
-  var f_spec = f_diff;
-  if (!rough_diel) {
-    f_spec = max(ltc_eval_rect_world(d_center, src.right_half, src.up_half, normal, view_dir, ltc_s.inv_m, behind, false), 0.0);
   }
   if (f_spec > 0.0) {
     *spec_acc += light_col * spec_f_cached * f_spec;
@@ -1677,105 +1678,132 @@ fn ml_eval_rect_analytic_fast_src(
 }
 
 const ML_HALF_VSM_UPSAMPLE_WGSL = /* wgsl */ `
+fn ml_vsm_corner_w(
+  hi: u32,
+  hnp: u32,
+  bw: f32,
+  rz: f32,
+  inv_rz: f32,
+  det_gn: vec3f,
+  best_idx: ptr<function, u32>,
+  best_err: ptr<function, f32>
+) -> f32 {
+  let mword = det_vsm_vis[3u * hnp + hi];
+  if (mword == 0u) {
+    return 0.0;
+  }
+  let rz_c = unpack2x16float(mword & 0xffffu).x;
+  let gn_c = deferred_unpack_oct8(mword >> 16u);
+  let rel_z = abs(rz_c - rz) * inv_rz;
+  let nd = dot(gn_c, det_gn);
+  let err = rel_z * 25.0 + (1.0 - max(nd, -1.0));
+  if (err < *best_err) {
+    *best_err = err;
+    *best_idx = hi;
+  }
+  if (rel_z < 0.035 && nd > 0.85) {
+    return max(bw, 0.01) * (1.0 - rel_z * 20.0);
+  }
+  return 0.0;
+}
+
 fn ml_sample_half_vsm_vis(pixel: vec2u, dims: vec2u, rz: f32, det_gn: vec3f, local_shadow_cnt: u32) -> vec3u {
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
   let hnp = half_dims.x * half_dims.y;
-  let v_words = (min(local_shadow_cnt, 12u) + 3u) >> 2u;
+  let cnt = min(local_shadow_cnt, 12u);
+  let v_words = (cnt + 3u) >> 2u;
   let hmax = vec2i(half_dims) - vec2i(1);
   let hp_f = (vec2f(pixel) - vec2f(0.5)) * 0.5;
   let h0 = vec2i(floor(hp_f));
   let hf = clamp(hp_f - vec2f(h0), vec2f(0.0), vec2f(1.0));
   let inv_rz = 1.0 / max(rz, 1.0e-5);
 
-  var ws = vec4f(0.0);
-  var idxs = vec4u(0u);
-  var compat_cnt = 0u;
-  var best_idx = 0u;
+  let x0 = u32(clamp(h0.x, 0, hmax.x));
+  let x1 = u32(clamp(h0.x + 1, 0, hmax.x));
+  let y0 = u32(clamp(h0.y, 0, hmax.y)) * half_dims.x;
+  let y1 = u32(clamp(h0.y + 1, 0, hmax.y)) * half_dims.x;
+  let hi0 = y0 + x0;
+  let hi1 = y0 + x1;
+  let hi2 = y1 + x0;
+  let hi3 = y1 + x1;
+
+  var best_idx = hi0;
   var best_err = 1.0e30;
-  for (var c = 0u; c < 4u; c++) {
-    let dx = i32(c & 1u);
-    let dy = i32(c >> 1u);
-    let hc = clamp(h0 + vec2i(dx, dy), vec2i(0), hmax);
-    let hi = u32(hc.y) * half_dims.x + u32(hc.x);
-    idxs[c] = hi;
-    let mword = det_vsm_vis[3u * hnp + hi];
-    if (mword == 0u) {
-      continue;
-    }
-    let rz_c = unpack2x16float(mword & 0xffffu).x;
-    let gn_c = deferred_unpack_oct8(mword >> 16u);
-    let rel_z = abs(rz_c - rz) * inv_rz;
-    let nd = dot(gn_c, det_gn);
-    let err = rel_z * 25.0 + (1.0 - max(nd, -1.0));
-    if (err < best_err) {
-      best_err = err;
-      best_idx = hi;
-    }
-    if (rel_z < 0.035 && nd > 0.85) {
-      let bw = select(1.0 - hf.x, hf.x, dx == 1) * select(1.0 - hf.y, hf.y, dy == 1);
-      ws[c] = max(bw, 0.01) * (1.0 - rel_z * 20.0);
-      compat_cnt += 1u;
-    }
-  }
-  if (compat_cnt == 0u) {
+  let w0 = ml_vsm_corner_w(hi0, hnp, (1.0 - hf.x) * (1.0 - hf.y), rz, inv_rz, det_gn, &best_idx, &best_err);
+  let w1 = ml_vsm_corner_w(hi1, hnp, hf.x * (1.0 - hf.y), rz, inv_rz, det_gn, &best_idx, &best_err);
+  let w2 = ml_vsm_corner_w(hi2, hnp, (1.0 - hf.x) * hf.y, rz, inv_rz, det_gn, &best_idx, &best_err);
+  let w3 = ml_vsm_corner_w(hi3, hnp, hf.x * hf.y, rz, inv_rz, det_gn, &best_idx, &best_err);
+  let w_sum = w0 + w1 + w2 + w3;
+  if (w_sum <= 0.0) {
     if (best_err >= 1.0e29) {
       return vec3u(0xffffffffu);
     }
-    let v0 = det_vsm_vis[best_idx];
-    let v1 = select(0xffffffffu, det_vsm_vis[hnp + best_idx], v_words > 1u);
-    let v2 = select(0xffffffffu, det_vsm_vis[2u * hnp + best_idx], v_words > 2u);
-    return vec3u(v0, v1, v2);
+    return vec3u(
+      det_vsm_vis[best_idx],
+      select(0xffffffffu, det_vsm_vis[hnp + best_idx], v_words > 1u),
+      select(0xffffffffu, det_vsm_vis[2u * hnp + best_idx], v_words > 2u)
+    );
   }
-  let w_sum = ws.x + ws.y + ws.z + ws.w;
-  var c0 = array<u32, 4>(0u, 0u, 0u, 0u);
-  var c1 = array<u32, 4>(0u, 0u, 0u, 0u);
-  var c2 = array<u32, 4>(0u, 0u, 0u, 0u);
+
   var first_v0 = 0u;
   var first_v1 = 0u;
   var first_v2 = 0u;
-  var all_same = true;
   var has_first = false;
-  for (var c = 0u; c < 4u; c++) {
-    if (ws[c] > 0.0) {
-      let hi = idxs[c];
-      let v0 = det_vsm_vis[hi];
-      let v1 = select(0u, det_vsm_vis[hnp + hi], v_words > 1u);
-      let v2 = select(0u, det_vsm_vis[2u * hnp + hi], v_words > 2u);
-      c0[c] = v0;
-      c1[c] = v1;
-      c2[c] = v2;
-      if (!has_first) {
-        first_v0 = v0;
-        first_v1 = v1;
-        first_v2 = v2;
-        has_first = true;
-      } else if (v0 != first_v0 || v1 != first_v1 || v2 != first_v2) {
-        all_same = false;
-      }
-    }
+  var all_same = true;
+  if (w0 > 0.0) {
+    first_v0 = det_vsm_vis[hi0];
+    first_v1 = select(0u, det_vsm_vis[hnp + hi0], v_words > 1u);
+    first_v2 = select(0u, det_vsm_vis[2u * hnp + hi0], v_words > 2u);
+    has_first = true;
   }
-  if (all_same || compat_cnt == 1u) {
+  if (w1 > 0.0) {
+    let a0 = det_vsm_vis[hi1];
+    let a1 = select(0u, det_vsm_vis[hnp + hi1], v_words > 1u);
+    let a2 = select(0u, det_vsm_vis[2u * hnp + hi1], v_words > 2u);
+    if (!has_first) { first_v0 = a0; first_v1 = a1; first_v2 = a2; has_first = true; }
+    else if (a0 != first_v0 || a1 != first_v1 || a2 != first_v2) { all_same = false; }
+  }
+  if (w2 > 0.0 && all_same) {
+    let a0 = det_vsm_vis[hi2];
+    let a1 = select(0u, det_vsm_vis[hnp + hi2], v_words > 1u);
+    let a2 = select(0u, det_vsm_vis[2u * hnp + hi2], v_words > 2u);
+    if (!has_first) { first_v0 = a0; first_v1 = a1; first_v2 = a2; has_first = true; }
+    else if (a0 != first_v0 || a1 != first_v1 || a2 != first_v2) { all_same = false; }
+  }
+  if (w3 > 0.0 && all_same) {
+    let a0 = det_vsm_vis[hi3];
+    let a1 = select(0u, det_vsm_vis[hnp + hi3], v_words > 1u);
+    let a2 = select(0u, det_vsm_vis[2u * hnp + hi3], v_words > 2u);
+    if (!has_first) { first_v0 = a0; first_v1 = a1; first_v2 = a2; has_first = true; }
+    else if (a0 != first_v0 || a1 != first_v1 || a2 != first_v2) { all_same = false; }
+  }
+  if (all_same) {
     return vec3u(first_v0, first_v1, first_v2);
   }
   let inv_w = 1.0 / max(w_sum, 1.0e-6);
   var out0 = 0u;
   var out1 = 0u;
   var out2 = 0u;
-  let cnt = min(local_shadow_cnt, 12u);
   for (var s = 0u; s < cnt; s++) {
+    let plane_off = (s >> 2u) * hnp;
     let shift = (s & 3u) * 8u;
     var acc = 0.0;
     var is_stoch = false;
-    for (var c = 0u; c < 4u; c++) {
-      if (ws[c] > 0.0) {
-        let wval = select(select(c2[c], c1[c], s < 8u), c0[c], s < 4u);
-        let b = (wval >> shift) & 255u;
-        if (b == 255u) {
-          is_stoch = true;
-          break;
-        }
-        acc += f32(b) * ws[c];
-      }
+    if (w0 > 0.0) {
+      let b = (det_vsm_vis[plane_off + hi0] >> shift) & 255u;
+      if (b == 255u) { is_stoch = true; } else { acc += f32(b) * w0; }
+    }
+    if (!is_stoch && w1 > 0.0) {
+      let b = (det_vsm_vis[plane_off + hi1] >> shift) & 255u;
+      if (b == 255u) { is_stoch = true; } else { acc += f32(b) * w1; }
+    }
+    if (!is_stoch && w2 > 0.0) {
+      let b = (det_vsm_vis[plane_off + hi2] >> shift) & 255u;
+      if (b == 255u) { is_stoch = true; } else { acc += f32(b) * w2; }
+    }
+    if (!is_stoch && w3 > 0.0) {
+      let b = (det_vsm_vis[plane_off + hi3] >> shift) & 255u;
+      if (b == 255u) { is_stoch = true; } else { acc += f32(b) * w3; }
     }
     let packed = select(u32(clamp(round(acc * inv_w), 0.0, 254.0)), 255u, is_stoch);
     if (s < 4u) {
@@ -2193,13 +2221,11 @@ fn main(
       let base_eon = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && (settings.source_payload.x & 256u) == 0u);
       ${
         hasDetRect
-          ? `let nov_fast = clamp(dot(normal, view_dir), 0.001, 1.0);
-      let revert_m1_fast = (settings.source_payload.x & 256u) != 0u;
-      let rect_diff_trans = select(vec3f(1.0), openpbr_dielectric_diffuse_trans(mat_f0, mat_f0, nov_fast, roughness, false, revert_m1_fast, ml_base_f90), ml_base_f90 > 0.0);
-      let rect_rough_diel = roughness >= 0.72 && max(mat_f0.r, max(mat_f0.g, mat_f0.b)) <= 0.06;
+          ? `let rect_rough_diel = roughness >= 0.72 && max(mat_f0.r, max(mat_f0.g, mat_f0.b)) <= 0.06;
       var rect_ltc_ready = false;
-      var rect_ltc_s = LtcSample(vec4f(1.0, 0.0, 0.0, 1.0), vec2f(1.0, 0.0));
-      var rect_spec_f = mat_f0;`
+      var rect_inv_m_p = vec2u(0u);
+      var rect_spec_f_p = vec2u(0u);
+      var rect_diff_trans_p = 0xffffffffu;`
           : ""
       }
 
@@ -2300,51 +2326,78 @@ fn main(
             ${
               hasDetRect
                 ? `if (!rect_ltc_ready) {
-              rect_ltc_s = ltc_sample_ggx(roughness, nov_fast);
-              let ltc_e_c = max(rect_ltc_s.norm.x + rect_ltc_s.norm.y, 1.0e-4);
-              rect_spec_f = (mat_f0 * rect_ltc_s.norm.x + vec3f(ml_base_f90 * rect_ltc_s.norm.y)) * (vec3f(1.0) + mat_f0 * (1.0 / ltc_e_c - 1.0));
+              let nov_r = clamp(dot(normal, view_dir), 0.001, 1.0);
+              let ltc_r = ltc_sample_ggx(roughness, nov_r);
+              let ltc_e_c = max(ltc_r.norm.x + ltc_r.norm.y, 1.0e-4);
+              let spec_f_r = (mat_f0 * ltc_r.norm.x + vec3f(ml_base_f90 * ltc_r.norm.y)) * (vec3f(1.0) + mat_f0 * (1.0 / ltc_e_c - 1.0));
+              let revert_m1_r = (settings.source_payload.x & 256u) != 0u;
+              let diff_tr_r = select(vec3f(1.0), openpbr_dielectric_diffuse_trans(mat_f0, mat_f0, nov_r, roughness, false, revert_m1_r, ml_base_f90), ml_base_f90 > 0.0);
+              rect_inv_m_p = vec2u(pack2x16float(ltc_r.inv_m.xy), pack2x16float(ltc_r.inv_m.zw));
+              rect_spec_f_p = vec2u(pack2x16float(spec_f_r.rg), pack2x16float(vec2f(spec_f_r.b, 0.0)));
+              rect_diff_trans_p = pack4x8unorm(vec4f(clamp(diff_tr_r, vec3f(0.0), vec3f(1.0)), 1.0));
               rect_ltc_ready = true;
             }
             ml_geometric_vis = vec3f(r_vis);
-            ml_eval_rect_analytic_fast_src(slot, r_src, r_to_p, range_window, closest_q, world_pos, normal, view_dir, mat_diff, mat_f0, roughness, rect_ltc_s, rect_diff_trans, rect_spec_f, rect_rough_diel, &det_diff, &det_spec);`
+            let rect_inv_m = vec4f(unpack2x16float(rect_inv_m_p.x), unpack2x16float(rect_inv_m_p.y));
+            let rect_spec_f = vec3f(unpack2x16float(rect_spec_f_p.x), unpack2x16float(rect_spec_f_p.y).x);
+            let rect_diff_tr = unpack4x8unorm(rect_diff_trans_p).rgb;
+            ml_eval_rect_analytic_fast_src(slot, r_src, r_to_p, range_window, closest_q, world_pos, normal, view_dir, mat_diff, rect_inv_m, rect_diff_tr, rect_spec_f, rect_rough_diel, &det_diff, &det_spec);`
                 : ""
             }
           } else {
             var inc: GpuPrimitiveTypeTable;
-            var l_flags = 0u;
-            var l_shid = 0xffffffffu;
             var l_pos = vec3f(0.0);
             var l_rad = 0.0;
+            var sh_val = 1.0;
+            var l_stoch = false;
             if (kind == 0u) {
               let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-              l_flags = s.flags; l_shid = s.shadow_id; l_pos = s.position; l_rad = s.radius;
+              let l_casts = receives_shadow && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u;
+              if (l_casts) {
+                ${
+                  localShadows
+                    ? `if (s.shadow_id >= local_shadow_cnt || s.shadow_id >= 12u) {
+                  l_stoch = true;
+                } else {
+                  let lw = select(select(vis2, vis1, s.shadow_id < 8u), vis0, s.shadow_id < 4u);
+                  let vb = (lw >> ((s.shadow_id & 3u) * 8u)) & 255u;
+                  if (vb == 255u) {
+                    l_stoch = true;
+                  } else {
+                    ml_det_partition |= 1u << s.shadow_id;
+                    if (vb == 0u) { continue; }
+                    sh_val = f32(vb) * (1.0 / 254.0);
+                  }
+                }`
+                    : `l_stoch = true;`
+                }
+              }
+              l_pos = s.position; l_rad = s.radius;
               inc = get_point_light_info(s, world_pos);
             } else {
               let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-              l_flags = s.flags; l_shid = s.shadow_id; l_pos = s.position; l_rad = s.radius;
-              inc = get_spot_light_info(s, world_pos);
-            }
-            let l_casts = receives_shadow && (l_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u;
-            var sh_val = 1.0;
-            var l_stoch = false;
-            if (l_casts) {
-              ${
-                localShadows
-                  ? `if (l_shid >= local_shadow_cnt || l_shid >= 12u) {
-                l_stoch = true;
-              } else {
-                let lw = select(select(vis2, vis1, l_shid < 8u), vis0, l_shid < 4u);
-                let vb = (lw >> ((l_shid & 3u) * 8u)) & 255u;
-                if (vb == 255u) {
+              let l_casts = receives_shadow && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u;
+              if (l_casts) {
+                ${
+                  localShadows
+                    ? `if (s.shadow_id >= local_shadow_cnt || s.shadow_id >= 12u) {
                   l_stoch = true;
                 } else {
-                  ml_det_partition |= 1u << l_shid;
-                  if (vb == 0u) { continue; }
-                  sh_val = f32(vb) * (1.0 / 254.0);
+                  let lw = select(select(vis2, vis1, s.shadow_id < 8u), vis0, s.shadow_id < 4u);
+                  let vb = (lw >> ((s.shadow_id & 3u) * 8u)) & 255u;
+                  if (vb == 255u) {
+                    l_stoch = true;
+                  } else {
+                    ml_det_partition |= 1u << s.shadow_id;
+                    if (vb == 0u) { continue; }
+                    sh_val = f32(vb) * (1.0 / 254.0);
+                  }
+                }`
+                    : `l_stoch = true;`
                 }
-              }`
-                  : `l_stoch = true;`
               }
+              l_pos = s.position; l_rad = s.radius;
+              inc = get_spot_light_info(s, world_pos);
             }
             if (l_stoch) {
               let finite_above = dot(normal, inc.direction) > 0.0 || (l_rad > 1.0e-4 && (dot(l_pos - world_pos, normal) + l_rad > 0.0));
