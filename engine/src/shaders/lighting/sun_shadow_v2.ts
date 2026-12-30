@@ -3791,6 +3791,134 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
+ * Fused Stage 3C+3D (`SunShadow/PyrDown12`, WG 8x8, 1 KiB LDS):
+ * Computes both `pyr0 -> pyr1` (480x270) and `pyr1 -> pyr2` (240x135) in ONE compute dispatch
+ * using workgroup LDS (zero intermediate `pyr1` DRAM readback, zero inter-pass barrier) and
+ * early-outs immediately when `sigma_active_tiles[2] == 0`.
+ */
+export const SUN_SHADOW_PYR_DOWN_12_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<uniform> pyr1_dims: vec4u; // p0W, p0H, p1W, p1H
+@group(0) @binding(1) var<storage, read> src_pyr0: array<vec2u>;
+@group(0) @binding(2) var<storage, read_write> dst_pyr1: array<vec2u>;
+@group(0) @binding(3) var<storage, read_write> dst_pyr2: array<vec2u>;
+@group(0) @binding(4) var<storage, read> sigma_active_tiles: array<u32>;
+
+var<workgroup> wg_p1: array<vec4f, 64>;
+
+fn pyr_unpack(p: vec2u) -> vec4f {
+  let lo = unpack2x16float(p.x);
+  let hi = unpack2x16float(p.y);
+  return vec4f(lo.x, lo.y, hi.x, hi.y);
+}
+
+fn pyr_pack(v: vec4f) -> vec2u {
+  return vec2u(
+    pack2x16float(vec2f(clamp(v.x, 0.0, 1.0), clamp(v.y, 0.0, 65000.0))),
+    pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), clamp(v.w, 0.0, 1.0)))
+  );
+}
+
+fn pyr_load0(c: vec2i, sdims: vec2i) -> vec4f {
+  let p = clamp(c, vec2i(0), sdims - vec2i(1));
+  return pyr_unpack(src_pyr0[u32(p.y) * u32(sdims.x) + u32(p.x)]);
+}
+
+fn pyr_reduce4(s00: vec4f, s10: vec4f, s01: vec4f, s11: vec4f) -> vec4f {
+  if (
+    s00.w >= 0.99 && s10.w >= 0.99 && s01.w >= 0.99 && s11.w >= 0.99 &&
+    s00.x == s10.x && s00.x == s01.x && s00.x == s11.x &&
+    (s00.x == 1.0 || s00.x == 0.0)
+  ) {
+    return vec4f(s00.x, min(min(s00.y, s10.y), min(s01.y, s11.y)), s00.z, 1.0);
+  }
+  let samples = array<vec4f, 4>(s00, s10, s01, s11);
+  var dom_z = 0.0;
+  var best_score = -1.0;
+  for (var i = 0u; i < 4u; i++) {
+    let si = samples[i];
+    if (si.w <= 0.0 || si.z <= 0.0) {
+      continue;
+    }
+    var support = si.w;
+    let tol = max(0.10, 0.06 * si.z);
+    for (var j = 0u; j < 4u; j++) {
+      if (i != j && samples[j].w > 0.0 && abs(samples[j].z - si.z) <= tol) {
+        support += samples[j].w;
+      }
+    }
+    let score = support * 1000.0 + min(si.z, 500.0);
+    if (score > best_score) {
+      best_score = score;
+      dom_z = si.z;
+    }
+  }
+  if (dom_z <= 0.0) {
+    return vec4f(1.0, 65000.0, 0.0, 0.0);
+  }
+  let tol = max(0.10, 0.06 * dom_z);
+  var v_sum = 0.0;
+  var z_sum = 0.0;
+  var w_sum = 0.0;
+  var h_min = 65000.0;
+  for (var i = 0u; i < 4u; i++) {
+    let si = samples[i];
+    if (si.w > 0.0 && si.z > 0.0 && abs(si.z - dom_z) <= tol) {
+      v_sum += si.x * si.w;
+      z_sum += si.z * si.w;
+      h_min = min(h_min, si.y);
+      w_sum += si.w;
+    }
+  }
+  if (w_sum > 0.0) {
+    return vec4f(v_sum / w_sum, h_min, z_sum / w_sum, min(w_sum * 0.25, 1.0));
+  }
+  return vec4f(1.0, 65000.0, 0.0, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  if (sigma_active_tiles[2u] == 0u) {
+    return;
+  }
+  let p1dims = pyr1_dims.zw;
+  let in_p1 = all(id.xy < p1dims);
+  var p1_val = vec4f(1.0, 65000.0, 0.0, 0.0);
+  if (in_p1) {
+    let sdims = vec2i(pyr1_dims.xy);
+    let base = vec2i(id.xy * 2u);
+    p1_val = pyr_reduce4(
+      pyr_load0(base + vec2i(0, 0), sdims),
+      pyr_load0(base + vec2i(1, 0), sdims),
+      pyr_load0(base + vec2i(0, 1), sdims),
+      pyr_load0(base + vec2i(1, 1), sdims)
+    );
+    dst_pyr1[id.y * p1dims.x + id.x] = pyr_pack(p1_val);
+  }
+  wg_p1[lid.y * 8u + lid.x] = p1_val;
+  workgroupBarrier();
+
+  if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u) {
+    let p2dims = (p1dims + vec2u(1u)) >> vec2u(1u);
+    let out2 = id.xy >> vec2u(1u);
+    if (all(out2 < p2dims)) {
+      let x1 = select(lid.x, lid.x + 1u, id.x + 1u < p1dims.x);
+      let y1 = select(lid.y, lid.y + 1u, id.y + 1u < p1dims.y);
+      let p2_val = pyr_reduce4(
+        wg_p1[lid.y * 8u + lid.x],
+        wg_p1[lid.y * 8u + x1],
+        wg_p1[y1 * 8u + lid.x],
+        wg_p1[y1 * 8u + x1]
+      );
+      dst_pyr2[out2.y * p2dims.x + out2.x] = pyr_pack(p2_val);
+    }
+  }
+}
+`;
+
+/**
  * Stage 4 (`SunShadow/SigmaResolve`, WG 8x8, <= 36 VGPR, 0 B spill):
  * Posterior Bernoulli variance-gated elliptical SIGMA-Pyramid resolve + 1080p contact passthrough.
  * Writes final `sun_shadow_mask` (`rgba8unorm`: `.rgb = T_rgb`, `.a = 0.0` normal).
@@ -4059,7 +4187,7 @@ fn main(
   let z_tol = max(0.08, 0.05 * lin_z);
 
   let inv_z_tol2 = 1.0 / max(z_tol * z_tol, 1.0e-6);
-  let tap_count = select(8u, 4u, n_eff >= 4.0 && sigma_par <= 3.5);
+  let tap_count = select(8u, 4u, n_eff >= 2.0 && sigma_par <= 6.0);
   // Inverse-variance center weight: 1-SPP center gets 0.25 vs 2x2 bilateral pyr0 taps (0.6065 each).
   let w_center = select(1.0, 0.25, n_eff < 1.5 && mip_lo >= 1u);
   var acc = mean_vis * w_center;

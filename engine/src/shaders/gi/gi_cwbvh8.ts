@@ -6701,10 +6701,9 @@ fn rfr_trace_with_alpha_candidate(
                     unresT = min(unresT, worldBox.x);
                   } else if (rootNode < 0xfffffffeu) {
                     ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
-                    if (!anyHit && !isAlpha && !isTransparent && worldBox.x >= ${coneClusterLodMinT.toFixed(3)}) {
+                    if (!anyHit && !isTransparent && ${coneAlphaClusterLod ? "(!isAlpha || worldBox.x >= 6.0)" : "!isAlpha"} && worldBox.x >= ${coneClusterLodMinT.toFixed(3)}) {
                       let instExt = topN.high - topN.low;
-                      let maxInstExt = max(instExt.x, max(instExt.y, instExt.z));
-                      if (maxInstExt <= worldBox.x * 0.42) {
+                      if (max(instExt.x, max(instExt.y, instExt.z)) <= worldBox.x * ${coneAlphaClusterLod ? "select(0.42, 0.24, isAlpha)" : "0.42"}) {
                         let lodInstT = max(tMin, worldBox.x);
                         if (lodInstT < bestT) {
                           let tSlab0 = (topN.low - rayOrigin) * worldInvDir;

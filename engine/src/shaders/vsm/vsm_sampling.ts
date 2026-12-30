@@ -440,9 +440,13 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     let slot0=q0.slot_y*atlasAxis+q0.slot_x;
     let hzbEps=max(0.02*invRange,1.0/65535.0);
     if samePageEnd{
+      let darkBias=max(max(vsm_constants.filter_params.y,4.0)*baseTexel,0.06)*invRange;
       let slotMm=vsm_cull_aux_page_slot_minmax(slot0);
       if slotMm.y+hzbEps<rayStart{
         return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+      }
+      if slotMm.x>rayStart+darkBias{
+        return VsmSmrtSample(0.0,max((slotMm.x-rayStart)*invSlopeZ+effNearT,0.02),true,baseStatus,vsm_tap_receipt);
       }
       let uv0H=clamp(vsm_page_local_uv(p0.xy,q0.level,0u),vec2f(0.0),vec2f(0.999999));
       let uvEH=clamp(vsm_page_local_uv(pEnd.xy,q0.level,0u),vec2f(0.0),vec2f(0.999999));
@@ -451,6 +455,9 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
         let blkMm=vsm_cull_aux_page_hzb_minmax(slot0,b0.x,b0.y);
         if blkMm.y+hzbEps<rayStart{
           return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+        }
+        if blkMm.x>rayStart+darkBias{
+          return VsmSmrtSample(0.0,max((blkMm.x-rayStart)*invSlopeZ+effNearT,0.02),true,baseStatus,vsm_tap_receipt);
         }
       }
     }

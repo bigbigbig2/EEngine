@@ -1453,7 +1453,7 @@ fn tr_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       prev_diff = diff;
       has_prev = true;
     }
-    cur_t = cur_t * 1.24 + 0.04;
+    cur_t = cur_t * 1.28 + 0.04;
   }
   return vec2i(-1, -1);
 }
@@ -2809,7 +2809,7 @@ fn fs_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> 
       prev_diff = diff;
       has_prev = true;
     }
-    cur_t = cur_t * 1.24 + 0.04;
+    cur_t = cur_t * 1.28 + 0.04;
   }
   return vec2i(-1, -1);
 }
@@ -4746,7 +4746,7 @@ fn glass_sharc_read_cell(cell: vec3i, axis: u32, lod: u32) -> vec4f {
   let primary = seed % precise_cap;
   let cell_meta = (axis & 7u) | ((lod & 7u) << 3u);
   let geom_len = arrayLength(&glass_sharc_geometry);
-  for (var probe = 0u; probe < 6u; probe++) {
+  for (var probe = 0u; probe < 4u; probe++) {
     let slot = 1024u + (primary + probe) % precise_cap;
     let existing = glass_sharc_keys[slot];
     if (existing == GLASS_SHARC_KEY_EMPTY) {
@@ -4846,12 +4846,6 @@ fn glass_sharc_lookup_irradiance(p: vec3f, n: vec3f) -> vec4f {
   var res = glass_sharc_nearest_lod(p, axis, base_lod);
   if (res.w < 0.5 && base_lod < 4u) {
     res = glass_sharc_nearest_lod(p, axis, base_lod + 1u);
-  }
-  if (res.w < 0.5 && base_lod + 2u <= 4u) {
-    res = glass_sharc_nearest_lod(p, axis, base_lod + 2u);
-  }
-  if (res.w < 0.5 && base_lod > 0u) {
-    res = glass_sharc_nearest_lod(p, axis, base_lod - 1u);
   }
   return res;
 }

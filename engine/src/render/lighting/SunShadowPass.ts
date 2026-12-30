@@ -21,6 +21,7 @@ import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import type {GiBroadUncertainRiskResources} from "../gi/GiBroadUncertainRisk.js";
 import {
   SUN_SHADOW_PYR_DOWN_WGSL,
+  SUN_SHADOW_PYR_DOWN_12_WGSL,
   SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS,
   sunShadowActiveTileBytes,
   SUN_SHADOW_TILE_EVIDENCE_BYTES,
@@ -261,6 +262,7 @@ export class SunShadowPass {
   private readonly dilatePyr0Pipelines = new Map<boolean, PipelineEntry>();
   private readonly sigmaPipelines = new Map<string, PipelineEntry>();
   private pyrDownPipeline: PipelineEntry | null = null;
+  private pyrDown12Pipeline: PipelineEntry | null = null;
   private readonly bindGroups = new GpuBindGroupCache();
 
   private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
@@ -774,7 +776,7 @@ export class SunShadowPass {
   private ensureDilateAndPyrPipelines(
     transmissive = false,
     priority = PipelineCompilationPriority.Normal
-  ): readonly [PipelineEntry, PipelineEntry] {
+  ): readonly [PipelineEntry, PipelineEntry, PipelineEntry] {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     let dilateEntry = this.dilatePyr0Pipelines.get(transmissive);
     if (dilateEntry === undefined) {
@@ -869,7 +871,49 @@ export class SunShadowPass {
       };
       this.pyrDownPipeline = created;
     }
-    return [dilateEntry, this.pyrDownPipeline];
+    if (this.pyrDown12Pipeline === null) {
+      const layouts = [
+        this.device.createBindGroupLayout({
+          label: "SunShadow/pyr-down-12-g0",
+          entries: [
+            { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 3, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+          ]
+        })
+      ] as const;
+      const mod = this.device.createShaderModule({
+        label: "SunShadow/pyr-down-12",
+        code: SUN_SHADOW_PYR_DOWN_12_WGSL
+      });
+      const created: PipelineEntry = {
+        layouts,
+        ready: queue
+          .run(
+            () =>
+              this.device.createComputePipelineAsync({
+                label: "SunShadow/pyr-down-12",
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+                compute: { module: mod, entryPoint: "main" }
+              }),
+            "SunShadow/pyr-down-12",
+            priority
+          )
+          .then((pipeline) => {
+            created.pipeline = pipeline;
+          })
+          .catch((error: unknown) => {
+            if (this.destroyed && error instanceof PipelineDeviceDestroyedError) {
+              return;
+            }
+            throw error;
+          })
+      };
+      this.pyrDown12Pipeline = created;
+    }
+    return [dilateEntry, this.pyrDownPipeline, this.pyrDown12Pipeline];
   }
 
   private ensureSigmaPipeline(
@@ -949,7 +993,7 @@ export class SunShadowPass {
     const mode: SunShadowClassifyMode = vsmActive && vsmFilter === "point" ? "point" : "smrt";
     const canCwbvh = this.canUseInlineCwbvh();
     const typedLanes=transmissive&&mode==="smrt";
-    const [dilate, pyrDown] = this.ensureDilateAndPyrPipelines(false, priority);
+    const [dilate, pyrDown, pyrDown12] = this.ensureDilateAndPyrPipelines(false, priority);
     const jobs: Promise<void>[] = [
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, true, priority,false,false,typedLanes).ready,
       this.ensureClassifyPipeline(vsmFilter, vsmActive, mode, true, false, priority,false,false,typedLanes).ready,
@@ -976,6 +1020,7 @@ export class SunShadowPass {
       this.ensureTemporalPipeline(false, true, priority).ready,
       dilate.ready,
       pyrDown.ready,
+      pyrDown12.ready,
       this.ensureSigmaPipeline(false, true, priority).ready
     ];
     if (transmissive) {
@@ -1655,7 +1700,9 @@ export class SunShadowPass {
         ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled, PipelineCompilationPriority.Normal, typedLanes)
         : null;
     const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
-    const [dilateEntry, pyrDownEntry] = !bypassSigma ? this.ensureDilateAndPyrPipelines(useTint) : [null, null];
+    const [dilateEntry, pyrDownEntry, pyrDown12Entry] = !bypassSigma
+      ? this.ensureDilateAndPyrPipelines(useTint)
+      : [null, null, null];
     const sigmaEntry = !bypassSigma ? this.ensureSigmaPipeline(useTint, hasRt2) : null;
 
     if (
@@ -2099,12 +2146,29 @@ export class SunShadowPass {
       pass3.setBindGroup(0, dilateBg);
       pass3.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
 
-      pass3.setPipeline(pyrDownEntry!.pipeline!);
-      pass3.setBindGroup(0, pyr1Bg);
-      pass3.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
+      if (pyrDown12Entry?.pipeline !== undefined) {
+        const pyr12Bg = this.bindGroups.create(this.device, {
+          label: "SunShadow/pyr12-g0",
+          layout: pyrDown12Entry.layouts![0]!,
+          entries: [
+            { binding: 0, resource: { buffer: this.pyr1DimsBuffer! } },
+            { binding: 1, resource: { buffer: this.pyr0! } },
+            { binding: 2, resource: { buffer: this.pyr1! } },
+            { binding: 3, resource: { buffer: this.pyr2! } },
+            { binding: 4, resource: { buffer: this.activeTilesBuffer! } }
+          ]
+        });
+        pass3.setPipeline(pyrDown12Entry.pipeline);
+        pass3.setBindGroup(0, pyr12Bg);
+        pass3.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
+      } else {
+        pass3.setPipeline(pyrDownEntry!.pipeline!);
+        pass3.setBindGroup(0, pyr1Bg);
+        pass3.dispatchWorkgroups(Math.ceil(p1w / 8), Math.ceil(p1h / 8));
 
-      pass3.setBindGroup(0, pyr2Bg);
-      pass3.dispatchWorkgroups(Math.ceil(p2w / 8), Math.ceil(p2h / 8));
+        pass3.setBindGroup(0, pyr2Bg);
+        pass3.dispatchWorkgroups(Math.ceil(p2w / 8), Math.ceil(p2h / 8));
+      }
 
       pass3.setPipeline(sigmaEntry!.pipeline!);
       pass3.setBindGroup(0, sigmaBg);
@@ -2142,5 +2206,6 @@ export class SunShadowPass {
     this.dilatePyr0Pipelines.clear();
     this.sigmaPipelines.clear();
     this.pyrDownPipeline = null;
+    this.pyrDown12Pipeline = null;
   }
 }
