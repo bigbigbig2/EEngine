@@ -288,7 +288,9 @@ fn get_point_light_info(
     let center_distance = sqrt(dist2);
     // At the emitter center there is no incident direction; keep the BRDF finite.
     incident.direction = to_light / max(center_distance, 1.0e-7);
-    let attenuation = light_sphere_distance_attenuation(center_distance, light.radius, light.distance);
+    let attenuation =
+        light_sphere_distance_attenuation(center_distance, light.radius, light.distance) *
+        light_quadratic_smooth_factor(dist2, light.quadratic_smooth);
     incident.color = light.color * attenuation;
     incident.radius = light.radius / max(center_distance, max(light.radius, 1.0e-2));
     incident.distance = max(0.0, center_distance - light.radius);
@@ -317,7 +319,9 @@ fn get_spot_light_info(
     let spot_attenuation = light_get_sphere_spot_attenuation(light.coneCos, light.penumbraCos, angle_cos, incident.radius);
     if (spot_attenuation > 0.0) {
         incident.color = light.color * spot_attenuation;
-        incident.color *= light_sphere_distance_attenuation(center_distance, light.radius, light.distance);
+        incident.color *=
+            light_sphere_distance_attenuation(center_distance, light.radius, light.distance) *
+            light_quadratic_smooth_factor(dist2, light.quadratic_smooth);
     } else {
         incident.color = vec3(0.0);
     }

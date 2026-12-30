@@ -5989,7 +5989,7 @@ export class Renderer {
           const col = light.color;
           if (i > 1e-5 && (col[0]! > 1e-5 || col[1]! > 1e-5 || col[2]! > 1e-5)) {
             if (light.type !== "directional") {
-              if (light.type !== "rect-area" && light.casts_shadow) {
+              if (light.casts_shadow && (light.type !== "rect-area" || !(light as import("../../light/RectAreaLight.js").RectAreaLight).twoSided)) {
                 activeShadowedPunctualCount++;
               }
             }
@@ -6059,9 +6059,9 @@ export class Renderer {
               this._vsmSettings.localShadowsEnabled,
             filterMode: this._vsmSettings.localShadowFilterMode,
             normalBias: this._vsmSettings.localShadowNormalBias,
-            maxLights: 8,
-            maxFaces: 48,
-            mapEligible:light=>hasForwardMapReceiver||(hasOpaqueMapReceiver&&internalQuadraticSmooth(light)<=0)
+            maxLights: 12,
+            maxFaces: 56,
+            mapEligible: () => hasForwardMapReceiver || hasOpaqueMapReceiver
           }
         );
         localVsmPlan = localVsmPrepared.plan;

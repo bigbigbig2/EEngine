@@ -17,7 +17,7 @@ test("primary solar visibility replaces full-cone proof but retains actual finit
  assert.ok(p.indexOf("primary_risk_clear=primary_exit.t")<p.indexOf("let sample=vsm_sample_primary_smrt("));
  assert.match(p,/let trans_hit_px=sampled_trans;/);
  assert.doesNotMatch(p,/let trans_hit_px=trans_center_hit/);
- assert.match(p,/if empty\{q.status=VSM_QUERY_EMPTY;\}/);
+ assert.match(p,/vsm_lookup_primary\(baseLevel/);
 });
 test("physical solar ray interval reaches the actual terminal depth, not old fixed lateral or world ranges",()=>{
  for(const distance of [2,45,180]){

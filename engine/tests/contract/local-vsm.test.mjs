@@ -487,7 +487,8 @@ test("M3 Local/Sun VSM dynamic invalidation, 6-tier requested dirty priority, Ho
   assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn reject_overflowed_dirty\(/);
   assert.match(VSM_LOCAL_ALLOCATE_WGSL, /fn wind_requires_damage\(/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL, /let slope_scale = sqrt\(max\(1\.0 - ndl \* ndl, 0\.0\)\);/);
-  assert.match(VSM_LOCAL_SAMPLING_WGSL, /blocker_count >= 3\.5/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL, /fn vsm_sample_local_rect_shadow_qualified/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL, /local_vsm_sample_depth_bilinear/);
 });
 
 test("R2.09 Local VSM static + sparse dynamic overlay ABI, quota, and shader contracts", async () => {
@@ -615,15 +616,15 @@ test("GV Local VSM current desired mip and virtual tap validity are explicit in 
   assert.match(VSM_LOCAL_SAMPLING_WGSL,/local_vsm_bilinear_exact/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL,/var center_empty = base_status == LOCAL_VSM_DESC_EMPTY/);
   assert.doesNotMatch(VSM_LOCAL_SAMPLING_WGSL,/if \(base_status == LOCAL_VSM_DESC_EMPTY\) \{\s*return/);
-  assert.match(VSM_LOCAL_SAMPLING_WGSL,/if \(!center_empty\) \{ d_center_blk = textureLoad/);
+  assert.match(VSM_LOCAL_SAMPLING_WGSL,/local_vsm_sample_depth_bilinear\(/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL,/tap.w == 0.0 \|\| \(center_empty && tap.w<0.0\)/);
   assert.match(VSM_LOCAL_SAMPLING_WGSL,/tap.w < -1.5\) \{ return local_vsm_pending/);
   assert.match(LOCAL_VSM_QUALIFICATION_WGSL,/fn local_vsm_primary_qualified/);
   assert.match(LOCAL_VSM_QUALIFICATION_WGSL,/fn local_vsm_tile_may_need_exact/);
-  assert.match(megaLightsV2DetDirectWgsl(true,false),/!vsm_result.valid.*ML_HOLE_SENTINEL/);
+  assert.match(megaLightsV2DetDirectWgsl(true,false),/!vsm_result\.valid[\s\S]{0,120}ML_VIS_PENDING_SENTINEL/);
   assert.match(megaLightsV2StochRayGenWgsl(true),/!use_local_vsm && cwbvh_on/);
   assert.match(megaLightsV2StochRayGenWgsl(true),/base_flags \| ML_REQ_VIS_PENDING/);
-  assert.match(megaLightsV2LocalVsmStochWgsl(),/!vsm_result.valid.*ML_REQ_VIS_PENDING/);
+  assert.match(megaLightsV2LocalVsmStochWgsl(),/!vsm_result\.valid[\s\S]{0,260}ML_REQ_VIS_PENDING/);
   const partialTrace=megaLightsV2Cwbvh8TraceWgsl(false,true,true,false,false,true);
   assert.match(partialTrace,/GiMissingLeafBuffer/);
   assert.match(partialTrace,/atomicOr\(&\w+\.feedback/);

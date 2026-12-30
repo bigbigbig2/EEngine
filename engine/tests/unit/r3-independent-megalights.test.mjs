@@ -29,7 +29,7 @@ test("R3 real independent first-winner glossy normal and exact sampled source sh
   assert.match(ray,/coat_n = independent_normal/);
   assert.match(ray,/is_glossy && spec_parity && !independent/);
   assert.match(ray,/else if\(smooth_punctual\|\|independent\)/);
-  assert.match(ray,/!smooth_punctual && !independent && local_vsm_on/);
+  assert.match(ray,/kind != 2u && local_vsm_on/);
   assert.match(ray,/!tile_independent && !authored_rect_needs_sample/);
   assert.match(ray,/if ris_found && !all_stoch && !\(independent && ml_independent_requires_sample\(st_tuple\)\) && !ml_light_is_stochastic\(st_tuple, local_shadow_cnt, world_pos, cam_pos\)/);
   for(const [rect,punctual] of [[true,true],[false,true],[true,false]])for(const wave of [false,true]){
@@ -59,6 +59,6 @@ test("R3 actual authored emitter routes ordinary receiver through sampled local 
   for(const compact of [false,true]){
     const ray=megaLightsV2StochRayGenWgsl(compact);
     assert.equal((ray.match(/\(independent\|\|smooth_punctual\) && \(s.flags & 8u\)/g)||[]).length,2,"Smooth point and spot use actual source cast-shadow even without slot");
-    assert.match(ray,/!smooth_punctual && !independent && local_vsm_on/);
+    assert.match(ray,/kind != 2u && local_vsm_on/);
   }
 });

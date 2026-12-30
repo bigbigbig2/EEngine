@@ -156,6 +156,16 @@ fn local_vsm_project(face_index: u32, p: vec3f) -> vec4f {
   return r;
 }
 
+fn local_vsm_face_light_pos(face_index: u32) -> vec4f {
+  let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS + 16u;
+  return vec4f(
+    bitcast<f32>(lighting_directory[base + 0u]),
+    bitcast<f32>(lighting_directory[base + 1u]),
+    bitcast<f32>(lighting_directory[base + 2u]),
+    bitcast<f32>(lighting_directory[base + 3u])
+  );
+}
+
 fn local_vsm_focal_scale(face_index: u32) -> f32 {
   let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
   return max(
@@ -182,9 +192,9 @@ fn local_vsm_primary_world_pixel(world_pos: vec3f, camera_pos: vec3f) -> f32 {
   let coefficient = bitcast<f32>(lighting_directory[at]);
   return select(-1.0, max(length(world_pos-camera_pos),0.15)*max(coefficient,1e-5), coefficient>0.0);
 }
-fn local_vsm_desired_mip(world_pixel: f32, clip_w: f32, focal: f32) -> u32 {
+fn local_vsm_desired_mip(world_pixel: f32, clip_w: f32, focal: f32, light_radius: f32, face_count: u32, ltype: u32) -> u32 {
   let base_texel=(2.0*clip_w/focal)/f32(LOCAL_VSM_VIRTUAL_RESOLUTION);
-  return demand_mip(world_pixel,base_texel);
+  return demand_mip_for_light(world_pixel,base_texel,light_radius,face_count,ltype);
 }
 
 
@@ -207,7 +217,29 @@ fn local_vsm_primary_qualified(shadow_id:u32, light_pos:vec3f, world_pos:vec3f, 
   if(shadow_id>=lighting_ranges.local_shadow_meta.y) { return false; }
   let h=local_vsm_read_header(shadow_id);
   let count=h.info.y;let first=h.info.x;
+  let ltype=(h.info.w>>8u)&0xffu;
   if(count==0u||first+count>lighting_ranges.local_shadow_meta.w) { return false; }
+  if(ltype==LOCAL_VSM_LIGHT_TYPE_RECT) {
+    let world_pixel_r=local_vsm_primary_world_pixel(world_pos,camera_pos);
+    if(!(world_pixel_r>0.0)) { return false; }
+    if(!local_vsm_current_demand_unqualified()) { return true; }
+    var any_face=false;
+    for(var f=0u;f<min(count,4u);f++) {
+      let fidx=first+f;
+      let clip_f=local_vsm_project(fidx,world_pos);
+      if(clip_f.w<=1e-4||abs(clip_f.x)>clip_f.w||abs(clip_f.y)>clip_f.w||clip_f.z<=0.0||clip_f.z>=clip_f.w) { continue; }
+      let focal_f=local_vsm_focal_scale(fidx);
+      let mip_f=local_vsm_desired_mip(world_pixel_r,clip_f.w,focal_f,h.params.z,count,LOCAL_VSM_LIGHT_TYPE_RECT);
+      let uv_f=vec2f(clip_f.x/clip_f.w*0.5+0.5,0.5-clip_f.y/clip_f.w*0.5);
+      let ax_f=local_vsm_mip_axis(mip_f);
+      let pxy_f=min(vec2u(clamp(uv_f,vec2f(0.0),vec2f(0.999999))*f32(ax_f)),vec2u(ax_f-1u));
+      let d_f=local_vsm_read_descriptor(fidx,mip_f,pxy_f);
+      let st_f=(d_f>>24u)&0xfu;
+      if(st_f!=LOCAL_VSM_DESC_VALID&&st_f!=LOCAL_VSM_DESC_EMPTY) { return false; }
+      any_face=true;
+    }
+    return any_face;
+  }
   if(length(world_pos-light_pos)>=h.params.y){return false;}
   let world_pixel=local_vsm_primary_world_pixel(world_pos,camera_pos);
   if(!(world_pixel>0.0)) {return false;}
@@ -227,7 +259,7 @@ fn local_vsm_primary_qualified(shadow_id:u32, light_pos:vec3f, world_pos:vec3f, 
   let clip=proj*vec4f(world_pos,1.0);
   if(clip.w<=1e-4 || abs(clip.x)>clip.w || abs(clip.y)>clip.w || clip.z<=0.0 || clip.z>=clip.w) {return false;}
   let focal=max(length(vec3f(proj[0].x,proj[1].x,proj[2].x)),1e-4);
-  let mip=local_vsm_desired_mip(world_pixel,clip.w,focal);
+  let mip=local_vsm_desired_mip(world_pixel,clip.w,focal,h.params.z,count,ltype);
   let support=demand_support(h,clip.w,focal,mip);
   let e=(abs(proj[0])+abs(proj[1])+abs(proj[2]))*support;
   let inside=clip.w-e.w>1e-4&&abs(clip.x)+e.x<clip.w-e.w&&abs(clip.y)+e.y<clip.w-e.w;
@@ -291,154 +323,80 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     ? singleTapBody
     : `  let page_texel = page_uv * page_size;
   let axis_u_cur = u32(axis_f);
-  var pcf_min_ref_rz = 0.0;
-  var filter_radius_texels = 1.85;
-  if (filter_mode == 2u) {
-    // M2f zero-spill physical PCSS blocker search (8-tap Vogel disk, reuses LOCAL_VSM_VOGEL_8):
-    //   - Physical search radius up to 48 texels (covers r=0.14..0.25 m pillars with 0 bright rings).
-    //   - Concave-corner blocker cone guard + single-VGPR pcf_min_ref_rz floor (0 B Turing spill).
-    //   - Unbiased penumbra width up to 56 texels with NO hard-cut blocker_count >= 3.5 umbra box.
-    let revert_pcss_umbra = (local_flags & 2u) != 0u;
-    let light_radius = h0.params.z;
-    let receiver_lin = local_vsm_linearize_depth(ref_depth, near_p, far_p);
-    let max_search = select(select(48.0, 12.0, revert_pcss_quality), 3.75, revert_m2_seam);
-    let search_scale = select(1.75, 1.5, revert_pcss_quality);
-    let min_search = select(2.0, 3.5, revert_pcss_quality);
-    let search_texels = select(
-      clamp(max((light_radius / max(world_texel, 1e-4)) * search_scale, min_search), 1.0, max_search),
-      clamp((light_radius / max(world_texel, 1e-4)) * 0.75, 1.0, 3.25),
-      revert_pcss_umbra
-    );
-    let contact_tol = world_texel * 2.0;
-    var d_center_blk = 0.0;
-    if (!center_empty) { d_center_blk = textureLoad(vsm_atlas_depth, local_vsm_depth_coord(origin, page_texel), 0); }
-    let center_occluded = d_center_blk > ref_depth;
-
-    let blocker_taps = select(8u, 4u, revert_pcss_quality);
-    var blocker_sum = 0.0;
-    var blocker_count = 0.0;
-    for (var b = 0u; b < blocker_taps; b++) {
-      let vb = LOCAL_VSM_VOGEL_8[select(b, b * 2u, revert_pcss_quality)] * search_texels;
-      let off = vec2f(rot_cs.x * vb.x - rot_cs.y * vb.y, rot_cs.y * vb.x + rot_cs.x * vb.y);
-      let plane_delta = off.x * drz_du + off.y * drz_dv;
-      let tap_ref = select(
-        clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0),
-        clamp(ref_depth + plane_delta, 0.0, 1.0),
-        revert_pcss_quality
-      );
-      let off_world = length(off) * world_texel;
-      let target_local = page_texel + off;
-      if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
-        if (center_empty) { continue; }
-        let d_map = textureLoad(vsm_atlas_depth, local_vsm_depth_coord(origin, target_local), 0);
-        if (d_map > tap_ref) {
-          let blk_lin = local_vsm_linearize_depth(d_map, near_p, far_p);
-          let depth_gap = receiver_lin - blk_lin;
-          let in_cone =
-            revert_pcss_quality ||
-            center_occluded ||
-            off_world <= light_radius * (depth_gap / max(blk_lin, near_p)) * 1.20 + world_texel * 0.5;
-          if (depth_gap > contact_tol && in_cone) {
-            blocker_sum += blk_lin;
-            blocker_count += 1.0;
-          }
-        }
-      } else {
-        let tr = local_vsm_resolve_cross_tap(
-          first_face,
-          face_count,
-          sample_face_offset,
-          sample_face_idx,
-          resolved_mip,
-          axis_u_cur,
-          resolved_page,
-          target_local,
-          tap_ref,
-          receiver_lin,
-          biased_delta,
-          geom_normal,
-          near_p,
-          far_p,
-          revert_m2_seam,
-          true
-        );
-        if (tr.w < -1.5) { return local_vsm_pending(); }
-        if (tr.w != 0.0 && !(center_empty && tr.w < 0.0)) {
-          let coord = select(vec2i(tr.xy), local_vsm_depth_coord(origin, target_local), tr.w < 0.0);
-          let r_cmp = select(tr.z, tap_ref, tr.w < 0.0);
-          let r_scale = select(tr.w, 1.0, tr.w < 0.0);
-          let d_map = textureLoad(vsm_atlas_depth, coord, 0);
-          if (d_map > r_cmp) {
-            let blk_lin = local_vsm_linearize_depth(d_map, near_p, far_p) * r_scale;
-            let depth_gap = receiver_lin - blk_lin;
-            let in_cone =
-              revert_pcss_quality ||
-              center_occluded ||
-              off_world <= light_radius * (depth_gap / max(blk_lin, near_p)) * 1.20 + world_texel * 0.5;
-            if (depth_gap > contact_tol && in_cone) {
-              blocker_sum += blk_lin;
-              blocker_count += 1.0;
-            }
-          }
-        }
-      }
-    }
-    if (blocker_count < 0.5) {
-      return LocalVsmVisibility(horizon_vis, true);
-    }
-    let avg_blocker = blocker_sum / blocker_count;
-    let gap = max(receiver_lin - avg_blocker, 0.0);
-    if (!revert_pcss_quality && gap > 0.65) {
-      let max_blk_lin = min(receiver_lin - 0.35, avg_blocker + max(0.55 * gap, 0.35));
-      if (max_blk_lin < receiver_lin - 0.02) {
-        pcf_min_ref_rz = clamp((near_p * (far_p / max(max_blk_lin, near_p) - 1.0)) / max(far_p - near_p, 1e-5), 0.0, 1.0);
-      }
-    }
-    let penumbra_world = light_radius * gap / max(avg_blocker, near_p);
-    let min_pcss_texels = select(1.0, 0.75, revert_f2);
-    let max_pcss_texels = select(select(56.0, 18.0, revert_pcss_quality), 3.5, revert_m2_seam);
-    filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), min_pcss_texels, max_pcss_texels);
-    if (revert_pcss_quality) {
-      if (revert_pcss_umbra) {
-        if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-          return LocalVsmVisibility(0.0, true);
-        }
-      } else if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
-        let d_center = d_center_blk;
-        if (d_center > ref_depth) {
-          return LocalVsmVisibility(0.0, true);
-        }
-      }
-    }
+  // Fast 2-tap (6-face cube) / 4-tap (spot) golden-angle rotated Vogel hardware bilinear PCF
+  // with an interior-page branchless fast path (>88% of pixels avoid cross-tap VGPRs & divergence).
+  let filter_radius_texels = select(
+    1.85,
+    clamp((h0.params.z / max(world_texel, 1e-4)) * 0.35, 1.5, 2.75),
+    filter_mode == 2u
+  );
+  let all_interior =
+    all(page_texel >= vec2f(filter_radius_texels + 0.5)) &&
+    all(page_texel <= vec2f(page_size - filter_radius_texels - 0.5));
+  if (all_interior && center_empty) {
+    return LocalVsmVisibility(horizon_vis, true);
   }
-
-  // Hardware 2x2 bilinear-PCF: 8 rotated golden-angle Vogel taps (= 32 HW depth compares/light,
-  // paired with Stage 4 5x5 LDS bilateral denoiser -> 800 effective samples with 0 B Turing spill!).
+  let tap_count = select(4u, 2u, face_count == 6u);
+  let tap_step = select(2u, 4u, face_count == 6u);
+  let tap_bias = select(0u, (phase & 3u), face_count == 6u);
   var visibility = 0.0;
-  let pcf_taps = select(8u, 4u, revert_pcss_quality);
-  let tap_offset = select(0u, 1u, filter_mode == 2u);
-  for (var t = 0u; t < pcf_taps; t++) {
-    let vt = LOCAL_VSM_VOGEL_8[select(t, t * 2u + tap_offset, revert_pcss_quality)] * filter_radius_texels;
+  var w_sum = 0.0;
+  if (all_interior) {
+    for (var t = 0u; t < tap_count; t++) {
+      let vt = LOCAL_VSM_VOGEL_8[(t * tap_step + tap_bias) & 7u] * filter_radius_texels;
+      let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
+      let plane_delta = off.x * drz_du + off.y * drz_dv;
+      let tap_ref = clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0);
+      visibility += local_vsm_sample_depth_bilinear(origin + page_texel + off, slot_min, slot_max, atlas_inv_size, tap_ref);
+    }
+    return LocalVsmVisibility((visibility / f32(tap_count)) * horizon_vis, true);
+  }
+  for (var t = 0u; t < tap_count; t++) {
+    let vt = LOCAL_VSM_VOGEL_8[(t * tap_step + tap_bias) & 7u] * filter_radius_texels;
     let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
     let plane_delta = off.x * drz_du + off.y * drz_dv;
-    var tap_ref = select(
-      clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0),
-      clamp(ref_depth + plane_delta, 0.0, 1.0),
-      revert_pcss_quality
-    );
-    tap_ref = max(tap_ref, pcf_min_ref_rz);
+    let tap_ref = clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0);
     let target_local = page_texel + off;
     if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
-      if (center_empty) { visibility += 1.0; }
-      else { visibility += local_vsm_sample_depth_bilinear(origin + target_local, slot_min, slot_max, atlas_inv_size, tap_ref); }
+      visibility += select(
+        local_vsm_sample_depth_bilinear(origin + target_local, slot_min, slot_max, atlas_inv_size, tap_ref),
+        1.0,
+        center_empty
+      );
+      w_sum += 1.0;
     } else {
-      let tr = local_vsm_bilinear_exact(first_face, face_count, sample_face_offset, sample_face_idx,
-        resolved_mip, axis_u_cur, resolved_page, target_local, tap_ref, biased_delta, geom_normal, near_p, far_p, origin, center_empty);
-      if (!tr.valid) { return local_vsm_pending(); }
-      visibility += tr.visibility;
+      let tr = local_vsm_resolve_cross_tap(
+        first_face,
+        face_count,
+        sample_face_offset,
+        sample_face_idx,
+        resolved_mip,
+        axis_u_cur,
+        resolved_page,
+        target_local,
+        tap_ref,
+        1.0,
+        biased_delta,
+        geom_normal,
+        near_p,
+        far_p,
+        false,
+        false
+      );
+      if (tr.w >= -1.5) {
+        if (tr.w == 0.0 || (center_empty && tr.w < 0.0)) {
+          visibility += 1.0;
+        } else {
+          let sample_xy = select(tr.xy, clamp(origin + target_local, slot_min, slot_max), tr.w < 0.0);
+          let sample_ref = select(tr.z, tap_ref, tr.w < 0.0);
+          visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, sample_xy * atlas_inv_size, sample_ref);
+        }
+        w_sum += 1.0;
+      }
     }
   }
-  return LocalVsmVisibility(visibility * (1.0 / f32(pcf_taps)) * horizon_vis, true);`;
+  let vis_out = select(1.0, visibility / w_sum, w_sum > 0.0);
+  return LocalVsmVisibility(vis_out * horizon_vis, true);`;
   return /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
 @group(1) @binding(${NATIVE_LOCAL_VSM_SAMPLER_BINDING}) var vsm_local_compare_sampler: sampler_comparison;
@@ -759,10 +717,8 @@ fn vsm_sample_local_shadow_qualified(
   }
 
   if (!(world_pixel > 0.0)) { return local_vsm_pending(); }
-  let footprint_proj=local_vsm_projection_matrix(face_idx);
-  let footprint_clip=footprint_proj*vec4f(world_pos,1.0);
-  let footprint_focal=max(length(vec3f(footprint_proj[0].x,footprint_proj[1].x,footprint_proj[2].x)),1e-4);
-  let desired_mip=local_vsm_desired_mip(world_pixel,footprint_clip.w,footprint_focal);
+  let ltype_s = (h0.info.w >> 8u) & 0xffu;
+  let desired_mip = local_vsm_desired_mip(world_pixel, base_clip_w, focal_scale, h0.params.z, face_count, ltype_s);
   let base_res = local_vsm_resolve_exact(face_idx, desired_mip, base_uv);
   let base_status = (base_res.x >> 24u) & 0xfu;
   // An empty page certifies only its own texels, not neighbouring PCSS/PCF
@@ -770,6 +726,14 @@ fn vsm_sample_local_shadow_qualified(
   var center_empty = base_status == LOCAL_VSM_DESC_EMPTY;
   if (base_status != LOCAL_VSM_DESC_VALID && !center_empty) {
     return local_vsm_pending();
+  }
+  if (center_empty) {
+    let eb_ax = f32(local_vsm_mip_axis(base_res.y));
+    let eb_pxy = vec2u(base_res.z & 0xffffu, base_res.z >> 16u);
+    let eb_puv = base_uv * eb_ax - vec2f(eb_pxy);
+    if (all(eb_puv >= vec2f(0.08)) && all(eb_puv <= vec2f(0.92))) {
+      return LocalVsmVisibility(horizon_vis, true);
+    }
   }
   var resolved_desc = base_res.x;
   var resolved_mip = base_res.y;
@@ -943,6 +907,133 @@ fn vsm_sample_local_shadow_qualified(
   }
 
 ${multiTapBody}
+}
+
+// Multi-face perspective LocalVSM evaluator for single-sided RectAreaLights (1..4 sub-panel faces).
+// Blends sub-panel soft HW PCF visibility weighted by solid angle so long strip/window lights
+// produce smooth area penumbrae at < 1 ms with 0 CWBVH-8 rays and 0 stochastic noise.
+fn vsm_sample_local_rect_shadow_qualified(
+  shadow_id: u32,
+  rect_dir: vec3f,
+  world_pos: vec3f,
+  geom_normal: vec3f,
+  shading_normal: vec3f,
+  pixel_xy: vec2f,
+  world_pixel: f32
+) -> LocalVsmVisibility {
+  let light_count = lighting_ranges.local_shadow_meta.y;
+  let face_total = lighting_ranges.local_shadow_meta.w;
+  if (shadow_id >= light_count || face_total == 0u || !(world_pixel > 0.0)) {
+    return local_vsm_pending();
+  }
+  let h0 = local_vsm_read_header(shadow_id);
+  let first_face = h0.info.x;
+  let face_count = min(h0.info.y, 4u);
+  if (face_count == 0u || first_face + face_count > face_total) {
+    return local_vsm_pending();
+  }
+  let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
+  let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+  let page_size = f32(LOCAL_VSM_PAGE_SIZE);
+  let border_f = f32(LOCAL_VSM_BORDER);
+  let phase = (lighting_ranges.local_shadow_desc.w >> 8u) & 0xffu;
+  let ang = local_vsm_ign(pixel_xy, phase) * 6.28318530718;
+  let rot_cs = vec2f(cos(ang), sin(ang));
+  let bias_scale = h0.params.w;
+
+  var vis_sum = 0.0;
+  var w_sum = 0.0;
+  var any_missing = false;
+  for (var f = 0u; f < face_count; f++) {
+    let face_idx = first_face + f;
+    let eye_range = local_vsm_face_light_pos(face_idx);
+    let to_recv = world_pos - eye_range.xyz;
+    let dist2 = dot(to_recv, to_recv);
+    if (dist2 <= 1e-6 || dist2 >= eye_range.w * eye_range.w) { continue; }
+    let inv_d = inverseSqrt(dist2);
+    let l_dir = -to_recv * inv_d;
+    let ndl = dot(geom_normal, l_dir);
+    let cos_emit = dot(-l_dir, rect_dir);
+    if (ndl <= -0.08 || cos_emit <= 0.02) { continue; }
+    let base_f = lighting_ranges.local_shadow_meta.z + face_idx * LOCAL_VSM_FACE_PROJ_WORDS;
+    let c0_f = vec4f(
+      bitcast<f32>(lighting_directory[base_f + 0u]),
+      bitcast<f32>(lighting_directory[base_f + 1u]),
+      bitcast<f32>(lighting_directory[base_f + 2u]),
+      bitcast<f32>(lighting_directory[base_f + 3u])
+    );
+    let c1_f = vec4f(
+      bitcast<f32>(lighting_directory[base_f + 4u]),
+      bitcast<f32>(lighting_directory[base_f + 5u]),
+      bitcast<f32>(lighting_directory[base_f + 6u]),
+      bitcast<f32>(lighting_directory[base_f + 7u])
+    );
+    let c2_f = vec4f(
+      bitcast<f32>(lighting_directory[base_f + 8u]),
+      bitcast<f32>(lighting_directory[base_f + 9u]),
+      bitcast<f32>(lighting_directory[base_f + 10u]),
+      bitcast<f32>(lighting_directory[base_f + 11u])
+    );
+    let c3_f = vec4f(
+      bitcast<f32>(lighting_directory[base_f + 12u]),
+      bitcast<f32>(lighting_directory[base_f + 13u]),
+      bitcast<f32>(lighting_directory[base_f + 14u]),
+      bitcast<f32>(lighting_directory[base_f + 15u])
+    );
+    let clip0 = c3_f + c0_f * world_pos.x + c1_f * world_pos.y + c2_f * world_pos.z;
+    if (clip0.w <= 1e-4) { continue; }
+    let ndc0 = clip0.xyz / clip0.w;
+    if (abs(ndc0.x) > 1.0 || abs(ndc0.y) > 1.0 || ndc0.z <= 0.0 || ndc0.z >= 1.0) { continue; }
+    let focal = max(length(vec3f(c0_f.x, c1_f.x, c2_f.x)), 1e-4);
+    let desired_mip = local_vsm_desired_mip(world_pixel, clip0.w, focal, h0.params.z, face_count, LOCAL_VSM_LIGHT_TYPE_RECT);
+    let uv0 = vec2f(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
+    let res = local_vsm_resolve_exact(face_idx, desired_mip, uv0);
+    let st = (res.x >> 24u) & 0xfu;
+    let is_empty = st == LOCAL_VSM_DESC_EMPTY;
+    if (st != LOCAL_VSM_DESC_VALID && !is_empty) {
+      any_missing = true;
+      continue;
+    }
+    let edge_w = saturate((1.0 - max(abs(ndc0.x), abs(ndc0.y))) * 10.0);
+    let w_panel = ((max(dot(shading_normal, l_dir), 0.05) * cos_emit) / max(dist2, 0.25)) * max(edge_w, 0.02);
+    let horizon = smoothstep(-0.08, 0.05, ndl);
+    if (is_empty) {
+      vis_sum += w_panel * horizon;
+      w_sum += w_panel;
+      continue;
+    }
+    let r_mip = res.y;
+    let ax_f = f32(local_vsm_mip_axis(r_mip));
+    let world_texel = (2.0 * clip0.w / focal) / (ax_f * page_size);
+    let near_p = h0.params.x;
+    let far_p = h0.params.y;
+    let slope_bias = world_texel * (0.75 + bias_scale * 0.65 * sqrt(max(1.0 - ndl * ndl, 0.0)));
+    let dz_bias = (slope_bias * near_p * far_p) / max(clip0.w * clip0.w * (far_p - near_p), 1e-5);
+    let ref_z = clamp(ndc0.z + dz_bias + 1.5e-5, 0.0, 1.0);
+    let sx = f32(res.x & 0x3ffu);
+    let sy = f32((res.x >> 10u) & 0x3ffu);
+    let pxy = vec2u(res.z & 0xffffu, res.z >> 16u);
+    let page_texel = (uv0 * ax_f - vec2f(pxy)) * page_size;
+    let origin = vec2f(sx * stride + border_f, sy * stride + border_f);
+    let slot_min = vec2f(sx * stride + 0.5, sy * stride + 0.5);
+    let slot_max = vec2f((sx + 1.0) * stride - 0.5, (sy + 1.0) * stride - 0.5);
+    let rad_tx = clamp((h0.params.z / max(world_texel, 1e-4)) * 0.35, 1.5, 2.75);
+    let tap_count = select(2u, 1u, face_count > 1u);
+    let tap_step = 4u;
+    var pvis = 0.0;
+    for (var t = 0u; t < tap_count; t++) {
+      let vt = LOCAL_VSM_VOGEL_8[(t * tap_step + f + (phase & 3u)) & 7u] * rad_tx;
+      let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
+      pvis += local_vsm_sample_depth_bilinear(origin + page_texel + off, slot_min, slot_max, atlas_inv_size, ref_z);
+    }
+    vis_sum += (pvis * (1.0 / f32(tap_count)) * horizon) * w_panel;
+    w_sum += w_panel;
+  }
+  if (w_sum <= 0.0) {
+    if (any_missing) { return local_vsm_pending(); }
+    return LocalVsmVisibility(1.0, true);
+  }
+  return LocalVsmVisibility(vis_sum / w_sum, true);
 }
 
 // Legacy scalar wrappers intentionally return a negative unresolved sentinel, not

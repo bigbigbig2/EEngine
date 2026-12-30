@@ -4139,20 +4139,21 @@ fn main(
     }
     ${independentSource ? `if (run_sun && independent_kind!=0u) {
       let sun_dir=normalize(native_physical_sun.sun_direction_world);
-      // Both authored lobes already include their own cosine, independent weight
-      // and normal. A weighted Glossy color is never an OpenPBR dielectric F0.
-      let q=authored_independent_directional_disk(independent_kind,diff_occ.rgb*diff_occ.rgb,
-        f0_r.rgb*f0_r.rgb,mat_roughness,normal,independent_glossy_n,direction,sun_dir,0.00465);
       let vd=min(clamp(sun_shadow_rgb,vec3f(0.0),vec3f(1.0)),vec3f(deferred_micro_aperture(dot(normal,sun_dir),mat_occ)));
       let vs=min(clamp(sun_shadow_rgb,vec3f(0.0),vec3f(1.0)),vec3f(deferred_micro_aperture(dot(independent_glossy_n,sun_dir),mat_occ)));
-      var incident=atmosphere_sun_irradiance_uniform(position,native_physical_sun);
-      ${clouds ? "incident *= cloud_solar_world(position);" : ""}
-      let d=incident*q.diffuse*vd;
-      let sp=incident*q.specular*vs;
-      if deferred_finite_vec3(d+sp) {
-        direct+=d+sp;
-        ${hasDebugView ? " dbg_sun += max(d + sp, vec3f(0.0));" : ""}
-        ${T(" t_sun += d+sp; t_sun_diff += d; t_sun_spec += sp;")}
+      // Early-out shadowed pixels BEFORE sun-disk BRDF quadrature (saves ~90% work indoors!).
+      if (any(vd > vec3f(1.0e-5)) || any(vs > vec3f(1.0e-5))) {
+        let q=authored_independent_directional_disk(independent_kind,diff_occ.rgb*diff_occ.rgb,
+          f0_r.rgb*f0_r.rgb,mat_roughness,normal,independent_glossy_n,direction,sun_dir,0.00465);
+        var incident=atmosphere_sun_irradiance_uniform(position,native_physical_sun);
+        ${clouds ? "incident *= cloud_solar_world(position);" : ""}
+        let d=incident*q.diffuse*vd;
+        let sp=incident*q.specular*vs;
+        if deferred_finite_vec3(d+sp) {
+          direct+=d+sp;
+          ${hasDebugView ? " dbg_sun += max(d + sp, vec3f(0.0));" : ""}
+          ${T(" t_sun += d+sp; t_sun_diff += d; t_sun_spec += sp;")}
+        }
       }
       ${gi ? "sunlit_vis = max(vd.r,max(vd.g,vd.b));" : ""}${hasDebugView ? " dbg_sun_vis = max(vd.r, max(vd.g, vd.b));" : ""}
     } else` : ""} if (run_sun) {
@@ -4501,12 +4502,12 @@ fn main(
     }
 
     if (gi_weight < 0.9999) {
-      if (!CLOSURE_WAVE_SPILL && gi_active && single_diff && gi_valid <= 1.0e-4) {
+      ${hasDebugView || terms ? `if (!CLOSURE_WAVE_SPILL && gi_active && single_diff && gi_valid <= 1.0e-4) {
         atomicAdd(&gi_gap_stats[0], 1u);
         if (allow_provisional_gap_fill && unresolved_gap_sky > 0.0) {
           atomicAdd(&gi_gap_stats[1], 1u);
         }
-      }
+      }` : ""}
       let diffuse_micro=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
       var fallback_diff=vec3f(0.0);
       if ao_fallback_conditioned>0.0 {

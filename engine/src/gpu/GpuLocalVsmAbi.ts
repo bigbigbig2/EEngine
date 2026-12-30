@@ -33,7 +33,7 @@ export const LOCAL_VSM_DIRTY_WORK_WORDS = 8;
 export const LOCAL_VSM_DIRTY_WORK_BYTES = LOCAL_VSM_DIRTY_WORK_WORDS * 4;
 export const LOCAL_VSM_DRAW_ITEM_WORDS = 2;
 export const LOCAL_VSM_DRAW_ITEM_BYTES = LOCAL_VSM_DRAW_ITEM_WORDS * 4;
-export const LOCAL_VSM_MAX_DRAW_ITEMS = 262144;
+export const LOCAL_VSM_MAX_DRAW_ITEMS = 524288;
 export const LOCAL_VSM_CONSTANTS_BYTES = 128;
 export const LOCAL_VSM_DIAGNOSTICS_WORDS = 16;
 export const LOCAL_VSM_DIAGNOSTICS_BYTES = LOCAL_VSM_DIAGNOSTICS_WORDS * 4;
@@ -71,6 +71,7 @@ export function localVsmCompositeSlotQuota(localSlotCount: number): number {
 export const LOCAL_VSM_LIGHT_TYPE = Object.freeze({
   point: 0,
   spot: 1,
+  rect: 2,
 } as const);
 
 export const LOCAL_VSM_FILTER_MODE = Object.freeze({
@@ -310,6 +311,9 @@ const LOCAL_VSM_FLAG_DIRTY: u32 = ${LOCAL_VSM_PAGE_FLAGS.dirty}u;
 const LOCAL_VSM_FLAG_DYNAMIC_ONLY: u32 = ${LOCAL_VSM_PAGE_FLAGS.dynamicOnly}u;
 const LOCAL_VSM_FLAG_STATIC_CACHED: u32 = ${LOCAL_VSM_PAGE_FLAGS.staticCached}u;
 const LOCAL_VSM_FLAG_COMPOSITE_SLOT: u32 = ${LOCAL_VSM_PAGE_FLAGS.compositeSlot}u;
+const LOCAL_VSM_LIGHT_TYPE_POINT: u32 = ${LOCAL_VSM_LIGHT_TYPE.point}u;
+const LOCAL_VSM_LIGHT_TYPE_SPOT: u32 = ${LOCAL_VSM_LIGHT_TYPE.spot}u;
+const LOCAL_VSM_LIGHT_TYPE_RECT: u32 = 2u;
 const LOCAL_VSM_WORK_UNIFIED: u32 = ${LOCAL_VSM_WORK_UNIFIED}u;
 const LOCAL_VSM_WORK_COST_UNIFIED: u32 = ${LOCAL_VSM_WORK_COST_UNIFIED}u;
 

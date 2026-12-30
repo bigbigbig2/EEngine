@@ -1385,7 +1385,7 @@ export class SunShadowPass {
         transBoxesPadded = clusterTransparentCasterBoxes(tb.boxes, bPad, SUN_SHADOW_V2_MAX_TRANS_BOXES);
       }
       const m = inputs.viewProjectionMatrix;
-      if (!primaryCandidate&&m != null && m.length >= 16) {
+      if (m != null && m.length >= 16) {
         const tMax =
           sNorm[1] > 0.05
             ? Math.min(50.0, Math.max(0.5, (tb.max[1] - tb.sceneMinY) / sNorm[1]))
@@ -1912,15 +1912,7 @@ export class SunShadowPass {
         ]});
         pass2.setPipeline(partition); pass2.setBindGroup(0,partitionGroup);
         pass2.dispatchWorkgroups(Math.ceil(alphaChunks * 2 / 64));
-        const steadyPrimaryOpaque =
-          primarySmrt &&
-          this.historyValid &&
-          !this.certAuditForceTrace &&
-          this.alphaBatchLanesForTesting === null &&
-          !instancesMoving &&
-          !inputs.wpoActive &&
-          !queryPartial;
-        const opaqueChunks = steadyPrimaryOpaque ? Math.min(alphaChunks, 1) : alphaChunks;
+        const opaqueChunks = alphaChunks;
         const run = (kind: number, maxChunks: number, p: GPUComputePipeline, g0: GPUBindGroup, g1: GPUBindGroup, resolveEntry: PipelineEntry) => {
           const resolve = resolveEntry.pipeline!;
           const resolveG0 = this.bindGroups.create(this.device, {layout:resolveEntry.layouts![0]!,entries:[

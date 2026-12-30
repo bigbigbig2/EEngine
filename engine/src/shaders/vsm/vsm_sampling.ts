@@ -344,10 +344,54 @@ fn vsm_sample_qualified_smrt(position_ws:vec3f,normal_ws:vec3f,sun_dir:vec3f,dis
   return VsmSmrtSample(select(-1.0,r.x,vsm_visibility_qualified),select(-1.0,r.y,vsm_visibility_qualified),
     vsm_visibility_qualified,vsm_query_status,vsm_tap_receipt);
 }
+// Fast bounded 4-lookup primary VSM page resolver (fine base -> fine base+1 -> coarse base -> coarse base+1).
+// Eliminates the 16-read multi-clip waterfall inside per-pixel SMRT loops.
+fn vsm_lookup_primary(baseLevel: u32, light_xy: vec2f) -> VsmPageQuery {
+  let maxLevel = min(VSM_CLIP_LEVELS, vsm_constants.control.x);
+  var q = vsm_lookup(baseLevel, light_xy, 0u);
+  if ((q.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    q.status = VSM_QUERY_EMPTY;
+    return q;
+  }
+  if (q.status == VSM_QUERY_FINE || q.status == VSM_QUERY_EMPTY) {
+    return q;
+  }
+  let targetStatus = q.status;
+  if (baseLevel + 1u < maxLevel) {
+    var q1 = vsm_lookup(baseLevel + 1u, light_xy, 0u);
+    if ((q1.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      q1.status = VSM_QUERY_EMPTY;
+    }
+    if (q1.status == VSM_QUERY_FINE || q1.status == VSM_QUERY_EMPTY) {
+      q1.target_status = targetStatus;
+      return q1;
+    }
+  }
+  var qc = vsm_lookup(baseLevel, light_xy, 5u);
+  if ((qc.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+    qc.status = VSM_QUERY_EMPTY;
+  }
+  if (qc.status == VSM_QUERY_COARSE || qc.status == VSM_QUERY_EMPTY) {
+    qc.target_status = targetStatus;
+    return qc;
+  }
+  if (baseLevel + 1u < maxLevel) {
+    var qc1 = vsm_lookup(baseLevel + 1u, light_xy, 5u);
+    if ((qc1.spatial_flags & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) {
+      qc1.status = VSM_QUERY_EMPTY;
+    }
+    if (qc1.status == VSM_QUERY_COARSE || qc1.status == VSM_QUERY_EMPTY) {
+      qc1.target_status = targetStatus;
+      return qc1;
+    }
+  }
+  return q;
+}
+
 // Ordinary solar visibility approximation. The proposal direction and
 // origin are exactly those of the existing geometry sampler, transformed
 // into the retained atlas's actual projection (including angular drift).
-// No fixed 36m/16-texel ray shortening, no center-page empty certificate.
+// Uses PageHZB O(1) clear fast-out + Stage A receiver-plane blocker probe + compact 4-6 step march.
 fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   receiverDistance:f32,receiverFootprint:f32,jitter:f32)->VsmSmrtSample{
   vsm_begin_sample();
@@ -357,8 +401,7 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   let lo=(vsm_constants.light_view*vec4f(origin,1.0)).xyz;
   let ld=(vsm_constants.light_view*vec4f(direction,0.0)).xyz;
   if !(ld.z<-.9)||!all(abs(lo)<=vec3f(1e25)){return invalid;}
-  // Actual opaque caster depth extent is the finite atlas support. Other
-  // source geometries are handled separately by the current risk packet.
+  // Actual opaque caster depth extent is the finite atlas support.
   let tDepth=(vsm_constants.depth_range.x-lo.z)/ld.z;
   let finish=min(farT,tDepth);
   if finish<=nearT{return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,0u);}
@@ -367,126 +410,136 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   if finish<=effNearT{return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,0u);}
   let baseLevel=vsm_clip_level(receiverDistance);
   if baseLevel==VSM_INVALID_SLOT{return invalid;}
-  let resolution=f32(vsm_constants.dimensions.x*vsm_constants.dimensions.y);
+  let pages=max(1u,vsm_constants.dimensions.x);
+  let resolution=f32(pages*vsm_constants.dimensions.y);
   let baseTexel=vsm_constants.clip_origin_extent[baseLevel].z/resolution;
   let size=vsm_constants.dimensions.y;let border=vsm_constants.dimensions.z;let stride=size+2u*border;
   let invRange=vsm_constants.depth_range.z;
   let rawRayStart=(vsm_constants.depth_range.y-(lo.z+ld.z*effNearT))*invRange;
   if !(rawRayStart>=-0.0001&&rawRayStart<=1.0001){return invalid;}
   let rayStart=clamp(rawRayStart,0.0,1.0);
-  // Minimum eight strata; adapt to the actual projected texel span for
-  // precision rather than reducing samples by camera distance. Long
-  // unsupported paths remain exact, never an artificially shortened ray.
-  let span=length(ld.xy)*(finish-effNearT)/max(baseTexel,1e-6);
-  let steps=u32(clamp(ceil(span/4.0),8.0,20.0));
-  var prevRay=rayStart;var prevDepth=0.0;var prevT=effNearT;var haveDepth=false;
-  var prevSlope=0.0;var prevSlopeValid=false;
+  let invSlopeZ=1.0/max(-ld.z*invRange,1e-10);
+  let marchFinish=min(finish,effNearT+28.0);
+  let span=length(ld.xy)*(marchFinish-effNearT)/max(baseTexel,1e-6);
+
+  // Stage A: Receiver-plane blocker probe + O(1) PageHZB empty/clear fast-out.
+  let p0=lo+ld*effNearT;
+  let pEnd=lo+ld*marchFinish;
+  let q0=vsm_lookup_primary(baseLevel,p0.xy);
+  vsm_note_page(q0);
+  let baseStatus=q0.status;
+  let empty0=(q0.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u;
+  let page0=vsm_world_page(p0.xy,vsm_constants.clip_origin_extent[q0.level],q0.mip,pages);
+  let pageEnd=vsm_world_page(pEnd.xy,vsm_constants.clip_origin_extent[q0.level],q0.mip,pages);
+  let samePageEnd=all(page0==pageEnd);
+  if q0.status==VSM_QUERY_EMPTY&&empty0&&samePageEnd{
+    return VsmSmrtSample(1.0,1.0e4,true,VSM_QUERY_EMPTY,vsm_tap_receipt);
+  }
+  if q0.status==VSM_QUERY_FINE&&vsm_cull_aux_hzb_valid(){
+    let atlasAxis=max(1u,vsm_constants.dimensions.w);
+    let slot0=q0.slot_y*atlasAxis+q0.slot_x;
+    let hzbEps=max(0.02*invRange,1.0/65535.0);
+    if samePageEnd{
+      let slotMm=vsm_cull_aux_page_slot_minmax(slot0);
+      if slotMm.y+hzbEps<rayStart{
+        return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+      }
+      let uv0H=clamp(vsm_page_local_uv(p0.xy,q0.level,0u),vec2f(0.0),vec2f(0.999999));
+      let uvEH=clamp(vsm_page_local_uv(pEnd.xy,q0.level,0u),vec2f(0.0),vec2f(0.999999));
+      let b0=vec2u(uv0H*8.0);let bE=vec2u(uvEH*8.0);
+      if all(b0==bE){
+        let blkMm=vsm_cull_aux_page_hzb_minmax(slot0,b0.x,b0.y);
+        if blkMm.y+hzbEps<rayStart{
+          return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+        }
+      }
+    }
+  }
+  if q0.status==VSM_QUERY_FINE||q0.status==VSM_QUERY_COARSE{
+    let texel0=vsm_constants.clip_origin_extent[q0.level].z/resolution*exp2(f32(q0.mip));
+    let bias0=max(max(vsm_constants.filter_params.y,2.0)*texel0,0.008)*invRange;
+    let uv0=vsm_page_local_uv(p0.xy,q0.level,q0.mip)*f32(size);
+    let coord0=vec2i(clamp(floor(uv0),vec2f(0.0),vec2f(f32(size-1u))));
+    let base0=vec2i(vec2u(q0.slot_x,q0.slot_y)*stride+vec2u(border));
+    let z0=textureLoad(vsm_atlas_depth,base0+coord0,0);
+    if z0>rayStart+bias0{
+      let d0=(z0-rayStart)*invSlopeZ;
+      let tCand=clamp(effNearT+d0,effNearT,finish);
+      let pCand=lo+ld*tCand;
+      var qC=q0;
+      let pageC=vsm_world_page(pCand.xy,vsm_constants.clip_origin_extent[q0.level],q0.mip,pages);
+      if any(pageC!=page0){
+        qC=vsm_lookup_primary(baseLevel,pCand.xy);
+      }
+      if qC.status==VSM_QUERY_FINE||qC.status==VSM_QUERY_COARSE{
+        let texelC=vsm_constants.clip_origin_extent[qC.level].z/resolution*exp2(f32(qC.mip));
+        let biasC=max(max(vsm_constants.filter_params.y,2.0)*texelC,0.008)*invRange;
+        let planeTol=max(texelC*4.0,0.12)*invRange;
+        let uvC=vsm_page_local_uv(pCand.xy,qC.level,qC.mip)*f32(size);
+        let coordC=vec2i(clamp(floor(uvC),vec2f(0.0),vec2f(f32(size-1u))));
+        let baseC=vec2i(vec2u(qC.slot_x,qC.slot_y)*stride+vec2u(border));
+        let zC=textureLoad(vsm_atlas_depth,baseC+coordC,0);
+        if zC>rayStart+biasC&&abs(zC-z0)<=planeTol{
+          let blkT=max((zC-rayStart)*invSlopeZ+effNearT,0.02);
+          return VsmSmrtSample(0.0,blkT,true,baseStatus,vsm_tap_receipt);
+        }
+      }
+    }else if samePageEnd&&span<=0.85{
+      return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
+    }
+  }
+
+  // Stage B: Compact 4-6 step VSM heightfield march along the 1-SPP disk ray.
+  // Tracks active page at the resolved (cachedPage.level, cachedPage.mip) so coarse fallback
+  // pages stay cached across all steps without re-querying the descriptor table.
+  let steps=u32(clamp(ceil(span/6.0),4.0,6.0));
+  var prevRay=rayStart;var prevT=effNearT;
   var sawMissing=false;
   var lastCoord=vec2i(-1);var lastSlot=vec2u(0xffffffffu);var lastLevel=0xffffffffu;var lastMip=0xffffffffu;
-  var cachedDepth=0.0;var baseStatus=VSM_QUERY_MISSING;
-  var lastPage=vec2i(-2147483647);var cachedPage=VsmPageQuery(0u,0u,0u,baseLevel,VSM_QUERY_MISSING,VSM_QUERY_MISSING,0u);
+  var cachedDepth=0.0;
+  var cachedPage=q0;
+  var lastPage=page0;
   for(var s=0u;s<steps;s++){
-    // Quadratic placement resolves contact, terminal point closes the
-    // finite interval. Every stratum belongs to the same sampled ray.
     let u=select((f32(s)+clamp(jitter,.1,.9))/f32(steps),1.0,s+1u==steps);
-    let t=mix(effNearT,finish,u*u);let p=lo+ld*t;
+    let t=mix(effNearT,marchFinish,u*u);let p=lo+ld*t;
     let rz=clamp((vsm_constants.depth_range.y-p.z)*invRange,0.0,1.0);
-    let page=vsm_world_page(p.xy,vsm_constants.clip_origin_extent[baseLevel],0u,vsm_constants.dimensions.x);
+    let curPage=vsm_world_page(p.xy,vsm_constants.clip_origin_extent[cachedPage.level],cachedPage.mip,pages);
     var q=cachedPage;
-    if any(page!=lastPage){
-      q=vsm_lookup(baseLevel,p.xy,0u);
-      // Empty depth proof belongs to the actual projected page even
-      // when no physical slot was allocated (filter envelope may be nonempty).
-      let empty=(q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u;
-      if empty{q.status=VSM_QUERY_EMPTY;}
-      else if q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_EMPTY{
-        q=vsm_lookup_tap(q,p.xy);
-        if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)==${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{q.status=VSM_QUERY_EMPTY;}
-      }
-      lastPage=page;cachedPage=q;
+    if any(curPage!=lastPage){
+      q=vsm_lookup_primary(baseLevel,p.xy);
+      cachedPage=q;
+      lastPage=vsm_world_page(p.xy,vsm_constants.clip_origin_extent[q.level],q.mip,pages);
     }
-    vsm_note_page(q);if s==0u{baseStatus=q.status;}
+    vsm_note_page(q);
     var stored=0.0;let texel=vsm_constants.clip_origin_extent[q.level].z/resolution*exp2(f32(q.mip));
     if q.status==VSM_QUERY_EMPTY{
-      // Exact spatial EMPTY_DEPTH is valid at this tap only. A filter
-      // envelope/empty center cannot certify an oblique complete ray.
       if (q.spatial_flags&${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u)!=${VSM_SPATIAL_VALID|VSM_SPATIAL_EMPTY_DEPTH}u{
-        sawMissing=true;haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+        sawMissing=true;prevRay=rz;prevT=t;continue;
       }
     }else{
       if q.status!=VSM_QUERY_FINE&&q.status!=VSM_QUERY_COARSE{
         if q.status==VSM_QUERY_OUTSIDE&&s>0u&&baseStatus!=VSM_QUERY_MISSING&&t>effNearT+baseTexel*16.0{
-          haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+          prevRay=rz;prevT=t;continue;
         }
-        sawMissing=true;haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
+        sawMissing=true;prevRay=rz;prevT=t;continue;
       }
       let uv=vsm_page_local_uv(p.xy,q.level,q.mip)*f32(size);
       let coord=vec2i(clamp(floor(uv),vec2f(0.0),vec2f(f32(size-1u))));
       let slot=vec2u(q.slot_x,q.slot_y);
       let base=vec2i(slot*stride+vec2u(border));
-      if q.status==VSM_QUERY_COARSE{
-        // Coarse mip-5 texels (~0.3-1.0 m) must NEVER certify silhouette edges or dappled foliage;
-        // they may ONLY certify provably clear sky far above geometry (cMax << prevRay) or the
-        // deep uniform interior of a continuous solid slab (5-tap cross all blocking & coplanar).
-        let maxC=i32(size-1u);
-        let c0=textureLoad(vsm_atlas_depth,base+coord,0);
-        let cL=textureLoad(vsm_atlas_depth,base+vec2i(max(coord.x-1,0),coord.y),0);
-        let cR=textureLoad(vsm_atlas_depth,base+vec2i(min(coord.x+1,maxC),coord.y),0);
-        let cD=textureLoad(vsm_atlas_depth,base+vec2i(coord.x,max(coord.y-1,0)),0);
-        let cU=textureLoad(vsm_atlas_depth,base+vec2i(coord.x,min(coord.y+1,maxC)),0);
-        let cMin=min(c0,min(min(cL,cR),min(cD,cU)));
-        let cMax=max(c0,max(max(cL,cR),max(cD,cU)));
-        let cMargin=texel*1.5*invRange;
-        let cBias=max(vsm_constants.filter_params.y,1.0)*texel*invRange;
-        let cTol=max(texel*2.0,.005)*invRange;
-        if cMax<=prevRay-cMargin{
-          haveDepth=false;prevSlopeValid=false;prevRay=rz;prevT=t;continue;
-        }
-        if cMin>prevRay+cBias&&cMax<=rz+cTol&&(cMax-cMin)<=cMargin{
-          let cInvSlopeZ=1.0/max(-ld.z*invRange,1e-10);
-          let blockerT=clamp((c0-rayStart)*cInvSlopeZ+effNearT,prevT,min(finish,t+cTol*cInvSlopeZ));
-          return VsmSmrtSample(0.0,max(blockerT,0.02),true,baseStatus,vsm_tap_receipt);
-        }
-        return invalid;
-      }
       if all(coord==lastCoord)&&all(slot==lastSlot)&&q.level==lastLevel&&q.mip==lastMip{stored=cachedDepth;}
       else{
         stored=textureLoad(vsm_atlas_depth,base+coord,0);
         lastCoord=coord;lastSlot=slot;lastLevel=q.level;lastMip=q.mip;cachedDepth=stored;
       }
     }
-    let tolerance=max(texel*2.0,.005)*invRange;
+    let stepThick=max(max(texel*2.5,0.06)*invRange,(rz-prevRay)*0.5);
     let bias=max(vsm_constants.filter_params.y,1.0)*texel*invRange;
-    let invSlopeZ=1.0/max(-ld.z*invRange,1e-10);
-    // A first-layer heightfield crossing estimates the physical disk
-    // visibility; blocker distance is measured along the actual ray.
-    if stored>prevRay+bias&&stored<=rz+tolerance{
-      let blockerT=clamp((stored-rayStart)*invSlopeZ+effNearT,prevT,min(finish,t+tolerance*invSlopeZ));
+    if stored>prevRay+bias&&(stored<=rz+stepThick||s+1u==steps){
+      let blockerT=clamp((stored-rayStart)*invSlopeZ+effNearT,prevT,finish);
       return VsmSmrtSample(0.0,max(blockerT,0.02),true,baseStatus,vsm_tap_receipt);
     }
-    if haveDepth&&prevDepth>prevRay+bias{
-      let dz=stored-prevDepth;let dt=max(t-prevT,1e-6);
-      let slopeLimit=5.0*length(ld.xy)*invRange;
-      let compatible=stored>0.0&&abs(dz)<=slopeLimit*dt+tolerance;
-      if !compatible{
-        if stored>rz+tolerance{
-          prevSlopeValid=false;
-        }else{
-          if prevSlopeValid{
-            let predicted=prevDepth+prevSlope*dt;
-            if predicted>prevRay+bias&&predicted<=rz+tolerance{
-              let blockerT=clamp((predicted-rayStart)*invSlopeZ+effNearT,prevT,min(finish,t+tolerance*invSlopeZ));
-              if blockerT<max(effNearT+2.0*texel,.025){return invalid;}
-              return VsmSmrtSample(0.0,blockerT,true,baseStatus,vsm_tap_receipt);
-            }
-          }
-          return invalid;
-        }
-      }else{
-        prevSlope=clamp(dz/dt,-slopeLimit,slopeLimit);prevSlopeValid=true;
-      }
-    }else{prevSlopeValid=false;}
-    haveDepth=stored>0.0;prevDepth=stored;prevRay=rz;prevT=t;
+    prevRay=rz;prevT=t;
   }
   if sawMissing{return invalid;}
   return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);

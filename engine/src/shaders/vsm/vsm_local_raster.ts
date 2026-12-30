@@ -18,21 +18,21 @@ import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
 import { foliageWindConsumerWgsl, WIND_FIELD_FLAG_ACTIVE, WIND_FIELD_UNIFORM_WGSL } from "../foliage/foliage_wind.js";
 import { LOCAL_VSM_OVERLAY_STATE_BASE_WORDS, LOCAL_VSM_STATIC_COST_BASE_WORDS } from "../../render/vsm/LocalVsmResources.js";
 
-// 6 disjoint bins inside LOCAL_VSM_MAX_DRAW_ITEMS (262,144 items, 0 extra VRAM):
-//   Static:  back [0..98304), none [98304..163840), masked [163840..196608)
-//   Dynamic: back [196608..229376), none [229376..245760), masked [245760..262144)
+// 6 disjoint bins inside LOCAL_VSM_MAX_DRAW_ITEMS (524,288 items, 4 MiB):
+//   Static:  back [0..196608), none [196608..327680), masked [327680..393216)
+//   Dynamic: back [393216..458752), none [458752..491520), masked [491520..524288)
 export const LOCAL_VSM_STATIC_BACK_OFFSET = 0;
-export const LOCAL_VSM_STATIC_BACK_CAPACITY = 98304;
-export const LOCAL_VSM_STATIC_NONE_OFFSET = 98304;
-export const LOCAL_VSM_STATIC_NONE_CAPACITY = 65536;
-export const LOCAL_VSM_STATIC_MASKED_OFFSET = 163840;
-export const LOCAL_VSM_STATIC_MASKED_CAPACITY = 32768;
+export const LOCAL_VSM_STATIC_BACK_CAPACITY = 196608;
+export const LOCAL_VSM_STATIC_NONE_OFFSET = 196608;
+export const LOCAL_VSM_STATIC_NONE_CAPACITY = 131072;
+export const LOCAL_VSM_STATIC_MASKED_OFFSET = 327680;
+export const LOCAL_VSM_STATIC_MASKED_CAPACITY = 65536;
 
-export const LOCAL_VSM_DYN_BACK_OFFSET = 196608;
-export const LOCAL_VSM_DYN_BACK_CAPACITY = 32768;
-export const LOCAL_VSM_DYN_NONE_OFFSET = 229376;
-export const LOCAL_VSM_DYN_NONE_CAPACITY = 16384;
-export const LOCAL_VSM_DYN_MASKED_OFFSET = 245760;
+export const LOCAL_VSM_DYN_BACK_OFFSET = 393216;
+export const LOCAL_VSM_DYN_BACK_CAPACITY = 65536;
+export const LOCAL_VSM_DYN_NONE_OFFSET = 458752;
+export const LOCAL_VSM_DYN_NONE_CAPACITY = 32768;
+export const LOCAL_VSM_DYN_MASKED_OFFSET = 491520;
 export const LOCAL_VSM_DYN_MASKED_CAPACITY = LOCAL_VSM_MAX_DRAW_ITEMS - LOCAL_VSM_DYN_MASKED_OFFSET;
 
 // Backward-compatible aliases for contract imports

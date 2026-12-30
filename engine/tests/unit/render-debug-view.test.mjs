@@ -114,7 +114,7 @@ test("opaqueDeferredEnvGiWgsl emits calibrated sRGB diagnostic modes only when d
   }
 });
 
-test("MegaLights v2 removes screen-space false self-occlusion, guards moving LocalVSM, and applies 3-level À-Trous without black-crush", () => {
+test("MegaLights v2 removes screen-space false self-occlusion, guards moving LocalVSM, and applies lean 20x20 edge-preserving ReBlurLite", () => {
   const rayGenWgsl = megaLightsV2StochRayGenWgsl(true, false, true);
   assert.doesNotMatch(rayGenWgsl, /ml_screen_near_occluded/);
   assert.match(rayGenWgsl, /ML_FLAG_LIGHTS_MOVED/);
@@ -126,15 +126,10 @@ test("MegaLights v2 removes screen-space false self-occlusion, guards moving Loc
   const temporalStaticWgsl = megaLightsV2TemporalAccumWgsl(true);
   const temporalReprojWgsl = megaLightsV2TemporalAccumWgsl(false);
   assert.match(temporalStaticWgsl, /fill_d/);
-  assert.match(temporalStaticWgsl, /log\(vec3f\(1\.0\) \+ excess\)/);
   assert.match(temporalReprojWgsl, /want_quad_share/);
-  assert.match(temporalReprojWgsl, /log\(vec3f\(1\.0\) \+ excess\)/);
 
-  const wideAtrousWgsl = megaLightsV2WideDiffuseFilterWgsl();
-  assert.match(wideAtrousWgsl, /ml_atrous_step1_eval/);
-  assert.match(wideAtrousWgsl, /sx \* 2/);
-
-  const reblurWgsl = megaLightsV2ReblurLiteWgsl(false, false);
-  assert.match(reblurWgsl, /array<u32, 576>/);
-  assert.match(reblurWgsl, /in_cnt >= 6u && in_mean > 0\.08/);
+  const reblurWgsl = megaLightsV2ReblurLiteWgsl(false);
+  assert.match(reblurWgsl, /array<u32, 400>/);
+  assert.match(reblurWgsl, /in_cnt >= 4u/);
+  assert.match(reblurWgsl, /let wl = select/);
 });

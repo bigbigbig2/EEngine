@@ -547,7 +547,7 @@ export class LocalVsmPass {
     }
     // Upload per-frame uniforms, light headers, and face projections. Capacity
     // governs actual service/debt, never the requested receiver mip or taps.
-    const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 256);
+    const baseBudget = inputs.dirtyPageBudget ?? Math.min(localSlotCount, 96);
     const dynamicBudget =
       !revertDynamicF2 && movedLightCount > 0
         ? Math.max(baseBudget, revertPcssQuality ? 384 : movedFaceCount <= 18 ? 640 : 512)

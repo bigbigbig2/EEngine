@@ -5,9 +5,11 @@
  */
 import type { Light } from "../../light/Light.js";
 import type { PointLight } from "../../light/PointLight.js";
+import type { RectAreaLight } from "../../light/RectAreaLight.js";
 import type { SpotLight } from "../../light/SpotLight.js";
 import type { SceneLights } from "../../scene/Scene.js";
 import {
+  buildLocalVsmViewProjection,
   buildPointLightFaceViewProjection,
   buildSpotLightViewProjection,
   LOCAL_VSM_FACE_PROJ_WORDS,
@@ -80,6 +82,10 @@ function isSpotLight(light: Light): light is SpotLight {
   return (light as SpotLight).isSpotLight === true;
 }
 
+function isRectAreaLight(light: Light): light is RectAreaLight {
+  return (light as RectAreaLight).isRectAreaLight === true;
+}
+
 function hasPositiveRadiance(light: Light): boolean {
   return (
     Number.isFinite(light.intensity) &&
@@ -88,7 +94,7 @@ function hasPositiveRadiance(light: Light): boolean {
   );
 }
 
-function effectiveFarDistance(light: PointLight | SpotLight): number {
+function effectiveFarDistance(light: PointLight | SpotLight | RectAreaLight): number {
   const raw = light.distance;
   if (!Number.isFinite(raw) || raw < 0) {
     return 0;
@@ -98,10 +104,10 @@ function effectiveFarDistance(light: PointLight | SpotLight): number {
   if (raw === 0 || raw >= 1e18) {
     return Math.min(250.0, Math.max(24.0, Math.sqrt(Math.max(light.intensity, 1.0) / 0.002)));
   }
-  // Physical finite-sphere attenuation ends at center_distance = raw + source radius.
-  // Extreme/unbounded sources keep the earlier explicit budgeted VSM domain;
-  // other authored finite cutoffs are not silently truncated at 250 m.
-  return Math.fround(Math.fround(raw) + Math.fround(Math.max(0.0, light.radius)));
+  const rad = isRectAreaLight(light)
+    ? Math.hypot(light.width * 0.5, light.height * 0.5)
+    : Math.max(0.0, light.radius);
+  return Math.fround(Math.fround(raw) + Math.fround(rad));
 }
 
 function sphereIntersectsFrustum(
@@ -164,11 +170,15 @@ export class LocalVsmDirector {
     const maxFaces = Math.min(LOCAL_VSM_MAX_FACES, Math.max(0, settings.maxFaces ?? LOCAL_VSM_MAX_FACES));
 
     interface Candidate {
-      light: PointLight | SpotLight;
-      type: "point" | "spot";
+      light: PointLight | SpotLight | RectAreaLight;
+      type: "point" | "spot" | "rect";
       faceCount: number;
       pos: readonly [number, number, number];
       dir: readonly [number, number, number];
+      up?: readonly [number, number, number];
+      majorAxis?: readonly [number, number, number];
+      majorHalf?: number;
+      dBack?: number;
       near: number;
       far: number;
       angle: number;
@@ -194,12 +204,11 @@ export class LocalVsmDirector {
         }
         const point = isPointLight(light);
         const spot = !point && isSpotLight(light);
-        // Card H2 Pillar 2: retire 158 deg fake pinhole RectAreaLight Local VSM branch.
-        // Single/double-sided RectAreaLights route natively to Heitz GGX VNDF split-lobe MegaLights.
-        if (!point && !spot) {
+        const rect = !point && !spot && isRectAreaLight(light) && !light.twoSided;
+        if (!point && !spot && !rect) {
           continue;
         }
-        const far = effectiveFarDistance(light);
+        const far = effectiveFarDistance(light as PointLight | SpotLight | RectAreaLight);
         if (far <= 0.05) {
           continue;
         }
@@ -207,7 +216,7 @@ export class LocalVsmDirector {
         const px = wm[12]!;
         const py = wm[13]!;
         const pz = wm[14]!;
-        if (!sphereIntersectsFrustum(px, py, pz, far, frustumPlanes)) {
+        if (!sphereIntersectsFrustum(px, py, pz, far + (rect ? Math.hypot((light as RectAreaLight).width * 0.5, (light as RectAreaLight).height * 0.5) : 0), frustumPlanes)) {
           continue;
         }
         const dx = px - cameraPosition[0];
@@ -218,12 +227,63 @@ export class LocalVsmDirector {
         // 25% incumbent hysteresis prevents shadow face-slot thrashing while roaming past dense streetlights.
         const hysteresis = incumbentLights.has(light) ? 1.25 : 1.0;
         const score = ((lum * Math.min(far, 40.0)) / dist2) * hysteresis;
-        const fwd = spot ? light.forward : null;
-        const near = Math.max(0.05, Math.min(far * 0.25, light.near_clip_distance > 0 ? light.near_clip_distance : 0.08));
-        const shadowAngle = spot ? light.angle : Math.PI * 0.5;
-        const shadowRadius = Math.max(0.02, light.radius);
+        if (rect) {
+          const rl = light as RectAreaLight;
+          let fdx = wm[8]!, fdy = wm[9]!, fdz = wm[10]!;
+          const fdLen = Math.hypot(fdx, fdy, fdz);
+          if (fdLen > 1e-6) { fdx /= fdLen; fdy /= fdLen; fdz /= fdLen; } else { fdx = 0; fdy = -1; fdz = 0; }
+          let rx = wm[0]!, ry = wm[1]!, rz = wm[2]!;
+          const rDot = rx * fdx + ry * fdy + rz * fdz;
+          rx -= fdx * rDot; ry -= fdy * rDot; rz -= fdz * rDot;
+          let rLen = Math.hypot(rx, ry, rz);
+          if (rLen <= 1e-6) {
+            if (Math.abs(fdx) < 0.9) { rx = 1 - fdx * fdx; ry = -fdx * fdy; rz = -fdx * fdz; }
+            else { rx = -fdy * fdx; ry = 1 - fdy * fdy; rz = -fdy * fdz; }
+            rLen = Math.hypot(rx, ry, rz) || 1;
+          }
+          rx /= rLen; ry /= rLen; rz /= rLen;
+          const ux = fdy * rz - fdz * ry;
+          const uy = fdz * rx - fdx * rz;
+          const uz = fdx * ry - fdy * rx;
+          const wLen = Math.max(1e-3, rl.width);
+          const hLen = Math.max(1e-3, rl.height);
+          const wideX = wLen >= hLen;
+          const majorLen = wideX ? wLen : hLen;
+          const minorLen = wideX ? hLen : wLen;
+          const faceCount = Math.min(2, Math.max(1, Math.round(majorLen / Math.max(2.8 * minorLen, 2.8))));
+          const majorHalf = majorLen * 0.5;
+          const subR = Math.hypot(majorHalf / faceCount, minorLen * 0.5);
+          const fovHalf = 1.32; // ~151 deg FOV covers full adjacent room walls while keeping crisp ~2 cm shadow texels
+          const narrowFixture = minorLen < 0.25;
+          const dBack = narrowFixture ? Math.max(0.05, minorLen * 0.45) : Math.max(0.35, subR * 0.30);
+          const near = dBack + (narrowFixture ? 0.005 : 0.02);
+          const rectFar = far + dBack;
+          const shadowRadius = Math.max(0.18, Math.min(0.65, subR * 0.55));
+          candidates.push({
+            light: rl,
+            type: "rect",
+            faceCount,
+            pos: [px, py, pz],
+            dir: [fdx, fdy, fdz],
+            up: [ux, uy, uz],
+            majorAxis: wideX ? [rx, ry, rz] : [ux, uy, uz],
+            majorHalf,
+            dBack,
+            near,
+            far: rectFar,
+            angle: fovHalf,
+            radius: shadowRadius,
+            score,
+          });
+          continue;
+        }
+        const psLight = light as PointLight | SpotLight;
+        const fwd = spot ? (psLight as SpotLight).forward : null;
+        const near = Math.max(0.05, Math.min(far * 0.25, psLight.near_clip_distance > 0 ? psLight.near_clip_distance : 0.08));
+        const shadowAngle = spot ? (psLight as SpotLight).angle : Math.PI * 0.5;
+        const shadowRadius = Math.max(0.02, psLight.radius);
         candidates.push({
-          light,
+          light: psLight,
           type: point ? "point" : "spot",
           faceCount: point ? 6 : 1,
           pos: [px, py, pz],
@@ -369,7 +429,12 @@ export class LocalVsmDirector {
       // Pack LocalVsmLightHeader (8 words)
       const hBase = idx * LOCAL_VSM_LIGHT_HEADER_WORDS;
       const contactCh = contactChannelByLight?.get(c.light) ?? 0xff;
-      const typeCode = c.type === "point" ? LOCAL_VSM_LIGHT_TYPE.point : LOCAL_VSM_LIGHT_TYPE.spot;
+      const typeCode =
+        c.type === "point"
+          ? LOCAL_VSM_LIGHT_TYPE.point
+          : c.type === "spot"
+            ? LOCAL_VSM_LIGHT_TYPE.spot
+            : LOCAL_VSM_LIGHT_TYPE.rect;
       const movedFlag = moved ? 1 << 16 : 0;
       this.headerScratch[hBase + 0] = firstFace >>> 0;
       this.headerScratch[hBase + 1] = c.faceCount >>> 0;
@@ -379,27 +444,48 @@ export class LocalVsmDirector {
       this.headerFloats[hBase + 5] = c.far;
       this.headerFloats[hBase + 6] = c.radius;
       this.headerFloats[hBase + 7] = settings.normalBias;
-      const source = c.light as PointLight | SpotLight;
-      const sourceSpot = c.type === "spot" ? source as SpotLight : null;
-      this.sourceOpticsScratch.set([
-        source.distance, source.radius,
-        sourceSpot ? Math.cos(sourceSpot.angle) : -2.0,
-        sourceSpot ? Math.cos(sourceSpot.angle * (1 - sourceSpot.penumbra)) : -2.0,
-        c.dir[0], c.dir[1], c.dir[2], 0.0,
-      ], idx * 8);
+      if (c.type === "rect") {
+        const rl = c.light as RectAreaLight;
+        this.sourceOpticsScratch.set([
+          rl.distance, c.majorHalf ?? 0.5,
+          -2.0, -2.0,
+          c.dir[0], c.dir[1], c.dir[2], 0.0,
+        ], idx * 8);
+      } else {
+        const source = c.light as PointLight | SpotLight;
+        const sourceSpot = c.type === "spot" ? source as SpotLight : null;
+        this.sourceOpticsScratch.set([
+          source.distance, source.radius,
+          sourceSpot ? Math.cos(sourceSpot.angle) : -2.0,
+          sourceSpot ? Math.cos(sourceSpot.angle * (1 - sourceSpot.penumbra)) : -2.0,
+          c.dir[0], c.dir[1], c.dir[2], 0.0,
+        ], idx * 8);
+      }
 
       // Pack LocalVsmFaceProjection (24 words per face)
       for (let f = 0; f < c.faceCount; f++) {
         const faceIdx = firstFace + f;
         const fBase = faceIdx * LOCAL_VSM_FACE_PROJ_WORDS;
+        let faceEye: readonly [number, number, number] = c.pos;
         if (c.type === "point") {
           buildPointLightFaceViewProjection(c.pos, f, c.near, c.far, this.faceFloats, fBase);
-        } else {
+        } else if (c.type === "spot") {
           buildSpotLightViewProjection(c.pos, c.dir, c.angle, c.near, c.far, this.faceFloats, fBase);
+        } else {
+          const major = c.majorAxis ?? [1, 0, 0];
+          const majorHalf = c.majorHalf ?? 0.5;
+          const dBack = c.dBack ?? 0.14;
+          const tShift = ((2 * (f + 0.5)) / c.faceCount - 1) * majorHalf;
+          faceEye = [
+            c.pos[0] + major[0] * tShift - c.dir[0] * dBack,
+            c.pos[1] + major[1] * tShift - c.dir[1] * dBack,
+            c.pos[2] + major[2] * tShift - c.dir[2] * dBack,
+          ];
+          buildLocalVsmViewProjection(faceEye, c.dir, c.up ?? [0, 1, 0], c.angle * 2.0, c.near, c.far, this.faceFloats, fBase);
         }
-        this.faceFloats[fBase + 16] = c.pos[0];
-        this.faceFloats[fBase + 17] = c.pos[1];
-        this.faceFloats[fBase + 18] = c.pos[2];
+        this.faceFloats[fBase + 16] = faceEye[0];
+        this.faceFloats[fBase + 17] = faceEye[1];
+        this.faceFloats[fBase + 18] = faceEye[2];
         this.faceFloats[fBase + 19] = c.far;
         this.faceScratch[fBase + 20] = idx >>> 0;
         this.faceScratch[fBase + 21] = f >>> 0;

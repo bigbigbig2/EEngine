@@ -1457,7 +1457,7 @@ ${isSmrt ? vsmCullAuxReadWgsl("vsm_cull_aux") : ""}
        }
      }else{
        var t_sample=primary_smrt_cached;
-       if !t_sample.qualified&&(primary_risk_clear||static_omitted_only)&&primary_exit.valid&&primary_exit.t>primary_ray.originNear.w{
+       if !t_sample.qualified&&!primary_smrt_tried&&(primary_risk_clear||static_omitted_only)&&primary_exit.valid&&primary_exit.t>primary_ray.originNear.w{
          let footprint=max(cam_dist*sun_params.screen_params.z,1e-5);
          t_sample=vsm_sample_primary_smrt(primary_ray.originNear.xyz,primary_ray.directionFar.xyz,primary_ray.originNear.w,primary_exit.t,cam_dist,footprint,primary_stbn.y);
        }
@@ -2008,6 +2008,7 @@ fn main(
       let primary_stbn=sun_stbn_2d(pixel,sun_params.flags_frame.x);
       var primary_ray:SunQueryRay;var primary_exit:GiBroadSceneExit;var primary_risk_clear=false;
       var primary_occluded_prefix=false;var primary_prefix_dist=SUN_NO_HIT_DIST;
+      var primary_smrt_tried=false;
       var primary_smrt_cached=VsmSmrtSample(-1.0,-1.0,false,0u,0u);
       if receives_shadow&&!backface_culled{
         ${hasRt2?`let trace_geometry=geometry_normal;let trace_translucent=is_translucent;`:`let trace_geometry=geometry_normal;let trace_translucent=false;`}
@@ -2034,6 +2035,7 @@ fn main(
               if !primary_risk_clear&&primary_exit.t>primary_ray.originNear.w{
                 let prefix_fp=max(cam_dist*sun_params.screen_params.z,1e-5);
                 let prefix_smrt=vsm_sample_primary_smrt(o,d,primary_ray.originNear.w,primary_exit.t,cam_dist,prefix_fp,primary_stbn.y);
+                primary_smrt_tried=true;
                 primary_smrt_cached=prefix_smrt;
                 let no_moving_omitted=(flags&(SUN_FLAG_HAS_MOVING_INSTANCES|SUN_FLAG_WPO))==0u;
                 if prefix_smrt.qualified&&prefix_smrt.visibility<=0.0{
@@ -2474,6 +2476,12 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
     return;
   }
   let pixel_idx = pixel.y * dims.x + pixel.x;
+  let raw_word_init = raw_vis_dist[pixel_idx];
+  if ((raw_word_init & 0x80000000u) == 0u) {
+    ${transmissive ? "raw_tint_out[pixel_idx] = 0xffffffffu;" : ""}
+    return;
+  }
+  let vsm_pending_init = sun_raw_vsm_unqualified(raw_word_init);
   ${typedLanes?`let route_tile=(pixel.y>>3u)*((dims.x+7u)>>3u)+(pixel.x>>3u);
   let route_lane=(pixel.x&7u)|((pixel.y&7u)<<3u);
   let route_offset=sun_typed_lane_offset(route_tile,sun_params.flags_frame.z,route_lane,false);
@@ -2481,15 +2489,13 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
   if(support_offset>=arrayLength(&active_tiles)){return;}
   let route_bit=1u<<(route_lane&31u);
   let route_trans=(active_tiles[route_offset]&route_bit)!=0u;
-  if(route_trans!=${transmissive?"true":"false"}){
+  // In primarySmrt mode, cwbvhOpaqueEntry MUST resolve vsm_pending opaque occlusion even on
+  // route_trans lanes so cwbvhTransEntry only receives vsm_certified_opaque rays (clipped mask=4u).
+  if(${transmissive ? "!route_trans" : "route_trans && !(sun_params.dispatch_limits.z != 0u && vsm_pending_init)"}){
     ${transmissive?"raw_tint_out[pixel_idx]=0xffffffffu;":""}
     return;
   }
   let route_support=(active_tiles[support_offset]&route_bit)!=0u;`:""}
-  if ((raw_vis_dist[pixel_idx] & 0x80000000u) == 0u) {
-    ${transmissive ? "raw_tint_out[pixel_idx] = 0xffffffffu;" : ""}
-    return;
-  }
   ${traceAudit ? "atomicAdd(&trace_audit[0], 1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],32u);}" : ""}
 
   let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
@@ -2538,10 +2544,26 @@ export function sunShadowCwbvh8ActiveTilesWgsl(
       select(1.0 / ray_dir.y, 1.0e12, abs(ray_dir.y) < 1.0e-8),
       select(1.0 / ray_dir.z, 1.0e12, abs(ray_dir.z) < 1.0e-8)
     );
-    let t0_b = (sun_params.trans_aabb_min.xyz - vec3f(0.05) - ray_origin) * inv_rd;
-    let t1_b = (sun_params.trans_aabb_max.xyz + vec3f(0.05) - ray_origin) * inv_rd;
-    let t_enter = max(max(min(t0_b.x, t1_b.x), min(t0_b.y, t1_b.y)), min(t0_b.z, t1_b.z));
-    let t_leave = min(min(max(t0_b.x, t1_b.x), max(t0_b.y, t1_b.y)), max(t0_b.z, t1_b.z));
+    var t_enter = 3.4e38;
+    var t_leave = -1.0;
+    let box_cnt = min(bitcast<u32>(sun_params.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u);
+    if (box_cnt > 0u) {
+      for (var bi = 0u; bi < box_cnt; bi++) {
+        let tb0 = (sun_params.trans_boxes[bi * 2u].xyz - vec3f(0.05) - ray_origin) * inv_rd;
+        let tb1 = (sun_params.trans_boxes[bi * 2u + 1u].xyz + vec3f(0.05) - ray_origin) * inv_rd;
+        let be = max(max(min(tb0.x, tb1.x), min(tb0.y, tb1.y)), min(tb0.z, tb1.z));
+        let bl = min(min(max(tb0.x, tb1.x), max(tb0.y, tb1.y)), max(tb0.z, tb1.z));
+        if (be <= bl && bl >= ray_t_min && be <= ray_t_max) {
+          t_enter = min(t_enter, be);
+          t_leave = max(t_leave, bl);
+        }
+      }
+    } else {
+      let t0_b = (sun_params.trans_aabb_min.xyz - vec3f(0.05) - ray_origin) * inv_rd;
+      let t1_b = (sun_params.trans_aabb_max.xyz + vec3f(0.05) - ray_origin) * inv_rd;
+      t_enter = max(max(min(t0_b.x, t1_b.x), min(t0_b.y, t1_b.y)), min(t0_b.z, t1_b.z));
+      t_leave = min(min(max(t0_b.x, t1_b.x), max(t0_b.y, t1_b.y)), max(t0_b.z, t1_b.z));
+    }
     if (t_leave < ray_t_min || t_enter > ray_t_max || t_enter > t_leave) {
       raw_vis_dist[pixel_idx] = raw_vis_dist[pixel_idx] & 0x7fffffffu;
       raw_tint_out[pixel_idx] = 0xffffffffu;
@@ -2671,7 +2693,7 @@ fn main(
       let alphaFar = select(min(ray_t_max, knownAlphaDist), ray_t_max, knownAlphaDist >= SUN_NO_HIT_DIST);
       let alphaNear = max(sun_params.range_params.x, select(sun_params.range_params.x, shi_first_alpha_t * 0.9999 - 1.0e-4, shi_first_alpha_t < 1.0e30));
       let keep_trans_bit = ${!transmissive ? "select(0u, 0x40000000u, sun_params.dispatch_limits.z != 0u && (flags & SUN_FLAG_CERT_AUDIT_FORCE_TRACE) == 0u && trans_needed && (flags & SUN_FLAG_TRANSPARENT_PENDING) == 0u)" : "0u"};
-      let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, alphaNear, alphaFar, ${GI_CWBVH8_MASK_ALPHA_OMM}u, false,
+      let admitted = shi_append_alpha(tr, exactOrigin, ray_dir, alphaNear, alphaFar, ${GI_CWBVH8_MASK_ALPHA_OMM}u, ${!transmissive ? "true" : "false"},
         pixel_idx | keep_trans_bit | select(0u, 0x80000000u, sun_params.dispatch_limits.z==0u&&(wpo_near||(trans_needed&&cam_dist>=sun_params.range_params.y))));
       ${traceAudit ? "if admitted { atomicAdd(&trace_audit[10],1u);if arrayLength(&trace_audit)>256u+pixel_idx*12u {atomicOr(&trace_audit[256u+pixel_idx*12u],8192u);} } else { atomicAdd(&trace_audit[14],1u); }" : "_ = admitted;"}
     }` : ""}

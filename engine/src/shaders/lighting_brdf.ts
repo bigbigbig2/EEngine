@@ -198,25 +198,51 @@ fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,rou
   let l=lCentre;let nv=dot(nGlossy,v);let nl=dot(nGlossy,l);
   let tangent0=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(l.z)>0.9),l));
   let dCentre=dot(nDiffuse,l);let dView=dot(nDiffuse,v)>0.0;
-  var df=select(vec3f(0.0),diffuse*(dCentre/3.141592653589793),dView&&dCentre>=sr);
+  // Exact closed-form horizon-clipped diffuse disk integral (replaces 384-tap diffuse loop).
+  var df=vec3f(0.0);
+  if dView {
+    if dCentre>=sr {
+      df=diffuse*(dCentre/3.141592653589793);
+    } else if dCentre > -sr && sr > 1e-6 {
+      let u=clamp(dCentre/sr,-1.0,1.0);
+      let s1=sqrt(max(0.0,1.0-u*u));
+      let avgCos=(dCentre*(1.5707963267948966+asin(u)+u*s1)+0.6666666666666666*sr*s1*s1*s1)/3.141592653589793;
+      df=diffuse*(max(avgCos,0.0)/3.141592653589793);
+    }
+  }
   var sf=vec3f(0.0);
-  let dPartial=dView&&abs(dCentre)<sr;
   let specWanted=nv>0.0&&nl > -sr&&roughness*roughness*roughness*roughness>2e-10;
-  // Fixed solar-sized cap on a non-grazing lobe: independent 32-point true
-  // direction quadrature. No source GGX center convolution or fake Fresnel.
-  if specWanted&&nv>=0.25&&nl>=0.25&&roughness>=0.1&&radius<=0.004675&&!dPartial {
-    let bt=cross(l,tangent0);let halfSin=sin(0.5*radius);let dm=2.0*halfSin*halfSin;let factor=2.0/(2.0-dm);
-    for(var i=0u;i<4u;i++){let rw=authored_disk_rw(i);let d=dm*rw.x;let z=1.0-d;let rs=sqrt(d*(2.0-d));let w=rw.y*factor*0.125;
-      for(var j=0u;j<8u;j++){let phi=6.283185307179586*(f32(j)+0.5)*0.125;let ld=z*l+rs*(cos(phi)*tangent0+sin(phi)*bt);
-        sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}}
+  if !specWanted {return AuthoredIndependentResponse(df,sf);}
+  // Solar-scale disk (<= 1.7 deg): fast 1-tap for broad lobes (alpha >> sr), 5-tap representative
+  // concentric quadrature for sharper / grazing lobes (0 bisections, 0 768-iteration stalls!).
+  if radius<=0.03 {
+    if roughness>=0.18 && nl>=sr {
+      sf=authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,l).specular;
+      return AuthoredIndependentResponse(df,sf);
+    }
+    let bt=cross(l,tangent0);
+    let rOff=0.70710678*sr;
+    let zOff=sqrt(max(0.0,1.0-rOff*rOff));
+    var wSum=0.0;
+    if nl>0.0 {
+      sf+=0.2*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,l).specular;
+      wSum+=0.2;
+    }
+    let d0=zOff*l+rOff*tangent0;
+    let d1=zOff*l-rOff*tangent0;
+    let d2=zOff*l+rOff*bt;
+    let d3=zOff*l-rOff*bt;
+    if dot(nGlossy,d0)>0.0 { sf+=0.2*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,d0).specular; }
+    if dot(nGlossy,d1)>0.0 { sf+=0.2*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,d1).specular; }
+    if dot(nGlossy,d2)>0.0 { sf+=0.2*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,d2).specular; }
+    if dot(nGlossy,d3)>0.0 { sf+=0.2*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,d3).specular; }
     return AuthoredIndependentResponse(df,sf);
   }
-  if !specWanted&&!dPartial {return AuthoredIndependentResponse(df,sf);}
   let p=cross(nGlossy,v);let pp=p-dot(p,l)*l;let pp2=dot(pp,pp);
   let t=select(tangent0,pp*inverseSqrt(max(pp2,1e-20)),pp2>1e-12);let b=cross(l,t);
   let mirror=2.0*nv*nGlossy-v;let x0=dot(mirror,t)/sr;
   let width=max(1e-6,roughness*roughness*(max(nv,1e-6)+max(nl,0.25*sr))/sr);
-  let warp=specWanted&&width<1.0&&abs(x0)<1.0+4.0*width;
+  let warp=width<1.0&&abs(x0)<1.0+4.0*width;
   let xl=select(-1.570796326794897,atan((-1.0-x0)/width),warp);
   let xh=select(1.570796326794897,atan((1.0-x0)/width),warp);
   for(var i=0u;i<24u;i++){
@@ -225,22 +251,17 @@ fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,rou
     let x=select(sin(phi),x0+width*tan(phi),warp);
     let jac=0.5*(xh-xl)*select(cs,width/(cs*cs),warp);
     let chord=sqrt(max(0.0,1.0-x*x));if chord<=0.0 {continue;}
-    for(var k=0u;k<2u;k++){
-      if (k==0u&&!dPartial)||(k==1u&&!specWanted){continue;}
-      let n=select(nDiffuse,nGlossy,k==1u);
-      let fl=dot(n,authored_disk_direction(l,t,b,sr,x,-chord));let fm=dot(n,authored_disk_direction(l,t,b,sr,x,0.0));let fh=dot(n,authored_disk_direction(l,t,b,sr,x,chord));
-      if fl<0.0&&fm<0.0&&fh<0.0 {continue;}
-      let all=fl>=0.0&&fm>=0.0&&fh>=0.0;
-      for(var span=0u;span<select(2u,1u,all);span++){
-        var bounds=vec2f(-chord,chord);
-        if !all {bounds=authored_disk_clip(n,l,t,b,sr,x,select(-chord,0.0,span==1u),select(0.0,chord,span==1u));}
-        if bounds.y<=bounds.x{continue;}
-        for(var j=0u;j<8u;j++){
-          let yw=authored_disk_yw(j);let y=0.5*(bounds.x+bounds.y)+0.5*(bounds.y-bounds.x)*yw.x;let ld=authored_disk_direction(l,t,b,sr,x,y);
-          let w=wx*jac*yw.y*0.5*(bounds.y-bounds.x)/(3.141592653589793*dot(l,ld));
-          if k==0u {df+=w*diffuse*max(dot(nDiffuse,ld),0.0)/3.141592653589793;}
-          else {sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;}
-        }
+    let fl=dot(nGlossy,authored_disk_direction(l,t,b,sr,x,-chord));let fm=dot(nGlossy,authored_disk_direction(l,t,b,sr,x,0.0));let fh=dot(nGlossy,authored_disk_direction(l,t,b,sr,x,chord));
+    if fl<0.0&&fm<0.0&&fh<0.0 {continue;}
+    let all=fl>=0.0&&fm>=0.0&&fh>=0.0;
+    for(var span=0u;span<select(2u,1u,all);span++){
+      var bounds=vec2f(-chord,chord);
+      if !all {bounds=authored_disk_clip(nGlossy,l,t,b,sr,x,select(-chord,0.0,span==1u),select(0.0,chord,span==1u));}
+      if bounds.y<=bounds.x{continue;}
+      for(var j=0u;j<8u;j++){
+        let yw=authored_disk_yw(j);let y=0.5*(bounds.x+bounds.y)+0.5*(bounds.y-bounds.x)*yw.x;let ld=authored_disk_direction(l,t,b,sr,x,y);
+        let w=wx*jac*yw.y*0.5*(bounds.y-bounds.x)/(3.141592653589793*dot(l,ld));
+        sf+=w*authored_independent_directional(kind,vec3f(0.0),glossy,roughness,nDiffuse,nGlossy,v,ld).specular;
       }
     }
   }

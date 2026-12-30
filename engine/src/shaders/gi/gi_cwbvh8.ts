@@ -4318,9 +4318,13 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
           let tSheet = (1.0 - f1) / max(1.0 + f1, 1.0e-4);
           transmittance *= surfAlbedo * (trWeight * tSheet);
         } else {
-          let slabDist = select(rawSlab, max(glassExitT - glassEnterT, rawSlab * 0.25), glassExitT > glassEnterT);
+          let slabDist = select(rawSlab, clamp(glassExitT - glassEnterT, rawSlab * 0.25, max(rawSlab * 2.0, 0.25)), glassExitT > glassEnterT);
           let beer = exp(-max(optSigmaIor.rgb, vec3f(0.0)) * slabDist);
-          let roughPass = select(smoothstep(0.05, 0.22, surfRough), 1.0, surfAlpha < 0.99 || trWeight < 0.95);
+          // Snell's Law optics: parallel window/slab interfaces (|cos_enter - cos_exit| <= 0.08) and thin
+          // architectural panes/lampshades (rawSlab < 0.08) transmit direct light cleanly; only thick curved
+          // solid lenses/crystals (rawSlab >= 0.08, e.g. Atrium opticalCrystal) deflect rays into caustics.
+          let isCurvedLens = rawSlab >= 0.08 && glassExitT > glassEnterT && abs(gCos.x - gCos.y) > 0.08 && slabDist > 0.08;
+          let roughPass = select(1.0, smoothstep(0.05, 0.22, surfRough), isCurvedLens && surfAlpha >= 0.99 && trWeight >= 0.95);
           // 2-interface transmission weight trWeight^2 matches Principled BSDF (entry trWeight * exit trWeight; 1^2 = 1 for pure glass).
           transmittance *= surfAlbedo * beer * (tF0 * tF1 * trWeight * trWeight * roughPass);
         }
@@ -4777,24 +4781,7 @@ fn sh_trace_shadow_ray(
               let ordinal = topN.instance;
               if (ordinal >= arrayLength(&shi_instances) || ordinal >= arrayLength(&shi_instance_cwbvh) || ordinal >= arrayLength(&shi_transforms)) { return shi_unresolved_visibility(); }
               let srcFlags = shi_instances[ordinal].flags;
-              var isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
-              ${
-                tintSlab
-                  ? `if (isTransparent) {
-                let matSlot0 = shi_instances[ordinal].material_handle;
-                if (matSlot0 < arrayLength(&shi_optics)) {
-                  let opt0 = shi_optics[matSlot0];
-                  let trW0 = bitcast<f32>(opt0.optMeta.w);
-                  let slab0 = bitcast<f32>(opt0.optMeta.x);
-                  let alpha0 = unpack4x8unorm(opt0.surfaceMeta.x).w;
-                  let rSq0 = unpack4x8unorm(opt0.surfaceMeta.z).w;
-                  if (trW0 > 1.0e-4 && slab0 > 1.0e-5 && alpha0 >= 0.99 && (rSq0 * rSq0) <= 0.05) {
-                    isTransparent = false;
-                  }
-                }
-              }`
-                  : ""
-              }
+              let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
               let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
               let instClassMask = select(
                 select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_ALPHA_OMM}u, isAlpha),

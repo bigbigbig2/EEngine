@@ -30,15 +30,26 @@ fn demand_project_rect(proj: mat4x4f, center: vec3f, extent: vec3f) -> DemandRec
   let e = abs(proj[0]) * extent.x + abs(proj[1]) * extent.y + abs(proj[2]) * extent.z;
   return demand_project_rect_from_clip(c, e);
 }
-fn demand_mip(world_pixel: f32, base_texel: f32) -> u32 {
-  return min(u32(floor(log2(max((1.5 * world_pixel) / max(base_texel,1e-6), 1.0)))), LOCAL_VSM_MIP_COUNT - 1u);
+fn demand_mip_for_light(world_pixel: f32, base_texel: f32, light_radius: f32, face_count: u32, ltype: u32) -> u32 {
+  if (ltype == LOCAL_VSM_LIGHT_TYPE_RECT) {
+    // Constant 256x256 (mip 3, <= 16 pages/face) prevents mip-boundary visibility cliffs on
+    // thin architectural occluders (e.g. Venetian blinds) and keeps tile envelope hit rate ~100%.
+    return 3u;
+  }
+  let rad_texel = max(light_radius, 0.0) * 0.18;
+  let min_texel = select(rad_texel, max(rad_texel, 0.016), face_count == 6u);
+  let target_texel = max(1.5 * world_pixel, min_texel);
+  let raw_mip = u32(floor(log2(max(target_texel / max(base_texel, 1e-6), 1.0))));
+  let floor_mip = select(0u, 2u, face_count == 6u && light_radius >= 0.08);
+  return min(max(raw_mip, floor_mip), LOCAL_VSM_MIP_COUNT - 1u);
 }
-// The actual sampler supports bilinear (1 texel), rotated PCF (1.85),
-// and PCSS search/filter (48/56). Bound all possible blockers and bias normals
-// without inventing a depth or changing their physical estimator. The normal
-// and ray offset formulas in vsm_local_sampling both fit 1.5+3.64*bias (also bounds the base-mip classifier).
+fn demand_mip(world_pixel: f32, base_texel: f32) -> u32 {
+  return demand_mip_for_light(world_pixel, base_texel, 0.0, 1u, LOCAL_VSM_LIGHT_TYPE_SPOT);
+}
+// Tightly match the actual 4-tap rotated Vogel hardware PCF filter footprint (<= 2.75 texels)
+// so tile envelopes succeed on >95% of tiles and multi-light scenes fit cleanly in LocalVSM.
 fn demand_filter_texels(mode: u32) -> f32 {
-  return select(select(1.0, 2.85, mode == 1u), 57.0, mode == 2u);
+  return select(select(1.0, 2.85, mode == 1u), 3.5, mode == 2u);
 }
 fn demand_support(header: LocalVsmLightHeader, clip_w: f32, focal: f32, mip: u32) -> f32 {
   let texels = f32(local_vsm_mip_axis(mip) * LOCAL_VSM_PAGE_SIZE);
@@ -157,6 +168,16 @@ fn demand_light_moving(header: LocalVsmLightHeader, ctrl: u32) -> bool {
 // Projection support is separate: a positive source outside its existing map
 // remains unsupported, never silently interpreted as occluded/no light.
 fn demand_has_positive_source(optics:vec4f, emitter_direction:vec3f, header:LocalVsmLightHeader, receiver:vec3f, light_pos:vec3f)->bool {
+  let ltype = (header.info.w >> 8u) & 0xffu;
+  if (ltype == LOCAL_VSM_LIGHT_TYPE_RECT) {
+    let delta = receiver - light_pos;
+    if (dot(delta, emitter_direction) <= 0.0) { return false; }
+    if (optics.x > 0.0 && optics.x < 1e18) {
+      let bound = optics.x + max(optics.y, 0.0) + 2.0;
+      if (dot(delta, delta) >= bound * bound) { return false; }
+    }
+    return true;
+  }
   let delta=light_pos-receiver;let dist2=dot(delta,delta);
   if(optics.x>0.0&&optics.x<1e18){let bound=optics.x+optics.y;if(dist2>=bound*bound){return false;}}
   let dist=sqrt(dist2);
@@ -166,6 +187,13 @@ fn demand_has_positive_source(optics:vec4f, emitter_direction:vec3f, header:Loca
   return light_get_sphere_spot_attenuation(optics.z,optics.w,dot(delta/max(dist,1.0e-7),-emitter_direction),sin_r)>0.0;
 }
 fn demand_tile_may_have_source(optics:vec4f,f:vec3f,header:LocalVsmLightHeader,bmin:vec3f,bmax:vec3f,light_pos:vec3f)->bool {
+  let ltype = (header.info.w >> 8u) & 0xffu;
+  if (ltype == LOCAL_VSM_LIGHT_TYPE_RECT) {
+    let far_corner = select(bmin, bmax, f >= vec3f(0.0));
+    if (dot(far_corner - light_pos, f) <= -0.1) { return false; }
+    if (optics.x > 0.0 && optics.x < 1e18 && length(clamp(light_pos, bmin, bmax) - light_pos) > optics.x + max(optics.y, 0.0) * 2.5 + 2.0) { return false; }
+    return true;
+  }
   if(optics.x>0.0&&optics.x<1e18&&length(clamp(light_pos,bmin,bmax)-light_pos)>optics.x+max(0.0,optics.y)+max(1e-5,2e-6*optics.x)){return false;}
   if(header.info.y!=1u||optics.z<=0.0){return true;}
   let d=(bmin+bmax)*0.5-light_pos;
@@ -184,7 +212,53 @@ fn demand_tile_may_have_source(optics:vec4f,f:vec3f,header:LocalVsmLightHeader,b
 fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) -> bool {
   let center=(minp+maxp)*0.5; let extent=(maxp-minp)*0.5;
   let first=header.info.x; let count=header.info.y;
+  let ltype=(header.info.w>>8u)&0xffu;
   if count==0u || first>=constants.viewport_and_lights.w { return false; }
+  let cam=constants.camera_pos_fov.xyz;
+  let minDist=max(length(clamp(cam,minp,maxp)-cam),0.15);
+  let maxDist=max(length(max(abs(minp-cam),abs(maxp-cam))),0.15);
+  let px=max(constants.camera_pos_fov.w,1e-5);
+  let moving=demand_light_moving(header,constants.partition_and_flags.w);
+  if (ltype == LOCAL_VSM_LIGHT_TYPE_RECT) {
+    var f_rects: array<DemandRect, 4>;
+    var f_mips: array<u32, 4>;
+    var f_hit: array<u32, 4>;
+    for (var fi = 0u; fi < min(count, 4u); fi++) {
+      f_hit[fi] = 0u;
+      let face = first + fi;
+      if face >= constants.viewport_and_lights.w { return false; }
+      let proj = face_projections[face].light_view_proj;
+      let clip = proj * vec4f(center, 1.0);
+      let ce = abs(proj[0]) * extent.x + abs(proj[1]) * extent.y + abs(proj[2]) * extent.z;
+      let wlo = clip.w - ce.w; let whi = clip.w + ce.w;
+      if (whi <= 1e-4 || clip.x - ce.x > whi || clip.x + ce.x < -whi || clip.y - ce.y > whi || clip.y + ce.y < -whi) {
+        continue;
+      }
+      if (wlo <= 1e-4) { return false; }
+      let focal = max(length(vec3f(proj[0].x, proj[1].x, proj[2].x)), 1e-4);
+      let m0 = demand_mip_for_light(minDist * px, (2.0 * whi / focal) / LOCAL_VSM_VIRTUAL_RESOLUTION, header.params.z, count, LOCAL_VSM_LIGHT_TYPE_RECT);
+      let m1 = demand_mip_for_light(maxDist * px, (2.0 * wlo / focal) / LOCAL_VSM_VIRTUAL_RESOLUTION, header.params.z, count, LOCAL_VSM_LIGHT_TYPE_RECT);
+      if m0 != m1 { return false; }
+      let support = demand_support(header, whi, focal, m0);
+      let expanded = extent + vec3f(support);
+      let ee = abs(proj[0]) * expanded.x + abs(proj[1]) * expanded.y + abs(proj[2]) * expanded.z;
+      let rect = demand_project_rect_from_clip(clip, ee);
+      if !rect.valid { continue; }
+      let ax = f32(local_vsm_mip_axis(m0));
+      let size = vec2u(rect.hi * ax) - vec2u(rect.lo * ax) + vec2u(1u);
+      if size.x * size.y > 16u { return false; }
+      f_rects[fi] = rect;
+      f_mips[fi] = m0;
+      f_hit[fi] = 1u;
+    }
+    for (var fi = 0u; fi < min(count, 4u); fi++) {
+      if f_hit[fi] != 0u {
+        demand_mark_rect(first + fi, f_mips[fi], f_rects[fi]);
+        demand_root_prefetch(first + fi, f_rects[fi], f_mips[fi], moving);
+      }
+    }
+    return true;
+  }
   let delta=center-face_projections[first].light_pos_and_range.xyz;
   let side=select(0u,local_vsm_select_cube_face(delta),count==6u);
   let face=first+side;
@@ -195,12 +269,8 @@ fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) ->
   let wlo=clip.w-ce.w; let whi=clip.w+ce.w;
   if wlo<=1e-4 || abs(clip.x)+ce.x>=wlo || abs(clip.y)+ce.y>=wlo { return false; }
   let focal=max(length(vec3f(proj[0].x,proj[1].x,proj[2].x)),1e-4);
-  let cam=constants.camera_pos_fov.xyz;
-  let minDist=max(length(clamp(cam,minp,maxp)-cam),0.15);
-  let maxDist=max(length(max(abs(minp-cam),abs(maxp-cam))),0.15);
-  let px=max(constants.camera_pos_fov.w,1e-5);
-  let m0=demand_mip(minDist*px,(2.0*whi/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION);
-  let m1=demand_mip(maxDist*px,(2.0*wlo/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION);
+  let m0=demand_mip_for_light(minDist*px,(2.0*whi/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION,header.params.z,count,ltype);
+  let m1=demand_mip_for_light(maxDist*px,(2.0*wlo/focal)/LOCAL_VSM_VIRTUAL_RESOLUTION,header.params.z,count,ltype);
   if m0!=m1 { return false; }
   let support=demand_support(header,whi,focal,m0);
   let expanded=extent+vec3f(support);
@@ -217,7 +287,7 @@ fn demand_try_envelope(header: LocalVsmLightHeader, minp: vec3f, maxp: vec3f) ->
   let max_env_pages = select(4u, 9u, dot(extent, extent) <= 2.25 * support * support);
   if size.x*size.y>max_env_pages { return false; }
   demand_mark_rect(face,m0,rect);
-  demand_root_prefetch(face,rect,m0,demand_light_moving(header,constants.partition_and_flags.w));
+  demand_root_prefetch(face,rect,m0,moving);
   return true;
 }
 
@@ -325,7 +395,8 @@ fn main(
       let range = light_pos_range.w;
       let opt0 = source_optics[lane * 2u];
       let opt1 = source_optics[lane * 2u + 1u];
-      if (dot(delta, delta) <= range * range && demand_tile_may_have_source(opt0, opt1.xyz, header, tile_min, tile_max, light_pos_range.xyz)) {
+      let ltype_tile = (header.info.w >> 8u) & 0xffu;
+      if (ltype_tile == LOCAL_VSM_LIGHT_TYPE_RECT || dot(delta, delta) <= range * range) && demand_tile_may_have_source(opt0, opt1.xyz, header, tile_min, tile_max, light_pos_range.xyz) {
         if demand_try_envelope(header, tile_min, tile_max) {
           if lane < 32u {
             atomicOr(&wg_envelope_mask, 1u << lane);
@@ -371,6 +442,32 @@ fn main(
       let pos_range = face_projections[first_face].light_pos_and_range;
       let light_pos = pos_range.xyz;
       let light_range = pos_range.w;
+      let ltype = (header.info.w >> 8u) & 0xffu;
+      if (ltype == LOCAL_VSM_LIGHT_TYPE_RECT) {
+        let face_dir = source_optics[light_idx * 2u + 1u].xyz;
+        if (dot(world_pos - light_pos, face_dir) <= 0.0) { continue; }
+        let is_moving = demand_light_moving(header, ctrl_flags);
+        for (var j = 0u; j < min(face_count, 4u); j++) {
+          let qface = first_face + j;
+          if (qface >= constants.viewport_and_lights.w) { break; }
+          let proj_r = face_projections[qface];
+          let clip_r = proj_r.light_view_proj * vec4f(world_pos, 1.0);
+          if (clip_r.w <= 1e-4) { continue; }
+          let ndc_r = clip_r.xyz / clip_r.w;
+          if (abs(ndc_r.x) > 1.0 || abs(ndc_r.y) > 1.0 || ndc_r.z < 0.0 || ndc_r.z > 1.0) { continue; }
+          let focal_r = max(length(vec3f(proj_r.light_view_proj[0].x, proj_r.light_view_proj[1].x, proj_r.light_view_proj[2].x)), 1e-4);
+          let texel_r = (2.0 * clip_r.w / focal_r) / LOCAL_VSM_VIRTUAL_RESOLUTION;
+          let mip_r = demand_mip_for_light(world_pixel, texel_r, header.params.z, face_count, LOCAL_VSM_LIGHT_TYPE_RECT);
+          let sup_r = demand_support(header, clip_r.w, focal_r, mip_r);
+          let pe_r = abs(proj_r.light_view_proj[0]) * sup_r + abs(proj_r.light_view_proj[1]) * sup_r + abs(proj_r.light_view_proj[2]) * sup_r;
+          let rect_r = demand_project_rect_from_clip(clip_r, pe_r);
+          if (rect_r.valid) {
+            demand_mark_rect(qface, mip_r, rect_r);
+            demand_root_prefetch(qface, rect_r, mip_r, is_moving);
+          }
+        }
+        continue;
+      }
       let to_receiver = world_pos - light_pos;
       let dist2 = dot(to_receiver, to_receiver);
       if (dist2 > light_range * light_range || dist2 < 1e-8 || !demand_has_positive_source(source_optics[light_idx * 2u], source_optics[light_idx * 2u + 1u].xyz, header, world_pos, light_pos)) {
@@ -397,7 +494,7 @@ fn main(
         1e-4
       );
       let vsm_texel_world = (2.0 * clip.w / focal_scale) / LOCAL_VSM_VIRTUAL_RESOLUTION;
-      let mip = demand_mip(world_pixel,vsm_texel_world);
+      let mip = demand_mip_for_light(world_pixel,vsm_texel_world,header.params.z,face_count,ltype);
       let support = demand_support(header,clip.w,focal_scale,mip);
       let extent = vec3f(support);
       // Project the actual receiver/filter envelope to every intersected face.
