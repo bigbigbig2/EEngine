@@ -7291,6 +7291,7 @@ export class Renderer {
               !bootstrapShading &&
               runtime.nativeMaterials!.hasOpaqueLit),
           unjitteredViewProj: view.gpu_camera_state.viewProjectionMatrix,
+          cameraUnjitteredViewProj: camera.viewProjectionMatrix,
           inverseViewProj: view.gpu_camera_state.view_projection_matrix_inverse,
           historyReadIndex: state.seed.frame.historyReadIndex
         });

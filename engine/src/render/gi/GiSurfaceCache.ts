@@ -696,7 +696,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       return this.dynamicLocal.prepare(command,input);
     }
     if(this.dynamicLocalPending===null){
-      const pending=GiDynamicLocalShadow.create(this.device,Math.max(input.capacity,this.dynamicLocal?.capacity??0),input.query,this.accounting);
+      const pending=GiDynamicLocalShadow.create(this.device,Math.max(input.capacity,GI_SC_SPLIT_MAX_RAYS,this.dynamicLocal?.capacity??0),input.query,this.accounting);
       this.dynamicLocalPending=pending;
       void pending.then(next=>{
         if(this.stopped||!this.actualDynamicMask){void next.retire();return;}
@@ -2074,7 +2074,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       const resolvedShade=this.hasDynamicLocalDemand(input.lightGrid)?this.prepareResolvedSplitShade(physical,false):null;
       const dynamicLocalPlan=resolvedShade&&input.lightGrid?this.prepareDynamicLocal(command,{
         domain:"world",query:input.query,primary:this.splitRays,hits:this.splitHits,counts:this.splitCounters,
-        lightGrid:input.lightGrid,dispatch:this.splitIndirect,dispatchOffset:0,capacity:GI_SC_SPLIT_MAX_RAYS}):null;
+        lightGrid:input.lightGrid,dispatch:this.splitIndirect,dispatchOffset:0,capacity:splitRayCap}):null;
       const dynamicShadeG0=dynamicLocalPlan&&resolvedShade?this.bindGroups.create(this.device,{
         layout:resolvedShade.getBindGroupLayout(0),entries:[
           {binding:0,resource:{buffer:this.splitRays}},{binding:1,resource:{buffer:this.splitHits}},

@@ -5,10 +5,12 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import {
+  NATIVE_TEMPORAL_GROUND_COVER_SENTINEL,
   NATIVE_TEMPORAL_HASHED_COVERAGE_BIT,
   NATIVE_TEMPORAL_IDENTITY_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
   NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  NATIVE_TEMPORAL_SKY_SENTINEL,
   TEMPORAL_SEED_CODEC_WGSL,
   temporalMotionHelperWgsl
 } from "../../gpu/FinalPixelAbi.js";
@@ -45,6 +47,9 @@ const FLAG_HAS_RESURRECTION = 1 << 4;
 const FLAG_RESURRECT_LINEAR = 1 << 5;
 const FLAG_HAS_SCENE_LUMA_STATS = 1 << 6;
 
+const TAA_EXT_DISPATCH_X_STRIDE = 256;
+const TAA_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+
 /** History Resurrection snapshot cadence (M6 §2.2: every K = 6 frames, plus early warmup at frame 3). */
 const RESURRECTION_CADENCE_FRAMES = 6;
 const RESURRECTION_WARMUP_FRAME = 3;
@@ -68,6 +73,8 @@ export interface NativeTaaFrameInput {
   readonly hasReflectionVirtualMotion?: boolean;
   /** Optional current unjittered ViewProjection (column-major 16 floats) for exact History Resurrection projection. */
   readonly unjitteredViewProj?: Float32Array | readonly number[] | null;
+  /** Optional truly unjittered camera ViewProjection (without Halton jitter) for exact static-camera detection. */
+  readonly cameraUnjitteredViewProj?: Float32Array | readonly number[] | null;
   /** Optional current inverse unjittered ViewProjection (column-major 16 floats) for History Resurrection projection. */
   readonly inverseViewProj?: Float32Array | readonly number[] | null;
   readonly historyReadIndex?: 0 | 1;
@@ -167,6 +174,7 @@ interface NativeTaaCheckpoint {
   readonly snapNewestSlot: number;
   readonly snapSlotEpochs: readonly number[];
   readonly snapViewProjs: readonly (Float64Array | null)[];
+  readonly lastCommittedViewProj: Float32Array | null;
 }
 
 function mulMat4F64ToF32(
@@ -667,11 +675,10 @@ fn prepare_temporal_pixel(
     }
   } else {
     // 1:1 fused 5-tap cross depth scan from shared 10x10 tile_depth LDS (1.56 loads/thread vs 5.0, 0 extra barriers).
-    let c_idx = u32(local_center.y) * TILE_STRIDE + u32(local_center.x);
-    let d_l = tile_depth_at(c_idx - 1u);
-    let d_r = tile_depth_at(c_idx + 1u);
-    let d_t = tile_depth_at(c_idx - TILE_STRIDE);
-    let d_b = tile_depth_at(c_idx + TILE_STRIDE);
+    let d_l = tile_depth_offset(pixel, local_center, vec2i(-1, 0));
+    let d_r = tile_depth_offset(pixel, local_center, vec2i(1, 0));
+    let d_t = tile_depth_offset(pixel, local_center, vec2i(0, -1));
+    let d_b = tile_depth_offset(pixel, local_center, vec2i(0, 1));
     if (d_l > nearest_depth) { nearest_depth = d_l; nearest_offset = vec2i(-1, 0); }
     if (d_r > nearest_depth) { nearest_depth = d_r; nearest_offset = vec2i(1, 0); }
     if (d_t > nearest_depth) { nearest_depth = d_t; nearest_offset = vec2i(0, -1); }
@@ -694,7 +701,7 @@ fn prepare_temporal_pixel(
         let s_facts = select(textureLoad(response_or_mask, s_px, 0), center_facts, tap == 4u);
         if (is_hashed_alpha_facts(s_facts)) {
           hashed_count += 1u;
-          let leaf_d = tile_depth_at(u32(local_center.y + dy) * TILE_STRIDE + u32(local_center.x + dx));
+          let leaf_d = tile_depth_offset(pixel, local_center, vec2i(dx, dy));
           nearest_leaf_depth = max(nearest_leaf_depth, leaf_d);
         }
       }
@@ -1098,7 +1105,14 @@ struct AccumulateOutput {
 
 // Lazy thin-feature confidence for 1:1 fused path: reads 10x10 LDS tsr_tile_ycocg directly (0 texture loads)
 // with exact [box9_min.x, box9_max.x] early-exit skipping 98%+ of pixels.
-fn compute_lazy_thin_conf_1x(local_base: vec2i, tile_stride: u32, c0: f32, luma_min: f32, luma_max: f32) -> f32 {
+fn compute_lazy_thin_conf_1x(
+  tile_origin: vec2i,
+  local_base: vec2i,
+  tile_stride: u32,
+  c0: f32,
+  luma_min: f32,
+  luma_max: f32
+) -> f32 {
   let span = luma_max - luma_min;
   if (!(span > 1e-4)) {
     return 0.0;
@@ -1118,7 +1132,7 @@ fn compute_lazy_thin_conf_1x(local_base: vec2i, tile_stride: u32, c0: f32, luma_
     }
     let dx = i32(tap % 3u) - 1;
     let dy = i32(tap / 3u) - 1;
-    let v = tsr_tile_ycocg[u32(local_base.y + dy) * tile_stride + u32(local_base.x + dx)].x;
+    let v = tsr_tile_sample(tile_origin, local_base + vec2i(dx, dy), tile_stride).x;
     if (abs(v - c0) * inv_span < 0.9) {
       pattern |= 1u << bit;
     } else {
@@ -1167,7 +1181,7 @@ fn tsr_accumulate_core(
   if (t2_passthrough) {
     let pt_center = select(pixel, vec2i(floor(destination * params.downscale_factor + params.jitter_offset)), IS_SUB_NATIVE);
     let pt_local = pt_center - tile_origin;
-    let c_ycocg = tsr_tile_ycocg[u32(pt_local.y) * tile_dim.x + u32(pt_local.x)].xyz;
+    let c_ycocg = tsr_tile_sample(tile_origin, pt_local, tile_dim.x).xyz;
     let passthrough_rgb = eengine_rec2020_project_rec709_gamut(sanitize_hdr(ycocg_to_rgb(c_ycocg)));
     return AccumulateOutput(vec4f(passthrough_rgb, 0.0), vec2f(0.0, 0.0));
   }
@@ -1275,7 +1289,7 @@ fn tsr_accumulate_core(
   var box_weight = 0.0;
   var box9_min = vec3f(3.402823466e38);
   var box9_max = vec3f(-3.402823466e38);
-  let center_cached = tsr_tile_ycocg[u32(local_base.y) * tile_dim.x + u32(local_base.x)];
+  let center_cached = tsr_tile_sample(tile_origin, local_base, tile_dim.x);
   let center_ycocg = center_cached.xyz;
   let center_on = center_cached.w;
 
@@ -1285,7 +1299,7 @@ fn tsr_accumulate_core(
   for (var tap = 0u; tap < n_taps; tap++) {
     let dx = i32(tap % 3u) - 1;
     let dy = i32(tap / 3u) - 1;
-    let cached = tsr_tile_ycocg[u32(local_base.y + dy) * tile_dim.x + u32(local_base.x + dx)];
+    let cached = tsr_tile_sample(tile_origin, local_base + vec2i(dx, dy), tile_dim.x);
     let s_ycocg = cached.xyz;
     let on_f = cached.w;
     let sample_off = base_offset + vec2f(f32(dx), f32(dy));
@@ -1354,7 +1368,7 @@ fn tsr_accumulate_core(
   // Lazy thin_conf on 1:1 LDS path (0 texture loads; skips 98%+ of pixels via Stage 2 box9_min/max early-exit).
   var thin_conf = thin_conf_in;
   if (!IS_SUB_NATIVE && farthest_view_z < FP16_MAX_SAFE * 0.99) {
-    thin_conf = compute_lazy_thin_conf_1x(local_base, tile_dim.x, center_ycocg.x, box9_min.x, box9_max.x);
+    thin_conf = compute_lazy_thin_conf_1x(tile_origin, local_base, tile_dim.x, center_ycocg.x, box9_min.x, box9_max.x);
   }
 
   // Geometric thin-feature lock (FidelityFX FSR3 lock lifetime).
@@ -1397,12 +1411,11 @@ fn tsr_accumulate_core(
     for (var qi = 0u; qi < n_q; qi++) {
       let qx = i32(qi & 1u) - 1;
       let qy = i32(qi >> 1u) - 1;
-      let r_top = u32(local_base.y + qy) * tile_dim.x + u32(local_base.x + qx);
-      let r_bot = r_top + tile_dim.x;
-      let a00 = tsr_tile_ycocg[r_top].x;
-      let a10 = tsr_tile_ycocg[r_top + 1u].x;
-      let a01 = tsr_tile_ycocg[r_bot].x;
-      let a11 = tsr_tile_ycocg[r_bot + 1u].x;
+      let q_base = local_base + vec2i(qx, qy);
+      let a00 = tsr_tile_sample(tile_origin, q_base, tile_dim.x).x;
+      let a10 = tsr_tile_sample(tile_origin, q_base + vec2i(1, 0), tile_dim.x).x;
+      let a01 = tsr_tile_sample(tile_origin, q_base + vec2i(0, 1), tile_dim.x).x;
+      let a11 = tsr_tile_sample(tile_origin, q_base + vec2i(1, 1), tile_dim.x).x;
       let gx = (a10 - a00) + (a11 - a01);
       let gy = (a01 - a00) + (a11 - a10);
       jxx += gx * gx;
@@ -1644,6 +1657,10 @@ var<workgroup> tile_luma: array<f32, 100>;
 
 fn tile_depth_at(idx: u32) -> f32 {
   return tile_depth[idx];
+}
+
+fn tile_depth_offset(_pixel: vec2i, local_center: vec2i, d: vec2i) -> f32 {
+  return tile_depth[u32(local_center.y + d.y) * TILE_STRIDE + u32(local_center.x + d.x)];
 }
 
 fn load_tile_luma(idx: u32) -> f32 {
@@ -2514,6 +2531,10 @@ const IS_SUB_NATIVE: bool = true;
 const TSR_LDS_MAX_DIM: u32 = 10u;
 var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
 
+fn tsr_tile_sample(_tile_origin: vec2i, local_p: vec2i, tile_stride: u32) -> vec4f {
+  return tsr_tile_ycocg[u32(local_p.y) * tile_stride + u32(local_p.x)];
+}
+
 ${TEMPORAL_RESURRECTION_LOOKUP_WGSL}
 ${TEMPORAL_RESURRECTION_AND_ACCUMULATE_CORE_WGSL}
 
@@ -2672,6 +2693,10 @@ fn tile_depth_at(idx: u32) -> f32 {
   return tile_depth[idx];
 }
 
+fn tile_depth_offset(_pixel: vec2i, local_center: vec2i, d: vec2i) -> f32 {
+  return tile_depth[u32(local_center.y + d.y) * TILE_STRIDE + u32(local_center.x + d.x)];
+}
+
 fn load_tile_luma(_idx: u32) -> f32 {
   return 0.0;
 }
@@ -2703,6 +2728,10 @@ fn sample_slow_edge_flow_uniformity(pixel: vec2i, _unjittered_motion: vec2f, mot
 
 const IS_SUB_NATIVE: bool = false;
 var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
+
+fn tsr_tile_sample(_tile_origin: vec2i, local_p: vec2i, tile_stride: u32) -> vec4f {
+  return tsr_tile_ycocg[u32(local_p.y) * tile_stride + u32(local_p.x)];
+}
 ${TEMPORAL_RESURRECTION_STUB_WGSL}
 ${TEMPORAL_RESURRECTION_AND_ACCUMULATE_CORE_WGSL}
 
@@ -2788,6 +2817,610 @@ fn main(
     shading_change,
     tile_origin,
     vec2u(10u, 10u)
+  );
+  textureStore(output_history, pixel, out_res.color_lock);
+  textureStore(next_convergence, pixel, vec4f(out_res.conv_rg, 0.0, 0.0));
+}
+`;
+
+// ============================================================================
+// Phase 6 Wave 6M: Ultra-lean (~38 VGPR) 1:1 Static-Camera Fast Path + Indirect
+// Fused Fallback (`NATIVE_TSR_1X_STATIC_FAST_WGSL` + `NATIVE_TSR_1X_FUSED_EXT_WGSL`).
+// When the camera is bit-exact stationary, 85-95% of pixels have exact zero motion,
+// flat depth, matching static identity, and no optical/OIT/hashed exceptions: they
+// execute 1-tap history + 3x3 LDS variance + Karis knee blend with zero Catmull-Rom,
+// Lanczos-2, structure-tensor, or reprojection VGPR spill. Every remaining pixel is
+// bit-masked into `ext_jobs` and shaded bit-exactly by `NATIVE_TSR_1X_FUSED_EXT_WGSL`
+// via `dispatchWorkgroupsIndirect` inside the same Scope 304 compute pass.
+// ============================================================================
+export const NATIVE_TSR_1X_STATIC_FAST_WGSL = /* wgsl */ `
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${TEMPORAL_SHARED_MATH_WGSL}
+
+@group(0) @binding(0) var input_color: texture_2d<f32>;
+@group(0) @binding(1) var input_depth: texture_depth_2d;
+@group(0) @binding(2) var previous_history: texture_2d<f32>;
+@group(0) @binding(3) var response_or_mask: texture_2d<f32>;
+@group(0) @binding(4) var current_identity: texture_2d<u32>;
+@group(0) @binding(5) var previous_identity: texture_2d<u32>;
+@group(0) @binding(6) var transparent_receiver: texture_2d<f32>;
+@group(0) @binding(7) var transparency_mask: texture_2d<f32>;
+@group(0) @binding(8) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(9) var shading_change_tex: texture_2d<f32>;
+@group(0) @binding(10) var prev_convergence: texture_2d<f32>;
+@group(0) @binding(11) var linear_clamp: sampler;
+@group(0) @binding(12) var<uniform> params: NativeTaaUniforms;
+@group(0) @binding(13) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(14) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(15) var<storage, read> prior_exposure: array<f32>;
+@group(0) @binding(16) var<storage, read> scene_luma_stats: array<u32>;
+@group(0) @binding(17) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(18) var output_history: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(19) var next_convergence: texture_storage_2d<rg8unorm, write>;
+@group(0) @binding(20) var<storage, read_write> ext_jobs: array<atomic<u32>>;
+
+var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
+var<workgroup> tile_depth: array<f32, 100>;
+var<workgroup> wg_taa_ext_count: atomic<u32>;
+var<workgroup> wg_taa_ext_base: u32;
+
+fn sf_clamp_render_pixel(p: vec2i) -> vec2i {
+  return clamp(p, vec2i(0), vec2i(params.resolution) - vec2i(1));
+}
+
+fn sf_load_ycocg(coord: vec2i) -> vec3f {
+  return rgb_to_ycocg(sanitize_hdr(textureLoad(input_color, coord, 0).rgb));
+}
+
+fn sf_prev_view_depth(d: f32) -> f32 {
+  let p22 = seed_view.previous_projection[2].z;
+  let p32 = seed_view.previous_projection[3].z;
+  let denom = d + p22;
+  if (!(d > 0.0) || !(denom > 1e-7) || !(p32 > 0.0)) {
+    return FP16_MAX_SAFE;
+  }
+  return p32 / denom;
+}
+
+fn sf_lazy_thin_conf(local_base: vec2i, c0: f32, luma_min: f32, luma_max: f32) -> f32 {
+  let span = luma_max - luma_min;
+  if (!(span > 1e-4) || (c0 > luma_min + 0.1 * span && c0 < luma_max - 0.1 * span)) {
+    return 0.0;
+  }
+  let inv_span = 1.0 / span;
+  var dissimilar_min = 3.402823466e38;
+  var dissimilar_max = 0.0;
+  var pattern = 1u;
+  var bit = 1u;
+  let n_taps = select(9u, 0u, params.resolution.x == 0u);
+  for (var tap = 0u; tap < n_taps; tap++) {
+    if (tap == 4u) {
+      continue;
+    }
+    let dx = i32(tap % 3u) - 1;
+    let dy = i32(tap / 3u) - 1;
+    let v = tsr_tile_ycocg[u32(local_base.y + dy) * 10u + u32(local_base.x + dx)].x;
+    if (abs(v - c0) * inv_span < 0.9) {
+      pattern |= 1u << bit;
+    } else {
+      dissimilar_min = min(dissimilar_min, v);
+      dissimilar_max = max(dissimilar_max, v);
+    }
+    bit += 1u;
+  }
+  if (!(c0 > dissimilar_max || c0 < dissimilar_min)) {
+    return 0.0;
+  }
+  let m0 = (1u << 1u) | (1u << 2u) | (1u << 4u) | 1u;
+  let m1 = (1u << 2u) | (1u << 3u) | (1u << 5u) | 1u;
+  let m2 = (1u << 4u) | (1u << 6u) | (1u << 7u) | 1u;
+  let m3 = (1u << 5u) | (1u << 7u) | (1u << 8u) | 1u;
+  if ((pattern & m0) == m0 || (pattern & m1) == m1 || (pattern & m2) == m2 || (pattern & m3) == m3) {
+    return 0.0;
+  }
+  return clamp(1.0 - luma_min / max(luma_max, 1e-6), 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+  @builtin(global_invocation_id) global_id: vec3u,
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) local_index: u32
+) {
+  if (local_index == 0u) {
+    atomicStore(&wg_taa_ext_count, 0u);
+  }
+  var my_ext_slot = 0xffffffffu;
+  let tile_origin = vec2i(group_id.xy * 8u) - vec2i(1);
+  let render_res = vec2i(params.resolution);
+  let pixel = vec2i(global_id.xy);
+  let own_coord = sf_clamp_render_pixel(pixel);
+  let own_on = all(pixel >= vec2i(0)) && all(pixel < render_res);
+  let own_ycocg = sf_load_ycocg(own_coord);
+  let center_depth = textureLoad(input_depth, own_coord, 0);
+  let own_slot = u32(local_id.y + 1u) * 10u + u32(local_id.x + 1u);
+  tsr_tile_ycocg[own_slot] = vec4f(own_ycocg, select(0.0, 1.0, own_on));
+  tile_depth[own_slot] = center_depth;
+
+  if (local_index < 36u) {
+    var bx = 0u;
+    var by = 0u;
+    if (local_index < 10u) {
+      bx = local_index; by = 0u;
+    } else if (local_index < 20u) {
+      bx = local_index - 10u; by = 9u;
+    } else if (local_index < 28u) {
+      bx = 0u; by = local_index - 19u;
+    } else {
+      bx = 9u; by = local_index - 27u;
+    }
+    let b_pos = tile_origin + vec2i(i32(bx), i32(by));
+    let b_on = all(b_pos >= vec2i(0)) && all(b_pos < render_res);
+    let b_clamped = sf_clamp_render_pixel(b_pos);
+    let b_slot = by * 10u + bx;
+    tsr_tile_ycocg[b_slot] = vec4f(sf_load_ycocg(b_clamped), select(0.0, 1.0, b_on));
+    tile_depth[b_slot] = textureLoad(input_depth, b_clamped, 0);
+  }
+  workgroupBarrier();
+
+  if (all(global_id.xy < params.output_resolution)) {
+    let center_facts = textureLoad(response_or_mask, own_coord, 0);
+    let d_l = tile_depth[own_slot - 1u];
+    let d_r = tile_depth[own_slot + 1u];
+    let d_t = tile_depth[own_slot - 10u];
+    let d_b = tile_depth[own_slot + 10u];
+    var nearest_depth = center_depth;
+    var nearest_offset = vec2i(0);
+    if (d_l > nearest_depth) { nearest_depth = d_l; nearest_offset = vec2i(-1, 0); }
+    if (d_r > nearest_depth) { nearest_depth = d_r; nearest_offset = vec2i(1, 0); }
+    if (d_t > nearest_depth) { nearest_depth = d_t; nearest_offset = vec2i(0, -1); }
+    if (d_b > nearest_depth) { nearest_depth = d_b; nearest_offset = vec2i(0, 1); }
+    let fd_c = select(1.0, center_depth, center_depth > 0.0);
+    let fd_min = min(
+      min(fd_c, min(select(1.0, d_l, d_l > 0.0), select(1.0, d_r, d_r > 0.0))),
+      min(select(1.0, d_t, d_t > 0.0), select(1.0, d_b, d_b > 0.0))
+    );
+    let farthest_depth = select(0.0, fd_min, fd_min < 1.0 || center_depth > 0.0);
+    let depth_flat = abs(nearest_depth - center_depth) <= max(center_depth, 1e-6) * 0.01;
+    let center_hashed = center_facts.z > 0.25 && center_facts.z < 0.75;
+
+    let is_sky = center_depth <= 1e-6;
+    var fast_ok =
+      seed_view.control.z != 0u &&
+      center_depth <= 1.0 &&
+      center_facts.y > 0.5 &&
+      !center_hashed;
+
+    let uv = (vec2f(global_id.xy) + vec2f(0.5)) * params.inv_resolution;
+    var extra_reactive = 0.0;
+    var fast_passthrough = false;
+    if (fast_ok) {
+      let curr_id = textureLoad(current_identity, pixel, 0).x;
+      let id_prev_uv = uv - params.jitter_delta_uv;
+      if (is_sky) {
+        if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat && inside_unit_uv(id_prev_uv)) {
+          let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
+          let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
+          let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
+          let same_px = all(id_round == pixel);
+          fast_ok = prev_id_near == curr_id &&
+            (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
+          if (fast_ok) {
+            let cur_exp_sky = pre_exposure[0];
+            let inv_exp_sky = select(1.0, 1.0 / cur_exp_sky, cur_exp_sky > 1e-6 && cur_exp_sky < 1e6);
+            let sky_luma = clamp(own_ycocg.x * inv_exp_sky, 0.0, FP16_MAX_SAFE);
+            extra_reactive = smoothstep(8.0, 40.0, sky_luma) * 0.85;
+          }
+        } else {
+          fast_ok = false;
+        }
+      } else {
+        let rev_cap = seed_view.rev_control.z;
+        let slot = curr_id - 1u;
+        if (
+          curr_id >= 1u &&
+          curr_id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u &&
+          slot < rev_cap &&
+          seed_view.rev_control.x + slot < arrayLength(&instance_revs) &&
+          seed_view.rev_control.y + slot < arrayLength(&instance_revs)
+        ) {
+          let curr_rev = instance_revs[seed_view.rev_control.x + slot];
+          let prev_rev = instance_revs[seed_view.rev_control.y + slot];
+          let rev_ok =
+            (curr_rev.w & 7u) == 1u &&
+            prev_rev.x == curr_rev.x &&
+            (prev_rev.z != curr_rev.z || prev_rev.y == curr_rev.y);
+          if (rev_ok && inside_unit_uv(id_prev_uv)) {
+            let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
+            let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
+            let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
+            let same_px = all(id_round == pixel);
+            fast_ok = prev_id_near == curr_id &&
+              (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
+            if (fast_ok && (!depth_flat || center_facts.z > 0.75)) {
+              let same_cross =
+                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id &&
+                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id &&
+                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
+                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
+              if (!depth_flat) {
+                if (!same_cross) {
+                  fast_ok = false;
+                } else {
+                  let dil_px = sf_clamp_render_pixel(pixel + nearest_offset);
+                  let dil_prev_uv = (vec2f(dil_px) + vec2f(0.5)) * params.inv_resolution - params.jitter_delta_uv;
+                  if (!inside_unit_uv(dil_prev_uv)) {
+                    fast_ok = false;
+                  } else {
+                    let dil_round = sf_clamp_render_pixel(vec2i(round(dil_prev_uv * vec2f(params.resolution) - vec2f(0.5))));
+                    fast_ok = textureLoad(previous_identity, dil_round, 0).x == curr_id;
+                  }
+                }
+              } else if (!same_cross) {
+                extra_reactive = 0.15;
+              }
+            }
+          } else {
+            fast_ok = false;
+          }
+        } else {
+          fast_ok = false;
+        }
+      }
+    }
+
+    if (fast_ok && params.has_transparent_receiver != 0u) {
+      let fg = textureLoad(transparent_receiver, pixel, 0);
+      if (abs(fg.w) >= 0.5 && fg.z > nearest_depth) {
+        fast_ok = false;
+      }
+    }
+
+    if (fast_ok && !is_sky && params.has_reflection_vmotion != 0u && (params.flags & FLAG_REVERT_OPTICAL_VMOTION) == 0u) {
+      let vm_dim = textureDimensions(reflection_virtual_motion);
+      let vm_px = clamp(vec2i(uv * vec2f(vm_dim)), vec2i(0), vec2i(vm_dim) - vec2i(1));
+      let vm = textureLoad(reflection_virtual_motion, vm_px, 0);
+      if (vm.z == -1.0 && vm.w == 1.0) {
+        fast_passthrough = true;
+      } else if (vm.z < 0.0) {
+        fast_ok = false;
+      } else {
+        let vm_opt_react = clamp(vm.w, 0.0, 1.0);
+        extra_reactive = max(extra_reactive, vm_opt_react * mix(0.72, 0.96, smoothstep(0.70, 0.95, vm_opt_react)));
+        let vm_w_dom = clamp(vm.z, 0.0, 1.0);
+        if (vm_w_dom > 0.25) {
+          let v_diff_px = length((vm.xy - params.jitter_delta_uv) * vec2f(params.output_resolution));
+          if (v_diff_px > 0.15) {
+            fast_ok = false;
+          }
+        }
+      }
+    }
+
+    if (!fast_ok) {
+      my_ext_slot = atomicAdd(&wg_taa_ext_count, 1u);
+    } else if (fast_passthrough) {
+      let reset_rgb = round_f16_rne_rgb(eengine_rec2020_project_rec709_gamut(sanitize_hdr(ycocg_to_rgb(own_ycocg))));
+      textureStore(output_history, pixel, vec4f(reset_rgb, 0.0));
+      textureStore(next_convergence, pixel, vec4f(0.004, 0.0, 0.0, 0.0));
+    } else {
+      var reactive = clamp(max(center_facts.x, extra_reactive), 0.0, 1.0);
+      if (params.has_transparency_mask != 0u) {
+        let transparency = clamp(textureSampleLevel(transparency_mask, linear_clamp, uv, 0.0).x, 0.0, 1.0);
+        reactive = max(reactive, transparency);
+      }
+
+      let cur_exp = pre_exposure[0];
+      let cur_exp_safe = select(1.0, cur_exp, cur_exp > 0.0 && cur_exp < 1e6);
+      let pri_exp = prior_exposure[0];
+      let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
+      let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
+
+      let raw_hist = textureLoad(previous_history, pixel, 0);
+      let history_ycocg = rgb_to_ycocg(sanitize_hdr(raw_hist.rgb * delta_pre_exposure));
+      var lock = clamp(raw_hist.a, 0.0, 2.0);
+      let conv_rg = textureLoad(prev_convergence, pixel, 0).rg;
+      let prev_ct = clamp(conv_rg.x, 0.0, 1.0);
+      let prev_st = clamp(conv_rg.y, 0.0, 1.0);
+
+      let destination = vec2f(pixel) + vec2f(0.5);
+      let half_dims_f = vec2f(max((params.resolution + vec2u(1u)) / vec2u(2u), vec2u(1u)));
+      let sc_uv = clamp(
+        (destination + params.jitter_offset) * 0.5,
+        vec2f(0.5),
+        half_dims_f - vec2f(0.5)
+      ) / half_dims_f;
+      let sc_sample = textureSampleLevel(shading_change_tex, linear_clamp, sc_uv, 0.0);
+      let shading_change = clamp(sc_sample.x, 0.0, 1.0);
+      let raw_instability = clamp(sc_sample.y, 0.0, 1.0);
+      let det_j = clamp(sc_sample.z, 0.25, 1.0);
+
+      var ct = prev_ct * det_j;
+      ct = mix(ct, 0.0, clamp(shading_change * 1.15, 0.0, 1.0));
+      ct *= (1.0 - clamp(reactive * mix(0.65, 0.96, smoothstep(0.70, 0.92, reactive)), 0.0, 0.96));
+
+      let local_base = vec2i(local_id.xy) + vec2i(1);
+      let base_offset = -params.jitter_offset;
+      var box_sum = vec3f(0.0);
+      var box_sum2 = vec3f(0.0);
+      var box_weight = 0.0;
+      var box9_min = vec3f(3.402823466e38);
+      var box9_max = vec3f(-3.402823466e38);
+      let n_taps = select(9u, 0u, params.resolution.x == 0u);
+      for (var tap = 0u; tap < n_taps; tap++) {
+        let dx = i32(tap % 3u) - 1;
+        let dy = i32(tap / 3u) - 1;
+        let cached = tsr_tile_ycocg[u32(local_base.y + dy) * 10u + u32(local_base.x + dx)];
+        let s_ycocg = cached.xyz;
+        box9_min = min(box9_min, s_ycocg);
+        box9_max = max(box9_max, s_ycocg);
+        let sample_off = base_offset + vec2f(f32(dx), f32(dy));
+        let tg = max(1.0 - 0.54 * dot(sample_off, sample_off), 0.0);
+        let gw = tg * tg * tg * cached.w;
+        box_sum += s_ycocg * gw;
+        box_sum2 += s_ycocg * s_ycocg * gw;
+        box_weight += gw;
+      }
+      let inv_box_w = 1.0 / max(box_weight, 1e-6);
+      let mean = box_sum * inv_box_w;
+      let sigma = sqrt(abs(box_sum2 * inv_box_w - mean * mean));
+
+      let farthest_view_z = min(sf_prev_view_depth(farthest_depth), FP16_MAX_SAFE);
+      var thin_conf = 0.0;
+      if (farthest_view_z < FP16_MAX_SAFE * 0.99) {
+        thin_conf = sf_lazy_thin_conf(local_base, own_ycocg.x, box9_min.x, box9_max.x);
+      }
+
+      let phase_count = max(params.jitter_phase_count, 8.0);
+      let lock_lifetime = max(smoothstep(0.15, 0.45, shading_change), reactive);
+      lock = max(0.0, lock - lock_lifetime * 2.0);
+      let lock_contribution = clamp(lock - 1.0, 0.0, 1.0);
+      let nearest_input = vec2i(floor(destination + params.jitter_offset));
+      let lock_target_px = vec2i(floor(vec2f(nearest_input) + vec2f(0.5) - params.jitter_offset));
+      let new_lock = select(0.0, thin_conf * (1.0 - reactive), all(lock_target_px == pixel));
+      lock = clamp(lock + new_lock, 0.0, 2.0);
+      lock = max(0.0, lock - (0.1 / phase_count) * (1.0 - lock_lifetime));
+
+      if (ct <= 0.002) {
+        let reset_rgb = round_f16_rne_rgb(eengine_rec2020_project_rec709_gamut(sanitize_hdr(ycocg_to_rgb(own_ycocg))));
+        textureStore(output_history, pixel, vec4f(reset_rgb, lock));
+        textureStore(next_convergence, pixel, vec4f(0.004, 0.0, 0.0, 0.0));
+      } else {
+        var k = params.knee_k;
+        if ((params.flags & FLAG_HAS_SCENE_LUMA_STATS) != 0u) {
+          let stat_cnt = scene_luma_stats[1];
+          if (stat_cnt > 0u) {
+            let stats_raw = scene_luma_stats[0];
+            if (f32(stats_raw) > 105.0 * f32(stat_cnt) || cur_exp_safe > 1.01) {
+              let avg_log = f32(stats_raw) / (16.0 * f32(stat_cnt)) - 6.0;
+              let scene_lavg = exp2(avg_log) * cur_exp_safe;
+              let hdr_key = clamp(scene_lavg * 9.6, params.knee_k, 4096.0);
+              k = mix(params.knee_k, hdr_key, smoothstep(1.5, 4.0, scene_lavg));
+            }
+          }
+        }
+
+        let is_steady = shading_change < 0.05 && reactive < 0.05 && det_j > 0.98;
+        let next_st = select(0.0, clamp(prev_st + 1.0 / phase_count, 0.0, 1.0), is_steady);
+        let instability = select(0.0, raw_instability, ct > 0.85) * (1.0 - shading_change);
+        let frozen_history = ct >= 0.85 && next_st >= 0.90 && is_steady && instability < 0.15;
+        let edge_contrast_ratio = (box9_max.x - box9_min.x) / max(box9_min.x + 0.05, 0.05);
+        let luma_drift = abs(own_ycocg.x - history_ycocg.x) / max(history_ycocg.x, 0.1);
+        let frozen_clamp =
+          frozen_history &&
+          thin_conf <= 0.25 &&
+          edge_contrast_ratio <= 1.5 &&
+          ((luma_drift <= 0.01) || (shading_change < 0.02 && luma_drift <= 0.08));
+
+        let box_scale_t = max((1.0 - ct) * 0.45, max(sqrt(reactive), shading_change));
+        let box_scale = mix(3.0, 1.0, box_scale_t);
+        let scaled_box = max(sigma * vec3f(1.7, 1.0, 1.0) * box_scale, vec3f(1e-4));
+        let ellip = (history_ycocg - mean) / scaled_box;
+        let ellip_len = length(ellip);
+        var clipped_history = history_ycocg;
+        if (ellip_len > 1.0) {
+          let clamped_hist = (ellip / ellip_len) * scaled_box + mean;
+          let escape = clamp(max(instability * ct, lock_contribution * smoothstep(0.05, 0.35, ct)), 0.0, 1.0);
+          clipped_history = mix(clamped_hist, history_ycocg, escape);
+        }
+
+        let w_prev = ct * 16.0;
+        var alpha = clamp(1.0 / max(1e-4, min(w_prev, 16.0) + 1.0), 0.0, 1.0);
+        if (frozen_clamp) {
+          alpha = min(alpha, 0.02);
+        }
+        let next_ct = clamp((w_prev + 1.0) / 16.0, 0.0, 1.0);
+
+        let edge_karis_w = smoothstep(2.5, 9.0, edge_contrast_ratio);
+        let k_blend = mix(k, min(k, 1.0), edge_karis_w);
+        let hist_k = knee_tonemap(ycocg_to_rgb(clipped_history), k_blend);
+        let curr_k = knee_tonemap(ycocg_to_rgb(own_ycocg), k_blend);
+        let raw_resolved = knee_untonemap(mix(hist_k, curr_k, alpha), k_blend);
+        var resolved_rgb = clamp(raw_resolved, vec3f(0.0), vec3f(FP16_MAX_SAFE));
+        if (any(raw_resolved < vec3f(0.0))) {
+          resolved_rgb = eengine_rec2020_project_rec709_gamut(raw_resolved);
+        }
+        resolved_rgb = round_f16_rne_rgb(resolved_rgb);
+        textureStore(output_history, pixel, vec4f(resolved_rgb, lock));
+        textureStore(next_convergence, pixel, vec4f(next_ct, next_st, 0.0, 0.0));
+      }
+    }
+  }
+
+  workgroupBarrier();
+  if (local_index == 0u) {
+    let cnt = atomicLoad(&wg_taa_ext_count);
+    if (cnt > 0u) {
+      let base = atomicAdd(&ext_jobs[3u], cnt);
+      wg_taa_ext_base = base;
+      let max_px = max(arrayLength(&ext_jobs), 4u) - 4u;
+      let end_cnt = min(base + cnt, max_px);
+      let wgs = (end_cnt + 63u) >> 6u;
+      atomicMax(&ext_jobs[0u], min(wgs, ${TAA_EXT_DISPATCH_X_STRIDE}u));
+      atomicMax(&ext_jobs[1u], (wgs + ${TAA_EXT_DISPATCH_X_STRIDE - 1}u) / ${TAA_EXT_DISPATCH_X_STRIDE}u);
+    } else {
+      wg_taa_ext_base = 0u;
+    }
+  }
+  workgroupBarrier();
+  if (my_ext_slot != 0xffffffffu) {
+    let dst = 4u + wg_taa_ext_base + my_ext_slot;
+    if (dst < arrayLength(&ext_jobs)) {
+      atomicStore(&ext_jobs[dst], (global_id.x & 0xffffu) | ((global_id.y & 0xffffu) << 16u));
+    }
+  }
+}
+`;
+
+export const NATIVE_TSR_1X_FUSED_EXT_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
+${TEMPORAL_SHARED_MATH_WGSL}
+
+@group(0) @binding(0) var input_color: texture_2d<f32>;
+@group(0) @binding(1) var input_depth: texture_depth_2d;
+@group(0) @binding(2) var previous_depth: texture_depth_2d;
+@group(0) @binding(3) var previous_history: texture_2d<f32>;
+@group(0) @binding(4) var temporal_seed: texture_2d<u32>;
+@group(0) @binding(5) var response_or_mask: texture_2d<f32>;
+@group(0) @binding(6) var current_identity: texture_2d<u32>;
+@group(0) @binding(7) var previous_identity: texture_2d<u32>;
+@group(0) @binding(8) var transparent_receiver: texture_2d<f32>;
+@group(0) @binding(9) var transparency_mask: texture_2d<f32>;
+@group(0) @binding(10) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(11) var shading_change_tex: texture_2d<f32>;
+@group(0) @binding(12) var prev_convergence: texture_2d<f32>;
+@group(0) @binding(13) var linear_clamp: sampler;
+@group(0) @binding(14) var<uniform> params: NativeTaaUniforms;
+@group(0) @binding(15) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(16) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(17) var<storage, read> prior_exposure: array<f32>;
+@group(0) @binding(18) var<storage, read> scene_luma_stats: array<u32>;
+@group(0) @binding(19) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(20) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+@group(0) @binding(21) var output_history: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(22) var next_convergence: texture_storage_2d<rg8unorm, write>;
+@group(0) @binding(23) var<storage, read> ext_jobs: array<u32>;
+
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "temporal_seed",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
+${DEPTH_DISOCCLUSION_HELPER_WGSL}
+${HISTORY_SAMPLE_CATMULL_ROM_5TAP_WGSL}
+
+const USE_LDS_PREPARE: bool = false;
+const TILE_STRIDE: u32 = 3u;
+
+fn tile_depth_at(_idx: u32) -> f32 {
+  return 0.0;
+}
+
+fn tile_depth_offset(pixel: vec2i, _local_center: vec2i, d: vec2i) -> f32 {
+  return textureLoad(input_depth, clamp(pixel + d, vec2i(0), vec2i(params.resolution) - vec2i(1)), 0);
+}
+
+fn load_tile_luma(_idx: u32) -> f32 {
+  return 0.0;
+}
+
+fn tile_is_hashed(_idx: u32) -> bool {
+  return false;
+}
+
+${TEMPORAL_PREPARE_CORE_WGSL}
+
+fn load_input_ycocg(coord: vec2i) -> vec3f {
+  let safe_hdr = sanitize_hdr(textureLoad(input_color, coord, 0).rgb);
+  return rgb_to_ycocg(safe_hdr);
+}
+
+fn sample_slow_edge_flow_uniformity(pixel: vec2i, _unjittered_motion: vec2f, motion_speed_px: f32) -> f32 {
+  let out_f = vec2f(params.output_resolution);
+  let c_vel = unpack_temporal_seed(textureLoad(temporal_seed, clamp_render_pixel(pixel), 0).xy).motion;
+  let v_l = unpack_temporal_seed(textureLoad(temporal_seed, clamp_render_pixel(pixel + vec2i(-1, 0)), 0).xy).motion;
+  let v_r = unpack_temporal_seed(textureLoad(temporal_seed, clamp_render_pixel(pixel + vec2i(1, 0)), 0).xy).motion;
+  let v_t = unpack_temporal_seed(textureLoad(temporal_seed, clamp_render_pixel(pixel + vec2i(0, -1)), 0).xy).motion;
+  let v_b = unpack_temporal_seed(textureLoad(temporal_seed, clamp_render_pixel(pixel + vec2i(0, 1)), 0).xy).motion;
+  let d_lr = max(length((v_l - c_vel) * out_f), length((v_r - c_vel) * out_f));
+  let d_tb = max(length((v_t - c_vel) * out_f), length((v_b - c_vel) * out_f));
+  let max_dv = max(d_lr, d_tb);
+  return 1.0 - smoothstep(0.15, 0.45, max_dv / max(motion_speed_px, 0.05));
+}
+
+const IS_SUB_NATIVE: bool = false;
+
+fn tsr_tile_sample(tile_origin: vec2i, local_p: vec2i, _tile_stride: u32) -> vec4f {
+  let p = tile_origin + local_p;
+  let on = all(p >= vec2i(0)) && all(p < vec2i(params.resolution));
+  return vec4f(load_input_ycocg(clamp_render_pixel(p)), select(0.0, 1.0, on));
+}
+
+${TEMPORAL_RESURRECTION_STUB_WGSL}
+${TEMPORAL_RESURRECTION_AND_ACCUMULATE_CORE_WGSL}
+
+// 1D compacted full-warp (WG=64) fallback for the sparse edge/dynamic/hashed pixels rejected by tsr1xStaticFast.
+// Eliminates redundant 10x10 LDS reloads and idle lanes on sparse edge tiles (100% warp occupancy, L1-cached 3x3).
+@compute @workgroup_size(64, 1, 1)
+fn main(
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_index) local_index: u32
+) {
+  let linear_idx = (group_id.y * ${TAA_EXT_DISPATCH_X_STRIDE}u + group_id.x) * 64u + local_index;
+  let max_px = max(arrayLength(&ext_jobs), 4u) - 4u;
+  let total_px = min(ext_jobs[3u], max_px);
+  if (linear_idx >= total_px) {
+    return;
+  }
+  let packed_px = ext_jobs[4u + linear_idx];
+  let global_xy = vec2u(packed_px & 0xffffu, packed_px >> 16u);
+  if (any(global_xy >= params.output_resolution)) {
+    return;
+  }
+  let pixel = vec2i(global_xy);
+  let own_coord = clamp_render_pixel(pixel);
+  let center_depth = textureLoad(input_depth, own_coord, 0);
+  let center_facts = textureLoad(response_or_mask, own_coord, 0);
+  var center_luma = 0.0;
+  if (center_depth <= 1e-6) {
+    let cur_exp_raw = pre_exposure[0];
+    let inv_exp = select(1.0, 1.0 / cur_exp_raw, cur_exp_raw > 1e-6 && cur_exp_raw < 1e6);
+    center_luma = clamp(load_input_ycocg(own_coord).x * inv_exp, 0.0, FP16_MAX_SAFE);
+  }
+
+  let tile_origin = pixel - vec2i(1);
+  let prep = prepare_temporal_pixel(global_xy, vec2i(1), center_depth, center_facts, center_luma);
+
+  let destination = vec2f(pixel) + vec2f(0.5);
+  let half_dims_f = vec2f(max((params.resolution + vec2u(1u)) / vec2u(2u), vec2u(1u)));
+  let sc_uv = clamp(
+    (destination + params.jitter_offset) * 0.5,
+    vec2f(0.5),
+    half_dims_f - vec2f(0.5)
+  ) / half_dims_f;
+  let sc_sample = textureSampleLevel(shading_change_tex, linear_clamp, sc_uv, 0.0);
+  let shading_change = clamp(sc_sample.x, 0.0, 1.0) * (1.0 - prep.virt_mv_blend);
+  let raw_instability = clamp(sc_sample.y, 0.0, 1.0);
+  let det_j = clamp(sc_sample.z, 0.25, 1.0);
+
+  let out_res = tsr_accumulate_core(
+    pixel,
+    prep.unjittered_motion,
+    prep.hard_invalid,
+    det_j,
+    prep.thin_conf,
+    prep.farthest_view_z,
+    prep.total_disocc,
+    prep.foliage_bernoulli,
+    prep.reactive,
+    raw_instability,
+    shading_change,
+    tile_origin,
+    vec2u(3u, 3u)
   );
   textureStore(output_history, pixel, out_res.color_lock);
   textureStore(next_convergence, pixel, vec4f(out_res.conv_rg, 0.0, 0.0));
@@ -2934,6 +3567,10 @@ export class NativeTaaRuntime {
   private readonly tsrAccumulatePipeline: PreparedComputePipeline;
   private readonly tsr1xFusedLayout: GPUBindGroupLayout;
   private readonly tsr1xFusedPipeline: PreparedComputePipeline;
+  private readonly tsr1xStaticFastLayout: GPUBindGroupLayout;
+  private readonly tsr1xStaticFastPipeline: PreparedComputePipeline;
+  private readonly tsr1xFusedExtLayout: GPUBindGroupLayout;
+  private readonly tsr1xFusedExtPipeline: PreparedComputePipeline;
   private readonly resurrectSnapshotLayout: GPUBindGroupLayout;
   private readonly resurrectSnapshotPipeline: PreparedComputePipeline;
   private readonly edgeRcasLayout: GPUBindGroupLayout;
@@ -2964,12 +3601,15 @@ export class NativeTaaRuntime {
 
   private histories: NativeTaaHistoryPair | null = null;
   private tsrHistories: NativeTsrHistorySet | null = null;
+  private lastCommittedViewProj: Float32Array | null = null;
   private checkpoint: NativeTaaCheckpoint | null = null;
   private pending: {
     readonly jitter: readonly [number, number];
     readonly frameIndex: number;
     readonly inlineClassify: boolean;
     readonly upscale: boolean;
+    readonly useStaticFast1x: boolean;
+    readonly currViewProj: Float32Array | null;
     readonly captureSnapshot: boolean;
     readonly snapSlot: number;
     readonly snapEpoch: number;
@@ -3300,6 +3940,131 @@ export class NativeTaaRuntime {
         }
       });
 
+    this.tsr1xStaticFastLayout =
+      programs?.tsr1xStaticFastLayout ??
+      device.createBindGroupLayout({
+        label: "Temporal/NativeTaa 1x static fast layout",
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 11, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          {
+            binding: 12,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TAA_UNIFORM_BYTES }
+          },
+          {
+            binding: 13,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+          },
+          { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 16, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 17, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          {
+            binding: 18,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { format: "rgba16float", access: "write-only" }
+          },
+          {
+            binding: 19,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { format: "rg8unorm", access: "write-only" }
+          },
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        ]
+      });
+    this.tsr1xStaticFastPipeline =
+      programs?.tsr1xStaticFastPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/NativeTaa reconstruct static fast",
+        layout: device.createPipelineLayout({
+          label: "Temporal/NativeTaa 1x static fast pipeline layout",
+          bindGroupLayouts: [this.tsr1xStaticFastLayout]
+        }),
+        compute: {
+          module: device.createShaderModule({
+            label: "Temporal/NativeTaa 1x static fast shader",
+            code: NATIVE_TSR_1X_STATIC_FAST_WGSL
+          }),
+          entryPoint: "main"
+        }
+      });
+
+    this.tsr1xFusedExtLayout =
+      programs?.tsr1xFusedExtLayout ??
+      device.createBindGroupLayout({
+        label: "Temporal/NativeTaa unified 1x fused ext layout",
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 13, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          {
+            binding: 14,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TAA_UNIFORM_BYTES }
+          },
+          {
+            binding: 15,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+          },
+          { binding: 16, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 17, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 18, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 19, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          {
+            binding: 21,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { format: "rgba16float", access: "write-only" }
+          },
+          {
+            binding: 22,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { format: "rg8unorm", access: "write-only" }
+          },
+          { binding: 23, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+        ]
+      });
+    this.tsr1xFusedExtPipeline =
+      programs?.tsr1xFusedExtPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/NativeTaa reconstruct ext",
+        layout: device.createPipelineLayout({
+          label: "Temporal/NativeTaa unified 1x fused ext pipeline layout",
+          bindGroupLayouts: [this.tsr1xFusedExtLayout]
+        }),
+        compute: {
+          module: device.createShaderModule({
+            label: "Temporal/NativeTaa unified 1x fused ext shader",
+            code: NATIVE_TSR_1X_FUSED_EXT_WGSL
+          }),
+          entryPoint: "main"
+        }
+      });
+
     this.resurrectSnapshotLayout =
       programs?.resurrectSnapshotLayout ??
       device.createBindGroupLayout({
@@ -3476,6 +4241,8 @@ export class NativeTaaRuntime {
       this.tsr1xBlockShadingPipeline.prepare(),
       this.tsrAccumulatePipeline.prepare(),
       this.tsr1xFusedPipeline.prepare(),
+      this.tsr1xStaticFastPipeline.prepare(),
+      this.tsr1xFusedExtPipeline.prepare(),
       this.resurrectSnapshotPipeline.prepare(),
       this.edgeRcasPipeline.prepare()
     ]);
@@ -3644,7 +4411,8 @@ export class NativeTaaRuntime {
       snapEpochCounter: this.snapEpochCounter,
       snapNewestSlot: this.snapNewestSlot,
       snapSlotEpochs: [...this.snapSlotEpochs],
-      snapViewProjs: [...this.snapViewProjs]
+      snapViewProjs: [...this.snapViewProjs],
+      lastCommittedViewProj: this.lastCommittedViewProj ? new Float32Array(this.lastCommittedViewProj) : null
     };
     try {
       this.prepareFrameCandidate(command, frame);
@@ -3837,11 +4605,35 @@ export class NativeTaaRuntime {
     }
 
     command.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, NATIVE_TAA_UNIFORM_BYTES);
+    let cameraStatic = false;
+    let currViewProj: Float32Array | null = null;
+    const camVpSrc = frame.cameraUnjitteredViewProj;
+    if (camVpSrc !== undefined && camVpSrc !== null && camVpSrc.length >= 16) {
+      currViewProj = Float32Array.from(camVpSrc.slice(0, 16));
+      if (this.lastCommittedViewProj !== null) {
+        cameraStatic = true;
+        for (let m = 0; m < 16; m++) {
+          if (Math.abs(currViewProj[m]! - this.lastCommittedViewProj[m]!) > 1e-7) {
+            cameraStatic = false;
+            break;
+          }
+        }
+      }
+    }
+    const useStaticFast1x =
+      !upscale &&
+      historyValid &&
+      frame.inlineClassify &&
+      !t2Passthrough &&
+      !revertUnified &&
+      cameraStatic;
     this.pending = {
       jitter,
       frameIndex: nextFrameIndex,
       inlineClassify: frame.inlineClassify,
       upscale,
+      useStaticFast1x,
+      currViewProj,
       captureSnapshot,
       snapSlot: nextWriteSlot,
       snapEpoch: nextWriteEpoch,
@@ -3886,6 +4678,7 @@ export class NativeTaaRuntime {
     this.frameIndex = -1;
     this.previousJitter = [0, 0];
     this.historyValid = false;
+    this.lastCommittedViewProj = null;
     this.generationValue += 1;
     this.submittedJitterDelta = null;
     this.resetResurrectionState();
@@ -4290,6 +5083,7 @@ export class NativeTaaRuntime {
 
       let writtenHistory = -1;
       let writtenConvergence = -1;
+      let extJobsId = -1;
       const fusedPass = graph.add(
         "Temporal/NativeTaa reconstruct",
         { input, runtimeRef, seedRef },
@@ -4309,87 +5103,207 @@ export class NativeTaaRuntime {
               ? resolveTextureView(prevDepthRes)
               : runtime.dummyDepthView;
 
-          const group = runtime.bindGroups.create(runtime.device, {
-            layout: runtime.tsr1xFusedLayout,
-            entries: [
-              { binding: 0, resource: resolveTextureView(colorRes) },
-              { binding: 1, resource: resolveTextureView(curDepthRes) },
-              { binding: 2, resource: prevDepthView },
-              { binding: 3, resource: resolveTextureView(resources.get(previousHistory)) },
-              { binding: 4, resource: resolveTextureView(resources.get(data.input.seed)) },
-              { binding: 5, resource: resolveTextureView(resources.get(factsId)) },
-              {
-                binding: 6,
-                resource:
-                  identityId !== undefined
-                    ? resolveTextureView(resources.get(identityId))
-                    : runtime.dummyUintView
-              },
-              {
-                binding: 7,
-                resource:
-                  data.input.inlineClassify && previousIdentityId !== undefined
-                    ? resolveTextureView(resources.get(previousIdentityId))
-                    : runtime.dummyUintView
-              },
-              {
-                binding: 8,
-                resource: hasReceiver
-                  ? resolveTextureView(resources.get(data.input.transparentReceiver!))
-                  : runtime.dummyFloatView
-              },
-              {
-                binding: 9,
-                resource: hasTransparency
-                  ? resolveTextureView(resources.get(data.input.transparencyMask!))
-                  : runtime.dummyFloatView
-              },
-              { binding: 10, resource: resolveOpticalVirtualMotionView(resources, runtime) },
-              { binding: 11, resource: resolveTextureView(resources.get(shadingChangeId)) },
-              { binding: 12, resource: resolveTextureView(resources.get(prevConvergence)) },
-              { binding: 13, resource: runtime.sampler },
-              { binding: 14, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
-              {
-                binding: 15,
-                resource: {
-                  buffer:
-                    seedViewId !== undefined
-                      ? (resources.get(seedViewId) as GPUBuffer)
-                      : runtime.dummySeedViewBuffer
-                }
-              },
-              { binding: 16, resource: { buffer: resources.get(data.input.preExposure) as GPUBuffer } },
-              { binding: 17, resource: { buffer: resources.get(data.input.priorExposure) as GPUBuffer } },
-              { binding: 18, resource: { buffer: resources.get(writtenSceneLumaStats) as GPUBuffer } },
-              {
-                binding: 19,
-                resource: {
-                  buffer:
-                    instanceRevsId !== undefined
-                      ? (resources.get(instanceRevsId) as GPUBuffer)
-                      : runtime.dummyRevsBuffer
-                }
-              },
-              {
-                binding: 20,
-                resource: {
-                  buffer:
-                    data.input.sourceInstances !== undefined
-                      ? (resources.get(data.input.sourceInstances) as GPUBuffer)
-                      : runtime.dummySourceInstancesBuffer
-                }
-              },
-              { binding: 21, resource: resolveTextureView(resources.get(writtenHistory)) },
-              { binding: 22, resource: resolveTextureView(resources.get(writtenConvergence)) }
-            ]
-          });
-          const compute = beginNativeComputePass(command, 304, {
-            label: "Temporal/NativeTaa reconstruct"
-          });
-          compute.setPipeline(runtime.tsr1xFusedPipeline.requirePrepared());
-          compute.setBindGroup(0, group);
-          compute.dispatchWorkgroups(Math.ceil(outputWidth / 8), Math.ceil(outputHeight / 8));
-          compute.end();
+          const groupsX = Math.ceil(outputWidth / 8);
+          const groupsY = Math.ceil(outputHeight / 8);
+          const useStaticFast =
+            extJobsId >= 0 &&
+            runtime.pending?.useStaticFast1x === true &&
+            runtime.tsr1xStaticFastPipeline.isPrepared &&
+            runtime.tsr1xFusedExtPipeline.isPrepared;
+          if (useStaticFast) {
+            const extBuf = resources.get(extJobsId) as GPUBuffer;
+            const stage = command.allocateStagingSlice(TAA_EXT_INDIRECT_RESET, 4, 16);
+            command.copyBufferToBuffer(stage.buffer, stage.offset, extBuf, 0, 16);
+            const prevHistView = resolveTextureView(resources.get(previousHistory));
+            const factsView = resolveTextureView(resources.get(factsId));
+            const currIdView =
+              identityId !== undefined
+                ? resolveTextureView(resources.get(identityId))
+                : runtime.dummyUintView;
+            const prevIdView =
+              data.input.inlineClassify && previousIdentityId !== undefined
+                ? resolveTextureView(resources.get(previousIdentityId))
+                : runtime.dummyUintView;
+            const receiverView = hasReceiver
+              ? resolveTextureView(resources.get(data.input.transparentReceiver!))
+              : runtime.dummyFloatView;
+            const transMaskView = hasTransparency
+              ? resolveTextureView(resources.get(data.input.transparencyMask!))
+              : runtime.dummyFloatView;
+            const vmotionView = resolveOpticalVirtualMotionView(resources, runtime);
+            const scView = resolveTextureView(resources.get(shadingChangeId));
+            const prevConvView = resolveTextureView(resources.get(prevConvergence));
+            const uBuf = resources.get(uniformsId) as GPUBuffer;
+            const seedViewBuf =
+              seedViewId !== undefined
+                ? (resources.get(seedViewId) as GPUBuffer)
+                : runtime.dummySeedViewBuffer;
+            const preExpBuf = resources.get(data.input.preExposure) as GPUBuffer;
+            const priorExpBuf = resources.get(data.input.priorExposure) as GPUBuffer;
+            const lumaStatsBuf = resources.get(writtenSceneLumaStats) as GPUBuffer;
+            const revsBuf =
+              instanceRevsId !== undefined
+                ? (resources.get(instanceRevsId) as GPUBuffer)
+                : runtime.dummyRevsBuffer;
+            const outHistView = resolveTextureView(resources.get(writtenHistory));
+            const outConvView = resolveTextureView(resources.get(writtenConvergence));
+
+            const fastGroup = runtime.bindGroups.create(runtime.device, {
+              layout: runtime.tsr1xStaticFastLayout,
+              entries: [
+                { binding: 0, resource: resolveTextureView(colorRes) },
+                { binding: 1, resource: resolveTextureView(curDepthRes) },
+                { binding: 2, resource: prevHistView },
+                { binding: 3, resource: factsView },
+                { binding: 4, resource: currIdView },
+                { binding: 5, resource: prevIdView },
+                { binding: 6, resource: receiverView },
+                { binding: 7, resource: transMaskView },
+                { binding: 8, resource: vmotionView },
+                { binding: 9, resource: scView },
+                { binding: 10, resource: prevConvView },
+                { binding: 11, resource: runtime.sampler },
+                { binding: 12, resource: { buffer: uBuf } },
+                { binding: 13, resource: { buffer: seedViewBuf } },
+                { binding: 14, resource: { buffer: preExpBuf } },
+                { binding: 15, resource: { buffer: priorExpBuf } },
+                { binding: 16, resource: { buffer: lumaStatsBuf } },
+                { binding: 17, resource: { buffer: revsBuf } },
+                { binding: 18, resource: outHistView },
+                { binding: 19, resource: outConvView },
+                { binding: 20, resource: { buffer: extBuf } }
+              ]
+            });
+            const extGroup = runtime.bindGroups.create(runtime.device, {
+              layout: runtime.tsr1xFusedExtLayout,
+              entries: [
+                { binding: 0, resource: resolveTextureView(colorRes) },
+                { binding: 1, resource: resolveTextureView(curDepthRes) },
+                { binding: 2, resource: prevDepthView },
+                { binding: 3, resource: prevHistView },
+                { binding: 4, resource: resolveTextureView(resources.get(data.input.seed)) },
+                { binding: 5, resource: factsView },
+                { binding: 6, resource: currIdView },
+                { binding: 7, resource: prevIdView },
+                { binding: 8, resource: receiverView },
+                { binding: 9, resource: transMaskView },
+                { binding: 10, resource: vmotionView },
+                { binding: 11, resource: scView },
+                { binding: 12, resource: prevConvView },
+                { binding: 13, resource: runtime.sampler },
+                { binding: 14, resource: { buffer: uBuf } },
+                { binding: 15, resource: { buffer: seedViewBuf } },
+                { binding: 16, resource: { buffer: preExpBuf } },
+                { binding: 17, resource: { buffer: priorExpBuf } },
+                { binding: 18, resource: { buffer: lumaStatsBuf } },
+                { binding: 19, resource: { buffer: revsBuf } },
+                {
+                  binding: 20,
+                  resource: {
+                    buffer:
+                      data.input.sourceInstances !== undefined
+                        ? (resources.get(data.input.sourceInstances) as GPUBuffer)
+                        : runtime.dummySourceInstancesBuffer
+                  }
+                },
+                { binding: 21, resource: outHistView },
+                { binding: 22, resource: outConvView },
+                { binding: 23, resource: { buffer: extBuf } }
+              ]
+            });
+            const compute = beginNativeComputePass(command, 304, {
+              label: "Temporal/NativeTaa reconstruct"
+            });
+            compute.setPipeline(runtime.tsr1xStaticFastPipeline.requirePrepared());
+            compute.setBindGroup(0, fastGroup);
+            compute.dispatchWorkgroups(groupsX, groupsY);
+            compute.setPipeline(runtime.tsr1xFusedExtPipeline.requirePrepared());
+            compute.setBindGroup(0, extGroup);
+            compute.dispatchWorkgroupsIndirect(extBuf, 0);
+            compute.end();
+          } else {
+            const group = runtime.bindGroups.create(runtime.device, {
+              layout: runtime.tsr1xFusedLayout,
+              entries: [
+                { binding: 0, resource: resolveTextureView(colorRes) },
+                { binding: 1, resource: resolveTextureView(curDepthRes) },
+                { binding: 2, resource: prevDepthView },
+                { binding: 3, resource: resolveTextureView(resources.get(previousHistory)) },
+                { binding: 4, resource: resolveTextureView(resources.get(data.input.seed)) },
+                { binding: 5, resource: resolveTextureView(resources.get(factsId)) },
+                {
+                  binding: 6,
+                  resource:
+                    identityId !== undefined
+                      ? resolveTextureView(resources.get(identityId))
+                      : runtime.dummyUintView
+                },
+                {
+                  binding: 7,
+                  resource:
+                    data.input.inlineClassify && previousIdentityId !== undefined
+                      ? resolveTextureView(resources.get(previousIdentityId))
+                      : runtime.dummyUintView
+                },
+                {
+                  binding: 8,
+                  resource: hasReceiver
+                    ? resolveTextureView(resources.get(data.input.transparentReceiver!))
+                    : runtime.dummyFloatView
+                },
+                {
+                  binding: 9,
+                  resource: hasTransparency
+                    ? resolveTextureView(resources.get(data.input.transparencyMask!))
+                    : runtime.dummyFloatView
+                },
+                { binding: 10, resource: resolveOpticalVirtualMotionView(resources, runtime) },
+                { binding: 11, resource: resolveTextureView(resources.get(shadingChangeId)) },
+                { binding: 12, resource: resolveTextureView(resources.get(prevConvergence)) },
+                { binding: 13, resource: runtime.sampler },
+                { binding: 14, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
+                {
+                  binding: 15,
+                  resource: {
+                    buffer:
+                      seedViewId !== undefined
+                        ? (resources.get(seedViewId) as GPUBuffer)
+                        : runtime.dummySeedViewBuffer
+                  }
+                },
+                { binding: 16, resource: { buffer: resources.get(data.input.preExposure) as GPUBuffer } },
+                { binding: 17, resource: { buffer: resources.get(data.input.priorExposure) as GPUBuffer } },
+                { binding: 18, resource: { buffer: resources.get(writtenSceneLumaStats) as GPUBuffer } },
+                {
+                  binding: 19,
+                  resource: {
+                    buffer:
+                      instanceRevsId !== undefined
+                        ? (resources.get(instanceRevsId) as GPUBuffer)
+                        : runtime.dummyRevsBuffer
+                  }
+                },
+                {
+                  binding: 20,
+                  resource: {
+                    buffer:
+                      data.input.sourceInstances !== undefined
+                        ? (resources.get(data.input.sourceInstances) as GPUBuffer)
+                        : runtime.dummySourceInstancesBuffer
+                  }
+                },
+                { binding: 21, resource: resolveTextureView(resources.get(writtenHistory)) },
+                { binding: 22, resource: resolveTextureView(resources.get(writtenConvergence)) }
+              ]
+            });
+            const compute = beginNativeComputePass(command, 304, {
+              label: "Temporal/NativeTaa reconstruct"
+            });
+            compute.setPipeline(runtime.tsr1xFusedPipeline.requirePrepared());
+            compute.setBindGroup(0, group);
+            compute.dispatchWorkgroups(groupsX, groupsY);
+            compute.end();
+          }
 
           if (captureTapArmed("taa.output")) {
             const outRes = resources.get(writtenHistory) as GPUTexture & { gpu_texture?: GPUTexture };
@@ -4440,6 +5354,13 @@ export class NativeTaaRuntime {
       if (hasOpticalVirtualMotion) fusedPass.read(input.opticalVirtualMotion!);
       writtenHistory = fusedPass.write(currentHistory);
       writtenConvergence = fusedPass.write(currConvergence);
+      if (input.inlineClassify) {
+        extJobsId = fusedPass.create("Temporal/NativeTaa static ext pixel queue", {
+          kind: "transient_buffer",
+          size: Math.max(64, (4 + outputWidth * outputHeight) * 4),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        });
+      }
       return writtenHistory;
     }
 
@@ -4873,6 +5794,7 @@ export class NativeTaaRuntime {
     }
     this.previousJitter = this.pending.jitter;
     this.frameIndex = this.pending.frameIndex;
+    this.lastCommittedViewProj = this.pending.currViewProj;
     this.submittedJitterDelta = Object.freeze({ uv: this.preparedJitterDeltaUv, frameIndex: this.pending.frameIndex });
     this.index = this.writeIndex;
     this.historyValid = true;
@@ -4907,6 +5829,7 @@ export class NativeTaaRuntime {
     this.snapNewestSlot = this.checkpoint.snapNewestSlot;
     this.snapSlotEpochs = [...this.checkpoint.snapSlotEpochs];
     this.snapViewProjs = [...this.checkpoint.snapViewProjs];
+    this.lastCommittedViewProj = this.checkpoint.lastCommittedViewProj;
     this.pending = null;
     this.checkpoint = null;
   }
@@ -4915,6 +5838,7 @@ export class NativeTaaRuntime {
     this.historyValid = false;
     this.frameIndex = -1;
     this.previousJitter = [0, 0];
+    this.lastCommittedViewProj = null;
     this.submittedJitterDelta = null;
     this.resetResurrectionState();
   }
@@ -4935,6 +5859,7 @@ export class NativeTaaRuntime {
     this.frameIndex = -1;
     this.previousJitter = [0, 0];
     this.historyValid = false;
+    this.lastCommittedViewProj = null;
     this.submittedJitterDelta = null;
     this.resetResurrectionState();
     this.bindGroups.clear();

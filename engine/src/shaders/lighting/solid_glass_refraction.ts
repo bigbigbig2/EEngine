@@ -1556,17 +1556,11 @@ var<workgroup> wg_cb_refl_req: array<u32, 64>;
 var<workgroup> wg_cb_pair_mask: array<atomic<u32>, 64>;` : `var<workgroup> wg_quad_refl_code: array<u32, 64>;
 var<workgroup> wg_quad_refl_hit: array<vec4u, 64>;`}
 
-fn tr_refl_bin64(d_in: vec3f) -> u32 {
-  let d = normalize(d_in);
-  let l1 = abs(d.x) + abs(d.y) + abs(d.z);
-  var p = d.xy / max(l1, 1.0e-8);
-  if (d.z < 0.0) {
-    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
-  }
-  let uv = clamp(p * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.999999));
-  let bx = min(u32(uv.x * 8.0), 7u);
-  let by = min(u32(uv.y * 8.0), 7u);
-  return (by << 3u) | bx;
+fn tr_refl_bin64(pixel: vec2u, dims: vec2u, d_in: vec3f) -> u32 {
+  let sx = min((pixel.x * 4u) / max(dims.x, 1u), 3u);
+  let sy = min((pixel.y * 2u) / max(dims.y, 1u), 1u);
+  let oct = (select(0u, 1u, d_in.x >= 0.0)) | (select(0u, 2u, d_in.y >= 0.0)) | (select(0u, 4u, d_in.z >= 0.0));
+  return (((sy << 2u) | sx) << 3u) | oct;
 }
 
 @compute @workgroup_size(64)
@@ -1853,7 +1847,7 @@ fn main(
       } else if (emit_cb_pair) {
         smask = atomicLoad(&wg_cb_pair_mask[pixel_lane]) & 15u;
       }
-      let bin = tr_refl_bin64(my_refl_dir);
+      let bin = tr_refl_bin64(pixel, dims, my_refl_dir);
       let slot = atomicAdd(&refl_state[192u], 1u);
       if (slot < arrayLength(&refl_unsorted)) {
         refl_unsorted[slot] = vec2u(lane, (bin << 8u) | smask | (pmask << 16u));
@@ -2736,17 +2730,11 @@ fn fs_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
   return w4.xyz / max(w4.w, 1.0e-7);
 }
 
-fn fs_refl_bin64(d_in: vec3f) -> u32 {
-  let d = normalize(d_in);
-  let l1 = abs(d.x) + abs(d.y) + abs(d.z);
-  var p = d.xy / max(l1, 1.0e-8);
-  if (d.z < 0.0) {
-    p = (vec2f(1.0) - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
-  }
-  let uv = clamp(p * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(0.999999));
-  let bx = min(u32(uv.x * 8.0), 7u);
-  let by = min(u32(uv.y * 8.0), 7u);
-  return (by << 3u) | bx;
+fn fs_refl_bin64(pixel: vec2u, dims: vec2u, d_in: vec3f) -> u32 {
+  let sx = min((pixel.x * 4u) / max(dims.x, 1u), 3u);
+  let sy = min((pixel.y * 2u) / max(dims.y, 1u), 1u);
+  let oct = (select(0u, 1u, d_in.x >= 0.0)) | (select(0u, 2u, d_in.y >= 0.0)) | (select(0u, 4u, d_in.z >= 0.0));
+  return (((sy << 2u) | sx) << 3u) | oct;
 }
 
 fn fs_try_screen_reflection_px(p_start: vec3f, refl_dir: vec3f, dims: vec2u) -> vec2i {
@@ -3197,7 +3185,7 @@ fn main(
     } else if (emit_cb_pair) {
       smask = atomicLoad(&wg_cb_pair_mask[pixel_lane]) & 15u;
     }
-    let bin = fs_refl_bin64(my_refl_dir);
+    let bin = fs_refl_bin64(pixel, dims, my_refl_dir);
     let slot = atomicAdd(&refl_state[192u], 1u);
     if (slot < arrayLength(&refl_unsorted)) {
       refl_unsorted[slot] = vec2u(lane, (bin << 8u) | smask | (pmask << 16u));
