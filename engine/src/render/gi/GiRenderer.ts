@@ -913,7 +913,7 @@ export class GiRenderer {
               sunVsm: resources.sunVsm,
               surfaceWeather: resources.surfaceWeather ?? null,
               hasDynamicOccluders: hasDynamicInstances,
-              hasActiveSceneMotion: g3aStep.hasMacroOccluderMotion || lightSync.changed,
+              hasActiveSceneMotion: g3aStep.hasMacroScaleMotion || lightSync.changed,
               hasZeroLocalLights: (this.lightGrid?.lightCount ?? 0) === 0,
               preferCwbvh8: this.resolveWorldMode(input) !== "sdf",
               feedback,

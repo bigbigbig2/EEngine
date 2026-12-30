@@ -538,11 +538,12 @@ export class VsmReceiverDemandPass {
       if (reusable) {
         return;
       }
-      // Static confirmation pass: when a strided domain holds unchanged for 1 frame, run one full-res
-      // demand pass (100% pixel coverage in 1 shot) instead of 3 more quarter-res phases that each
-      // trickle new edge pages and re-trigger full shadow BVH traversal.
+      // Cold-start & static confirmation pass: run one full-res demand pass on cold start
+      // (priorDemand === undefined) or when a strided domain holds unchanged for 1 frame
+      // (100% pixel coverage in 1 shot instead of trickling new edge pages over 2..4 frames).
+      const runColdFullRes = useStridedDemand && priorDemand === undefined && !input.accumulate;
       const runStaticFullRes = useStridedDemand && unchanged && !priorDemand.fullCovered;
-      if (runStaticFullRes) {
+      if (runStaticFullRes || runColdFullRes) {
         command.writeBuffer(this.constants, (VSM_CONTROL_WORD + 3) * 4, this.zeroStrideWord.buffer, 0, 4);
       }
       if (!input.accumulate && !unchanged) {
@@ -603,7 +604,7 @@ export class VsmReceiverDemandPass {
       let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
       pass.setPipeline(this.pipeline.requirePrepared());
       pass.setBindGroup(0, group);
-      const effectiveStrided = useStridedDemand && !runStaticFullRes;
+      const effectiveStrided = useStridedDemand && !runStaticFullRes && !runColdFullRes;
       const dispatchW = effectiveStrided ? Math.ceil(input.width / 2) : input.width;
       const dispatchH = effectiveStrided ? Math.ceil(input.height / 2) : input.height;
       pass.dispatchWorkgroups(...vsmReceiverDispatch(dispatchW, dispatchH));
@@ -767,7 +768,7 @@ export class VsmReceiverDemandPass {
       const owner = demandBuffer;
       const committedState = state?.slice();
       const committedPhases = unchanged ? [...priorDemand.phases, phase.slice()] : [phase.slice()];
-      const committedFullCovered = runStaticFullRes || (!useStridedDemand && unchanged);
+      const committedFullCovered = runStaticFullRes || runColdFullRes || !useStridedDemand;
       command.onFinished.addOne(() => {
         this.commitDemand(owner, eligible ? view : undefined, committedState, committedPhases, committedFullCovered);
       });

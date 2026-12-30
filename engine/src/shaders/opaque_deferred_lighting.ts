@@ -2096,6 +2096,7 @@ export function opaqueDeferredHalfResGiWgsl(
   const H = useF16 ? "f16" : "f32";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
   const T = (wgsl: string): string => (lightingTerms ? wgsl : "");
+  const fusedEnv = !lightingTerms;
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -2170,11 +2171,21 @@ fn half_gi_supported_oct_sample(at: vec2i, oct_size_f: f32, sample_px: vec2f, in
 
 var<workgroup> wg_half_probe_pos: array<vec4f, 9>;
 var<workgroup> wg_half_probe_nrm: array<vec4f, 9>;
-var<workgroup> wg_half_env_sh0: array<vec4u, 9>;
-var<workgroup> wg_half_env_sh1: array<vec4u, 9>;
 var<workgroup> wg_half_loc_meta: array<vec4f, 9>;
+${
+  fusedEnv
+    ? `var<workgroup> wg_half_tot_sh_r: array<vec4f, 9>;
+var<workgroup> wg_half_tot_sh_g: array<vec4f, 9>;
+var<workgroup> wg_half_tot_sh_b: array<vec4f, 9>;
+var<workgroup> wg_half_tot_vis: array<vec4f, 9>;
+var<workgroup> wg_half_near_vis: array<vec2f, 9>;
+var<private> priv_half_near_vis: f32 = 1.0;
+var<private> priv_half_env_valid: f32 = 0.0;`
+    : `var<workgroup> wg_half_env_sh0: array<vec4u, 9>;
+var<workgroup> wg_half_env_sh1: array<vec4u, 9>;
 var<workgroup> wg_half_loc_sh0: array<vec4u, 9>;
-var<workgroup> wg_half_loc_sh1: array<vec4u, 9>;
+var<workgroup> wg_half_loc_sh1: array<vec4u, 9>;`
+}
 var<workgroup> wg_half_loc_ready: u32;
 
 fn half_gi_sample_local_lds(
@@ -2209,6 +2220,7 @@ fn half_gi_sample_local_lds(
   var sh_g = ${H4}(0.0);
   var sh_b = ${H4}(0.0);
   var vis = vec4f(0.0);
+  ${fusedEnv ? "var near_acc = 0.0;\n  var env_ok_acc = 0.0;\n  priv_half_near_vis = 1.0;\n  priv_half_env_valid = 0.0;" : ""}
   var total = 0.0;
   let max_probe = probe_dims - vec2i(1);
   let inv_view_depth = 1.0 / max(view_depth, 1e-3);
@@ -2266,7 +2278,25 @@ fn half_gi_sample_local_lds(
         continue;
       }
     }
-    let raw1 = wg_half_loc_sh1[lds_idx];
+${
+  fusedEnv
+    ? `    let v_tap = wg_half_tot_vis[lds_idx];
+    if (v_tap.w <= 1e-4) {
+      continue;
+    }
+    let pr = wg_half_tot_sh_r[lds_idx];
+    let pg = wg_half_tot_sh_g[lds_idx];
+    let pb = wg_half_tot_sh_b[lds_idx];
+    let dn = select(vec3f(0.0), guide_normal - tap_n, has_normal);
+    sh_r += ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn) * weight);
+    sh_g += ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn) * weight);
+    sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * weight);
+    vis += v_tap * weight;
+    let nv_tap = wg_half_near_vis[lds_idx];
+    near_acc += nv_tap.x * weight;
+    env_ok_acc += nv_tap.y * weight;
+    total += weight;`
+    : `    let raw1 = wg_half_loc_sh1[lds_idx];
     let sky_conf = unpack2x16float(raw1.z);
     if (sky_conf.y <= 1e-4) {
       continue;
@@ -2281,7 +2311,8 @@ fn half_gi_sample_local_lds(
     sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * weight);
     let react_flags = unpack2x16float(raw1.w);
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
-    total += weight;
+    total += weight;`
+}
   }
   if (total >= 0.008) {
     let inv_f = 1.0 / total;
@@ -2289,16 +2320,19 @@ fn half_gi_sample_local_lds(
     result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.sh_b = ${H4}(clamp(vec4f(sh_b) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.visibility = vis * inv_f;
+    ${fusedEnv ? "priv_half_near_vis = saturate(near_acc * inv_f);\n    priv_half_env_valid = env_ok_acc * inv_f;" : ""}
     result.valid = 1.0;
     return result;
   }
   let has_c0 = total >= 1e-5;
+  ${fusedEnv ? "var c0_near = 1.0;\n  var c0_env_ok = 0.0;" : ""}
   if (has_c0) {
     let inv_f = 1.0 / total;
     result.sh_r = ${H4}(clamp(vec4f(sh_r) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.sh_b = ${H4}(clamp(vec4f(sh_b) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
     result.visibility = vis * inv_f;
+    ${fusedEnv ? "c0_near = saturate(near_acc * inv_f);\n    c0_env_ok = env_ok_acc * inv_f;\n    priv_half_near_vis = c0_near;\n    priv_half_env_valid = c0_env_ok;" : ""}
     result.valid = 1.0;
   }
   // LDS-only 3x3 ring/crease/rim/silhouette fallback directly over the 9 workgroup-cached probes
@@ -2308,6 +2342,7 @@ fn half_gi_sample_local_lds(
   sh_b = ${H4}(0.0);
   vis = vec4f(0.0);
   var ring_total = 0.0;
+  ${fusedEnv ? "var ring_near = 0.0;\n  var ring_env_ok = 0.0;\n  var fb_near = 0.0;\n  var fb_env_ok = 0.0;\n  var rim_near = 0.0;\n  var rim_env_ok = 0.0;" : ""}
   var fb_dc = vec3f(0.0);
   var fb_vis = vec4f(0.0);
   var fb_w = 0.0;
@@ -2364,7 +2399,25 @@ fn half_gi_sample_local_lds(
       }
     }
     if (weight > 1e-5) {
-      let raw1 = wg_half_loc_sh1[k];
+${
+  fusedEnv
+    ? `      let v_k = wg_half_tot_vis[k];
+      if (v_k.w <= 1e-4) {
+        continue;
+      }
+      let pr = wg_half_tot_sh_r[k];
+      let pg = wg_half_tot_sh_g[k];
+      let pb = wg_half_tot_sh_b[k];
+      let dn = select(vec3f(0.0), guide_normal - tap_n, has_normal);
+      sh_r += ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn) * weight);
+      sh_g += ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn) * weight);
+      sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * weight);
+      vis += v_k * weight;
+      let nv_k = wg_half_near_vis[k];
+      ring_near += nv_k.x * weight;
+      ring_env_ok += nv_k.y * weight;
+      ring_total += weight;`
+    : `      let raw1 = wg_half_loc_sh1[k];
       let sky_conf = unpack2x16float(raw1.z);
       if (sky_conf.y <= 1e-4) {
         continue;
@@ -2379,7 +2432,8 @@ fn half_gi_sample_local_lds(
       sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * weight);
       let react_flags = unpack2x16float(raw1.w);
       vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
-      ring_total += weight;
+      ring_total += weight;`
+}
       continue;
     }
     if (rel > 0.65 || (plane_guard_on && raw_nd > 0.80 && tap_d_plane > max_plane_gi * 1.25)) {
@@ -2391,19 +2445,31 @@ fn half_gi_sample_local_lds(
     if (!is_crease && !is_sil && !is_rim) {
       continue;
     }
-    let raw1 = wg_half_loc_sh1[k];
+${
+  fusedEnv
+    ? `    let v_k2 = wg_half_tot_vis[k];
+    if (v_k2.w <= 1e-4) {
+      continue;
+    }
+    let dc = max(vec3f(wg_half_tot_sh_r[k].x, wg_half_tot_sh_g[k].x, wg_half_tot_sh_b[k].x), vec3f(0.0));
+    let sky_conf = vec2f(v_k2.x, v_k2.w);
+    let react_flags = v_k2.yz;
+    let nv_k2 = wg_half_near_vis[k];`
+    : `    let raw1 = wg_half_loc_sh1[k];
     let sky_conf = unpack2x16float(raw1.z);
     if (sky_conf.y <= 1e-4) {
       continue;
     }
     let raw0 = wg_half_loc_sh0[k];
     let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
-    let react_flags = unpack2x16float(raw1.w);
+    let react_flags = unpack2x16float(raw1.w);`
+}
     if (is_rim) {
       let rw = ring_w * smoothstep(0.20, 0.0, rel) * max(sky_conf.y, 0.05);
       if (rw > 1e-7) {
         rim_dc += dc * rw;
         rim_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * rw;
+        ${fusedEnv ? "rim_near += nv_k2.x * rw;\n        rim_env_ok += nv_k2.y * rw;" : ""}
         rim_w += rw;
       }
     } else if (is_crease) {
@@ -2411,10 +2477,11 @@ fn half_gi_sample_local_lds(
       let cw = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * (t_nd * t_nd) * max(sky_conf.y, 0.05);
       if (cw > 1e-7) {
         if (!fb_is_crease) {
-          fb_dc = vec3f(0.0); fb_vis = vec4f(0.0); fb_w = 0.0; fb_is_crease = true;
+          fb_dc = vec3f(0.0); fb_vis = vec4f(0.0); fb_w = 0.0; ${fusedEnv ? "fb_near = 0.0; fb_env_ok = 0.0; " : ""}fb_is_crease = true;
         }
         fb_dc += dc * cw;
         fb_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
+        ${fusedEnv ? "fb_near += nv_k2.x * cw;\n        fb_env_ok += nv_k2.y * cw;" : ""}
         fb_w += cw;
       }
     } else {
@@ -2422,17 +2489,20 @@ fn half_gi_sample_local_lds(
       if (sw > 1e-7) {
         fb_dc += dc * sw;
         fb_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
+        ${fusedEnv ? "fb_near += nv_k2.x * sw;\n        fb_env_ok += nv_k2.y * sw;" : ""}
         fb_w += sw;
       }
     }
   }
   var has_fb = false;
+  ${fusedEnv ? "var out_near = 1.0;\n  var out_env_ok = 0.0;" : ""}
   if (ring_total > 1e-5) {
     let inv_rf = 1.0 / ring_total;
     sh_r = ${H4}(clamp(vec4f(sh_r) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
     sh_g = ${H4}(clamp(vec4f(sh_g) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
     sh_b = ${H4}(clamp(vec4f(sh_b) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
     vis *= inv_rf;
+    ${fusedEnv ? "out_near = saturate(ring_near * inv_rf);\n    out_env_ok = ring_env_ok * inv_rf;" : ""}
     has_fb = true;
   }
   let fb_l1 = select(vec3f(0.0), guide_normal * 0.5, has_normal);
@@ -2443,13 +2513,15 @@ fn half_gi_sample_local_lds(
     let cg = ${H4}(vec4f(dc.g, dc.g * fb_l1));
     let cb = ${H4}(vec4f(dc.b, dc.b * fb_l1));
     let cvis = fb_vis * inv_c;
+    ${fusedEnv ? "let cnear = saturate(fb_near * inv_c);\n    let cenv = fb_env_ok * inv_c;" : ""}
     if (!has_fb) {
-      sh_r = cr; sh_g = cg; sh_b = cb; vis = cvis; has_fb = true;
+      sh_r = cr; sh_g = cg; sh_b = cb; vis = cvis; ${fusedEnv ? "out_near = cnear; out_env_ok = cenv; " : ""}has_fb = true;
     } else if (ring_total < 0.04) {
       let rc_f = smoothstep(0.0, 0.04, ring_total);
       let rc = ${H}(rc_f);
       sh_r = mix(cr, sh_r, rc); sh_g = mix(cg, sh_g, rc); sh_b = mix(cb, sh_b, rc);
       vis = mix(cvis, vis, rc_f);
+      ${fusedEnv ? "out_near = mix(cnear, out_near, rc_f); out_env_ok = mix(cenv, out_env_ok, rc_f);" : ""}
     }
   } else if (!has_fb && !has_c0 && rim_w > 1e-7) {
     let inv_rm = 1.0 / rim_w;
@@ -2458,6 +2530,7 @@ fn half_gi_sample_local_lds(
     sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
     sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
     vis = rim_vis * inv_rm;
+    ${fusedEnv ? "out_near = saturate(rim_near * inv_rm); out_env_ok = rim_env_ok * inv_rm;" : ""}
     has_fb = true;
   } else if (!has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-7) {
     let inv_s = 1.0 / fb_w;
@@ -2466,6 +2539,7 @@ fn half_gi_sample_local_lds(
     sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
     sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
     vis = select(vec4f(fb_vis.x * 0.5, fb_vis.y, fb_vis.z, fb_vis.w), fb_vis, sky_empty_cnt >= 2u) * inv_s;
+    ${fusedEnv ? "out_near = saturate(fb_near * inv_s); out_env_ok = fb_env_ok * inv_s;" : ""}
     has_fb = true;
   }
   if (has_fb) {
@@ -2476,9 +2550,11 @@ fn half_gi_sample_local_lds(
       result.sh_g = mix(sh_g, result.sh_g, c0);
       result.sh_b = mix(sh_b, result.sh_b, c0);
       result.visibility = mix(vis, result.visibility, c0_f);
+      ${fusedEnv ? "priv_half_near_vis = mix(out_near, c0_near, c0_f);\n      priv_half_env_valid = mix(out_env_ok, c0_env_ok, c0_f);" : ""}
     } else {
       result.sh_r = sh_r; result.sh_g = sh_g; result.sh_b = sh_b;
       result.visibility = vis; result.valid = 1.0;
+      ${fusedEnv ? "priv_half_near_vis = out_near;\n      priv_half_env_valid = out_env_ok;" : ""}
     }
   } else if (!has_c0 && sky_empty_cnt >= 3u) {
     result.visibility.r = mix(NATIVE_GI_UNRESOLVED_SKY, 1.0, smoothstep(2.0, 5.0, f32(sky_empty_cnt)));
@@ -2524,7 +2600,10 @@ fn half_gi_cached_probe_geom(at: vec2i, wg_probe_base: vec2i, probe_dims: vec2u)
   return gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
 }
 
-fn half_gi_cached_env_sh0(at: vec2i, wg_probe_base: vec2i) -> vec4u {
+${
+  fusedEnv
+    ? ""
+    : `fn half_gi_cached_env_sh0(at: vec2i, wg_probe_base: vec2i) -> vec4u {
   let rel = at - wg_probe_base;
   if (all(rel >= vec2i(0)) && all(rel <= vec2i(2))) {
     return wg_half_env_sh0[u32(rel.y * 3 + rel.x)];
@@ -2538,6 +2617,7 @@ fn half_gi_cached_env_sh1(at: vec2i, wg_probe_base: vec2i) -> vec4u {
     return wg_half_env_sh1[u32(rel.y * 3 + rel.x)];
   }
   return textureLoad(gi_env_sh1, at, 0);
+}`
 }
 
 fn half_gi_eval_probe_oct(
@@ -2663,7 +2743,10 @@ fn half_gi_sample_oct_cone(
   return vec4f(rad_acc / w_acc, saturate(sky_acc / w_acc));
 }
 
-// USGRF Pillar 2: 0-frame spatial-only directional EnvDirect SH-L1 gather over coplanar screen probes
+${
+  fusedEnv
+    ? ""
+    : `// USGRF Pillar 2: 0-frame spatial-only directional EnvDirect SH-L1 gather over coplanar screen probes
 // (zero temporal EMA -> immediate f0 lightning/cloud response & mathematically 0.000 ghost on f3+).
 // Kept disjoint from half_gi_sample_oct_cone to hold live VGPRs <= 72 on Turing.
 fn half_gi_sample_env_sh(
@@ -2789,9 +2872,20 @@ fn half_gi_sample_env_sh(
   result.visibility.z = saturate(near_vis_acc / w_acc);
   result.valid = 1.0;
   return result;
+}`
 }
 
 fn half_gi_eval_diff_exact(probe: NativeGiProbe, smooth_n: vec3f, geo_n: vec3f) -> vec3f {
+  if ((settings.source_payload.x & 4u) == 0u && dot(smooth_n, geo_n) > 0.998) {
+    return max(
+      vec3f(
+        4.0 * dot(vec3f(probe.sh_r.yzw), geo_n),
+        4.0 * dot(vec3f(probe.sh_g.yzw), geo_n),
+        4.0 * dot(vec3f(probe.sh_b.yzw), geo_n)
+      ),
+      vec3f(0.0)
+    );
+  }
   var val = max(native_gi_eval_sh_l1(probe, smooth_n), vec3f(0.0));
   if ((settings.source_payload.x & 4u) == 0u) {
     let exact = max(
@@ -2920,7 +3014,62 @@ fn main(
     let probe_count = probe_dims.x * probe_dims.y;
     let pc = wg_probe_base + vec2i(i32(lid % 3u), i32(lid / 3u));
     let pc_in_bounds = all(pc >= vec2i(0)) && all(pc < vec2i(probe_dims));
-    if (loc_tile16 && pc_in_bounds) {
+    let has_env_tex = env_dims.x >= probe_dims.x && env_dims.y >= probe_dims.y;
+${
+  fusedEnv
+    ? `    if (loc_tile16 && pc_in_bounds) {
+      let inv_scale_wg = 1.0 / half_gi_encode_scale();
+      wg_half_loc_meta[lid] = textureLoad(native_gi_meta, pc, 0);
+      let raw0 = textureLoad(native_gi_sh0, pc, 0);
+      let raw1 = textureLoad(native_gi_sh1, pc, 0);
+      let sky_conf = unpack2x16float(raw1.z);
+      let react_flags = unpack2x16float(raw1.w);
+      var pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+      var pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+      var pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+      var env_near = 1.0;
+      var env_ok = 0.0;
+      if (has_env_tex) {
+        let eraw1 = textureLoad(gi_env_sh1, pc, 0);
+        let esc = unpack2x16float(eraw1.z);
+        if (esc.y > 1.0e-4) {
+          env_ok = 1.0;
+          env_near = saturate(unpack2x16float(eraw1.w).x);
+          if (esc.x > 1.0e-4) {
+            let eraw0 = textureLoad(gi_env_sh0, pc, 0);
+            pr += vec4f(unpack2x16float(eraw0.x), unpack2x16float(eraw0.y)) * inv_scale_wg;
+            pg += vec4f(unpack2x16float(eraw0.z), unpack2x16float(eraw0.w)) * inv_scale_wg;
+            pb += vec4f(unpack2x16float(eraw1.x), unpack2x16float(eraw1.y)) * inv_scale_wg;
+          }
+        }
+      }
+      wg_half_tot_sh_r[lid] = pr;
+      wg_half_tot_sh_g[lid] = pg;
+      wg_half_tot_sh_b[lid] = pb;
+      wg_half_tot_vis[lid] = vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y);
+      wg_half_near_vis[lid] = vec2f(env_near, env_ok);
+    } else {
+      wg_half_loc_meta[lid] = vec4f(0.0);
+      wg_half_tot_sh_r[lid] = vec4f(0.0);
+      wg_half_tot_sh_g[lid] = vec4f(0.0);
+      wg_half_tot_sh_b[lid] = vec4f(0.0);
+      wg_half_tot_vis[lid] = vec4f(0.0);
+      wg_half_near_vis[lid] = vec2f(1.0, 0.0);
+    }
+    if (
+      probe_dims.x > 0u &&
+      probe_dims.y > 0u &&
+      arrayLength(&gi_probe_geom) >= probe_count &&
+      pc_in_bounds
+    ) {
+      let g = gi_probe_geom[u32(pc.y) * probe_dims.x + u32(pc.x)];
+      wg_half_probe_pos[lid] = g.positionDepth;
+      wg_half_probe_nrm[lid] = g.normalValid;
+    } else {
+      wg_half_probe_pos[lid] = vec4f(0.0);
+      wg_half_probe_nrm[lid] = vec4f(0.0);
+    }`
+    : `    if (loc_tile16 && pc_in_bounds) {
       wg_half_loc_meta[lid] = textureLoad(native_gi_meta, pc, 0);
       wg_half_loc_sh0[lid] = textureLoad(native_gi_sh0, pc, 0);
       wg_half_loc_sh1[lid] = textureLoad(native_gi_sh1, pc, 0);
@@ -2938,7 +3087,7 @@ fn main(
       let g = gi_probe_geom[u32(pc.y) * probe_dims.x + u32(pc.x)];
       wg_half_probe_pos[lid] = g.positionDepth;
       wg_half_probe_nrm[lid] = g.normalValid;
-      if (env_dims.x >= probe_dims.x && env_dims.y >= probe_dims.y) {
+      if (has_env_tex) {
         wg_half_env_sh0[lid] = textureLoad(gi_env_sh0, pc, 0);
         wg_half_env_sh1[lid] = textureLoad(gi_env_sh1, pc, 0);
       } else {
@@ -2950,7 +3099,8 @@ fn main(
       wg_half_probe_nrm[lid] = vec4f(0.0);
       wg_half_env_sh0[lid] = vec4u(0u);
       wg_half_env_sh1[lid] = vec4u(0u);
-    }
+    }`
+}
   } else if (lid == 0u) {
     wg_half_loc_ready = 0u;
   }
@@ -3084,7 +3234,73 @@ fn main(
   var probe_near_vis = 1.0;
   ${visibleMeta?"var visible_gi_mean=vec3f(0);":""}
   if (gi_probe.valid > 0.0) {
-    // USGRF Pillar 2: evaluate temporally stabilized local bounce (gi_probe) and 0-frame directional
+${
+  fusedEnv
+    ? `    // Production fused SH-L1 path: gi_probe already carries sh_local + sh_env * inv_scale pre-summed
+    // once per probe in the 9-thread LDS preload (cuts half the bilateral gathers, Geomerics, SH-spec & 17 VGPRs).
+    var diff_total = half_gi_eval_diff_exact(gi_probe, smooth_normal, geometry_normal);
+    probe_near_vis = priv_half_near_vis;
+    if (priv_half_env_valid <= 1.0e-4 && gi_probe.visibility.r > 1.0e-4) {
+      diff_total += sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, smooth_normal, 0u) *
+        (RECIPROCAL_PI * saturate(gi_probe.visibility.r));
+    }
+${visibleMeta?`    let sh=vec4f(gi_probe.sh_r)*0.2126+vec4f(gi_probe.sh_g)*0.7152+vec4f(gi_probe.sh_b)*0.0722;
+    let raw=sh.yzw/max(sh.x,1e-20);
+    let rN=dot(raw,geometry_normal);let tangent=raw-rN*geometry_normal;
+    let mean=geometry_normal*clamp((2.0/3.0)+(rN-0.5)*0.5,0.0,1.0)+tangent*0.75;
+    visible_gi_mean=mean/max(length(mean),1.0);
+
+`:""}
+    gi_diff = clamp(diff_total * half_gi_scale, vec3f(0.0), vec3f(65000.0));
+
+    var spec_dir = reflection;
+    var dipole_atten = 1.0;
+    let single_spec_half = (settings.source_payload.x & 64u) == 0u;
+    let revert_m3_half = (settings.source_payload.x & 16384u) != 0u;
+    let rep_has_coat = (rep_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+    var rep_r = 0.5;
+    var eff_spec_r = 0.5;
+    var rep_a = 0.25;
+    if (single_spec_half) {
+      rep_r = deferred_decode_base_roughness(textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a);
+      eff_spec_r = rep_r;
+      if (rep_has_coat && !revert_m3_half) {
+        let coat = sssr_read_coat_lobe(rep_pixel, rep_rt2.y, smooth_normal);
+        if (!coat.pending && coat.weight > 0.0) {
+          eff_spec_r = min(rep_r, coat.roughness);
+        }
+      }
+      rep_a = eff_spec_r * eff_spec_r;
+      let dom_f = (1.0 - rep_a) * (sqrt(max(1.0 - rep_a, 0.0)) + rep_a);
+      spec_dir = native_safe_normal(mix(smooth_normal, reflection, dom_f), smooth_normal);
+      dipole_atten = 1.0 - 0.35 * rep_a;
+    }
+    let rep_a2 = rep_a * rep_a;
+    var spec_total = half_gi_eval_sh_spec(gi_probe, smooth_normal, geometry_normal, spec_dir, reflection, dipole_atten, diff_total, rep_a2, single_spec_half);
+    if (priv_half_env_valid <= 1.0e-4 && gi_probe.visibility.r > 1.0e-4) {
+      spec_total += sample_native_environment_atlas(environment_specular, environment_sampler, spec_dir, eff_spec_r) *
+        saturate(gi_probe.visibility.r);
+    }
+    if (single_spec_half && eff_spec_r < 0.72) {
+      let oct_eff_r = select(eff_spec_r, min(rep_r, 0.36), rep_has_coat && rep_r < 0.85 && revert_m3_half);
+      let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, oct_eff_r, inv_half_gi_scale, wg_probe_base);
+      if (oct_spec.a >= 0.0) {
+        let p_dims_oct = max((settings.dimensions.xy + vec2u(15u)) / 16u, vec2u(1u));
+        let is_4x4_oct = (textureDimensions(gi_oct_filtered, 0).x / p_dims_oct.x) <= 4u;
+        let oct_w = select(
+          select(1.0 - smoothstep(0.52, 0.72, oct_eff_r), 1.0, rep_has_coat && rep_r < 0.85 && revert_m3_half),
+          (1.0 - smoothstep(0.32, 0.64, oct_eff_r)) * 0.65,
+          is_4x4_oct
+        );
+        var oct_sky_rad = vec3f(0.0);
+        if (oct_spec.a > 1.0e-4) {
+          oct_sky_rad = sample_native_environment_atlas(environment_specular, environment_sampler, spec_dir, oct_eff_r) * saturate(oct_spec.a);
+        }
+        spec_total = mix(spec_total, oct_spec.rgb + oct_sky_rad, oct_w);
+      }
+    }
+    gi_spec = clamp(spec_total * half_gi_scale, vec3f(0.0), vec3f(65000.0));`
+    : `    // USGRF Pillar 2: evaluate temporally stabilized local bounce (gi_probe) and 0-frame directional
     // sky/cloud/lightning (env_probe / 128^2 SkyCloudIBL x V_oct_sky) separately and sum cleanly.
     let diff_local = half_gi_eval_diff_exact(gi_probe, smooth_normal, geometry_normal);
     let env_probe = half_gi_sample_env_sh(rep_pixel, position, view_depth, geometry_normal, wg_probe_base);
@@ -3168,7 +3384,8 @@ ${visibleMeta?`    let sl=vec4f(gi_probe.sh_r)*0.2126+vec4f(gi_probe.sh_g)*0.715
     }
     let spec_total = spec_local + spec_env;
     gi_spec = clamp(spec_total * half_gi_scale, vec3f(0.0), vec3f(65000.0));
-    gi_env_spec = clamp(spec_env * half_gi_scale, vec3f(0.0), vec3f(65000.0));
+    gi_env_spec = clamp(spec_env * half_gi_scale, vec3f(0.0), vec3f(65000.0));`
+}
   }
   let oct_g = clamp(deferred_oct_encode(smooth_normal), vec2f(-1.0), vec2f(1.0)) * 0.5 + vec2f(0.5);
   let meta_x = pack4x8unorm(vec4f(oct_g, saturate(gi_probe.visibility.a), saturate(gi_probe.visibility.g)));
@@ -3235,6 +3452,7 @@ export function opaqueDeferredEnvGiWgsl(
   const extSplit = envSplitMode === "ext";
   const gi = profile.globalIllumination;
   const reflections = profile.reflections !== "off";
+  const reflHalfRate = reflections && profile.reflHalfRate === true;
   const independentSource = !fastSplit && profile.hasIndependentSourceClosures === true;
   const hasDebugView = !fastSplit && profile.debugView === true;
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
@@ -3407,14 +3625,18 @@ ${OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL}
 @group(0) @binding(5) var refl_resolved: texture_2d<u32>;
 @group(0) @binding(6) var<uniform> deferred_refl: DeferredReflectionParams;
 @group(0) @binding(${OPAQUE_DEFERRED_REFL_SECONDARY_BINDING}) var<storage, read> refl_secondary_base: array<u32>;
-
+${
+  reflHalfRate
+    ? `
 // Compact 6x6 half-res LDS strictly for rate == 2 (4 GB low-rate / revert): 36 x 16 B = 576 B, 0 work_surface buffer!
 var<workgroup> wg_refl_z: array<f32, 36>;
 var<workgroup> wg_refl_n: array<u32, 36>;
 var<workgroup> wg_refl_a: array<f32, 36>;
 var<workgroup> wg_refl_lobe:array<u32,36>;
 var<workgroup> wg_refl_sub:array<u32,36>;
-var<workgroup> wg_refl_rad: array<u32, 36>;
+var<workgroup> wg_refl_rad: array<u32, 36>;`
+    : ""
+}
 
 fn deferred_secondary_qualified(work_coord:vec2u,trace_mode:u32,bank:u32,filtered:bool,nearest:bool,target_n:vec3f,target_a:f32,target_z:f32)->vec4f{
  let td=vec2u(refl_secondary_base[0],refl_secondary_base[1]);
@@ -3483,7 +3705,9 @@ fn deferred_sample_reflection(
     }
     return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
   }
-  if (rate_u == 2u) {
+${
+  reflHalfRate
+    ? `  if (rate_u == 2u) {
     let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
     let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
     let plane_up_on = (settings.source_payload.x & 128u) == 0u;
@@ -3558,7 +3782,9 @@ fn deferred_sample_reflection(
     }
 
     return vec4f(0.0);
-  }
+  }`
+    : ""
+}
   let rate_f = f32(rate_u);
   let coord = clamp(vec2i((vec2f(pixel) + vec2f(0.5)) / rate_f), vec2i(0), vec2i(work_dims) - vec2i(1));
   let packed = textureLoad(refl_resolved, coord, 0).x;
@@ -3604,7 +3830,10 @@ const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 // 6x6 half-res GI tile LDS (36 x (8 + 8 + 8) = 864 B in half-precision): cuts 8x8 workgroup global reads by 7.1x!
 var<workgroup> wg_gi_diff: array<${H4}, 36>;
 var<workgroup> wg_gi_spec: array<${H4}, 36>;
-var<workgroup> wg_gi_meta: array<vec2u, 36>;${T(`
+var<workgroup> wg_gi_meta: array<vec2u, 36>;
+var<workgroup> wg_d_ray_dx: vec3f;
+var<workgroup> wg_d_ray_dy: vec3f;
+var<workgroup> wg_cam_b: vec3f;${T(`
 var<workgroup> wg_gi_env_diff: array<${H4}, 36>;
 var<workgroup> wg_gi_env_spec: array<${H4}, 36>;`)}
 
@@ -3764,20 +3993,10 @@ fn deferred_upsample_half_gi(
       // on ~92% of pixels without keeping ray-derivative VGPRs live across the 4-tap LDS loop.
       var d_plane = rel_z * view_depth * 0.35;
       if (rel_z > 0.015) {
-        let vm = settings.view_matrix;
-        let vp = settings.view_projection;
-        let cam_r = vec3f(vm[0].x, vm[1].x, vm[2].x);
-        let cam_u = vec3f(vm[0].y, vm[1].y, vm[2].y);
-        let cam_b = vec3f(vm[0].z, vm[1].z, vm[2].z);
-        let p00_raw = dot(vec3f(vp[0].x, vp[1].x, vp[2].x), cam_r);
-        let p11_raw = dot(vec3f(vp[0].y, vp[1].y, vp[2].y), cam_u);
-        let dims_f = max(vec2f(dims), vec2f(1.0));
-        let d_ray_dx = cam_r * (2.0 / (select(1.0, p00_raw, abs(p00_raw) > 1.0e-4) * dims_f.x));
-        let d_ray_dy = -cam_u * (2.0 / (select(1.0, p11_raw, abs(p11_raw) > 1.0e-4) * dims_f.y));
-        let inv_vz = 1.0 / max(dot(view_dir, cam_b), 0.1);
+        let inv_vz = 1.0 / max(dot(view_dir, wg_cam_b), 0.1);
         let tap_hc = clamp(wg_half_origin + lbase + vec2i(i32(tx), i32(ty)), vec2i(0), half_hi);
         let dpx = (vec2f(tap_hc) * 2.0 + vec2f(1.0)) - pixel_f;
-        let dp = view_dir * ((view_depth - hz) * inv_vz) + (d_ray_dx * dpx.x + d_ray_dy * dpx.y) * hz;
+        let dp = view_dir * ((view_depth - hz) * inv_vz) + (wg_d_ray_dx * dpx.x + wg_d_ray_dy * dpx.y) * hz;
         d_plane = max(abs(dot(dp, geom_normal)), abs(dot(dp, hn)));
         if (d_plane > plane_hard || rel_z > 0.30) {
           continue;
@@ -3904,17 +4123,9 @@ fn deferred_upsample_half_gi(
   // already-loaded 6x6 half-res workgroup LDS tile (zero extra global reads) using the same 3D plane-distance
   // guard so 1-px dark foreground pillars never pull bright background courtyard taps from 6x6 LDS.
   if ((settings.source_payload.x & 16u) == 0u) {
-    let vm_lds = settings.view_matrix;
-    let vp_lds = settings.view_projection;
-    let cam_r_lds = vec3f(vm_lds[0].x, vm_lds[1].x, vm_lds[2].x);
-    let cam_u_lds = vec3f(vm_lds[0].y, vm_lds[1].y, vm_lds[2].y);
-    let cam_b_lds = vec3f(vm_lds[0].z, vm_lds[1].z, vm_lds[2].z);
-    let p00_lds = dot(vec3f(vp_lds[0].x, vp_lds[1].x, vp_lds[2].x), cam_r_lds);
-    let p11_lds = dot(vec3f(vp_lds[0].y, vp_lds[1].y, vp_lds[2].y), cam_u_lds);
-    let dims_lds = max(vec2f(dims), vec2f(1.0));
-    let d_ray_dx = cam_r_lds * (2.0 / (select(1.0, p00_lds, abs(p00_lds) > 1.0e-4) * dims_lds.x));
-    let d_ray_dy = -cam_u_lds * (2.0 / (select(1.0, p11_lds, abs(p11_lds) > 1.0e-4) * dims_lds.y));
-    let inv_vz = 1.0 / max(dot(view_dir, cam_b_lds), 0.1);
+    let d_ray_dx = wg_d_ray_dx;
+    let d_ray_dy = wg_d_ray_dy;
+    let inv_vz = 1.0 / max(dot(view_dir, wg_cam_b), 0.1);
     var lds_best_score = 1.0e9;
     var lds_slot = 0u;
     var lds_found = false;
@@ -4270,7 +4481,19 @@ fn main(
     }
     ${
       gi
-        ? `if ((settings.source_payload.x & 2u) != 0u && lid < 36u) {
+        ? `if (lid == 0u) {
+      let vm_wg = settings.view_matrix;
+      let vp_wg = settings.view_projection;
+      let cam_r_wg = vec3f(vm_wg[0].x, vm_wg[1].x, vm_wg[2].x);
+      let cam_u_wg = vec3f(vm_wg[0].y, vm_wg[1].y, vm_wg[2].y);
+      wg_cam_b = vec3f(vm_wg[0].z, vm_wg[1].z, vm_wg[2].z);
+      let p00_wg = dot(vec3f(vp_wg[0].x, vp_wg[1].x, vp_wg[2].x), cam_r_wg);
+      let p11_wg = dot(vec3f(vp_wg[0].y, vp_wg[1].y, vp_wg[2].y), cam_u_wg);
+      let dims_wg = max(vec2f(dims), vec2f(1.0));
+      wg_d_ray_dx = cam_r_wg * (2.0 / (select(1.0, p00_wg, abs(p00_wg) > 1.0e-4) * dims_wg.x));
+      wg_d_ray_dy = -cam_u_wg * (2.0 / (select(1.0, p11_wg, abs(p11_wg) > 1.0e-4) * dims_wg.y));
+    }
+    if ((settings.source_payload.x & 2u) != 0u && lid < 36u) {
       let half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
       let gcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), half_hi);
       let gm = textureLoad(half_gi_meta, gcoord, 0).xy;
@@ -4297,7 +4520,7 @@ fn main(
         : ""
     }
     ${
-      reflections
+      reflHalfRate
         ? `if (deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u && lid < 36u) {
       let rdims = deferred_refl.layout_info.zw;
       let rcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), vec2i(rdims) - vec2i(1));

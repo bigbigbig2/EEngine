@@ -93,6 +93,8 @@ export interface GiDynamicStepResult {
   readonly needsInPlaceRefresh: boolean;
   /** A real geometry/visibility/material patch can change optical transport, independent of AABB or speed. */
   readonly hasMacroOccluderMotion: boolean;
+  /** True when non-small-prop or newly promoted/visibility/material scene motion warrants a global SHaRC burst. */
+  readonly hasMacroScaleMotion: boolean;
   /** Bounded dirty world AABBs (<= GI_DIRTY_BOX_LIMIT) for surface-cache local invalidation. */
   readonly dirtyBoxes: readonly GiDirtyBox[];
   /** Card F5: static World SDF dirty AABBs (excludes Plane-2-admitted newBox air so moving bodies
@@ -779,6 +781,7 @@ export class GiDynamicClassifier {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
         hasMacroOccluderMotion: false,
+        hasMacroScaleMotion: false,
         dirtyBoxes: [],
         sdfDirtyBoxes: [],
         mergedCount: 0,
@@ -792,6 +795,7 @@ export class GiDynamicClassifier {
     let requiresFullClear = false;
     let needsInPlaceRefresh = false;
     let hasMacroOccluderMotion = false;
+    let hasMacroScaleMotion = false;
     let maskDirty = false;
     let recentMaskDirty = false;
     const rawBoxes: GiDirtyBox[] = [];
@@ -834,6 +838,7 @@ export class GiDynamicClassifier {
         requiresFullClear: true,
         needsInPlaceRefresh: false,
         hasMacroOccluderMotion: false,
+        hasMacroScaleMotion: false,
         dirtyBoxes: [],
         sdfDirtyBoxes: [],
         mergedCount: 0,
@@ -857,6 +862,7 @@ export class GiDynamicClassifier {
       }
 
       if ((agg.transform || agg.visibility || agg.material) && (agg.oldBox === null || agg.newBox === null)) {
+        hasMacroScaleMotion = true;
         // A source with unknown old/new bounds cannot certify any disjoint visibility.
         // Revoke transport, not the entire static geometry table.
         rawBoxes.push({ min: [-3e30, -3e30, -3e30], max: [3e30, 3e30, 3e30],
@@ -911,12 +917,28 @@ export class GiDynamicClassifier {
         if (wasDynamic) {
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
             this.influenceRadius, GI_DIRTY_EVENT_OCCLUDER_MOTION);
+          if (agg.oldBox === null || agg.newBox === null) {
+            hasMacroScaleMotion = true;
+          } else {
+            const oldExt = Math.max(agg.oldBox[3] - agg.oldBox[0], agg.oldBox[4] - agg.oldBox[1], agg.oldBox[5] - agg.oldBox[2]);
+            const newExt = Math.max(agg.newBox[3] - agg.newBox[0], agg.newBox[4] - agg.newBox[1], agg.newBox[5] - agg.newBox[2]);
+            const dxC = ((agg.newBox[0] + agg.newBox[3]) - (agg.oldBox[0] + agg.oldBox[3])) * 0.5;
+            const dyC = ((agg.newBox[1] + agg.newBox[4]) - (agg.oldBox[1] + agg.oldBox[4])) * 0.5;
+            const dzC = ((agg.newBox[2] + agg.newBox[5]) - (agg.oldBox[2] + agg.oldBox[5])) * 0.5;
+            const disp = Math.hypot(dxC, dyC, dzC);
+            if (Math.max(oldExt, newExt) > 1.5 || disp > 0.5) {
+              hasMacroScaleMotion = true;
+            }
+          }
+        } else {
+          hasMacroScaleMotion = true;
         }
         hasMacroOccluderMotion = true;
       }
 
       if (agg.visibility) {
         hasMacroOccluderMotion = true;
+        hasMacroScaleMotion = true;
         if (!tracker.dynamic) {
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_TRANSFORM, this.influenceRadius);
           if (!tracker.recent) {
@@ -930,6 +952,7 @@ export class GiDynamicClassifier {
 
       if (agg.material) {
         hasMacroOccluderMotion = true;
+        hasMacroScaleMotion = true;
         if (!tracker.dynamic) {
           pushSeparateOrSingleBoxes(rawBoxes, agg.oldBox, agg.newBox, GI_DIRTY_BOX_KIND_MATERIAL, this.influenceRadius);
         } else {
@@ -992,6 +1015,7 @@ export class GiDynamicClassifier {
       requiresFullClear: false,
       needsInPlaceRefresh,
       hasMacroOccluderMotion: hasMacroOccluderMotion || boxes.length > 0,
+      hasMacroScaleMotion: hasMacroScaleMotion || maskDirty,
       dirtyBoxes: boxes,
       sdfDirtyBoxes: sdfCompacted.boxes,
       mergedCount: merges,

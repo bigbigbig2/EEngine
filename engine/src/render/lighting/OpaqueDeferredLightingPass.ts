@@ -229,6 +229,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(profile.globalIllumination),
     profile.ambientOcclusion === "off" ? "off" : "vbao",
     profile.reflections,
+    Number(profile.reflections !== "off" && profile.reflHalfRate === true),
     Number(hasCoat),
     Number(hasTranslucency),
     Number(profile.hasIndependentSourceClosures === true),
@@ -644,6 +645,16 @@ export class OpaqueDeferredLightingPass {
     }
     if (profile.globalIllumination) {
       jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
+      // Prewarm the steady-state GI env variant with ambientOcclusion: "off" (when VBAO is unconsumed)
+      // so steady GI frames drop wg_vbao_half[36] LDS + 14 VGPRs with zero async compile wait.
+      if (profile.ambientOcclusion !== "off") {
+        jobs.push(
+          this.prepareEnv(
+            { ...primaryEnvProfile, ambientOcclusion: "off" },
+            PipelineCompilationPriority.Material
+          )
+        );
+      }
       // Prewarm the non-GI env variant so GI warmup frames never miss.
       jobs.push(
         this.prepareEnv(
@@ -4837,11 +4848,29 @@ export class OpaqueDeferredLightingPass {
         : ("off" as const);
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
+    const giFadeBits =
+      frame.giWorldCandidate === true
+        ? Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535)))
+        : 0;
+    const vbaoConsumedByEnv =
+      frame.profile.ambientOcclusion !== "off" &&
+      (!effectiveGi ||
+        debugView ||
+        (frame.profile.physicalSun && !effectiveSunShadows) ||
+        frame.giWorldCandidate !== true ||
+        (giFadeBits !== 0 && giFadeBits < 65535) ||
+        captureAmortizationOff("revert.comp-single-diff") ||
+        captureAmortizationOff("revert.comp-single-spec") ||
+        captureAmortizationOff("revert.half-gi-plane-upsample-f6"));
+    const effectiveAo = vbaoConsumedByEnv ? frame.profile.ambientOcclusion : ("off" as const);
+    const reflHalfRate = effectiveReflections !== "off" && frame.reflectionResolved?.rate === 2;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       effectiveGi === frame.profile.globalIllumination &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
+      effectiveAo === frame.profile.ambientOcclusion &&
       effectiveReflections === frame.profile.reflections &&
+      reflHalfRate === (frame.profile.reflHalfRate === true) &&
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
       (frame.hasIndependentSourceClosures === true) === (frame.profile.hasIndependentSourceClosures === true) &&
@@ -4853,7 +4882,9 @@ export class OpaqueDeferredLightingPass {
             globalIllumination: effectiveGi,
             sunShadows: effectiveSunShadows,
             clouds,
+            ambientOcclusion: effectiveAo,
             reflections: effectiveReflections,
+            reflHalfRate,
             hasCoat,
             hasTranslucency,
             ambientFill: false,
@@ -4867,13 +4898,13 @@ export class OpaqueDeferredLightingPass {
       this.destroyGiGapStatsBuffer();
     }
     if (this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile)) === null) {
-      if (envProfile.ambientOcclusion === "off") {
+      if (frame.profile.ambientOcclusion === "off") {
         this.destroyVbaoHalfResources();
       }
       return null;
     }
     const hasAo = envProfile.ambientOcclusion !== "off";
-    if (!hasAo) {
+    if (frame.profile.ambientOcclusion === "off") {
       this.destroyVbaoHalfResources();
     }
     const envG0Entries: GPUBindGroupEntry[] = [
@@ -4947,19 +4978,6 @@ export class OpaqueDeferredLightingPass {
     }
     if (hasAo) {
       const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
-      const giFadeBits =
-        frame.giWorldCandidate === true
-          ? Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535)))
-          : 0;
-      const vbaoConsumedByEnv =
-        !envProfile.globalIllumination ||
-        debugView ||
-        (envProfile.physicalSun && !envProfile.sunShadows) ||
-        frame.giWorldCandidate !== true ||
-        (giFadeBits !== 0 && giFadeBits < 65535) ||
-        captureAmortizationOff("revert.comp-single-diff") ||
-        captureAmortizationOff("revert.comp-single-spec") ||
-        captureAmortizationOff("revert.half-gi-plane-upsample-f6");
       const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
       const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
       const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
@@ -5103,7 +5121,11 @@ export class OpaqueDeferredLightingPass {
     // AO or GI pass is permitted. Only the true late reflection product changes.
     const complete=(resolved?:SssrResolvedProduct):OpaqueDeferredWaveSpillContext|null=>{
     const reflections=frame.profile.reflections!=="off"&&resolved!==undefined;
-    const lateProfile:OpaqueDeferredLightingDescriptorProfile=reflections=== (envProfile.reflections!=="off")?envProfile:{...envProfile,reflections:reflections?frame.profile.reflections:"off"};
+    const lateReflHalfRate=reflections&&resolved!.rate===2;
+    const lateProfile:OpaqueDeferredLightingDescriptorProfile=
+      reflections===(envProfile.reflections!=="off")&&lateReflHalfRate===(envProfile.reflHalfRate===true)
+        ?envProfile
+        :{...envProfile,reflections:reflections?frame.profile.reflections:"off",reflHalfRate:lateReflHalfRate};
     const actualEnvKey=envProfileKey(lateProfile);
     const compiledEnv=this.getReadyEnvOrKickAsync(lateProfile,actualEnvKey);
     if(compiledEnv===null)return null;

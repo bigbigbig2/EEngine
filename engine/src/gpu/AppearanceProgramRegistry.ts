@@ -18,6 +18,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasRectAreaLights?: boolean;
   readonly ambientOcclusion: "off" | "scalar" | "directional";
   readonly reflections: "off" | "base" | "base-coat";
+  /** True only when HybridReflections runs at half rate (rate === 2); rate === 1 compiles out 864 B LDS & 18 VGPRs. */
+  readonly reflHalfRate?: boolean;
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
   /** Private source-closure shader specialization. Ordinary materials pay no authored integration. */

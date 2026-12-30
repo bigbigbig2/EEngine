@@ -1631,13 +1631,13 @@ ${postLines.join("\n")}
       const fetchBody =
         allAtlases.length === 1
           ? !sceneProfile.vtHasNearest
-            ? `return native_vt_physical(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true);`
-            : `if (linear) { return native_vt_physical(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }\n  return native_vt_physical(${allAtlases[0]!.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false);`
+            ? `return native_vt_physical_fast(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true, isotropic);`
+            : `if (linear) { return native_vt_physical_fast(${allAtlases[0]!.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true, isotropic); }\n  return native_vt_physical_fast(${allAtlases[0]!.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false, true);`
           : `switch (atlas_idx) {\n${allAtlases
               .map((a) =>
                 !sceneProfile.vtHasNearest
-                  ? `    case ${a.index}u: { return native_vt_physical(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }`
-                  : `    case ${a.index}u: {\n      if (linear) { return native_vt_physical(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true); }\n      return native_vt_physical(${a.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false);\n    }`,
+                  ? `    case ${a.index}u: { return native_vt_physical_fast(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true, isotropic); }`
+                  : `    case ${a.index}u: {\n      if (linear) { return native_vt_physical_fast(${a.varName}, ${vtLinearSamplerVar}, hit, dx, dy, true, isotropic); }\n      return native_vt_physical_fast(${a.varName}, ${vtNearestSamplerVar}, hit, dx, dy, false, true);\n    }`,
               )
               .join("\n")}\n    default: { return vec4f(1.0); }\n  }`;
       const resBranch = `let reference = u32(native_material_constant(material_base, slot_base + 1u)) |
@@ -1667,11 +1667,12 @@ ${postLines.join("\n")}
     }
     let use_group = is_leader || shared_follower;
     let vt_linear = (flags & 8192u) != 0u;
+    let vt_iso = coord.pmax <= coord.pmin * 1.2;
     let atlas_idx = (flags >> 4u) & 7u;
     let pair = native_vt_resolve_pair(${vtTableVar}, material_base, slot_base + 10u, vt_linear, 8.0, coord, use_group, vt_grp);
-    value = uber_sample_vt_fetch(atlas_idx, vt_linear, pair.a, coord.dx, coord.dy);
+    value = uber_sample_vt_fetch(atlas_idx, vt_linear, vt_iso, pair.a, coord.dx, coord.dy);
     if (pair.two_levels) {
-      value = mix(value, uber_sample_vt_fetch(atlas_idx, true, pair.b, coord.dx, coord.dy), pair.blend);
+      value = mix(value, uber_sample_vt_fetch(atlas_idx, true, vt_iso, pair.b, coord.dx, coord.dy), pair.blend);
     }`;
       const sampleBody = canResAny
         ? `  if (mode == 1u) {\n    ${resBranch}\n  } else {\n    ${vtBranch}\n  }`
@@ -1700,7 +1701,7 @@ ${postLines.join("\n")}
     if (value.a > 0.0) { value = vec4f(value.rgb / value.a, value.a); } else { value = vec4f(0.0); }
   }`);
       roleHelperDecls.push(/* wgsl */ `
-fn uber_sample_vt_fetch(atlas_idx: u32, linear: bool, hit: NativeVtLookup, dx: vec2f, dy: vec2f) -> vec4f {
+fn uber_sample_vt_fetch(atlas_idx: u32, linear: bool, isotropic: bool, hit: NativeVtLookup, dx: vec2f, dy: vec2f) -> vec4f {
   ${fetchBody}
 }
 fn uber_sample_vt_slot(

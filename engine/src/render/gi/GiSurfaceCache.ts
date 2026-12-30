@@ -1596,7 +1596,9 @@ export class GiSurfaceCache extends GiGpuOwner {
           packed.gpuWords.byteOffset,
           packed.uploadBytes
         );
-        this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 16);
+        if (input.hasActiveSceneMotion !== false) {
+          this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 16);
+        }
       }
       this.pendingDirtyBoxes = [];
       this.pendingDirtySources=[];
@@ -1847,6 +1849,8 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthBudget = 1024;
     } else if (sharcSteady && dirtyCount === 0 && !revertRooflineSplit && ((this.staticIdleFrames || input.frameIndex) & 3) !== 0) {
       birthBudget = 0;
+    } else if (sharcSteady && !revertRooflineSplit) {
+      birthBudget = 256;
     } else {
       birthBudget = 512;
     }
