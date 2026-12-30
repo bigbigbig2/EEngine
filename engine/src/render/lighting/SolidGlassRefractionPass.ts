@@ -93,6 +93,7 @@ export interface SolidGlassFogInputs {
   readonly transmittanceLut: GPUTextureView;
   readonly skyIrradianceLut: GPUTextureView;
   readonly skyViewLut?:GPUTextureView;
+  readonly analyticOnly?: boolean;
 }
 
 export interface SolidGlassSharedShadowInputs {
@@ -1136,9 +1137,13 @@ export class SolidGlassRefractionPass {
     withFog: boolean,
     lightingTerms: boolean,
     withSharc: boolean,
-    withWpo = false,rgbExtinction=false,directionalIncident=false
+    withWpo = false,
+    rgbExtinction = false,
+    directionalIncident = false,
+    analyticFog = false
   ): string {
-    return `${Number(withCwbvh)}/${Number(withFog)}/${Number(lightingTerms)}/${Number(withSharc)}/${Number(withCwbvh && withWpo)}/${Number(withFog&&rgbExtinction)}/${Number(withFog&&directionalIncident)}`;
+    const useAnalyticFog = withFog && analyticFog && !rgbExtinction && !directionalIncident;
+    return `${Number(withCwbvh)}/${Number(withFog)}/${Number(lightingTerms)}/${Number(withSharc)}/${Number(withCwbvh && withWpo)}/${Number(withFog && rgbExtinction)}/${Number(withFog && directionalIncident)}/${Number(useAnalyticFog)}`;
   }
 
   prepare(
@@ -1147,6 +1152,7 @@ export class SolidGlassRefractionPass {
       readonly withWpo?: boolean;
       readonly partial?: boolean;
       readonly withFog: boolean;
+      readonly analyticFog?: boolean;
       readonly rgbExtinction?: boolean;
       readonly directionalIncident?: boolean;
       readonly lightingTerms?: boolean;
@@ -1161,7 +1167,21 @@ export class SolidGlassRefractionPass {
     const maxStorage = this.device.limits.maxStorageBuffersPerShaderStage;
     const sharcNeeded = (options.withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0) + 1 + Number(!!options.directionalIncident);
     const withSharc = Boolean(options.withSharc && options.withCwbvh && maxStorage >= sharcNeeded);
-    const key = this.pipelineKey(options.withCwbvh, options.withFog, lightingTerms, withSharc, options.withWpo, options.rgbExtinction, options.directionalIncident);
+    const useAnalyticFog =
+      options.withFog &&
+      options.analyticFog === true &&
+      !options.rgbExtinction &&
+      !options.directionalIncident;
+    const key = this.pipelineKey(
+      options.withCwbvh,
+      options.withFog,
+      lightingTerms,
+      withSharc,
+      options.withWpo,
+      options.rgbExtinction,
+      options.directionalIncident,
+      useAnalyticFog
+    );
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, priority);
     const envProbeEntry = this.ensureEnvProbePipeline(priority);
     const compactRefl = options.withCwbvh && maxStorage >= 7;
@@ -1222,16 +1242,33 @@ export class SolidGlassRefractionPass {
       layouts.push(
         this.device.createBindGroupLayout({
           label: `SolidGlassRefraction/g2-fog/${key}`,
-          entries: [
-            { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
-            { binding: 1, visibility: COMPUTE, buffer: { type: "uniform" } },
-            { binding: 2, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
-            { binding: 3, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
-            { binding: 4, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
-            { binding: 5,visibility:COMPUTE,texture:{sampleType:"float",viewDimension:"3d"}},
-            ...(options.rgbExtinction?[{binding:6,visibility:COMPUTE,texture:{sampleType:"float" as const,viewDimension:"3d" as const}},{binding:7,visibility:COMPUTE,texture:{sampleType:"float" as const,viewDimension:"3d" as const}}]:[]),
-            ...(options.directionalIncident?[{binding:8,visibility:COMPUTE,buffer:{type:"read-only-storage" as const}},{binding:9,visibility:COMPUTE,texture:{sampleType:"float" as const,viewDimension:"2d" as const}}]:[])
-          ]
+          entries: useAnalyticFog
+            ? [
+                { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+                { binding: 1, visibility: COMPUTE, buffer: { type: "uniform" } },
+                { binding: 3, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+                { binding: 4, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } }
+              ]
+            : [
+                { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+                { binding: 1, visibility: COMPUTE, buffer: { type: "uniform" } },
+                { binding: 2, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+                { binding: 3, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+                { binding: 4, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+                { binding: 5, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+                ...(options.rgbExtinction
+                  ? [
+                      { binding: 6, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
+                      { binding: 7, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "3d" as const } }
+                    ]
+                  : []),
+                ...(options.directionalIncident
+                  ? [
+                      { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" as const } },
+                      { binding: 9, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "2d" as const } }
+                    ]
+                  : [])
+              ]
         })
       );
     }
@@ -1250,7 +1287,17 @@ export class SolidGlassRefractionPass {
       );
     }
 
-    const source = solidGlassRefractionWgsl(options.withCwbvh, options.withFog, lightingTerms, withSharc, options.withWpo,options.rgbExtinction,options.directionalIncident);
+    const source = solidGlassRefractionWgsl(
+      options.withCwbvh,
+      options.withFog,
+      lightingTerms,
+      withSharc,
+      options.withWpo,
+      options.rgbExtinction,
+      options.directionalIncident,
+      1,
+      useAnalyticFog
+    );
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = PipelineCompilationQueue.forDevice(this.device)
       .run(
@@ -1306,6 +1353,7 @@ export class SolidGlassRefractionPass {
     if(directionalIncident&&!input.fog?.skyViewLut)throw new Error("Glass directional incident requires actual sky-view LUT");
     const rgbExtinction=withFog&&input.fog?.scatterExtinction3d!=null&&input.fog?.integratedTransmittance3d!=null;
     if(withFog&&((input.fog?.scatterExtinction3d!=null)!==(input.fog?.integratedTransmittance3d!=null)))throw new Error("Glass chromatic medium product incomplete");
+    const analyticFog = withFog && input.fog?.analyticOnly === true && !rgbExtinction && !directionalIncident;
     const minSharcStorage = (withCwbvh ? 2 : 1) + 1 + 4 + (lightingTerms ? 1 : 0)+1+Number(directionalIncident);
     const hasSharcData = withCwbvh && input.sharc != null && maxStorage >= minSharcStorage;
     const compactRefl = withCwbvh && maxStorage >= 7;
@@ -1319,7 +1367,7 @@ export class SolidGlassRefractionPass {
     // `withSharc = true` pipeline (`1/1/0/1`) with neutral dummy SHaRC bindings and uniform `hasSharc = false`
     // instead of compiling a throwaway `1/1/0/0` (~6.2 s) pipeline that dies the moment GI activates.
     const sharcKey = withCwbvh && maxStorage >= minSharcStorage
-      ? this.pipelineKey(true, withFog, lightingTerms, true, withWpo,rgbExtinction,directionalIncident)
+      ? this.pipelineKey(true, withFog, lightingTerms, true, withWpo, rgbExtinction, directionalIncident, analyticFog)
       : null;
     const sharcEntry = sharcKey !== null ? this.pipelines.get(sharcKey) : undefined;
     let useSharcPipeline = hasSharcData;
@@ -1335,7 +1383,7 @@ export class SolidGlassRefractionPass {
         return false;
       }
     } else {
-      entry = this.pipelines.get(this.pipelineKey(withCwbvh, withFog, lightingTerms, false, withWpo,rgbExtinction,directionalIncident));
+      entry = this.pipelines.get(this.pipelineKey(withCwbvh, withFog, lightingTerms, false, withWpo, rgbExtinction, directionalIncident, analyticFog));
     }
     if (
       entry === undefined ||
@@ -1350,7 +1398,17 @@ export class SolidGlassRefractionPass {
           reflCompactEntry?.pipeline === undefined))
     ) {
       void this.prepare(
-        { withCwbvh, withFog, lightingTerms, withSharc: useSharcPipeline, withWpo, partial,rgbExtinction,directionalIncident },
+        {
+          withCwbvh,
+          withFog,
+          analyticFog,
+          lightingTerms,
+          withSharc: useSharcPipeline,
+          withWpo,
+          partial,
+          rgbExtinction,
+          directionalIncident
+        },
         PipelineCompilationPriority.Material
       ).catch(() => undefined);
       return false;
@@ -1591,16 +1649,33 @@ export class SolidGlassRefractionPass {
     if (withFog && input.fog != null) {
       g2 = this.bindGroups.create(this.device, {
         layout: entry.layouts[2]!,
-        entries: [
-          { binding: 0, resource: { buffer: input.fog.parameters } },
-          { binding: 1, resource: { buffer: input.fog.environment } },
-          { binding: 2, resource: input.fog.scatter3d },
-          { binding: 3, resource: input.fog.transmittanceLut },
-          { binding: 4, resource: input.fog.skyIrradianceLut },
-          {binding:5,resource:input.fog.integrated3d},
-          ...(rgbExtinction?[{binding:6,resource:input.fog.scatterExtinction3d!},{binding:7,resource:input.fog.integratedTransmittance3d!}]:[]),
-          ...(directionalIncident?[{binding:8,resource:{buffer:input.fog.incidentBuffer!}},{binding:9,resource:input.fog.skyViewLut!}]:[])
-        ]
+        entries: analyticFog
+          ? [
+              { binding: 0, resource: { buffer: input.fog.parameters } },
+              { binding: 1, resource: { buffer: input.fog.environment } },
+              { binding: 3, resource: input.fog.transmittanceLut },
+              { binding: 4, resource: input.fog.skyIrradianceLut }
+            ]
+          : [
+              { binding: 0, resource: { buffer: input.fog.parameters } },
+              { binding: 1, resource: { buffer: input.fog.environment } },
+              { binding: 2, resource: input.fog.scatter3d },
+              { binding: 3, resource: input.fog.transmittanceLut },
+              { binding: 4, resource: input.fog.skyIrradianceLut },
+              { binding: 5, resource: input.fog.integrated3d },
+              ...(rgbExtinction
+                ? [
+                    { binding: 6, resource: input.fog.scatterExtinction3d! },
+                    { binding: 7, resource: input.fog.integratedTransmittance3d! }
+                  ]
+                : []),
+              ...(directionalIncident
+                ? [
+                    { binding: 8, resource: { buffer: input.fog.incidentBuffer! } },
+                    { binding: 9, resource: input.fog.skyViewLut! }
+                  ]
+                : [])
+            ]
       });
     }
     let gSharc: GPUBindGroup | null = null;

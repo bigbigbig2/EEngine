@@ -158,7 +158,12 @@ import {
 } from "../../debug/EnvironmentManifest.js";
 import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
-import {fogUsesRgbExtinction,fogUsesDirectionalIncident,type FogView} from "../environment/FogView.js";
+import {
+  fogUsesPureAnalyticHeight,
+  fogUsesRgbExtinction,
+  fogUsesDirectionalIncident,
+  type FogView
+} from "../environment/FogView.js";
 import type { CloudView } from "../environment/CloudView.js";
 import type { AtmosphereView } from "../environment/AtmosphereView.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
@@ -437,7 +442,16 @@ export class Renderer {
     const froxelFogActive = fallbackToggles
       ? fallbackToggles.froxelFogActive
       : fogEnabled && scene.volumetrics.heightFog.froxelEnabled;
-    const fogRgbExtinction=fogEnabled&&fogUsesRgbExtinction(scene.volumetrics.snapshot());
+    const fogSnapshot = scene.volumetrics.snapshot();
+    const fogRgbExtinction = fogEnabled && fogUsesRgbExtinction(fogSnapshot);
+    const fogPureAnalytic =
+      fogEnabled && !froxelFogActive && fogUsesPureAnalyticHeight(fogSnapshot, cloudsEnabled);
+    const fogOpaqueAnalyticFast =
+      fogEnabled &&
+      !froxelFogActive &&
+      !fogRgbExtinction &&
+      fogSnapshot.height.maxDistance > 0 &&
+      fogSnapshot.height.maxDistance <= 500;
     const lit = native.hasLit || fogEnabled;
     const ao = this._ambientOcclusionSettings;
     const aoEnabled =
@@ -653,6 +667,7 @@ export class Renderer {
               withCwbvh: wantShadowCwbvh,
               withWpo: native.hasWindAnimated,
               withFog: world.physical !== null && fogEnabled,
+              analyticFog: fogPureAnalytic,
               rgbExtinction: fogRgbExtinction,
               directionalIncident: fogDirectionalIncident,
               withSharc: wantShadowCwbvh
@@ -735,6 +750,7 @@ export class Renderer {
           secondaryExact:false,sharedTransport:true,
           rgbExtinction:fogRgbExtinction,
           directionalIncident:fogDirectionalIncident,
+          pureAnalyticHeight: fogPureAnalytic,
           hasTransparentShadowCasters: publication.hasTransparentShadowOptics
         };
         if (state.reflection) {
@@ -772,6 +788,7 @@ export class Renderer {
           masks: temporalPipelinesActive && (hasOit || cloudsEnabled),
           clouds: cloudsEnabled,
           fog: world.physical !== null && fogEnabled,
+          analyticFog: fogOpaqueAnalyticFast,
           rgbExtinction:fogRgbExtinction,
           diagnostic: this.weatherDiagnosticsEnabled()
         })
@@ -5313,6 +5330,12 @@ export class Renderer {
                 masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
                 clouds,
                 fog: world.physical !== null && fog,
+                analyticFog:
+                  fog &&
+                  !scene.volumetrics.heightFog.froxelEnabled &&
+                  !fogUsesRgbExtinction(scene.volumetrics.snapshot()) &&
+                  scene.volumetrics.heightFog.maxDistance > 0 &&
+                  scene.volumetrics.heightFog.maxDistance <= 500,
                 rgbExtinction:fog&&fogUsesRgbExtinction(scene.volumetrics.snapshot()),
                 diagnostic: this.weatherDiagnosticsEnabled()
               })

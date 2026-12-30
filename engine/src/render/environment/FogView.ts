@@ -149,6 +149,7 @@ interface FogAlphaQueueState {
 export interface FogFrame {
   readonly enabled: boolean;
   readonly froxelEnabled: boolean;
+  readonly pureAnalyticHeight: boolean;
   readonly quality: FroxelFogQuality;
   readonly grid: readonly [number, number, number];
   readonly froxelNear: number;
@@ -214,6 +215,28 @@ export function fogUsesRgbExtinction(snapshot:ReturnType<Scene["volumetrics"]["s
   const chromatic=(v:ArrayLike<number>)=>Math.fround(v[0]??0)!==Math.fround(v[1]??0)||Math.fround(v[0]??0)!==Math.fround(v[2]??0);
   return height.froxelEnabled&&(height.enabled||snapshot.volumes.length>0)&&
     ((height.enabled&&chromatic(height.extinction))||snapshot.volumes.slice(0,MAX_LOCAL_VOLUMES).some(v=>chromatic(v.particle_spec.extinction)));
+}
+
+/**
+ * True when active fog is pure unshadowed dual-layer analytic height fog within local range
+ * (`0 < maxDistance <= 500 m`, Froxel off, no local volumes/noise/shadows/localLights/cloudsBsm).
+ */
+export function fogUsesPureAnalyticHeight(
+  snapshot: ReturnType<Scene["volumetrics"]["snapshot"]>,
+  cloudsBsmEnabled = false
+): boolean {
+  const height = snapshot.height;
+  return (
+    height.enabled &&
+    !height.froxelEnabled &&
+    snapshot.volumes.length === 0 &&
+    height.maxDistance > 0 &&
+    height.maxDistance <= 500 &&
+    height.noiseStrength <= 1e-4 &&
+    !height.shadows &&
+    !height.localLighting &&
+    !cloudsBsmEnabled
+  );
 }
 
 /**
@@ -1147,7 +1170,8 @@ export class FogView {
     if (useFroxelHistory) {
       flags |= FOG_FLAG_HISTORY_VALID;
     }
-    if (scene.physical_environment?.weather?.snapshot().enabled) {
+    const cloudsBsmEnabled = Boolean(scene.physical_environment?.weather?.snapshot().enabled);
+    if (cloudsBsmEnabled) {
       flags |= FOG_FLAG_CLOUDS_BSM;
     }
     if (spatialFilterEnabled) {
@@ -1211,6 +1235,7 @@ export class FogView {
     return {
       enabled,
       froxelEnabled,
+      pureAnalyticHeight: enabled && !froxelEnabled && fogUsesPureAnalyticHeight(snapshot, cloudsBsmEnabled),
       quality,
       grid,
       froxelNear: height.froxelNear,

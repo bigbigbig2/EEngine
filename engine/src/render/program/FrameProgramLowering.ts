@@ -3312,6 +3312,15 @@ function compileSceneGraph(
             : undefined,
           temporal: finalTemporal,
           settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
+          analyticFastFog: bind("env-resolve-analytic-fast-fog", (bindings) => ({
+            enabled: Boolean(
+              bindings.fog?.enabled &&
+                !bindings.fog.froxelEnabled &&
+                bindings.fog.integratedTransmittanceView == null &&
+                bindings.fog.snapshot.height.maxDistance > 0 &&
+                bindings.fog.snapshot.height.maxDistance <= 500
+            )
+          })),
           skyOnlyInPlace: envSkyOnlyInPlace
         });
       });
@@ -3478,7 +3487,8 @@ function compileSceneGraph(
                 incidentBuffer:fogDirectionalIncident===undefined?null:resources.get(fogDirectionalIncident) as GPUBuffer,
                 transmittanceLut: f.environment.luts.views.transmittance,
                 skyIrradianceLut: f.environment.luts.views.irradiance,
-                skyViewLut:f.environment.atmosphereView?.skyView??f.environment.luts.views.worldSkyView
+                skyViewLut:f.environment.atmosphereView?.skyView??f.environment.luts.views.worldSkyView,
+                analyticOnly: f.fog.pureAnalyticHeight
               }
             : null;
         const sharcLookup = f.gi?.owner.reflectionWorldFallback?.surfaceCache.lookupResources ?? null;

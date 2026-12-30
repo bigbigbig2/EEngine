@@ -197,7 +197,7 @@ export type SssrCamera = HybridReflectionsCamera;
 export type SssrResolvedProduct = HybridReflectionsResolvedProduct;
 export type SssrFrameInput = HybridReflectionsFrameInput;
 
-type OpticalProfile = "none" | "air" | "cloud" | "cloud-rgb" | "cloud-incident";
+type OpticalProfile = "none" | "air" | "cloud" | "cloud-analytic" | "cloud-rgb" | "cloud-incident";
 type Stage =
   | "classify"
   | "prefix64"
@@ -650,6 +650,11 @@ export class HybridReflectionsRuntime {
         sampled(6, "float", "3d"),
         { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       ];
+      const shadeG2CloudAnalyticEntries: GPUBindGroupLayoutEntry[] = [
+        ...shadeG2AirEntries,
+        uniform(9),
+        sampled(11, "float")
+      ];
       const shadeG2CloudEntries: GPUBindGroupLayoutEntry[] = [
         ...shadeG2AirEntries,
         uniform(9),
@@ -661,6 +666,10 @@ export class HybridReflectionsRuntime {
         none: device.createBindGroupLayout({ label: "Refl/shade g2 none", entries: shadeG2BaseEntries }),
         air: device.createBindGroupLayout({ label: "Refl/shade g2 air", entries: shadeG2AirEntries }),
         cloud: device.createBindGroupLayout({ label: "Refl/shade g2 cloud", entries: shadeG2CloudEntries }),
+        "cloud-analytic": device.createBindGroupLayout({
+          label: "Refl/shade g2 analytic fog",
+          entries: shadeG2CloudAnalyticEntries
+        }),
         "cloud-rgb":device.createBindGroupLayout({label:"Refl/shade g2 chromatic fog",entries:[...shadeG2CloudEntries,sampled(12,"float","3d")]}),
         "cloud-incident":device.createBindGroupLayout({label:"Refl/shade g2 directional incident",entries:[...shadeG2CloudEntries,{binding:13,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}}]})
       };
@@ -844,7 +853,8 @@ export class HybridReflectionsRuntime {
       fog,
       profile === "cloud-rgb",
       profile === "cloud-incident",
-      hasSharc
+      hasSharc,
+      profile === "cloud-analytic"
     );
     const layout = this.device.createPipelineLayout({
       label,
@@ -960,7 +970,8 @@ export class HybridReflectionsRuntime {
       fog,
       profile === "cloud-rgb",
       profile === "cloud-incident",
-      hasSharc
+      hasSharc,
+      profile === "cloud-analytic"
     );
     const layout = this.device.createPipelineLayout({
       label,
@@ -1140,9 +1151,16 @@ export class HybridReflectionsRuntime {
       readonly sharedTransport?:boolean;
       readonly rgbExtinction?:boolean;
       readonly directionalIncident?:boolean;
+      readonly pureAnalyticHeight?: boolean;
     }>
   ): Promise<void> {
-    if(profile==="cloud"&&options?.directionalIncident)profile="cloud-incident";else if(profile==="cloud"&&options?.rgbExtinction)profile="cloud-rgb";
+    if (profile === "cloud" && options?.directionalIncident) {
+      profile = "cloud-incident";
+    } else if (profile === "cloud" && options?.rgbExtinction) {
+      profile = "cloud-rgb";
+    } else if (profile === "cloud" && options?.pureAnalyticHeight) {
+      profile = "cloud-analytic";
+    }
     const hasCoat=options?.hasCoat??true;
     const prepKey=profile+"/"+Number(hasCoat);
     let pending = this.opticalPreparation.get(prepKey);
@@ -1795,8 +1813,14 @@ export class HybridReflectionsRuntime {
     );
 
     const opticalProfile: OpticalProfile =
-      input.atmosphere && input.fog !== null
-        ? (input.fog?.incidentBuffer?"cloud-incident":input.fog?.rgbExtinction?"cloud-rgb":"cloud")
+      input.atmosphere && input.fog != null
+        ? input.fog.incidentBuffer
+          ? "cloud-incident"
+          : input.fog.rgbExtinction
+            ? "cloud-rgb"
+            : input.fog.pureAnalyticHeight
+              ? "cloud-analytic"
+              : "cloud"
         : input.atmosphere
           ? "air"
           : "none";
@@ -1897,10 +1921,10 @@ export class HybridReflectionsRuntime {
         { binding: 6, resource: input.atmosphere.atmosphereView!.aerialPerspective },
         { binding: 7, resource: input.atmosphere.luts.sampler }
       );
-      if ((opticalProfile === "cloud" || opticalProfile === "cloud-rgb" || opticalProfile === "cloud-incident") && input.fog) {
+      if (opticalProfile.startsWith("cloud") && input.fog) {
         shadeG2Entries.push(
           { binding: 9, resource: { buffer: input.fog.parametersBuffer } },
-          { binding: 10, resource: input.fog.scatterView },
+          ...(opticalProfile === "cloud-analytic" ? [] : [{ binding: 10, resource: input.fog.scatterView }]),
           { binding: 11, resource: input.atmosphere.luts.views.irradiance },
           ...(opticalProfile === "cloud-rgb" ? [{ binding: 12, resource: input.fog.scatterExtinctionView! }] : []),
           ...(opticalProfile === "cloud-incident" ? [{ binding: 13, resource: { buffer: input.fog.incidentBuffer! } }] : [])

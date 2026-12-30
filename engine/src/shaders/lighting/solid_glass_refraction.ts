@@ -46,7 +46,7 @@ import {
 } from "../gi/gi_surface_cache.js";
 import { SHARED_SHADOW_VOLUME_CONSUMER_WGSL } from "./shared_shadow_volume.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
-import { FOG_TYPES_AND_SAMPLING_WGSL,FOG_RGB_CAMERA_WGSL,fogOffAxisQualifiedWgsl } from "../atmosphere/height_fog.js";
+import { FOG_ANALYTIC_HOISTED_WGSL, FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL, fogOffAxisQualifiedWgsl } from "../atmosphere/height_fog.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../gpu/GpuInstanceAbi.js";
@@ -4423,9 +4423,12 @@ export function solidGlassRefractionWgsl(
   lightingTerms = false,
   withSharc = false,
   withWpo = false,
-  rgbExtinction=false,directionalIncident=false,
-  bankCount = 1
+  rgbExtinction = false,
+  directionalIncident = false,
+  bankCount = 1,
+  analyticFog = false
 ): string {
+  const useAnalyticFog = withFog && analyticFog && !rgbExtinction && !directionalIncident;
   const cwbvhBlock = withCwbvh
     ? /* wgsl */ `
 ${GLASS_TRACE_RECORD_WGSL}
@@ -4657,7 +4660,18 @@ fn shi_load_optics(slot: u32) -> GiCwbvh8ShadowOptics {
 `;
 
   const fogBlock = withFog
-    ? /* wgsl */ `
+    ? useAnalyticFog
+      ? /* wgsl */ `
+${ATMOSPHERE_RUNTIME_WGSL}
+${FOG_TYPES_AND_SAMPLING_WGSL}
+${FOG_ANALYTIC_HOISTED_WGSL}
+@group(2) @binding(0) var<uniform> fog_params: FogParameters;
+@group(2) @binding(1) var<uniform> env_params: PhysicalEnvironmentParameters;
+@group(2) @binding(3) var fog_trans_lut: texture_2d<f32>;
+@group(2) @binding(4) var fog_sky_irr_lut: texture_2d<f32>;
+var<workgroup> wg_gfog_lit: FogHoistedLighting;
+`
+      : /* wgsl */ `
 ${ATMOSPHERE_RUNTIME_WGSL}
 ${FOG_TYPES_AND_SAMPLING_WGSL}
 ${rgbExtinction?FOG_RGB_CAMERA_WGSL:""}
@@ -4980,7 +4994,38 @@ fn glass_sample_escaped_sky(dir: vec3f, roughness: f32) -> vec3f {
 
 ${GLASS_INTERFACE_GGX_WGSL}
 fn glass_apply_media_segment(rad_rec2020:vec3f,p_start:vec3f,p_end:vec3f,cameraSegment:bool,escaped:bool,pixelUv:vec2f)->vec4f {
-  ${withFog?/* wgsl */`
+  ${
+    useAnalyticFog
+      ? /* wgsl */ `
+  if ((params.dims_flags.z & 2u) != 0u && (params.dims_flags.z & 8u) == 0u) {
+    let delta = p_end - p_start;
+    let dist = length(delta);
+    let dir = delta / max(dist, 1e-6);
+    var eff_start = 0.0;
+    var t_end = dist;
+    var apply_max_op = false;
+    if (cameraSegment) {
+      eff_start = max(fog_params.camera_forward_and_start.w, 0.0);
+      let raw_max = fog_params.height_range_and_flags.y;
+      t_end = select(min(dist, raw_max), dist, raw_max <= 0.0);
+      apply_max_op = true;
+    } else if (escaped) {
+      t_end = 1.0e20;
+    }
+    let seg = fog_eval_analytic_hoisted(
+      p_start,
+      dir,
+      eff_start,
+      t_end,
+      apply_max_op,
+      fog_params,
+      env_params,
+      wg_gfog_lit
+    );
+    return vec4f(eengine_apply_optical_transport(rad_rec2020, seg.inscattering * params.camera_pos_exposure.w, seg.transmittance), 1.0);
+  }`
+      : withFog
+        ? /* wgsl */ `
   if ((params.dims_flags.z&2u)!=0u&&(params.dims_flags.z&8u)==0u) {
     var seg:FogOpticalResult;var valid=true;
     if cameraSegment {
@@ -4999,7 +5044,9 @@ fn glass_apply_media_segment(rad_rec2020:vec3f,p_start:vec3f,p_end:vec3f,cameraS
       seg=q.optical;valid=q.valid;
     }
     return vec4f(eengine_apply_optical_transport(rad_rec2020,seg.inscattering*params.camera_pos_exposure.w,seg.transmittance),f32(valid));
-  }`:""}
+  }`
+        : ""
+  }
   return vec4f(rad_rec2020,1.0);
 }
 
@@ -5173,6 +5220,21 @@ fn main(
   let dims = params.dims_flags.xy;
   let cam_pos = params.camera_pos_exposure.xyz;
   let pre_exp = max(params.camera_pos_exposure.w, 1.0e-6);
+  ${
+    useAnalyticFog
+      ? `if (lid == 0u) {
+    wg_gfog_lit = fog_hoist_workgroup_irradiance(
+      cam_pos,
+      fog_params,
+      env_params,
+      fog_trans_lut,
+      fog_sky_irr_lut,
+      linear_sampler
+    );
+  }
+  workgroupBarrier();`
+      : ""
+  }
 
   // Environment cube & room_v_sky are precomputed ONCE per frame in solidGlassEnvProbeWgsl (0 per-tile barrier/DRAM probe!).
   let packed_tile = textureLoad(active_tiles_tex, vec2i(i32(wg_id.x & 255u), i32(wg_id.x >> 8u)), 0).x;

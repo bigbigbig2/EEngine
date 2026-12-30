@@ -912,6 +912,110 @@ fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
 }
 `;}
 
+export const FOG_ANALYTIC_HOISTED_WGSL = /* wgsl */ `
+struct FogHoistedLighting {
+  sun_irr: vec3f,
+  moon_irr: vec3f,
+  sky_amb: vec3f,
+}
+
+fn fog_hoist_workgroup_irradiance(
+  origin_world: vec3f,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogHoistedLighting {
+  var s_irr = vec3f(0.0);
+  var m_irr = vec3f(0.0);
+  var sky_amb = vec3f(0.0);
+  if (fog_is_enabled(fog)) {
+    if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u) {
+      s_irr = atmosphere_sun_direct_irradiance(origin_world, env, trans_lut, lut_sampler);
+      if (env.moon_intensity > 0.0) {
+        m_irr = atmosphere_moon_direct_irradiance(origin_world, env, trans_lut, lut_sampler);
+      }
+    }
+    if (fog.lightning_flash_and_sky.w > 0.0) {
+      let sun_dir = normalize(env.sun_direction_world);
+      let planet = atmosphere_world_to_planet_radius(origin_world, env.world_to_unit, env.bottom_radius);
+      let r = atmosphere_clamp_radius(length(planet), env.bottom_radius, env.top_radius);
+      let up = planet / max(length(planet), 1e-6);
+      let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
+      let irr_uv = vec2f(
+        atmosphere_unit_coord(sun_cos * 0.5 + 0.5, 64.0),
+        atmosphere_unit_coord((r - env.bottom_radius) / max(env.top_radius - env.bottom_radius, 1.0), 16.0)
+      );
+      let sky_irr = textureSampleLevel(sky_irr_lut, lut_sampler, irr_uv, 0.0).rgb *
+        ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+      sky_amb = (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale;
+    }
+  }
+  return FogHoistedLighting(s_irr, m_irr, sky_amb);
+}
+
+fn fog_eval_analytic_hoisted(
+  origin_world: vec3f,
+  dir_world: vec3f,
+  eff_start: f32,
+  t_end: f32,
+  apply_max_op: bool,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  lit: FogHoistedLighting
+) -> FogOpticalResult {
+  if (!fog_is_enabled(fog) || t_end <= eff_start + 1e-4) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let sigma_t = fog.primary_extinction_falloff.rgb;
+  if (all(sigma_t <= vec3f(1e-8))) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  var total_path = fog_exponential_layer_integral(
+    origin_world.y,
+    dir_world.y,
+    eff_start,
+    t_end,
+    fog.height_range_and_flags.x,
+    fog.primary_extinction_falloff.w
+  );
+  let density2 = fog.second_layer_and_noise.x;
+  if (density2 > 1e-6) {
+    total_path += density2 * fog_exponential_layer_integral(
+      origin_world.y,
+      dir_world.y,
+      eff_start,
+      t_end,
+      fog.height_range_and_flags.z,
+      fog.height_range_and_flags.w
+    );
+  }
+  if (total_path <= 1e-6) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let trans = exp(-min(sigma_t * total_path, vec3f(60.0)));
+  let albedo = fog.primary_scattering_g.rgb / max(sigma_t, vec3f(1e-7));
+  var direct_light = vec3f(0.0);
+  if (any(lit.sun_irr > vec3f(1e-7))) {
+    let cos_theta = dot(dir_world, normalize(env.sun_direction_world));
+    let phase = fog_solar_phase(cos_theta, fog.primary_scattering_g.w, fog.inscatter_exp_and_filter.x, true);
+    direct_light = lit.sun_irr * fog.inscatter_color_and_max_opacity.rgb * phase;
+  }
+  if (any(lit.moon_irr > vec3f(1e-7))) {
+    let moon_phase = fog_hg_phase(min(fog.primary_scattering_g.w, 0.45), dot(dir_world, normalize(env.moon_direction_world)));
+    direct_light += lit.moon_irr * moon_phase;
+  }
+  let in_light = direct_light + lit.sky_amb * fog.lightning_flash_and_sky.w + fog.lightning_flash_and_sky.rgb * FOG_INV_4PI;
+  let insc = max((in_light * albedo + fog_emissive_color(fog)) * (vec3f(1.0) - trans), vec3f(0.0));
+  let raw = FogOpticalResult(insc, clamp(trans, vec3f(0.0), vec3f(1.0)));
+  if (apply_max_op) {
+    return fog_apply_max_opacity(raw, fog);
+  }
+  return raw;
+}
+`;
+
 export interface OffAxisMediaSegmentResult {
   readonly transmittance: readonly [number, number, number];
   readonly inscattering: readonly [number, number, number];

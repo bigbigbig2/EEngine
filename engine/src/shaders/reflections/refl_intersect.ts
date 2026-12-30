@@ -1,7 +1,7 @@
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
-import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
+import { FOG_ANALYTIC_HOISTED_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { fogOffAxisQualifiedWgsl } from "../atmosphere/height_fog.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./refl_surface_lobes.js";
 import {
@@ -228,7 +228,16 @@ fn refl_shade_with_sharc(
 }
 `;
 
-const REFL_SEGMENT_MEDIA_WGSL = (air: boolean, fog: boolean,rgbExtinction=false,directionalIncident=false): string => /* wgsl */ `
+const REFL_SEGMENT_MEDIA_WGSL = (
+  air: boolean,
+  fog: boolean,
+  rgbExtinction = false,
+  directionalIncident = false,
+  analyticFog = false
+): string => {
+  const useAnalyticFog = fog && air && analyticFog && !rgbExtinction && !directionalIncident;
+  return /* wgsl */ `
+${useAnalyticFog ? "var<workgroup> wg_rfog_lit: FogHoistedLighting;" : ""}
 fn refl_apply_media(
   world_origin: vec3f,
   hit_world: vec3f,
@@ -259,8 +268,24 @@ fn refl_apply_media(
       seg_trans = transport.transmittance;
     }
     ${
-      fog
+      useAnalyticFog
         ? `if ((frame.work.w & 1u) != 0u && fog_is_enabled(fog_params)) {
+      let fog_dir = (hit_world - world_origin) / max(distance, 1e-6);
+      let fog_opt = fog_eval_analytic_hoisted(
+        world_origin,
+        fog_dir,
+        0.0,
+        distance,
+        false,
+        fog_params,
+        atmosphere,
+        wg_rfog_lit
+      );
+      seg_inscatter = fog_opt.inscattering + fog_opt.transmittance * seg_inscatter;
+      seg_trans *= fog_opt.transmittance;
+    }`
+        : fog
+          ? `if ((frame.work.w & 1u) != 0u && fog_is_enabled(fog_params)) {
       let fog_seg = fog_evaluate_off_axis_qualified(
         world_origin,
         hit_world,
@@ -277,7 +302,7 @@ fn refl_apply_media(
       seg_inscatter = fog_seg.optical.inscattering + fog_seg.optical.transmittance * seg_inscatter;
       seg_trans *= fog_seg.optical.transmittance;
     }`
-        : ""
+          : ""
     }
     rad = seg_inscatter + seg_trans * rad;
   }`
@@ -286,14 +311,34 @@ fn refl_apply_media(
   return vec4f(max(rad,vec3f(0.0)),f32(media_valid));
 }
 fn refl_apply_escape_media(origin:vec3f,direction:vec3f,rad:vec3f)->vec4f {
-  ${fog&&air?`
+  ${
+    useAnalyticFog
+      ? `
+  if ((frame.work.w & 1u) != 0u && fog_is_enabled(fog_params)) {
+    let fog_opt = fog_eval_analytic_hoisted(
+      origin,
+      direction,
+      0.0,
+      1.0e20,
+      false,
+      fog_params,
+      atmosphere,
+      wg_rfog_lit
+    );
+    return vec4f(max(fog_opt.inscattering + fog_opt.transmittance * rad, vec3f(0.0)), 1.0);
+  }`
+      : fog && air
+        ? `
   if (frame.work.w&1u)!=0u&&fog_is_enabled(fog_params) {
     let q=fog_evaluate_escape_qualified(origin,direction,fog_params,atmosphere,transmittance,sky_irradiance_lut,atmosphere_sampler);
     return vec4f(max(q.optical.inscattering+q.optical.transmittance*rad,vec3f(0.0)),f32(q.valid));
-  }`:""}
+  }`
+        : ""
+  }
   return vec4f(rad,1.0);
 }
 `;
+};
 
 const REFL_WRITE_OUTPUT_WGSL = /* wgsl */ `
 fn refl_write_raw_output(
@@ -1014,8 +1059,10 @@ export function reflTraceHizGeomWgsl(
   fog = false,
   rgbExtinction = false,
   directionalIncident = false,
-  hasSharc = false
+  hasSharc = false,
+  analyticFog = false
 ): string {
+  const useAnalyticFog = fog && air && analyticFog && !rgbExtinction && !directionalIncident;
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -1026,7 +1073,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
 ${giWorldEnvironmentWgsl(air)}
-${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident) : ""}
+${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + (useAnalyticFog ? FOG_ANALYTIC_HOISTED_WGSL : fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident)) : ""}
 ${REFL_SHARC_READONLY_WGSL(1, hasSharc)}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -1049,7 +1096,7 @@ ${
   fog && air
     ? `
 @group(2) @binding(9) var<uniform> fog_params: FogParameters;
-@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;
+${useAnalyticFog ? "" : "@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;"}
 ${rgbExtinction ? "@group(2) @binding(12) var fog_extinction_3d: texture_3d<f32>;" : ""}
 ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident: array<u32>;" : ""}
 @group(2) @binding(11) var sky_irradiance_lut: texture_2d<f32>;
@@ -1062,7 +1109,7 @@ ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident:
 @group(3) @binding(2) var<storage, read_write> counts: array<atomic<u32>>;
 @group(3) @binding(3) var<storage, read_write> secondary_base: array<u32>;
 
-${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident)}
+${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident, useAnalyticFog)}
 ${REFL_WRITE_OUTPUT_WGSL}
 
 var<workgroup> wg_miss_hist: array<atomic<u32>, 64>;
@@ -1206,6 +1253,21 @@ fn main(
   @builtin(local_invocation_index) lane: u32
 ) {
   atomicStore(&wg_miss_hist[lane], 0u);
+  ${
+    useAnalyticFog
+      ? `if (lane == 0u) {
+    let cam_wg = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+    wg_rfog_lit = fog_hoist_workgroup_irradiance(
+      cam_wg,
+      fog_params,
+      atmosphere,
+      transmittance,
+      sky_irradiance_lut,
+      atmosphere_sampler
+    );
+  }`
+      : ""
+  }
   workgroupBarrier();
 
   let ray_idx = (group.y * groups.x + group.x) * 64u + lane;
@@ -1307,8 +1369,30 @@ fn main(
                   var cand709 = sssr_to709(prev_rgb2020 / prev_exp);
                   var fog_unwound = !has_fog_flag;
                   ${
-                    fog && air
+                    useAnalyticFog
                       ? `if (has_fog_flag && fog_is_enabled(fog_params)) {
+                    let cam_w = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+                    let cam_hit_dist = length(p_hit - cam_w);
+                    if (atmosphere.aerial_disabled != 0u || cam_hit_dist < 12.0) {
+                      let cam_fog_opt = fog_eval_analytic_hoisted(
+                        cam_w,
+                        (p_hit - cam_w) / max(cam_hit_dist, 1e-6),
+                        0.0,
+                        cam_hit_dist,
+                        false,
+                        fog_params,
+                        atmosphere,
+                        wg_rfog_lit
+                      );
+                      let min_t = min(cam_fog_opt.transmittance.r, min(cam_fog_opt.transmittance.g, cam_fog_opt.transmittance.b));
+                      if (min_t > 0.25) {
+                        cand709 = max((cand709 - cam_fog_opt.inscattering) / cam_fog_opt.transmittance, vec3f(0.0));
+                        fog_unwound = true;
+                      }
+                    }
+                  }`
+                      : fog && air
+                        ? `if (has_fog_flag && fog_is_enabled(fog_params)) {
                     let cam_w = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
                     let cam_hit_dist = length(p_hit - cam_w);
                     if (atmosphere.aerial_disabled != 0u || cam_hit_dist < 12.0) {
@@ -1331,7 +1415,7 @@ fn main(
                       }
                     }
                   }`
-                      : ""
+                        : ""
                   }
                   if (fog_unwound && sssr_finite3(cand709)) {
                     lit709 = clamp(cand709, vec3f(0.0), vec3f(256.0));
@@ -1742,8 +1826,10 @@ export function reflWorldShadeCore8Wgsl(
   fog = false,
   rgbExtinction = false,
   directionalIncident = false,
-  hasSharc = false
+  hasSharc = false,
+  analyticFog = false
 ): string {
+  const useAnalyticFog = fog && air && analyticFog && !rgbExtinction && !directionalIncident;
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -1753,7 +1839,7 @@ ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
 ${giWorldEnvironmentWgsl(air)}
-${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident) : ""}
+${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + (useAnalyticFog ? FOG_ANALYTIC_HOISTED_WGSL : fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident)) : ""}
 ${REFL_SHARC_READONLY_WGSL(3, hasSharc)}
 
 struct ReflShadowOptics {
@@ -1789,7 +1875,7 @@ ${
   fog && air
     ? `
 @group(2) @binding(9) var<uniform> fog_params: FogParameters;
-@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;
+${useAnalyticFog ? "" : "@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;"}
 @group(2) @binding(11) var sky_irradiance_lut: texture_2d<f32>;
 ${rgbExtinction ? "@group(2) @binding(12) var fog_extinction_3d: texture_3d<f32>;" : ""}
 ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident: array<u32>;" : ""}
@@ -1797,7 +1883,7 @@ ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident:
     : ""
 }
 
-${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident)}
+${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident, useAnalyticFog)}
 ${REFL_WRITE_OUTPUT_WGSL}
 
 fn refl_shade_load_optics(slot: u32) -> ReflShadowOptics {
@@ -1828,6 +1914,22 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
+  ${
+    useAnalyticFog
+      ? `if (lane == 0u) {
+    let cam_wg = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+    wg_rfog_lit = fog_hoist_workgroup_irradiance(
+      cam_wg,
+      fog_params,
+      atmosphere,
+      transmittance,
+      sky_irradiance_lut,
+      atmosphere_sampler
+    );
+  }
+  workgroupBarrier();`
+      : ""
+  }
   let i = (group.y * groups.x + group.x) * 64u + lane;
   let miss_cnt = min(work_args.cwbvh_args.w, frame.capacity.w);
   if (i >= miss_cnt || i >= arrayLength(&ray_miss_buf) || i >= arrayLength(&world_hits_in)) {
@@ -1975,8 +2077,10 @@ export function reflWorldTraceShadeCore8Wgsl(
   directionalIncident = false,
   hasSharc = false,
   withWpo = false,
-  partial = false
+  partial = false,
+  analyticFog = false
 ): string {
+  const useAnalyticFog = fog && air && analyticFog && !rgbExtinction && !directionalIncident;
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -1987,7 +2091,7 @@ ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
 ${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0, true), partial)}
 ${giWorldEnvironmentWgsl(air)}
-${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident) : ""}
+${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + (useAnalyticFog ? FOG_ANALYTIC_HOISTED_WGSL : fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident)) : ""}
 ${REFL_SHARC_READONLY_WGSL(3, hasSharc)}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -2006,7 +2110,7 @@ ${
   fog && air
     ? `
 @group(2) @binding(9) var<uniform> fog_params: FogParameters;
-@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;
+${useAnalyticFog ? "" : "@group(2) @binding(10) var fog_scatter_3d: texture_3d<f32>;"}
 @group(2) @binding(11) var sky_irradiance_lut: texture_2d<f32>;
 ${rgbExtinction ? "@group(2) @binding(12) var fog_extinction_3d: texture_3d<f32>;" : ""}
 ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident: array<u32>;" : ""}
@@ -2014,7 +2118,7 @@ ${directionalIncident ? "@group(2) @binding(13) var<storage, read> fog_incident:
     : ""
 }
 
-${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident)}
+${REFL_SEGMENT_MEDIA_WGSL(air, fog && air, rgbExtinction, directionalIncident, useAnalyticFog)}
 ${REFL_WRITE_OUTPUT_WGSL}
 
 fn refl_unpack_rgb9e5_emissive(v: u32) -> vec3f {
@@ -2031,6 +2135,22 @@ fn main(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
+  ${
+    useAnalyticFog
+      ? `if (lane == 0u) {
+    let cam_wg = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+    wg_rfog_lit = fog_hoist_workgroup_irradiance(
+      cam_wg,
+      fog_params,
+      atmosphere,
+      transmittance,
+      sky_irradiance_lut,
+      atmosphere_sampler
+    );
+  }
+  workgroupBarrier();`
+      : ""
+  }
   let i = (group.y * groups.x + group.x) * 64u + lane;
   let miss_cnt = min(work_args.cwbvh_args.w, frame.capacity.w);
   if (i >= miss_cnt || i >= arrayLength(&ray_miss_buf)) {

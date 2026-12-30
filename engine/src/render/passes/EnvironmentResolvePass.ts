@@ -944,8 +944,15 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
  * Eliminates the ~100-VGPR sky/sun/moon/aureole/starfield register-spill cliff on 95%+ opaque indoor/outdoor views
  * (including OIT + temporal masks, using hardware `dst-alpha * sky + dst.rgb` blending on sky pixels).
  */
-export function environmentOpaqueAerialWgsl(oit = false, masks = false, fog = false, rgbExtinction = false): string {
+export function environmentOpaqueAerialWgsl(
+  oit = false,
+  masks = false,
+  fog = false,
+  rgbExtinction = false,
+  analyticFastFog = false
+): string {
   const useRgbFog = fog && rgbExtinction;
+  const useAnalyticOnly = fog && analyticFastFog && !useRgbFog;
   return /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
@@ -967,7 +974,7 @@ ${
     ? `
 @group(0) @binding(9) var sky_view: texture_2d<f32>;
 @group(0) @binding(34) var<uniform> fog_params: FogParameters;
-@group(0) @binding(35) var fog_integrated: texture_3d<f32>;
+${useAnalyticOnly ? "" : "@group(0) @binding(35) var fog_integrated: texture_3d<f32>;"}
 @group(0) @binding(36) var fog_sky_irradiance: texture_2d<f32>;
 ${useRgbFog ? "@group(0) @binding(37) var fog_integrated_transmittance: texture_3d<f32>;" : ""}
 `
@@ -1248,7 +1255,10 @@ fn main(
           seg_trans = fog_opt.transmittance;
         }
       }
-    } else if (fog_is_enabled(fog_params)) {
+    }${
+      useAnalyticOnly
+        ? ""
+        : ` else if (fog_is_enabled(fog_params)) {
       let direction = normalize(end_world - origin);
       let op_raw_max = fog_params.height_range_and_flags.y;
       let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
@@ -1284,6 +1294,7 @@ fn main(
       );
       seg_inscatter = fog_opt.inscattering;
       seg_trans = fog_opt.transmittance;
+    }`
     }`
         : ""
     }
@@ -1643,10 +1654,12 @@ export class EnvironmentResolvePass {
     oit = false,
     masks = false,
     fog = false,
-    rgbExtinction = false
+    rgbExtinction = false,
+    analyticFastFog = false
   ): PreparedComputePipeline {
     const useRgbFog = fog && rgbExtinction;
-    const key = `${oit}/${masks}/${fog}/${useRgbFog}`;
+    const useAnalyticOnly = fog && analyticFastFog && !useRgbFog;
+    const key = `${oit}/${masks}/${fog}/${useRgbFog}/${useAnalyticOnly}`;
     let pipeline = this.opaqueAerialPipes.get(key);
     if (pipeline) {
       return pipeline;
@@ -1667,7 +1680,9 @@ export class EnvironmentResolvePass {
       entries.push(
         { binding: 9, visibility: COMPUTE, texture: { sampleType: "float" } },
         { binding: 34, visibility: COMPUTE, buffer: { type: "uniform" } },
-        { binding: 35, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        ...(useAnalyticOnly
+          ? []
+          : [{ binding: 35, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "3d" as const } }]),
         { binding: 36, visibility: COMPUTE, texture: { sampleType: "float" } },
         ...(useRgbFog ? [{ binding: 37, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "3d" as const } }] : [])
       );
@@ -1697,7 +1712,7 @@ export class EnvironmentResolvePass {
       compute: {
         module: this.device.createShaderModule({
           label: `Environment/Opaque Aerial ${key}`,
-          code: environmentOpaqueAerialWgsl(oit, masks, fog, useRgbFog)
+          code: environmentOpaqueAerialWgsl(oit, masks, fog, useRgbFog, useAnalyticOnly)
         }),
         entryPoint: "main"
       }
@@ -1712,18 +1727,28 @@ export class EnvironmentResolvePass {
     masks: boolean;
     clouds: boolean;
     fog?: boolean;
+    analyticFog?: boolean;
     rgbExtinction?:boolean;
     diagnostic?: boolean;
   }): Promise<void> {
     if (profile) {
-      const { physical, oit, masks, clouds, fog = false, diagnostic = false,rgbExtinction=false } = profile;
+      const {
+        physical,
+        oit,
+        masks,
+        clouds,
+        fog = false,
+        analyticFog = false,
+        diagnostic = false,
+        rgbExtinction = false
+      } = profile;
       const jobs: Promise<unknown>[] = [
         this.pipeline(physical, oit, masks, clouds, fog, false,false,rgbExtinction).prepare()
       ];
       if (!clouds) {
         jobs.push(this.skyOnlyPipeline(physical, oit, fog, rgbExtinction).prepare());
         if (physical) {
-          jobs.push(this.opaqueAerialPipeline(oit, masks, fog, rgbExtinction).prepare());
+          jobs.push(this.opaqueAerialPipeline(oit, masks, fog, rgbExtinction, analyticFog && !rgbExtinction).prepare());
         }
       }
       if (diagnostic && clouds) {
@@ -1776,6 +1801,8 @@ export class EnvironmentResolvePass {
       width: number;
       height: number;
       settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
+      /** When enabled and Froxel is off within <= 500 m, run the lean analytic-only opaque aerial PSO. */
+      analyticFastFog?: { readonly enabled: boolean };
       /** V2-W2 (W2-C): When true and no opaque post-composite work is active, run Sky-Only Early-Z in-place on `scene`. */
       skyOnlyInPlace?: boolean;
     }
@@ -1954,7 +1981,8 @@ export class EnvironmentResolvePass {
       ) {
         const hasOitSplit = Boolean(data.oit);
         const hasMaskSplit = Boolean(data.temporal);
-        const opaquePipe = this.opaqueAerialPipeline(hasOitSplit, hasMaskSplit, hasFog, hasRgbFog);
+        const useAnalyticFog = hasFog && !hasRgbFog && data.analyticFastFog?.enabled === true;
+        const opaquePipe = this.opaqueAerialPipeline(hasOitSplit, hasMaskSplit, hasFog, hasRgbFog, useAnalyticFog);
         const skyPipe = this.skyOnlyPipeline(true, hasOitSplit, hasFog, hasRgbFog);
         if (opaquePipe.isPrepared && skyPipe.isPrepared) {
           const opaqueGpu = opaquePipe.requirePrepared();
@@ -1973,7 +2001,9 @@ export class EnvironmentResolvePass {
             opaqueEntries.push(
               { binding: 9, resource: resolveTextureView(resources.get(data.skyView!)) },
               { binding: 34, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
-              { binding: 35, resource: resolveTextureView(resources.get(data.fog.integrated)) },
+              ...(useAnalyticFog
+                ? []
+                : [{ binding: 35, resource: resolveTextureView(resources.get(data.fog.integrated)) }]),
               { binding: 36, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) },
               ...(hasRgbFog
                 ? [{ binding: 37, resource: resolveTextureView(resources.get(data.fog.integratedTransmittance!)) }]
