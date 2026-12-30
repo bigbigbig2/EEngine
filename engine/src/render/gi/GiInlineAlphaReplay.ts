@@ -63,6 +63,7 @@ export function prepareGiInlineAlphaReplay(device:GPUDevice,command:GPUCommandCo
   let part:GiInlineShadowAlphaPartition|undefined;
   if(domain!==undefined)part=b.partition(command,domain.capacity,64,1,domain.counts,domain.word);
   const journal=b.prepareReplayJournal(command,p.steps);
+  const anyHitFrontier=b.prepareAnyHitFrontier(command,query);
   const initial=device.createBindGroup({layout:p.initialReplay,entries:[
     {binding:0,resource:{buffer:b.requests}},{binding:1,resource:{buffer:b.args}},{binding:3,resource:{buffer:journal}},
     ...(part!==undefined?[{binding:4,resource:{buffer:part.args,size:16}}]:[])
@@ -77,7 +78,7 @@ export function prepareGiInlineAlphaReplay(device:GPUDevice,command:GPUCommandCo
     pass.setBindGroup(2,initial,part!==undefined?[offset]:[]);
     pass.dispatchWorkgroupsIndirect(buffer,offset);
     for(let phase=0;phase<p.steps;phase++) {
-      if(!b.encode(command,pass,query,source.coverage.materials,source.feedback,gate))throw new Error("Prepared Native alpha replay admission was lost");
+      if(!b.encode(command,pass,query,source.coverage.materials,source.feedback,gate,anyHitFrontier))throw new Error("Prepared Native alpha replay admission was lost");
       pass.setPipeline(p.resume);pass.setBindGroup(0,g0,offsets);pass.setBindGroup(1,core);pass.setBindGroup(2,resume);
       pass.dispatchWorkgroupsIndirect(b.args,0);
       b.advanceReplay(pass,gate);

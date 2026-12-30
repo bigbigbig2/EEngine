@@ -23,6 +23,7 @@ import {
   computeSrcGiGridDims,
   srcGiPlaceProbesWgsl,
   srcGiProbeAtrousShWgsl,
+  srcGiReprojectC1Wgsl,
   srcGiSpatialProjectShWgsl,
   srcGiTraceC1Wgsl,
   srcGiTraceC2Wgsl,
@@ -74,6 +75,8 @@ interface SrcGiCorePipelines {
   readonly traceC1: GPUComputePipeline;
   readonly c1G0: GPUBindGroupLayout;
   readonly c1G1: GPUBindGroupLayout;
+  readonly reprojectC1: GPUComputePipeline;
+  readonly reprojectC1G0: GPUBindGroupLayout;
   readonly atrousSh: GPUComputePipeline;
   readonly atrousG0: GPUBindGroupLayout;
 }
@@ -168,6 +171,10 @@ function compileCorePipelines(
       label: "SRC-GI trace C1+C0 (SDF)",
       code: srcGiTraceC1Wgsl(false, false),
     }));
+    const reprojectC1Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI reproject C1",
+      code: srcGiReprojectC1Wgsl(),
+    }));
     const atrousMod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI probe A-Trous SH",
       code: srcGiProbeAtrousShWgsl(),
@@ -216,6 +223,16 @@ function compileCorePipelines(
       queue.run(
         () =>
           device.createComputePipelineAsync({
+            label: "SRC-GI/reprojectC1",
+            layout: "auto",
+            compute: { module: reprojectC1Mod(), entryPoint: "src_gi_reproject_c1" },
+          }),
+        "SRC-GI/reprojectC1",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
             label: "SRC-GI/probeAtrousSh",
             layout: "auto",
             compute: { module: atrousMod(), entryPoint: "src_gi_probe_atrous_sh" },
@@ -223,7 +240,7 @@ function compileCorePipelines(
         "SRC-GI/probeAtrousSh",
         priority
       ),
-    ]).then(([placeProbes, traceC3, traceC2, traceC1, atrousSh]) => ({
+    ]).then(([placeProbes, traceC3, traceC2, traceC1, reprojectC1, atrousSh]) => ({
       placeProbes,
       placeG0: placeProbes.getBindGroupLayout(0),
       traceC3,
@@ -233,6 +250,8 @@ function compileCorePipelines(
       traceC1,
       c1G0: traceC1.getBindGroupLayout(0),
       c1G1: traceC1.getBindGroupLayout(1),
+      reprojectC1,
+      reprojectC1G0: reprojectC1.getBindGroupLayout(0),
       atrousSh,
       atrousG0: atrousSh.getBindGroupLayout(0),
     }));
@@ -743,6 +762,23 @@ export class SrcGiRuntime {
         { binding: 18, resource: curNearView },
       ],
     });
+    const reprojectC1G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.reprojectC1G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+            { binding: 9, resource: this.linearSampler },
+            { binding: 13, resource: c2View },
+            { binding: 14, resource: prevMetaView },
+            { binding: 15, resource: prevOctView },
+            { binding: 16, resource: prevNearView },
+            { binding: 17, resource: curOctView },
+            { binding: 18, resource: curNearView },
+          ],
+        })
+      : null;
     const c1G1 = makeSharcGroup(useCore8 ? core8Entry!.c1G1 : core.c1G1);
 
     // SpatialProjectSh writes into scratch SH0/SH1, then 3 A-Trous passes (1, 2, 4) ping-pong into final SH0/SH1.
@@ -864,13 +900,20 @@ export class SrcGiRuntime {
     computePass.setBindGroup(0, placeG0);
     computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
 
+    const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
+    const cascadeDirGroups = fullCascadeWarmup ? 64 : 8;
+    const c3GroupsX = Math.ceil(res.dims.c3W / 8);
+    const c3GroupsY = Math.ceil(res.dims.c3H / 8);
+    const c2GroupsX = Math.ceil(res.dims.c2W / 8);
+    const c2GroupsY = Math.ceil(res.dims.c2H / 8);
+
     computePass.setPipeline(useCore8 ? core8Entry!.traceC3 : core.traceC3);
     computePass.setBindGroup(0, c3G0);
     if (useCore8) {
       computePass.setBindGroup(1, c3G1!);
       computePass.setBindGroup(2, core8C3G2!);
     }
-    computePass.dispatchWorkgroups(res.dims.c3W, res.dims.c3H, 1);
+    computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, cascadeDirGroups);
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC2 : core.traceC2);
     computePass.setBindGroup(0, c2G0);
@@ -878,15 +921,23 @@ export class SrcGiRuntime {
       computePass.setBindGroup(1, c2G1!);
       computePass.setBindGroup(2, core8C2G2!);
     }
-    computePass.dispatchWorkgroups(res.dims.c2W, res.dims.c2H, 1);
+    computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, cascadeDirGroups);
+
+    if (useCore8 && !fullCascadeWarmup && reprojectC1G0 !== null) {
+      computePass.setPipeline(core.reprojectC1);
+      computePass.setBindGroup(0, reprojectC1G0);
+      computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
+    }
 
     computePass.setPipeline(useCore8 ? core8Entry!.traceC1 : core.traceC1);
     computePass.setBindGroup(0, c1G0);
     computePass.setBindGroup(1, c1G1);
     if (useCore8) {
       computePass.setBindGroup(2, core8C1G2!);
+      computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+    } else {
+      computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
     }
-    computePass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
 
     computePass.setPipeline(shPipeline);
     computePass.setBindGroup(0, shG0);

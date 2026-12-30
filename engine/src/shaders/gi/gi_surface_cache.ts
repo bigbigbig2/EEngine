@@ -4818,10 +4818,9 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     }
     atomicAnd(&gi_surface_cache_life[cellIndex], ~GI_SURFACE_CACHE_DIRTY_DEBT_BIT);
   }
-  if state == GI_SURFACE_CACHE_STATE_PENDING && (lifeWord & GI_SURFACE_CACHE_STALE_DIRECT)==0u {
-    // Promote every freshly-born static cell immediately to READY (zero-radiance passive cells converge
-    // monotonically upward from 0 without creating 16-frame PENDING holes that bias narrow-slit alcoves
-    // toward 100%-ready sky rays under validRays > 0u survivorship).
+  if state == GI_SURFACE_CACHE_STATE_PENDING && (lifeWord & GI_SURFACE_CACHE_STALE_DIRECT)==0u && (flags & GI_SURFACE_CACHE_BOUNCE_VALID) != 0u {
+    // Only promote freshly-born static cells to READY once bounce radiance has actually resolved,
+    // preventing black un-bounced roof overhangs and shadowed alcoves from leaking as READY=0.
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_READY, true);
   }
   if (bitcast<u32>(gi_surface_cache_world.sunDirection.w)&64u)!=0u&&
@@ -5073,7 +5072,7 @@ fn gi_direct_birth_prepare(@builtin(global_invocation_id) id:vec3u){
  let geom=gi_surface_cache_read_geometry(slot);let wide=(atomicLoad(&gi_surface_cache_life[slot])&GI_SURFACE_CACHE_WIDE_BIRTH_BIT)!=0u;
  let distance=length(geom.position-gi_surface_cache_world.referenceCamera.xyz);let size=gi_surface_cache_cell_size(distance);
  let bits=bitcast<u32>(gi_surface_cache_world.sunDirection.w);
- let span=select(select(select(min(.45*size,.12),min(.45*size,.025),(bits&2u)==0u),min(.90*size,.55),(bits&1u)!=0u),.55,wide);
+ let span=select(select(select(max(.45*size,.08),max(.45*size,.06),(bits&2u)==0u),min(.90*size,.55),(bits&1u)!=0u),.55,wide);
  ray=GiSceneRay(vec4f(geom.position+geom.normal*span,0.0),vec4f(-geom.normal,2.0*span),vec4u(4u,1u,bitcast<u32>(.25),0u));
  directBirthRays[lane]=ray;directBirthHits[lane]=hit;
  let dst=atomicAdd(&fallbackBirthArgs[3],1u);if dst>=arrayLength(&fallbackBirthMap)||dst>=arrayLength(&fallbackBirthRays){return;}

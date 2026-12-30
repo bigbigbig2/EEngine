@@ -409,7 +409,7 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
   var cloudSunVis=1.0;
 
   let worldFlagsGen = bitcast<u32>(gi_surface_cache_world.sunDirection.w);
-  let useExactCwbvhSun = (worldFlagsGen & 3u) == 0u; // !revertEnergy && !revertCwbvh8
+  let useExactCwbvhSun = (worldFlagsGen & 2u) != 0u; // Use VSM sun visibility whenever valid pages exist; CWBVH-8 fallback only when VSM misses or forced.
   if paidDirect||partialDirect{
     let f=gi_sc_sorted_indices[routeAt+1u];flags=f&255u;diag=f&0x003ff000u;
     localIrradiance=bitcast<vec3f>(vec3u(gi_sc_sorted_indices[routeAt+2u],gi_sc_sorted_indices[routeAt+3u],gi_sc_sorted_indices[routeAt+4u]));
@@ -417,6 +417,25 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
     if partialDirect{
       needSunRay=(flags&GI_SC_SUN_VALID)==0u&&ndotl>0.0&&surfaceActive&&any(gi_surface_cache_world.sunIrradiance.xyz>vec3f(0));
       ${physical?"if needSunRay{cloudSunVis=cloud_solar_world(geometry.position);}":""}
+      ${sunVsm ? `if needSunRay && !finiteDisk && !useExactCwbvhSun {
+        var incident_p: GpuPrimitiveTypeTable;
+        incident_p.direction = gi_surface_cache_world.sunDirection.xyz;
+        incident_p.color = vec3f(1.0);
+        let vsmP_p = geometry.position + geometry.normal * 0.02;
+        let vsmLight_p = (vsm_constants.light_view * vec4f(vsmP_p, 1.0)).xyz;
+        let vsmDist_p = length(vsmP_p - vsm_constants.selector.xyz);
+        let vsmQuery_p = vsm_query_directional(vsmLight_p.xy, vsmDist_p);
+        let vsmFine_p = vsm_constants.depth_range.w != 0.0 && (vsmQuery_p.status == VSM_QUERY_FINE || vsmQuery_p.status == VSM_QUERY_EMPTY);
+        if vsmFine_p {
+          let vsmVis_p = vsm_sample_qualified_directional(vsmP_p, geometry.normal, incident_p, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u))).visibility;
+          if vsm_visibility_qualified {
+            sunFromVsm = true;
+            sunFraction = clamp(vsmVis_p * cloudSunVis, 0.0, 1.0);
+            flags |= GI_SC_SUN_VALID | GI_SC_SUN_VSM;
+            needSunRay = false;
+          }
+        }
+      }` : ""}
       let source=bitcast<vec4f>(vec4u(gi_sc_sorted_indices[directAt],gi_sc_sorted_indices[directAt+1u],gi_sc_sorted_indices[directAt+2u],gi_sc_sorted_indices[directAt+3u]));
       let query=bitcast<vec4f>(vec4u(gi_sc_sorted_indices[directAt+4u],gi_sc_sorted_indices[directAt+5u],gi_sc_sorted_indices[directAt+6u],gi_sc_sorted_indices[directAt+7u]));
       chosenDir=source.xyz;chosenQueryDir=query.xyz;chosenMaxT=query.w;
@@ -432,10 +451,8 @@ fn gi_sc_split_raygen(@builtin(global_invocation_id) id: vec3u) {
     let vsmLight = (vsm_constants.light_view * vec4f(vsmP, 1.0)).xyz;
     let vsmDist = length(vsmP - vsm_constants.selector.xyz);
     let vsmQuery = vsm_query_directional(vsmLight.xy, vsmDist);
-    let exactCell = (rayControl & GI_SC_VSM_EXACT_ON) != 0u &&
-      (atomicLoad(&gi_surface_cache_life[cellIndex]) & GI_SURFACE_CACHE_EXACT_BIT) != 0u;
-    let vsmFine = (cellDist <= GI_SC_FINE_ZONE || exactCell) && vsm_constants.depth_range.w != 0.0 &&
-      ((vsmQuery.status == VSM_QUERY_FINE && vsmQuery.level == vsm_clip_level(vsmDist)) || vsmQuery.status == VSM_QUERY_EMPTY);
+    let vsmFine = vsm_constants.depth_range.w != 0.0 &&
+      (vsmQuery.status == VSM_QUERY_FINE || vsmQuery.status == VSM_QUERY_EMPTY);
     var vsmVis = 1.0;
     if vsmFine {
       vsmVis = vsm_sample_qualified_directional(vsmP, geometry.normal, incident, vec2f(f32(cellKey & 1023u), f32((cellKey >> 10u) & 1023u))).visibility;
@@ -1059,11 +1076,18 @@ fn gi_sc_split_cwbvh8_trace(
           gi_compact_fact_store_raw(origIdx,cap,fact);
           if q.status==RFR_QUERY_HIT&&fact.identity.x!=1u{hit.hit=false;hit.escaped=false;}
         }else{hit.hit=false;hit.escaped=false;}
-      }`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`let exact=replay_query(id.x,workIndex,step,curRo,curRd,curTMin,curTMax,curMask,isAnyHit,requireShadowCaster,0.0,lid);let hit=exact.hit;waiting=exact.waiting;`}
+      }`:`let hit = rfr_trace_ray(curRo, curRd, curTMin, curTMax, curMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid);`):`var hit: GiCwbvh8RefractHit;
+      let q_b = rfr_trace_with_alpha_candidate(curRo, curRd, curTMin, curTMax, curMask, 0xffffffffu, false, isAnyHit, requireShadowCaster, lid, vec3u(0u));
+      let packed_b = select(
+        vec4u(bitcast<u32>(curTMax), select(0xfffffffeu, 0xffffffffu, q_b.status == RFR_QUERY_MISS), 0u, 0u),
+        vec4u(q_b.key, pack2x16unorm(q_b.barycentric)),
+        q_b.status == RFR_QUERY_HIT || q_b.status == RFR_QUERY_ALPHA
+      );
+      hit = rfr_decode_compact_hit(packed_b, curRd);`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
-    if step!=0u&&!isAnyHit&&hit.hit&&(${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u{out.info=vec4u(0u);out.surf=vec4u(0u);break;}
-    if step == 0u {
+    if (stepIsWallCheck || dynPhase != 0u) && !isAnyHit && hit.hit && (${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
+    if !stepIsWallCheck && dynPhase == 0u {
       if rayKind == 0u {
         if hit.hit {
           // Reject single-sided backface hits (!hit.frontFacing): prevents inside-out SurfaceCache cells
@@ -1071,6 +1095,7 @@ fn gi_sc_split_cwbvh8_trace(
           let sourceFlags=${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"};
           let isTransparent=(sourceFlags&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
           if !hit.frontFacing&&!isTransparent {break;}
+          let totalHitT = length((curRo + curRd * hit.hitT) - ray.origin);
           ${replay===null?"":/* wgsl */`
           let profileBase=gi_sc_authored_base(hit.matSlot);
           if(profileBase!=0xffffffffu){
@@ -1081,25 +1106,35 @@ fn gi_sc_split_cwbvh8_trace(
             let front=select(0.0,1.0,dot(n,ray.dir)<0.0);
             let le=ee_authored_sky_le(&shi_core_meta,profileBase,-ray.dir,n,front);
             let bound=(shi_inst_flags(hit.ordinal)&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u;
-            out.info=vec4u(1u|(hit.matSlot<<2u),0u,bitcast<u32>(hit.hitT),hit.origTriIdx);
+            out.info=vec4u(1u|(hit.matSlot<<2u),0u,bitcast<u32>(totalHitT),hit.origTriIdx);
             out.surf=vec4u(bitcast<vec3u>(le),2u|select(0u,4u,bound));
             break;
           }
           `}
           if isTransparent{
-            out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
-            out.surf=vec4u(hit.ordinal,u32((sourceFlags&${GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement}u)!=0u),0u,0x474c4153u);
+            // Advance diffuse GI bounce rays through thin architectural glass panes instead of
+            // killing the bounce ray to dead/black (restores sunlit sky/courtyard bounce behind glass!).
+            if (step < 2u && !${canonicalFirst}) {
+              let advance = hit.hitT + 0.015;
+              if (advance < curTMax) {
+                curRo = curRo + curRd * advance;
+                curTMax = curTMax - advance;
+                continue;
+              }
+            }
+            // After 2 glass skips (step == 2u), leave unresolved (hKind = 0u) rather than faking sky escape.
+            out.info=vec4u(0u);
             break;
           }
           if ((bitcast<u32>(gi_sc_world_sun.sunDirection.w)&608u)!=0u${atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
             let sourceTag=${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
             ${""}
             if gi_source_requires_exact_tag(sourceTag){
-              out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+              out.info=vec4u(0u,hit.matSlot,bitcast<u32>(totalHitT),hit.origTriIdx);
               out.surf=vec4u(hit.ordinal,sourceTag,0u,${GI_F90_DEFERRED_TAG}u);break;
             }
             if (bitcast<u32>(gi_sc_world_sun.sunDirection.w)&576u)!=0u${atlasRaw?"||true":""}{
-              out.info=vec4u(0u,hit.matSlot,bitcast<u32>(hit.hitT),hit.origTriIdx);
+              out.info=vec4u(0u,hit.matSlot,bitcast<u32>(totalHitT),hit.origTriIdx);
               out.surf=vec4u(hit.ordinal,0u,0u,${GI_CURRENT_SOURCE_MEDIUM_RESIDUAL_TAG}u);break;
             }
           }
@@ -1113,7 +1148,7 @@ fn gi_sc_split_cwbvh8_trace(
           out.info = vec4u(
             kind | (hit.matSlot << 2u),
             pack2x16snorm(gi_sc_oct_encode(hitN)),
-            bitcast<u32>(hit.hitT),
+            bitcast<u32>(totalHitT),
             0u
           );
           if isDynamic {
@@ -1123,8 +1158,9 @@ fn gi_sc_split_cwbvh8_trace(
             let sourceIndependent=out.surf.w>>24u;
             out.surf.w=select(0u,sourceIndependent<<3u,sourceIndependent>=1u&&sourceIndependent<=3u)|select(0u,32u,sourceIndependent==255u&&out.surf.z==0u);
             if(sourceIndependent==3u){break;}
-            savedHitP = ray.origin + ray.dir * hit.hitT;
+            savedHitP = ray.origin + ray.dir * totalHitT;
             savedHitN = hitN;
+            if (step >= 2u) { break; }
             let dynSeed = (origIdx * 747796405u) ^
               bitcast<u32>(ray.dir.x) ^
               (bitcast<u32>(ray.dir.y) * 2654435761u) ^
@@ -1146,8 +1182,8 @@ fn gi_sc_split_cwbvh8_trace(
             curTMax = 256.0;
             isAnyHit = false;
             continue;
-          } else if !revertEnergyTrace {
-            let hitP = ray.origin + ray.dir * hit.hitT + hitN * 0.001;
+          } else if !revertEnergyTrace && step < 2u {
+            let hitP = ray.origin + ray.dir * totalHitT + hitN * 0.001;
             let distCam = length(hitP - gi_sc_world_sun.referenceCamera.xyz);
             let lod = u32(clamp(floor(log2(max(distCam, ${GI_SURFACE_CACHE_D0}) / ${GI_SURFACE_CACHE_D0})), 0.0, 4.0));
             let s = ${GI_SURFACE_CACHE_S0} * exp2(f32(lod));

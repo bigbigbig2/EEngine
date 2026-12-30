@@ -1666,7 +1666,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       !activeStepBurst &&
       respCode !== 1 &&
       (dirtyCount > 0 || this.dirtyBurstSteps > 0);
-    const dirtyBurstCap = fullLegacyRate ? 6144 : revertRooflineSplit ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 4096;
+    const dirtyBurstCap = fullLegacyRate ? 6144 : revertRooflineSplit ? GI_SURFACE_CACHE_U_CELLS_RESPONSE : 2048;
     const initialColdWarmup =
       stationaryFull &&
       !sharcSteady &&
