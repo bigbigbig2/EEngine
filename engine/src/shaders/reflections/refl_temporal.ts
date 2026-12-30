@@ -827,55 +827,61 @@ fn main(
 
       }
 
-      // R9 Energy-Dominant Reflection Weight & R4 Reactivity (exact M6 NativeTaaRuntime ABI!).
-      let rt0_s = textureLoad(gbuf_rt0, vec2i(full_pixel), 0).rgb;
-      let rt1_all=textureLoad(gbuf_rt1,vec2i(full_pixel),0);
-      let rt1_s=rt1_all.rgb;
-      let sourceLobes=sssr_load_lobes_record(full_pixel);
-      let fractional_f90=bitcast<f32>(sourceLobes.z);
-      let base_source_f90=select(deferred_base_f90(rt1_all.a),fractional_f90,fractional_f90>0.0&&fractional_f90<1.0);
-      let surf_albedo = rt0_s * rt0_s;
-      let surf_f0 = rt1_s * rt1_s;
-      let luma_diff = dot(surf_albedo, vec3f(0.2126, 0.7152, 0.0722));
-      let nv_dom = clamp(dot(curr_normal, view_dir_w), 0.0, 1.0);
-      let om_dom = 1.0 - nv_dom;
-      let om_dom2 = om_dom * om_dom;
-      let schlick_dom = om_dom2 * om_dom2 * om_dom;
-      let f_base_dom = surf_f0 + (vec3f(base_source_f90) - surf_f0) * schlick_dom;
-      let f_coat_dom = vec3f(0.04) + vec3f(0.96) * schlick_dom;
-      let f_eff_dom = select(f_base_dom, f_coat_dom + (vec3f(1.0) - f_coat_dom) * f_base_dom, curr_lobe == 1u);
-      var spec_refl = dot(f_eff_dom, vec3f(0.2126, 0.7152, 0.0722));
-      var diff_refl = luma_diff * max(1.0 - spec_refl, 0.0);
-      let src=sssr_decode_independent_lobe(sourceLobes.xy,curr_normal);
-      if(src.kind==1u||src.kind==2u){
-        spec_refl=dot(surf_f0,vec3f(0.2126,0.7152,0.0722))*authored_independent_directional_energy(src.kind,curr_r,nv_dom);
-        diff_refl=luma_diff;
-      }
-      let spec_energy_share = spec_refl / max(spec_refl + diff_refl, 1.0e-4);
-      let r_ratio = curr_r / 0.14;
-      let geom_dom = 1.0 / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
-      // A single virtual motion cannot describe two independently sampled lobes.
-      let has_dual=curr_lobe==1u && surf.base_alpha<frame.settings.x;
-      // An authored independent diffuse closure cannot certify that glossy
-      // radiance dominates the actual complete pixel, even at large Fresnel.
-      let unsplit_authored=(src.kind==1u||src.kind==2u)&&luma_diff>0.0;
-      let w_dom=select(geom_dom*spec_energy_share,0.0,has_dual||unsplit_authored||curr_lobe==1u);
+      let is_half_owner_vm = (rate_u >= 2u) || (((work_xy.x & 1u) == 0u) && ((work_xy.y & 1u) == 0u));
+      let is_static_agg_zero =
+        (frame.work.z & 49152u) == 49152u &&
+        !refl_source_is_provisional(curr_source);
+      if (is_half_owner_vm && !refl_source_is_provisional(curr_source) && !is_static_agg_zero) {
+        // R9 Energy-Dominant Reflection Weight & R4 Reactivity (exact M6 NativeTaaRuntime ABI!).
+        let rt0_s = textureLoad(gbuf_rt0, vec2i(full_pixel), 0).rgb;
+        let rt1_all = textureLoad(gbuf_rt1, vec2i(full_pixel), 0);
+        let rt1_s = rt1_all.rgb;
+        let sourceLobes = sssr_load_lobes_record(full_pixel);
+        let fractional_f90 = bitcast<f32>(sourceLobes.z);
+        let base_source_f90 = select(deferred_base_f90(rt1_all.a), fractional_f90, fractional_f90 > 0.0 && fractional_f90 < 1.0);
+        let surf_albedo = rt0_s * rt0_s;
+        let surf_f0 = rt1_s * rt1_s;
+        let luma_diff = dot(surf_albedo, vec3f(0.2126, 0.7152, 0.0722));
+        let nv_dom = clamp(dot(curr_normal, view_dir_w), 0.0, 1.0);
+        let om_dom = 1.0 - nv_dom;
+        let om_dom2 = om_dom * om_dom;
+        let schlick_dom = om_dom2 * om_dom2 * om_dom;
+        let f_base_dom = surf_f0 + (vec3f(base_source_f90) - surf_f0) * schlick_dom;
+        let f_coat_dom = vec3f(0.04) + vec3f(0.96) * schlick_dom;
+        let f_eff_dom = select(f_base_dom, f_coat_dom + (vec3f(1.0) - f_coat_dom) * f_base_dom, curr_lobe == 1u);
+        var spec_refl = dot(f_eff_dom, vec3f(0.2126, 0.7152, 0.0722));
+        var diff_refl = luma_diff * max(1.0 - spec_refl, 0.0);
+        let src = sssr_decode_independent_lobe(sourceLobes.xy, curr_normal);
+        if (src.kind == 1u || src.kind == 2u) {
+          spec_refl = dot(surf_f0, vec3f(0.2126, 0.7152, 0.0722)) * authored_independent_directional_energy(src.kind, curr_r, nv_dom);
+          diff_refl = luma_diff;
+        }
+        let spec_energy_share = spec_refl / max(spec_refl + diff_refl, 1.0e-4);
+        let r_ratio = curr_r / 0.14;
+        let geom_dom = 1.0 / (1.0 + (r_ratio * r_ratio) * (1.0 + d_s / max(abs(d_eff), 0.05)));
+        // A single virtual motion cannot describe two independently sampled lobes.
+        let has_dual = curr_lobe == 1u && surf.base_alpha < frame.settings.x;
+        // An authored independent diffuse closure cannot certify that glossy
+        // radiance dominates the actual complete pixel, even at large Fresnel.
+        let unsplit_authored = (src.kind == 1u || src.kind == 2u) && luma_diff > 0.0;
+        let w_dom = select(geom_dom * spec_energy_share, 0.0, has_dual || unsplit_authored || curr_lobe == 1u);
 
-      // Calibrated optical reactivity: accurate virtual MV (v_virt_uv, w_dom) already tracks planar reflections
-      // through TSR; gate variance/parallax reactivity cleanly above slow crawls (0.20..0.80 px) and cap <= 0.60
-      // so brushed bronze handrails never trigger TSR collapse / 60 Hz boiling on 0.35 px/f slow pans!
-      let motion_react_gate = smoothstep(0.18, 0.80, v_eff_px);
-      let slow_refl_react = smoothstep(0.20, 0.85, v_eff_px) * smoothstep(0.25, 0.65, w_dom) * 0.18;
-      let r4_reactive = clamp(
-        sqrt(out_variance) * 0.85 * motion_react_gate + max(smoothstep(0.8, 4.5, v_virt_px) * w_dom * 0.45, slow_refl_react),
-        0.0,
-        0.60
-      );
-      out_vmotion = vec4f(
-        clamp(v_virt_uv, vec2f(-2.0), vec2f(2.0)),
-        clamp(w_dom, 0.0, 1.0),
-        r4_reactive
-      );
+        // Calibrated optical reactivity: accurate virtual MV (v_virt_uv, w_dom) already tracks planar reflections
+        // through TSR; gate variance/parallax reactivity cleanly above slow crawls (0.20..0.80 px) and cap <= 0.60
+        // so brushed bronze handrails never trigger TSR collapse / 60 Hz boiling on 0.35 px/f slow pans!
+        let motion_react_gate = smoothstep(0.18, 0.80, v_eff_px);
+        let slow_refl_react = smoothstep(0.20, 0.85, v_eff_px) * smoothstep(0.25, 0.65, w_dom) * 0.18;
+        let r4_reactive = clamp(
+          sqrt(out_variance) * 0.85 * motion_react_gate + max(smoothstep(0.8, 4.5, v_virt_px) * w_dom * 0.45, slow_refl_react),
+          0.0,
+          0.60
+        );
+        out_vmotion = vec4f(
+          clamp(v_virt_uv, vec2f(-2.0), vec2f(2.0)),
+          clamp(w_dom, 0.0, 1.0),
+          r4_reactive
+        );
+      }
     }
 
     // Only the actual globally unchanged source distribution and exact
@@ -1725,6 +1731,10 @@ fn main(
               if (nx < 0 || nx > work_max.x || ny < 0 || ny > work_max.y) {
                 continue;
               }
+              let n_packed = atrous_read(vec2i(nx, ny));
+              if (n_packed == REFL_RADIANCE_INVALID) {
+                continue;
+              }
               let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)), refl_current_work_sub(vec2u(u32(nx), u32(ny))));
               var n_norm: vec3f;
               var nr: f32;
@@ -1751,10 +1761,6 @@ fn main(
                   continue;
                 }
                 nz = ns.z;
-              }
-              let n_packed = atrous_read(vec2i(nx, ny));
-              if (n_packed == REFL_RADIANCE_INVALID) {
-                continue;
               }
               let n_dot = dot(n_norm, surf.normal);
               if (n_dot < 0.50) {

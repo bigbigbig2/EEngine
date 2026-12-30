@@ -1289,7 +1289,7 @@ export class HybridReflectionsRuntime {
       (input.capture ? 8 * capacity.workPixels : 0);
     const revertAtrousClearcoat = captureAmortizationOff("revert.m4-atrous-clearcoat");
     const rawMaxAlpha = screenSpaceReflectionsMaxAlpha(settings);
-    const lumenGiHandoffAlpha = Math.fround(0.38 * 0.38);
+    const lumenGiHandoffAlpha = Math.fround(0.30 * 0.30);
     const hasGiOctField =
       input.gi != null &&
       input.diagnostic === undefined &&
@@ -1795,22 +1795,46 @@ export class HybridReflectionsRuntime {
     }
     const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
     const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.workPixels * 4 : 4 };
+    const revertSecondaryPlan = captureAmortizationOff("revert.r4-secondary-batch-plan");
+    const bound = !revertSecondaryPlan && input.allowCoat ? input.secondaryReceiverBound?.(set.capacity) : undefined;
+    const currentCoatBound =
+      bound && bound.frameIndex === input.gbufFrameIndex && Number.isSafeInteger(bound.upper) && bound.upper >= 0 && bound.upper <= set.capacity.traceTiles
+        ? bound
+        : undefined;
+    const coatTilesUpper = currentCoatBound?.upper ?? set.capacity.traceTiles;
+    const needsSecondaryClear = input.allowCoat && coatTilesUpper > 0;
     encoder.clearBuffer(set.counts);
-    encoder.clearBuffer(
-      set.secondaryBase,
-      set.capacity.secondaryLayout.historyOffsetWords * 4 + write * set.capacity.secondaryLayout.historyBankWords * 4,
-      set.capacity.secondaryLayout.historyBankWords * 4
-    );
-    const secHistoryLayout=set.capacity.secondaryLayout;
-    encoder.clearBuffer(set.secondaryBase,(secHistoryLayout.historyMetaOffsetWords+write*secHistoryLayout.historyMetaBankWords)*4,secHistoryLayout.historyMetaBankWords*4);
-    encoder.clearBuffer(set.secondaryBase,(secHistoryLayout.historySourceOffsetWords+write*secHistoryLayout.historyMetaBankWords)*4,secHistoryLayout.historyMetaBankWords*4);
-    encoder.clearBuffer(set.secondaryBase,secHistoryLayout.primaryTraceSourceOffsetWords*4,set.capacity.tracePixels*4);
-    encoder.clearBuffer(set.statistics[write],secHistoryLayout.primaryMetaOffsetWords*4,secHistoryLayout.primaryMetaBankWords*4);
-    encoder.clearBuffer(
-      set.secondaryBase,
-      set.capacity.secondaryLayout.directionOffsetWords * 4,
-      set.capacity.tracePixels * 4 * 2
-    );
+    const secHistoryLayout = set.capacity.secondaryLayout;
+    if (needsSecondaryClear) {
+      encoder.clearBuffer(
+        set.secondaryBase,
+        secHistoryLayout.historyOffsetWords * 4 + write * secHistoryLayout.historyBankWords * 4,
+        secHistoryLayout.historyBankWords * 4
+      );
+      encoder.clearBuffer(
+        set.secondaryBase,
+        (secHistoryLayout.historyMetaOffsetWords + write * secHistoryLayout.historyMetaBankWords) * 4,
+        secHistoryLayout.historyMetaBankWords * 4
+      );
+      encoder.clearBuffer(
+        set.secondaryBase,
+        (secHistoryLayout.historySourceOffsetWords + write * secHistoryLayout.historyMetaBankWords) * 4,
+        secHistoryLayout.historyMetaBankWords * 4
+      );
+      encoder.clearBuffer(
+        set.secondaryBase,
+        secHistoryLayout.directionOffsetWords * 4,
+        set.capacity.tracePixels * 4 * 2
+      );
+    } else {
+      encoder.clearBuffer(
+        set.secondaryBase,
+        (secHistoryLayout.directionOffsetWords + set.capacity.tracePixels) * 4,
+        set.capacity.tracePixels * 4
+      );
+    }
+    encoder.clearBuffer(set.secondaryBase, secHistoryLayout.primaryTraceSourceOffsetWords * 4, set.capacity.tracePixels * 4);
+    encoder.clearBuffer(set.statistics[write], secHistoryLayout.primaryMetaOffsetWords * 4, secHistoryLayout.primaryMetaBankWords * 4);
 
     const opticalProfile: OpticalProfile =
       input.atmosphere && input.fog != null
@@ -1987,13 +2011,6 @@ export class HybridReflectionsRuntime {
         { binding: 2, resource: { buffer: set.args } }
       ]
     });
-    const revertSecondaryPlan = captureAmortizationOff("revert.r4-secondary-batch-plan");
-    const bound = !revertSecondaryPlan && input.allowCoat ? input.secondaryReceiverBound?.(set.capacity) : undefined;
-    const currentCoatBound =
-      bound && bound.frameIndex === input.gbufFrameIndex && Number.isSafeInteger(bound.upper) && bound.upper >= 0 && bound.upper <= set.capacity.traceTiles
-        ? bound
-        : undefined;
-    const coatTilesUpper = currentCoatBound?.upper ?? set.capacity.traceTiles;
     const secondaryPlanGroup =
       revertSecondaryPlan || !input.allowCoat || coatTilesUpper === 0 || set.secondaryBatchIndices === null
         ? null

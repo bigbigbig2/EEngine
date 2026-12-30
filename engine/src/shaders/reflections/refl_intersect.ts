@@ -98,7 +98,7 @@ fn refl_sharc_find_cell(cell: vec3i, axis: u32, lod: u32) -> i32 {
   let primary = seed % REFL_SHARC_PRECISE;
   let axisLodMeta = (axis & 7u) | ((lod & 7u) << 3u);
   let geomLen = arrayLength(&refl_sharc_geometry);
-  for (var probe = 0u; probe < 8u; probe++) {
+  for (var probe = 0u; probe < 4u; probe++) {
     let slot = REFL_SHARC_ATLAS + (primary + probe) % REFL_SHARC_PRECISE;
     let existing = refl_sharc_keys[slot];
     if (existing == ${GI_SURFACE_CACHE_KEY_EMPTY}u) {
@@ -160,7 +160,8 @@ fn refl_shade_with_sharc(
   let axis = refl_sharc_axis(n);
   var slot = refl_sharc_find_at_lod(p, axis, baseLod);
   if (slot < 0 && baseLod < 4u) {
-    slot = refl_sharc_find_at_lod(p, axis, baseLod + 1u);
+    let s1 = ${GI_SURFACE_CACHE_S0} * exp2(f32(baseLod + 1u));
+    slot = refl_sharc_find_cell(vec3i(floor(p / s1)), axis, baseLod + 1u);
   }
   var eInd = vec3f(0.0);
   var eLoc = vec3f(0.0);
@@ -682,7 +683,19 @@ fn main(
     }
   }
 
-  if (in_bounds && chosen.eligible) {
+  let classify_checker_skip =
+    in_bounds &&
+    chosen.eligible &&
+    !chosen.dual_sharp &&
+    frame.state.z != 0u &&
+    frame.state.w == 0u &&
+    frame.settings.x <= 0.095 &&
+    chosen.alpha >= 0.0196 &&
+    (((trace_xy.x ^ trace_xy.y ^ frame.state.x) & 1u) != 0u);
+  if (classify_checker_skip) {
+    raw_and_aux[trace_idx] = vec2u(REFL_RADIANCE_INVALID, 0u);
+  }
+  if (in_bounds && chosen.eligible && !classify_checker_skip) {
     let view_normal = sssr_normalize((frame.view * vec4f(chosen.normal, 0.0)).xyz);
     let bn_p = chosen_pixel & vec2u(127u);
     let bn_idx = bn_p.y * 128u + bn_p.x;
@@ -710,7 +723,7 @@ fn main(
     }
     if(sample_valid){
     let world_dir = sssr_normalize((frame.inv_view * vec4f(reflected_view, 0.0)).xyz);
-    let bin = refl_64_bin_key(world_dir, view_depth, chosen.alpha);
+    let bin = refl_64_bin_key_spatial(world_dir, trace_xy, tdims);
     atomicAdd(&wg_bin_hist[bin],1u);
 
     var sec_flag = 0u;
@@ -722,7 +735,7 @@ fn main(
       let base_vn = sssr_normalize((frame.view * vec4f(chosen.base_normal, 0.0)).xyz);
       let base_rv = sssr_reflection(sssr_normalize(view_origin), base_vn, chosen.base_alpha_prime, vec2f(rnd.y, rnd.x));
       let base_wd = sssr_normalize((frame.inv_view * vec4f(base_rv, 0.0)).xyz);
-      let sec_bin = refl_64_bin_key(base_wd, view_depth, chosen.base_alpha_prime);
+      let sec_bin = refl_64_bin_key_spatial(base_wd, trace_xy, tdims);
       let packed_sec_dir = pack2x16snorm(clamp(deferred_oct_encode(base_wd), vec2f(-1.0), vec2f(1.0)));
       let dir_word = refl_secondary_direction_word(trace_xy);
       if (dir_word < arrayLength(&secondary_base)) {
@@ -1720,7 +1733,7 @@ ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0, true), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 3.5, true), partial)}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
@@ -2089,7 +2102,7 @@ ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 5.0, true), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 3.5, true), partial)}
 ${giWorldEnvironmentWgsl(air)}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + (useAnalyticFog ? FOG_ANALYTIC_HOISTED_WGSL : fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident)) : ""}
 ${REFL_SHARC_READONLY_WGSL(3, hasSharc)}

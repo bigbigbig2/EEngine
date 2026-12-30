@@ -377,6 +377,17 @@ fn refl_64_bin_key(world_dir: vec3f, view_depth: f32, alpha: f32) -> u32 {
   let rough_bin = select(0u, 1u, alpha >= REFL_CWBVH8_MAX_ALPHA_F);
   return (rough_bin << 5u) | (depth_bin << 4u) | oct_bin;
 }
+
+// All-64-live spatial x directional ray-coherence key: 2x2 screen quadrant (bits 4..5) x 4x4 octahedral
+// direction (bits 0..3) so every warp in Refl/WorldTraceCore8 has coherent origins AND directions.
+fn refl_64_bin_key_spatial(world_dir: vec3f, trace_xy: vec2u, tdims: vec2u) -> u32 {
+  let oct = deferred_oct_encode(world_dir) * 0.5 + vec2f(0.5);
+  let q = vec2u(clamp(floor(oct * 4.0), vec2f(0.0), vec2f(3.0)));
+  let oct_bin = (q.y << 2u) | q.x;
+  let sx = select(0u, 1u, trace_xy.x * 2u >= tdims.x);
+  let sy = select(0u, 1u, trace_xy.y * 2u >= tdims.y);
+  return (sy << 5u) | (sx << 4u) | oct_bin;
+}
 `;
 
 export const REFL_OCT8_CODEC_WGSL = /* wgsl */ `

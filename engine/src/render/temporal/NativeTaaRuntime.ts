@@ -2861,6 +2861,10 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 
 var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
 var<workgroup> tile_depth: array<f32, 100>;
+var<workgroup> wg_sf_gw: array<f32, 9>;
+var<workgroup> wg_sf_knee_k: f32;
+var<workgroup> wg_sf_delta_exp: f32;
+var<workgroup> wg_sf_inv_exp: f32;
 var<workgroup> wg_taa_ext_count: atomic<u32>;
 var<workgroup> wg_taa_ext_base: u32;
 
@@ -2930,6 +2934,33 @@ fn main(
 ) {
   if (local_index == 0u) {
     atomicStore(&wg_taa_ext_count, 0u);
+    let cur_exp = pre_exposure[0];
+    let cur_exp_safe = select(1.0, cur_exp, cur_exp > 0.0 && cur_exp < 1e6);
+    wg_sf_inv_exp = select(1.0, 1.0 / cur_exp, cur_exp > 1e-6 && cur_exp < 1e6);
+    let pri_exp = prior_exposure[0];
+    let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
+    wg_sf_delta_exp = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
+    var k = params.knee_k;
+    if ((params.flags & FLAG_HAS_SCENE_LUMA_STATS) != 0u) {
+      let stat_cnt = scene_luma_stats[1];
+      if (stat_cnt > 0u) {
+        let stats_raw = scene_luma_stats[0];
+        if (f32(stats_raw) > 105.0 * f32(stat_cnt) || cur_exp_safe > 1.01) {
+          let avg_log = f32(stats_raw) / (16.0 * f32(stat_cnt)) - 6.0;
+          let scene_lavg = exp2(avg_log) * cur_exp_safe;
+          let hdr_key = clamp(scene_lavg * 9.6, params.knee_k, 4096.0);
+          k = mix(params.knee_k, hdr_key, smoothstep(1.5, 4.0, scene_lavg));
+        }
+      }
+    }
+    wg_sf_knee_k = k;
+  }
+  if (local_index < 9u) {
+    let gdx = f32(i32(local_index % 3u) - 1);
+    let gdy = f32(i32(local_index / 3u) - 1);
+    let off = vec2f(gdx, gdy) - params.jitter_offset;
+    let tg = max(1.0 - 0.54 * dot(off, off), 0.0);
+    wg_sf_gw[local_index] = tg * tg * tg;
   }
   var my_ext_slot = 0xffffffffu;
   let tile_origin = vec2i(group_id.xy * 8u) - vec2i(1);
@@ -3007,9 +3038,7 @@ fn main(
           fast_ok = prev_id_near == curr_id &&
             (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
           if (fast_ok) {
-            let cur_exp_sky = pre_exposure[0];
-            let inv_exp_sky = select(1.0, 1.0 / cur_exp_sky, cur_exp_sky > 1e-6 && cur_exp_sky < 1e6);
-            let sky_luma = clamp(own_ycocg.x * inv_exp_sky, 0.0, FP16_MAX_SAFE);
+            let sky_luma = clamp(own_ycocg.x * wg_sf_inv_exp, 0.0, FP16_MAX_SAFE);
             extra_reactive = smoothstep(8.0, 40.0, sky_luma) * 0.85;
           }
         } else {
@@ -3111,11 +3140,7 @@ fn main(
         reactive = max(reactive, transparency);
       }
 
-      let cur_exp = pre_exposure[0];
-      let cur_exp_safe = select(1.0, cur_exp, cur_exp > 0.0 && cur_exp < 1e6);
-      let pri_exp = prior_exposure[0];
-      let exp_valid = cur_exp > 0.0 && pri_exp > 0.0 && cur_exp < 1e6 && pri_exp < 1e6;
-      let delta_pre_exposure = select(1.0, clamp(cur_exp / pri_exp, 1e-4, 1e4), exp_valid);
+      let delta_pre_exposure = wg_sf_delta_exp;
 
       let raw_hist = textureLoad(previous_history, pixel, 0);
       let history_ycocg = rgb_to_ycocg(sanitize_hdr(raw_hist.rgb * delta_pre_exposure));
@@ -3141,26 +3166,25 @@ fn main(
       ct *= (1.0 - clamp(reactive * mix(0.65, 0.96, smoothstep(0.70, 0.92, reactive)), 0.0, 0.96));
 
       let local_base = vec2i(local_id.xy) + vec2i(1);
-      let base_offset = -params.jitter_offset;
       var box_sum = vec3f(0.0);
       var box_sum2 = vec3f(0.0);
       var box_weight = 0.0;
       var box9_min = vec3f(3.402823466e38);
       var box9_max = vec3f(-3.402823466e38);
-      let n_taps = select(9u, 0u, params.resolution.x == 0u);
-      for (var tap = 0u; tap < n_taps; tap++) {
-        let dx = i32(tap % 3u) - 1;
-        let dy = i32(tap / 3u) - 1;
-        let cached = tsr_tile_ycocg[u32(local_base.y + dy) * 10u + u32(local_base.x + dx)];
-        let s_ycocg = cached.xyz;
-        box9_min = min(box9_min, s_ycocg);
-        box9_max = max(box9_max, s_ycocg);
-        let sample_off = base_offset + vec2f(f32(dx), f32(dy));
-        let tg = max(1.0 - 0.54 * dot(sample_off, sample_off), 0.0);
-        let gw = tg * tg * tg * cached.w;
-        box_sum += s_ycocg * gw;
-        box_sum2 += s_ycocg * s_ycocg * gw;
-        box_weight += gw;
+      var tap_idx = 0u;
+      for (var dy = -1; dy <= 1; dy++) {
+        let row_base = u32(local_base.y + dy) * 10u + u32(local_base.x - 1);
+        for (var dx = 0u; dx < 3u; dx++) {
+          let cached = tsr_tile_ycocg[row_base + dx];
+          let s_ycocg = cached.xyz;
+          box9_min = min(box9_min, s_ycocg);
+          box9_max = max(box9_max, s_ycocg);
+          let gw = wg_sf_gw[tap_idx] * cached.w;
+          box_sum += s_ycocg * gw;
+          box_sum2 += s_ycocg * s_ycocg * gw;
+          box_weight += gw;
+          tap_idx += 1u;
+        }
       }
       let inv_box_w = 1.0 / max(box_weight, 1e-6);
       let mean = box_sum * inv_box_w;
@@ -3187,19 +3211,7 @@ fn main(
         textureStore(output_history, pixel, vec4f(reset_rgb, lock));
         textureStore(next_convergence, pixel, vec4f(0.004, 0.0, 0.0, 0.0));
       } else {
-        var k = params.knee_k;
-        if ((params.flags & FLAG_HAS_SCENE_LUMA_STATS) != 0u) {
-          let stat_cnt = scene_luma_stats[1];
-          if (stat_cnt > 0u) {
-            let stats_raw = scene_luma_stats[0];
-            if (f32(stats_raw) > 105.0 * f32(stat_cnt) || cur_exp_safe > 1.01) {
-              let avg_log = f32(stats_raw) / (16.0 * f32(stat_cnt)) - 6.0;
-              let scene_lavg = exp2(avg_log) * cur_exp_safe;
-              let hdr_key = clamp(scene_lavg * 9.6, params.knee_k, 4096.0);
-              k = mix(params.knee_k, hdr_key, smoothstep(1.5, 4.0, scene_lavg));
-            }
-          }
-        }
+        let k = wg_sf_knee_k;
 
         let is_steady = shading_change < 0.05 && reactive < 0.05 && det_j > 0.98;
         let next_st = select(0.0, clamp(prev_st + 1.0 / phase_count, 0.0, 1.0), is_steady);
