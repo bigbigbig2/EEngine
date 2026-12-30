@@ -2921,7 +2921,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16), this.useF16, lightingTerms,false)
+      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16, false), this.useF16, lightingTerms,false)
     };
   }
 

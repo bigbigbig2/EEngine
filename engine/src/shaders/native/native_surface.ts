@@ -328,7 +328,7 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
  * probes), cached per-pixel across `seed_surface` and `native_environment`, and evaluated
  * with Geomerics/Sloan non-negative energy-conserving SH-L1 reconstruction (no ringing).
  */
-export function nativeGiDiffuseWgsl(useF16 = false): string {
+export function nativeGiDiffuseWgsl(useF16 = false, includeSample = true): string {
   const H = useF16 ? "f16" : "f32";
   const H3 = useF16 ? "vec3<f16>" : "vec3f";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
@@ -401,7 +401,7 @@ fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
     f32(native_gi_eval_sh_l1_channel(probe.sh_b, dn))
   );
 }
-
+${includeSample ? /* wgsl */ `
 fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: vec3f, has_normal: bool, coplanar_max_rel: f32) -> f32 {
   if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
     return 0.0;
@@ -884,6 +884,7 @@ fn native_gi_specular_c2(
   // USGRF Pillar 2: probe SH holds pure local MultiBounce; recombine 0-frame SkyCloudIBL weighted by sky visibility.
   return mix(spec_raw, cos_lim, alpha * alpha) + environment * saturate(probe.visibility.r);
 }
+` : ""}
 `;
 }
 

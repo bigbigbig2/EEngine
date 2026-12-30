@@ -97,7 +97,23 @@ fn selection_dispatch(at: u32, count: u32, width: u32) {
 }
 
 @compute @workgroup_size(1)
-fn prepare_level1_traversal() {
+fn prepare_level1_empty() {
+  atomicStore(&output.control.count, 0u);
+  atomicStore(&tasks.words[0], 0u);
+  atomicStore(&tasks.words[1], 0u);
+  atomicStore(&tasks.words[2], 0u);
+  atomicStore(&tasks.words[3], 0u);
+  atomicStore(&tasks.words[4], 0u);
+  atomicStore(&tasks.words[5], 0u);
+  selection_dispatch(${wTrav}u, 0u, 64u);
+  selection_dispatch(${wGroups}u, 0u, 8u);
+}
+
+@compute @workgroup_size(1)
+fn prepare_level1_traversal(@builtin(workgroup_id) wg_id: vec3u) {
+  if (wg_id.x != 0u) {
+    return;
+  }
   atomicStore(&output.control.count, 0u);
   atomicStore(&tasks.words[0], 0u);
   atomicStore(&tasks.words[1], 0u);

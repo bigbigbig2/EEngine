@@ -927,7 +927,10 @@ fn src_gi_trace_c3(
       return;
     }
     let phase = src_params.flags.x & 7u;
-    if (numWgs.z <= 4u) {
+    if (numWgs.z <= 2u) {
+      let phase32 = src_params.flags.x & 31u;
+      octCell = vec2u((gid.z << 2u) | (phase32 & 3u), phase32 >> 2u);
+    } else if (numWgs.z <= 4u) {
       let phase16 = src_params.flags.x & 15u;
       let bx = gid.z & 1u;
       let by = gid.z >> 1u;
@@ -1085,7 +1088,10 @@ fn src_gi_trace_c2(
       return;
     }
     let phase = src_params.flags.x & 7u;
-    if (numWgs.z <= 4u) {
+    if (numWgs.z <= 2u) {
+      let phase32 = src_params.flags.x & 31u;
+      octCell = vec2u((gid.z << 2u) | (phase32 & 3u), phase32 >> 2u);
+    } else if (numWgs.z <= 4u) {
       let phase16 = src_params.flags.x & 15u;
       let bx = gid.z & 1u;
       let by = gid.z >> 1u;
@@ -1445,7 +1451,10 @@ fn src_gi_trace_c1(
   }
   let phase = src_params.flags.x & 7u;
   var octCell = vec2u(0u);
-  if (numWgs.z <= 4u) {
+  if (numWgs.z <= 2u) {
+    let phase32 = src_params.flags.x & 31u;
+    octCell = vec2u((gid.z << 2u) | (phase32 & 3u), phase32 >> 2u);
+  } else if (numWgs.z <= 4u) {
     let phase16 = src_params.flags.x & 15u;
     let bx = gid.z & 1u;
     let by = gid.z >> 1u;

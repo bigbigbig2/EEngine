@@ -2090,6 +2090,7 @@ export function opaqueDeferredHalfResGiWgsl(
   lightingTerms = false,
   visibleMeta = false
 ): string {
+  const H = useF16 ? "f16" : "f32";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
   const T = (wgsl: string): string => (lightingTerms ? wgsl : "");
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
@@ -2214,8 +2215,7 @@ fn half_gi_sample_local_lds(
     let at = clamp(base + vec2i(dx, dy), vec2i(0), max_probe);
     let rel_at = at - wg_probe_base;
     if (any(rel_at < vec2i(0)) || any(rel_at > vec2i(2))) {
-      result.valid = -1.0;
-      return result;
+      continue;
     }
     let lds_idx = u32(rel_at.y * 3 + rel_at.x);
     let probe_meta = wg_half_loc_meta[lds_idx];
@@ -2289,7 +2289,226 @@ fn half_gi_sample_local_lds(
     result.valid = 1.0;
     return result;
   }
-  result.valid = -1.0;
+  let has_c0 = total >= 1e-5;
+  if (has_c0) {
+    let inv_f = 1.0 / total;
+    result.sh_r = ${H4}(clamp(vec4f(sh_r) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_g = ${H4}(clamp(vec4f(sh_g) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.sh_b = ${H4}(clamp(vec4f(sh_b) * inv_f, vec4f(-65000.0), vec4f(65000.0)));
+    result.visibility = vis * inv_f;
+    result.valid = 1.0;
+  }
+  // LDS-only 3x3 ring/crease/rim/silhouette fallback directly over the 9 workgroup-cached probes
+  // (0 global texture fetches, 0 matrix reprojection, -35 VGPRs by evicting native_gi_sample).
+  sh_r = ${H4}(0.0);
+  sh_g = ${H4}(0.0);
+  sh_b = ${H4}(0.0);
+  vis = vec4f(0.0);
+  var ring_total = 0.0;
+  var fb_dc = vec3f(0.0);
+  var fb_vis = vec4f(0.0);
+  var fb_w = 0.0;
+  var fb_is_crease = false;
+  var rim_dc = vec3f(0.0);
+  var rim_vis = vec4f(0.0);
+  var rim_w = 0.0;
+  var sky_empty_cnt = 0u;
+  for (var k = 0u; k < 9u; k++) {
+    let at = wg_probe_base + vec2i(i32(k % 3u), i32(k / 3u));
+    if (any(at < vec2i(0)) || any(at >= probe_dims)) {
+      continue;
+    }
+    let d_grid = abs(vec2f(at) - grid) * (1.0 / 1.56);
+    if (any(d_grid >= vec2f(1.0))) {
+      continue;
+    }
+    let t_grid = vec2f(1.0) - d_grid;
+    let s_grid = t_grid * t_grid * (vec2f(3.0) - 2.0 * t_grid);
+    let ring_w = s_grid.x * s_grid.y;
+    if (ring_w <= 1e-5) {
+      continue;
+    }
+    let pm = wg_half_loc_meta[k];
+    if (!(pm.a > 0.0 && pm.b > 0.0)) {
+      if (pm.b <= 0.0) {
+        sky_empty_cnt += 1u;
+      }
+      continue;
+    }
+    let rel = abs(pm.b - view_depth) * inv_view_depth;
+    let p_nrm_v = wg_half_probe_nrm[k];
+    let has_geom = p_nrm_v.w > 0.5;
+    let tap_n = select(native_gi_oct_decode(pm.xy), p_nrm_v.xyz, has_geom);
+    let raw_nd = select(1.0, dot(tap_n, guide_normal), has_normal);
+    var tap_d_plane = 0.0;
+    if (plane_guard_on && has_geom && abs(pm.b - view_depth) > view_depth * 0.006) {
+      let dp_w = world_pos - wg_half_probe_pos[k].xyz;
+      tap_d_plane = max(abs(dot(dp_w, guide_normal)), abs(dot(dp_w, tap_n)));
+    }
+    var weight = 0.0;
+    if (rel <= rel_prefilter_gi && raw_nd >= 0.70) {
+      let coplanar_g = has_normal && raw_nd >= 0.92;
+      let eff_rel = select(0.14, coplanar_max_rel_gi, coplanar_g);
+      if (rel < eff_rel) {
+        let n_taper = saturate((raw_nd - 0.70) * (1.0 / 0.30));
+        let nd2 = raw_nd * raw_nd;
+        let nw = select(1.0, n_taper * n_taper * nd2 * nd2, has_normal);
+        weight = ring_w * smoothstep(eff_rel, 0.015, rel) * exp(-rel * select(14.0, 5.0, coplanar_g)) * nw;
+        if (plane_guard_on && tap_d_plane > 0.0) {
+          let ring_plane_gi = select(max_plane_gi, grazing_plane_gi, coplanar_g);
+          weight *= 1.0 - smoothstep(ring_plane_gi * 0.5, ring_plane_gi, tap_d_plane);
+        }
+      }
+    }
+    if (weight > 1e-5) {
+      let raw1 = wg_half_loc_sh1[k];
+      let sky_conf = unpack2x16float(raw1.z);
+      if (sky_conf.y <= 1e-4) {
+        continue;
+      }
+      let raw0 = wg_half_loc_sh0[k];
+      let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+      let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+      let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+      let dn = select(vec3f(0.0), guide_normal - tap_n, has_normal);
+      sh_r += ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn) * weight);
+      sh_g += ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn) * weight);
+      sh_b += ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn) * weight);
+      let react_flags = unpack2x16float(raw1.w);
+      vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
+      ring_total += weight;
+      continue;
+    }
+    if (rel > 0.65 || (plane_guard_on && raw_nd > 0.80 && tap_d_plane > max_plane_gi * 1.25)) {
+      continue;
+    }
+    let is_crease = rel <= 0.24 && raw_nd >= 0.20;
+    let is_rim = !is_crease && rel <= 0.20 && raw_nd >= -0.35;
+    let is_sil = !is_crease && !is_rim && !fb_is_crease && raw_nd >= 0.10 && (rel <= 0.28 || sky_empty_cnt >= 2u);
+    if (!is_crease && !is_sil && !is_rim) {
+      continue;
+    }
+    let raw1 = wg_half_loc_sh1[k];
+    let sky_conf = unpack2x16float(raw1.z);
+    if (sky_conf.y <= 1e-4) {
+      continue;
+    }
+    let raw0 = wg_half_loc_sh0[k];
+    let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
+    let react_flags = unpack2x16float(raw1.w);
+    if (is_rim) {
+      let rw = ring_w * smoothstep(0.20, 0.0, rel) * max(sky_conf.y, 0.05);
+      if (rw > 1e-7) {
+        rim_dc += dc * rw;
+        rim_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * rw;
+        rim_w += rw;
+      }
+    } else if (is_crease) {
+      let t_nd = saturate((raw_nd - 0.20) * (1.0 / 0.80));
+      let cw = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * (t_nd * t_nd) * max(sky_conf.y, 0.05);
+      if (cw > 1e-7) {
+        if (!fb_is_crease) {
+          fb_dc = vec3f(0.0); fb_vis = vec4f(0.0); fb_w = 0.0; fb_is_crease = true;
+        }
+        fb_dc += dc * cw;
+        fb_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
+        fb_w += cw;
+      }
+    } else {
+      let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * max(sky_conf.y, 0.05);
+      if (sw > 1e-7) {
+        fb_dc += dc * sw;
+        fb_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
+        fb_w += sw;
+      }
+    }
+  }
+  var has_fb = false;
+  if (ring_total > 1e-5) {
+    let inv_rf = 1.0 / ring_total;
+    sh_r = ${H4}(clamp(vec4f(sh_r) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
+    sh_g = ${H4}(clamp(vec4f(sh_g) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
+    sh_b = ${H4}(clamp(vec4f(sh_b) * inv_rf, vec4f(-65000.0), vec4f(65000.0)));
+    vis *= inv_rf;
+    has_fb = true;
+  }
+  let fb_l1 = select(vec3f(0.0), guide_normal * 0.5, has_normal);
+  if (fb_is_crease && fb_w > 1e-7) {
+    let inv_c = 1.0 / fb_w;
+    let dc = fb_dc * inv_c;
+    let cr = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+    let cg = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+    let cb = ${H4}(vec4f(dc.b, dc.b * fb_l1));
+    let cvis = fb_vis * inv_c;
+    if (!has_fb) {
+      sh_r = cr; sh_g = cg; sh_b = cb; vis = cvis; has_fb = true;
+    } else if (ring_total < 0.04) {
+      let rc_f = smoothstep(0.0, 0.04, ring_total);
+      let rc = ${H}(rc_f);
+      sh_r = mix(cr, sh_r, rc); sh_g = mix(cg, sh_g, rc); sh_b = mix(cb, sh_b, rc);
+      vis = mix(cvis, vis, rc_f);
+    }
+  } else if (!has_fb && !has_c0 && rim_w > 1e-7) {
+    let inv_rm = 1.0 / rim_w;
+    let dc = rim_dc * inv_rm;
+    sh_r = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+    sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+    sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
+    vis = rim_vis * inv_rm;
+    has_fb = true;
+  } else if (!has_fb && !has_c0 && !fb_is_crease && fb_w > 1e-7) {
+    let inv_s = 1.0 / fb_w;
+    let dc = fb_dc * inv_s;
+    sh_r = ${H4}(vec4f(dc.r, dc.r * fb_l1));
+    sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
+    sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
+    vis = select(vec4f(fb_vis.x * 0.5, fb_vis.y, fb_vis.z, fb_vis.w), fb_vis, sky_empty_cnt >= 2u) * inv_s;
+    has_fb = true;
+  }
+  if (has_fb) {
+    if (has_c0) {
+      let c0_f = smoothstep(0.0, 0.008, total);
+      let c0 = ${H}(c0_f);
+      result.sh_r = mix(sh_r, result.sh_r, c0);
+      result.sh_g = mix(sh_g, result.sh_g, c0);
+      result.sh_b = mix(sh_b, result.sh_b, c0);
+      result.visibility = mix(vis, result.visibility, c0_f);
+    } else {
+      result.sh_r = sh_r; result.sh_g = sh_g; result.sh_b = sh_b;
+      result.visibility = vis; result.valid = 1.0;
+    }
+  } else if (!has_c0 && sky_empty_cnt >= 3u) {
+    result.visibility.r = mix(NATIVE_GI_UNRESOLVED_SKY, 1.0, smoothstep(2.0, 5.0, f32(sky_empty_cnt)));
+  }
+  return result;
+}
+
+fn half_gi_sample_atlas_fallback(pixel: vec2u, guide_normal: vec3f) -> NativeGiProbe {
+  var result: NativeGiProbe;
+  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 0.0, 0.0, 0.0);
+  result.valid = 0.0;
+  let logical = select(textureDimensions(native_gi_meta), (settings.dimensions.xy + vec2u(1u)) / 2u, gi_receiver_is_atlas(native_gi_sh0, native_gi_meta));
+  let dim = max(vec2f(settings.dimensions.xy), vec2f(1.0));
+  let at = clamp(vec2i((vec2f(pixel) + 0.5) * (vec2f(logical) / dim)), vec2i(0), vec2i(logical) - vec2i(1));
+  let pm = gi_receiver_load_meta(native_gi_sh0, native_gi_meta, logical, at);
+  if (pm.a > 0.0 && pm.b > 0.0) {
+    let raw1 = gi_receiver_load_sh1(native_gi_sh0, native_gi_sh1, native_gi_meta, logical, at);
+    let sky_conf = unpack2x16float(raw1.z);
+    if (sky_conf.y > 1e-4) {
+      let raw0 = gi_receiver_load_sh0(native_gi_sh0, native_gi_meta, logical, at);
+      let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+      let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+      let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+      let tap_n = native_gi_oct_decode(pm.xy);
+      let dn = select(vec3f(0.0), guide_normal - tap_n, dot(guide_normal, guide_normal) > 0.5);
+      result.sh_r = ${H4}(vec4f(pr.x, pr.yzw + (0.5 * pr.x) * dn));
+      result.sh_g = ${H4}(vec4f(pg.x, pg.yzw + (0.5 * pg.x) * dn));
+      result.sh_b = ${H4}(vec4f(pb.x, pb.yzw + (0.5 * pb.x) * dn));
+      let rf = unpack2x16float(raw1.w);
+      result.visibility = vec4f(sky_conf.x, rf.x, rf.y, sky_conf.y);
+      result.valid = 1.0;
+    }
+  }
   return result;
 }
 
@@ -2851,11 +3070,8 @@ fn main(
       wg_probe_base,
       vec2i(probe_dims_all)
     );
-    if (gi_probe.valid < 0.0) {
-      gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal);
-    }
   } else {
-    gi_probe = native_gi_sample(rep_pixel, view_depth, geometry_normal);
+    gi_probe = half_gi_sample_atlas_fallback(rep_pixel, geometry_normal);
   }
   let direct_receiver = false;
   var gi_diff = vec3f(0.0);

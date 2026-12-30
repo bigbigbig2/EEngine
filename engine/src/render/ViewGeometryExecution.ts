@@ -146,6 +146,7 @@ interface PipelinePack {
   readonly cullInstances: PreparedComputePipeline;
   readonly cullInstancesShadow: PreparedComputePipeline;
   readonly instanceRevs: PreparedComputePipeline;
+  readonly prepareLevel1Empty: PreparedComputePipeline;
   readonly prepareLevel1: PreparedComputePipeline;
   readonly traverseLevel1: PreparedComputePipeline;
   readonly prepareLevel2: PreparedComputePipeline;
@@ -517,6 +518,12 @@ function pipelinePack(
   );
   const instanceRevs = compute("Geometry/delta instance revisions", instanceModule, "main", [instanceLayout]);
 
+  const prepareLevel1Empty = compute(
+    "Geometry/prepare_level1_empty",
+    selectionPrepareModule,
+    "prepare_level1_empty",
+    [selectionPrepLayout, emptyGroup1Layout, dispatchLayout]
+  );
   const prepareLevel1 = compute(
     "Geometry/prepare_level1_traversal",
     selectionPrepareModule,
@@ -632,6 +639,7 @@ function pipelinePack(
     cullInstances.prepare(),
     cullInstancesShadow.prepare(),
     instanceRevs.prepare(),
+    prepareLevel1Empty.prepare(),
     prepareLevel1.prepare(),
     traverseLevel1.prepare(),
     prepareLevel2.prepare(),
@@ -682,6 +690,7 @@ function pipelinePack(
     cullInstances,
     cullInstancesShadow,
     instanceRevs,
+    prepareLevel1Empty,
     prepareLevel1,
     traverseLevel1,
     prepareLevel2,
@@ -1179,6 +1188,7 @@ export class ViewGeometryExecution {
     this.#pack.cullInstances.requirePrepared();
     this.#pack.cullInstancesShadow.requirePrepared();
     this.#pack.instanceRevs.requirePrepared();
+    this.#pack.prepareLevel1Empty.requirePrepared();
     this.#pack.prepareLevel1.requirePrepared();
     this.#pack.traverseLevel1.requirePrepared();
     this.#pack.prepareLevel2.requirePrepared();
@@ -3798,7 +3808,8 @@ export class ViewGeometryExecution {
     consume: (first: boolean) => void,
     recovery = false,
     currentHzb?: GPUTextureView,
-    fuseRoute = false
+    fuseRoute = false,
+    gateIndirect?: Readonly<{ readonly buffer: GPUBuffer; readonly offsetBytes: number }>
   ): void {
     const frame = this.#frame;
     if (!frame || this.#destroyed) throw new Error("View geometry is not frozen for this frame");
@@ -3849,7 +3860,16 @@ export class ViewGeometryExecution {
         pass.setPipeline(pipe.requirePrepared());
         pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.traversal);
       };
-      encodePrep(this.#pack.prepareLevel1);
+      if (gateIndirect !== undefined) {
+        encodePrep(this.#pack.prepareLevel1Empty);
+        pass.setBindGroup(0, prepGroup);
+        pass.setBindGroup(1, this.#emptyGroup1);
+        pass.setBindGroup(2, this.#dispatchGroup);
+        pass.setPipeline(this.#pack.prepareLevel1.requirePrepared());
+        pass.dispatchWorkgroupsIndirect(gateIndirect.buffer, gateIndirect.offsetBytes);
+      } else {
+        encodePrep(this.#pack.prepareLevel1);
+      }
       encodeTrav(this.#pack.traverseLevel1);
       if (batch.needsLevel2) {
         encodePrep(this.#pack.prepareLevel2);

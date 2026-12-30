@@ -489,43 +489,54 @@ export class VsmAtlasRasterPass {
             }
           : undefined;
       const cullAuxBuffer = data.resources.vsmCullAux;
-      execution.selectBatches(command, (first) => {
-        data.publication.shadow.bounds.encode(
-          command,
-          data.frame.lightView,
-          allocationBuffer,
-          wpo,
-          cullAuxBuffer
-            ? {
-                buffer: cullAuxBuffer,
-                clipOriginExtent: data.frame.clipOriginExtent,
-                pagesPerAxis: data.resources.capabilities.virtualPagesPerAxis
-              }
-            : undefined
-        );
-        native!.encode(
-          command,
-          resolved.get(data.camera) as GPUBuffer,
-          () =>
-            beginNativeRenderPass(command, 199, {
-              label: "VSM/page-confined triangle raster",
-              colorAttachments: [],
-              depthStencilAttachment: {
-                view: resolveTextureView(resolved.get(atlas)),
-                depthLoadOp: "load",
-                depthStoreOp: "store"
-              }
-            }),
-          (pass, indirect) => {
-            pass.setPipeline(this.clearPipeline.requirePrepared());
-            pass.setBindGroup(0, clearGroup);
-            pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
-          },
-          first,
-          separatedHooks,
-          true
-        );
-      });
+      const dirtyGate =
+        data.resources.demandIndirect !== null
+          ? { buffer: data.resources.demandIndirect, offsetBytes: VSM_RESIDENCY_INDIRECT.dirtyCommit }
+          : undefined;
+      execution.selectBatches(
+        command,
+        (first) => {
+          data.publication.shadow.bounds.encode(
+            command,
+            data.frame.lightView,
+            allocationBuffer,
+            wpo,
+            cullAuxBuffer
+              ? {
+                  buffer: cullAuxBuffer,
+                  clipOriginExtent: data.frame.clipOriginExtent,
+                  pagesPerAxis: data.resources.capabilities.virtualPagesPerAxis
+                }
+              : undefined
+          );
+          native!.encode(
+            command,
+            resolved.get(data.camera) as GPUBuffer,
+            () =>
+              beginNativeRenderPass(command, 199, {
+                label: "VSM/page-confined triangle raster",
+                colorAttachments: [],
+                depthStencilAttachment: {
+                  view: resolveTextureView(resolved.get(atlas)),
+                  depthLoadOp: "load",
+                  depthStoreOp: "store"
+                }
+              }),
+            (pass, indirect) => {
+              pass.setPipeline(this.clearPipeline.requirePrepared());
+              pass.setBindGroup(0, clearGroup);
+              pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
+            },
+            first,
+            separatedHooks,
+            true
+          );
+        },
+        false,
+        undefined,
+        false,
+        dirtyGate
+      );
       const impostorAtlas = data.impostors ? this.graphics.impostorAtlas.bindings : null;
       if (data.impostors && impostorAtlas && data.publication.runtime.instanceCount > 0) {
         data.impostors.encodeVsmShadows(command.gpu_encoder, {
@@ -563,9 +574,15 @@ export class VsmAtlasRasterPass {
       }
       command.diagnostics?.geometryViewProduced(execution.refs, "shadow");
     });
+    const dirtyIndirect = graph.import_resource(
+      "VSM/selected dirty dispatch",
+      { kind: "imported" },
+      input.resources.demandIndirect!
+    );
     for (const id of [
       currentConstants,
       input.allocation,
+      dirtyIndirect,
       input.meshletWork,
       input.meshletBounds,
       pageTable,
@@ -591,11 +608,6 @@ export class VsmAtlasRasterPass {
       "VSM/content commit constants",
       { kind: "imported", label: "VSM content commit constants" },
       this.commitConstants
-    );
-    const dirtyIndirect = graph.import_resource(
-      "VSM/selected dirty dispatch",
-      { kind: "imported" },
-      input.resources.demandIndirect!
     );
     const commit = graph.add("VSM/commit complete dirty pages", input, (data, resolved, context) => {
       const command = context.encoder as GPUCommandContext;

@@ -133,6 +133,7 @@ interface SrcGiViewResources {
   prevPreExposure: number;
   ping: 0 | 1;
   hasHistory: boolean;
+  staticFrames: number;
   byteLength: number;
 }
 
@@ -910,7 +911,18 @@ export class SrcGiRuntime {
       }
     }
     const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
-    const cascadeDirGroups = fullCascadeWarmup ? 64 : cameraMoved || input.frameIndex < 12 ? 8 : 4;
+    if (fullCascadeWarmup || cameraMoved) {
+      res.staticFrames = 0;
+    } else {
+      res.staticFrames = Math.min(res.staticFrames + 1, 1024);
+    }
+    const cascadeDirGroups = fullCascadeWarmup
+      ? 64
+      : cameraMoved || input.frameIndex < 12
+        ? 8
+        : res.staticFrames < 8
+          ? 4
+          : 2;
     const c3GroupsX = Math.ceil(res.dims.c3W / 8);
     const c3GroupsY = Math.ceil(res.dims.c3H / 8);
     const c2GroupsX = Math.ceil(res.dims.c2W / 8);
@@ -991,6 +1003,7 @@ export class SrcGiRuntime {
   resetDiagnosticState(): void {
     for (const res of this.views.values()) {
       res.hasHistory = false;
+      res.staticFrames = 0;
     }
   }
 
@@ -1207,6 +1220,7 @@ export class SrcGiRuntime {
       prevPreExposure: 1.0,
       ping: 0,
       hasHistory: false,
+      staticFrames: 0,
       byteLength,
     };
   }
