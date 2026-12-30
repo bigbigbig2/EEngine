@@ -16,14 +16,21 @@ import type { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
 import {
+  SRC_GI_C1_INDIRECT_BYTES,
+  SRC_GI_C1_SCATTER_ARGS_OFFSET,
+  SRC_GI_C1_SORT_STATE_BYTES,
+  SRC_GI_C1_TRACE_ARGS_OFFSET,
   SRC_GI_OCT_SIZE,
   SRC_GI_PARAMS_BYTES,
   SRC_GI_PROBE_GEOMETRY_BYTES,
   SRC_GI_WORLD_OCT_SIZE,
   computeSrcGiGridDims,
+  srcGiBinC1Wgsl,
   srcGiPlaceProbesWgsl,
+  srcGiPrefixC1Wgsl,
   srcGiProbeAtrousShWgsl,
   srcGiReprojectC1Wgsl,
+  srcGiScatterC1Wgsl,
   srcGiShadeC1Wgsl,
   srcGiShadeC2Wgsl,
   srcGiShadeC3Wgsl,
@@ -31,9 +38,9 @@ import {
   srcGiTraceC1Wgsl,
   srcGiTraceC2Wgsl,
   srcGiTraceC3Wgsl,
-  srcGiTraceOnlyC1Wgsl,
   srcGiTraceOnlyC2Wgsl,
   srcGiTraceOnlyC3Wgsl,
+  srcGiTraceSortedC1Wgsl,
   type SrcGiGridDims,
 } from "../../shaders/gi/src_gi.js";
 
@@ -83,6 +90,12 @@ interface SrcGiCorePipelines {
   readonly c1G1: GPUBindGroupLayout;
   readonly reprojectC1: GPUComputePipeline;
   readonly reprojectC1G0: GPUBindGroupLayout;
+  readonly binC1: GPUComputePipeline;
+  readonly binC1G0: GPUBindGroupLayout;
+  readonly prefixC1: GPUComputePipeline;
+  readonly prefixC1G0: GPUBindGroupLayout;
+  readonly scatterC1: GPUComputePipeline;
+  readonly scatterC1G0: GPUBindGroupLayout;
   readonly shadeC3: GPUComputePipeline;
   readonly shadeC3G0: GPUBindGroupLayout;
   readonly shadeC3G1: GPUBindGroupLayout;
@@ -136,6 +149,10 @@ interface SrcGiViewResources {
   readonly c2ProbeGeometry: GPUBuffer;
   readonly c3ProbeGeometry: GPUBuffer;
   readonly traceHitsBuf: GPUBuffer;
+  readonly c1SortStateBuf: GPUBuffer;
+  readonly c1IndirectBuf: GPUBuffer;
+  readonly c1UnsortedBuf: GPUBuffer;
+  readonly c1SortedBuf: GPUBuffer;
   readonly envSh0Buf: GPUBuffer;
   readonly envSh1Buf: GPUBuffer;
   readonly envSh0ScratchBuf: GPUBuffer;
@@ -188,6 +205,18 @@ function compileCorePipelines(
     const reprojectC1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI reproject C1",
       code: srcGiReprojectC1Wgsl(),
+    }));
+    const binC1Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI bin C1",
+      code: srcGiBinC1Wgsl(),
+    }));
+    const prefixC1Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI prefix C1",
+      code: srcGiPrefixC1Wgsl(),
+    }));
+    const scatterC1Mod = lazyPipelineShaderModule(device, () => ({
+      label: "SRC-GI scatter C1",
+      code: srcGiScatterC1Wgsl(),
     }));
     const shadeC3Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI shade C3",
@@ -296,7 +325,37 @@ function compileCorePipelines(
         "SRC-GI/probeAtrousSh",
         priority
       ),
-    ]).then(([placeProbes, traceC3, traceC2, traceC1, reprojectC1, shadeC3, shadeC2, shadeC1, atrousSh]) => ({
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "SRC-GI/binC1",
+            layout: "auto",
+            compute: { module: binC1Mod(), entryPoint: "src_gi_bin_c1" },
+          }),
+        "SRC-GI/binC1",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "SRC-GI/prefixC1",
+            layout: "auto",
+            compute: { module: prefixC1Mod(), entryPoint: "src_gi_prefix_c1" },
+          }),
+        "SRC-GI/prefixC1",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "SRC-GI/scatterC1",
+            layout: "auto",
+            compute: { module: scatterC1Mod(), entryPoint: "src_gi_scatter_c1" },
+          }),
+        "SRC-GI/scatterC1",
+        priority
+      ),
+    ]).then(([placeProbes, traceC3, traceC2, traceC1, reprojectC1, shadeC3, shadeC2, shadeC1, atrousSh, binC1, prefixC1, scatterC1]) => ({
       placeProbes,
       placeG0: placeProbes.getBindGroupLayout(0),
       traceC3,
@@ -308,6 +367,12 @@ function compileCorePipelines(
       c1G1: traceC1.getBindGroupLayout(1),
       reprojectC1,
       reprojectC1G0: reprojectC1.getBindGroupLayout(0),
+      binC1,
+      binC1G0: binC1.getBindGroupLayout(0),
+      prefixC1,
+      prefixC1G0: prefixC1.getBindGroupLayout(0),
+      scatterC1,
+      scatterC1G0: scatterC1.getBindGroupLayout(0),
       shadeC3,
       shadeC3G0: shadeC3.getBindGroupLayout(0),
       shadeC3G1: shadeC3.getBindGroupLayout(1),
@@ -353,8 +418,8 @@ function compileCore8Pipelines(
       code: giMissingLeafFeedbackWgsl(srcGiTraceOnlyC2Wgsl(withWpo), partial),
     }));
     const c1Mod = lazyPipelineShaderModule(device, () => ({
-      label: `SRC-GI traceOnly C1 Core8 (${suffix})`,
-      code: giMissingLeafFeedbackWgsl(srcGiTraceOnlyC1Wgsl(withWpo), partial),
+      label: `SRC-GI traceSorted C1 Core8 (${suffix})`,
+      code: giMissingLeafFeedbackWgsl(srcGiTraceSortedC1Wgsl(withWpo), partial),
     }));
     pending = Promise.all([
       queue.run(
@@ -380,11 +445,11 @@ function compileCore8Pipelines(
       queue.run(
         () =>
           device.createComputePipelineAsync({
-            label: `SRC-GI/traceOnlyC1/Core8/${suffix}`,
+            label: `SRC-GI/traceSortedC1/Core8/${suffix}`,
             layout: "auto",
-            compute: { module: c1Mod(), entryPoint: "src_gi_trace_only_c1" },
+            compute: { module: c1Mod(), entryPoint: "src_gi_trace_sorted_c1" },
           }),
-        `SRC-GI/traceOnlyC1/Core8/${suffix}`,
+        `SRC-GI/traceSortedC1/Core8/${suffix}`,
         priority
       ),
     ]).then(([traceC3, traceC2, traceC1]) => ({
@@ -709,6 +774,19 @@ export class SrcGiRuntime {
       }
     }
     const isStaticCamera = !cameraMoved && !resetHist && input.lightingResponse === 0;
+    const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
+    if (fullCascadeWarmup || cameraMoved) {
+      res.staticFrames = 0;
+    } else {
+      res.staticFrames = Math.min(res.staticFrames + 1, 1024);
+    }
+    const cascadeDirGroups = fullCascadeWarmup
+      ? 64
+      : cameraMoved || input.frameIndex < 12
+        ? 8
+        : res.staticFrames < 8
+          ? 4
+          : 2;
 
     this.paramsF32.fill(0);
     this.paramsF32.set(res.prevViewProj, 0);
@@ -734,6 +812,7 @@ export class SrcGiRuntime {
     this.paramsF32[35] = useCore8 ? 1.0 : 0.0;
     this.paramsU32[36] = res.paddedRowVec4s >>> 0;
     this.paramsU32[37] = isStaticCamera ? 1 : 0;
+    this.paramsU32[38] = cascadeDirGroups >>> 0;
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SRC_GI_PARAMS_BYTES);
     if (input.preExposureBuffer !== undefined) {
       const prevExpBuf = resetHist
@@ -849,6 +928,38 @@ export class SrcGiRuntime {
       : null;
     const shadeC2G1 = useCore8 ? makeSharcGroup(core.shadeC2G1) : null;
 
+    const binC1G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.binC1G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.c1ProbeGeometry } },
+            { binding: 2, resource: { buffer: res.traceHitsBuf } },
+            { binding: 3, resource: { buffer: res.c1UnsortedBuf } },
+            { binding: 4, resource: { buffer: res.c1SortStateBuf } },
+          ],
+        })
+      : null;
+    const prefixC1G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.prefixC1G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.c1SortStateBuf } },
+            { binding: 1, resource: { buffer: res.c1UnsortedBuf } },
+            { binding: 2, resource: { buffer: res.c1IndirectBuf } },
+          ],
+        })
+      : null;
+    const scatterC1G0 = useCore8
+      ? this.bindGroups.create(this.device, {
+          layout: core.scatterC1G0,
+          entries: [
+            { binding: 0, resource: { buffer: res.c1SortStateBuf } },
+            { binding: 1, resource: { buffer: res.c1UnsortedBuf } },
+            { binding: 2, resource: { buffer: res.c1SortedBuf } },
+          ],
+        })
+      : null;
     const c1G0 = this.bindGroups.create(this.device, {
       layout: useCore8 ? core8Entry!.c1G0 : core.c1G0,
       entries: useCore8
@@ -856,6 +967,8 @@ export class SrcGiRuntime {
             { binding: 0, resource: { buffer: res.paramsBuf } },
             { binding: 1, resource: { buffer: res.c1ProbeGeometry } },
             { binding: 2, resource: { buffer: res.traceHitsBuf } },
+            { binding: 3, resource: { buffer: res.c1SortedBuf } },
+            { binding: 4, resource: { buffer: res.c1SortStateBuf } },
           ]
         : [
             { binding: 0, resource: { buffer: res.paramsBuf } },
@@ -1030,19 +1143,6 @@ export class SrcGiRuntime {
     computePass.setBindGroup(0, placeG0);
     computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
 
-    const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
-    if (fullCascadeWarmup || cameraMoved) {
-      res.staticFrames = 0;
-    } else {
-      res.staticFrames = Math.min(res.staticFrames + 1, 1024);
-    }
-    const cascadeDirGroups = fullCascadeWarmup
-      ? 64
-      : cameraMoved || input.frameIndex < 12
-        ? 8
-        : res.staticFrames < 8
-          ? 4
-          : 2;
     const c3GroupsX = Math.ceil(res.dims.c3W / 8);
     const c3GroupsY = Math.ceil(res.dims.c3H / 8);
     const c2GroupsX = Math.ceil(res.dims.c2W / 8);
@@ -1075,6 +1175,9 @@ export class SrcGiRuntime {
     }
     computePass.end();
 
+    if (useCore8) {
+      command.gpu_encoder.clearBuffer(res.c1SortStateBuf, 0, SRC_GI_C1_SORT_STATE_BYTES);
+    }
     const c1Pass = beginNativeComputePass(command.gpu_encoder, 241, {
       label: "GI/SRC-GI Reproj+C1",
     });
@@ -1085,10 +1188,19 @@ export class SrcGiRuntime {
     }
 
     if (useCore8) {
+      c1Pass.setPipeline(core.binC1);
+      c1Pass.setBindGroup(0, binC1G0!);
+      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+      c1Pass.setPipeline(core.prefixC1);
+      c1Pass.setBindGroup(0, prefixC1G0!);
+      c1Pass.dispatchWorkgroups(1, 1, 1);
+      c1Pass.setPipeline(core.scatterC1);
+      c1Pass.setBindGroup(0, scatterC1G0!);
+      c1Pass.dispatchWorkgroupsIndirect(res.c1IndirectBuf, SRC_GI_C1_SCATTER_ARGS_OFFSET);
       c1Pass.setPipeline(core8Entry!.traceC1);
       c1Pass.setBindGroup(0, c1G0);
       c1Pass.setBindGroup(1, core8C1G1!);
-      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+      c1Pass.dispatchWorkgroupsIndirect(res.c1IndirectBuf, SRC_GI_C1_TRACE_ARGS_OFFSET);
       c1Pass.setPipeline(core.shadeC1);
       c1Pass.setBindGroup(0, shadeC1G0!);
       c1Pass.setBindGroup(1, shadeC1G1);
@@ -1328,6 +1440,19 @@ export class SrcGiRuntime {
       Math.max(256, dims.c1Count * 64 * 16),
       GPUBufferUsage.STORAGE
     );
+    const c1SortStateBuf = makeBuf(
+      "SRC-GI/C1 sort state",
+      SRC_GI_C1_SORT_STATE_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    const c1IndirectBuf = makeBuf(
+      "SRC-GI/C1 sort indirect",
+      SRC_GI_C1_INDIRECT_BYTES,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    );
+    const c1SortRayBytes = Math.max(256, dims.c1Count * 64 * 4);
+    const c1UnsortedBuf = makeBuf("SRC-GI/C1 unsorted rays", c1SortRayBytes, GPUBufferUsage.STORAGE);
+    const c1SortedBuf = makeBuf("SRC-GI/C1 sorted rays", c1SortRayBytes, GPUBufferUsage.STORAGE);
 
     const paddedRowBytes = Math.ceil((dims.c1W * 16) / 256) * 256;
     const paddedRowVec4s = paddedRowBytes / 16;
@@ -1360,6 +1485,10 @@ export class SrcGiRuntime {
       c2ProbeGeometry,
       c3ProbeGeometry,
       traceHitsBuf,
+      c1SortStateBuf,
+      c1IndirectBuf,
+      c1UnsortedBuf,
+      c1SortedBuf,
       envSh0Buf,
       envSh1Buf,
       envSh0ScratchBuf,
@@ -1399,6 +1528,10 @@ export class SrcGiRuntime {
       res.c2ProbeGeometry.destroy();
       res.c3ProbeGeometry.destroy();
       res.traceHitsBuf.destroy();
+      res.c1SortStateBuf.destroy();
+      res.c1IndirectBuf.destroy();
+      res.c1UnsortedBuf.destroy();
+      res.c1SortedBuf.destroy();
       res.envSh0Buf.destroy();
       res.envSh1Buf.destroy();
       res.envSh0ScratchBuf.destroy();

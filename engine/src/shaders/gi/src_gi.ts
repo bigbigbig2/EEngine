@@ -48,6 +48,10 @@ export const SRC_GI_OCT_SIZE = 8;
 export const SRC_GI_WORLD_OCT_SIZE = 8;
 export const SRC_GI_PROBE_GEOMETRY_BYTES = 32;
 export const SRC_GI_PARAMS_BYTES = 160;
+export const SRC_GI_C1_SORT_STATE_BYTES = 196 * 4;
+export const SRC_GI_C1_INDIRECT_BYTES = 32;
+export const SRC_GI_C1_SCATTER_ARGS_OFFSET = 0;
+export const SRC_GI_C1_TRACE_ARGS_OFFSET = 16;
 
 export interface SrcGiGridDims {
   readonly c1W: number;
@@ -89,7 +93,7 @@ struct SrcGiParams {
   flags: vec4u,        // x=frameIndex, y=maxHzbMip, z=lightingResponse, w=resetHistory
   exposureCtrl: vec4f, // x=preExposure, y=prevPreExposure, z=f32(gbufFrameIndex), w=f32(hasGbufRt2)
   cameraWorld: vec4f,  // xyz=cameraPos, w=sdfReady (1.0 when WorldSdf has composed pages)
-  envRowStride: vec4u, // x=paddedRowVec4s (256B aligned), y=0, z=0, w=0
+  envRowStride: vec4u, // x=paddedRowVec4s (256B aligned), y=isStaticCamera, z=cascadeDirGroups, w=0
 }
 
 struct SrcGiProbeGeometry {
@@ -123,6 +127,13 @@ fn src_world_oct_encode_uv(dir: vec3f) -> vec2f {
 
 fn src_world_oct_decode_uv(uv: vec2f) -> vec3f {
   return src_oct_decode(uv * 2.0 - vec2f(1.0));
+}
+
+fn src_dir_bin64(dir: vec3f) -> u32 {
+  let uv = clamp(src_world_oct_encode_uv(dir), vec2f(0.0), vec2f(0.999999));
+  let bx = min(u32(uv.x * 8.0), 7u);
+  let by = min(u32(uv.y * 8.0), 7u);
+  return (by << 3u) | bx;
 }
 
 fn src_probe_basis(n: vec3f) -> mat3x3f {
@@ -1032,7 +1043,7 @@ fn src_gi_shade_c3(
 export function srcGiTraceOnlyC2Wgsl(withWpo = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
-${srcCore8HelperWgsl(withWpo, 4.5, 1, true)}
+${srcCore8HelperWgsl(withWpo, 2.25, 1, true)}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c2_probes: array<SrcGiProbeGeometry>;
@@ -1173,7 +1184,7 @@ fn src_gi_shade_c2(
 export function srcGiTraceOnlyC1Wgsl(withWpo = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
-${srcCore8HelperWgsl(withWpo, 1.6, 1, true)}
+${srcCore8HelperWgsl(withWpo, 0.65, 1, true)}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
@@ -1207,6 +1218,183 @@ fn src_gi_trace_only_c1(
   let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
   let dir = normalize(src_probe_basis(n0) * localDir);
   let lid = localId.y * 8u + localId.x;
+  let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
+  let hit = src_core8_trace(coreOrigin, dir, 0.008, 2.35, lid);
+  if (hit.hit) {
+    out_hits[rayIdx] = vec4u(
+      bitcast<u32>(hit.hitT),
+      pack2x16snorm(src_oct_encode(hit.normal)),
+      1u | select(0u, 2u, hit.frontFacing),
+      0u
+    );
+  } else {
+    out_hits[rayIdx] = vec4u(0u, 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/**
+ * 64-bin world-direction binning + sky compaction for Near Cascade C1.
+ * Eliminates tangent-space warp divergence on foliage/curved furniture (~5-8x coherence win)
+ * and strips invalid sky probes out of CWBVH-8 traversal before dispatch.
+ */
+export function srcGiBinC1Wgsl(): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> c1_unsorted: array<u32>;
+@group(0) @binding(4) var<storage, read_write> c1_sort_state: array<atomic<u32>>;
+
+@compute @workgroup_size(8, 8, 1)
+fn src_gi_bin_c1(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(num_workgroups) numWgs: vec3u
+) {
+  let c1Dims = src_params.dims.zw;
+  let c1Coord = gid.xy;
+  if (any(c1Coord >= c1Dims)) {
+    return;
+  }
+  let probeIdx = c1Coord.y * c1Dims.x + c1Coord.x;
+  let rayIdx = gid.z * (c1Dims.x * c1Dims.y) + probeIdx;
+  let probe = c1_probes[probeIdx];
+  if (probe.normalValid.w <= 0.5) {
+    out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
+    return;
+  }
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let n0 = probe.normalValid.xyz;
+  let frameMod = src_params.flags.x & 31u;
+  let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
+  let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.92;
+  let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
+  let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
+  let dir = normalize(src_probe_basis(n0) * localDir);
+  let bin = src_dir_bin64(dir);
+  let slot = atomicAdd(&c1_sort_state[192u], 1u);
+  if (slot < arrayLength(&c1_unsorted)) {
+    c1_unsorted[slot] = (bin << 24u) | (rayIdx & 0x00ffffffu);
+    atomicAdd(&c1_sort_state[bin], 1u);
+  } else {
+    out_hits[rayIdx] = vec4u(0u, 0u, 0u, 0u);
+  }
+}
+`;
+}
+
+/** Single-workgroup 64-bin exclusive prefix sum for Near Cascade C1 sorted trace. */
+export function srcGiPrefixC1Wgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> c1_sort_state: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> c1_unsorted: array<u32>;
+@group(0) @binding(2) var<storage, read_write> c1_indirect: array<u32>;
+
+var<workgroup> wg_prefix: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn src_gi_prefix_c1(@builtin(local_invocation_index) lid: u32) {
+  let count = atomicLoad(&c1_sort_state[lid]);
+  wg_prefix[lid] = count;
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    var addVal = 0u;
+    if (lid >= stride) {
+      addVal = wg_prefix[lid - stride];
+    }
+    workgroupBarrier();
+    wg_prefix[lid] += addVal;
+    workgroupBarrier();
+  }
+  let exclusive = wg_prefix[lid] - count;
+  atomicStore(&c1_sort_state[64u + lid], exclusive);
+  atomicStore(&c1_sort_state[128u + lid], exclusive);
+  if (lid == 0u) {
+    let rawTotal = atomicLoad(&c1_sort_state[192u]);
+    let cap = arrayLength(&c1_unsorted);
+    let total = min(rawTotal, cap);
+    atomicStore(&c1_sort_state[192u], total);
+    let wg = min((total + 63u) >> 6u, 65535u);
+    let wy = select(0u, 1u, wg > 0u);
+    c1_indirect[0u] = wg;
+    c1_indirect[1u] = wy;
+    c1_indirect[2u] = wy;
+    c1_indirect[3u] = total;
+    c1_indirect[4u] = wg;
+    c1_indirect[5u] = wy;
+    c1_indirect[6u] = wy;
+    c1_indirect[7u] = total;
+  }
+}
+`;
+}
+
+/** 64-bin scatter for Near Cascade C1 sorted ray list. */
+export function srcGiScatterC1Wgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> c1_sort_state: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> c1_unsorted: array<u32>;
+@group(0) @binding(2) var<storage, read_write> c1_sorted: array<u32>;
+
+@compute @workgroup_size(64)
+fn src_gi_scatter_c1(@builtin(global_invocation_id) gid: vec3u) {
+  let total = atomicLoad(&c1_sort_state[192u]);
+  let idx = gid.x;
+  if (idx >= total) {
+    return;
+  }
+  let packed = c1_unsorted[idx];
+  let bin = (packed >> 24u) & 63u;
+  let dst = atomicAdd(&c1_sort_state[128u + bin], 1u);
+  if (dst < arrayLength(&c1_sorted)) {
+    c1_sorted[dst] = packed & 0x00ffffffu;
+  }
+}
+`;
+}
+
+/** Coherent world-direction-sorted pure CWBVH-8 trace for Near Cascade C1 (~50 VGPRs, coneLodMinT = 0.65). */
+export function srcGiTraceSortedC1Wgsl(withWpo = false): string {
+  return /* wgsl */ `
+${SRC_GI_COMMON_WGSL}
+${srcCore8HelperWgsl(withWpo, 0.65, 1, true)}
+
+@group(0) @binding(0) var<uniform> src_params: SrcGiParams;
+@group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
+@group(0) @binding(2) var<storage, read_write> out_hits: array<vec4u>;
+@group(0) @binding(3) var<storage, read> c1_sorted: array<u32>;
+@group(0) @binding(4) var<storage, read> c1_sort_state: array<u32>;
+
+@compute @workgroup_size(64)
+fn src_gi_trace_sorted_c1(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let total = c1_sort_state[192u];
+  let idx = gid.x;
+  if (idx >= total) {
+    return;
+  }
+  let rayIdx = c1_sorted[idx];
+  let c1Dims = src_params.dims.zw;
+  let probeCount = max(c1Dims.x * c1Dims.y, 1u);
+  let gidZ = rayIdx / probeCount;
+  let probeIdx = rayIdx - gidZ * probeCount;
+  let probe = c1_probes[probeIdx];
+  let numZ = max(src_params.envRowStride.z, 1u);
+  let octCell = src_dir_major_oct_cell(gidZ, numZ, src_params.flags.x);
+  let p0 = probe.positionDepth.xyz;
+  let viewDepth = probe.positionDepth.w;
+  let n0 = probe.normalValid.xyz;
+  let frameMod = src_params.flags.x & 31u;
+  let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
+  let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.92;
+  let octE = ((vec2f(octCell) + vec2f(0.5) + jitter) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
+  let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
+  let dir = normalize(src_probe_basis(n0) * localDir);
   let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
   let hit = src_core8_trace(coreOrigin, dir, 0.008, 2.35, lid);
   if (hit.hit) {

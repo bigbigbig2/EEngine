@@ -285,6 +285,7 @@ export class RefractiveCausticsPass {
   private alphaContinuationPending: Promise<void> | null = null;
   private alphaContinuationKey = "";
   private lastStaticPhotonKey: string | null = null;
+  private staticPhotonAccumCount = 0;
   private alphaTelemetry: CausticsAlphaContinuationTelemetry = {
     active: false,
     maxPhotons: 0,
@@ -542,6 +543,7 @@ export class RefractiveCausticsPass {
   /** Strictly releases all GPU buffers (`0 B`) when no refractive casters are active. */
   releaseResources(immediate = false): void {
     this.lastStaticPhotonKey = null;
+    this.staticPhotonAccumCount = 0;
     this.retireAlphaContinuation();
     this.releaseTracked(this.zeroClosurePool,immediate);this.zeroClosurePool=null;
     this.releaseTracked(this.zeroFog,immediate);this.releaseTracked(this.zeroAir,immediate);this.releaseTracked(this.zeroAirTexture,immediate);this.zeroFog=null;this.zeroAir=null;this.zeroAirTexture=null;this.zeroAirSampler=null;
@@ -1398,6 +1400,7 @@ export class RefractiveCausticsPass {
       this.ensureResources(input.width, input.height, emitterChunks);
     if (accumBuf !== prevAccumBuf) {
       this.lastStaticPhotonKey = null;
+      this.staticPhotonAccumCount = 0;
     }
     const hasNormalRt2 = input.deferredRt2 != null && !input.revertSingleUnionGrid;
     const sourceLease=input.worldSourceLease??0;
@@ -1405,7 +1408,6 @@ export class RefractiveCausticsPass {
     const anyRectEmitter = emitters.some((emitter) => emitter.rectNormal !== undefined);
     const canCacheStaticPhotons =
       !worldRequested &&
-      !anyRectEmitter &&
       input.staticCacheKey !== undefined &&
       input.staticCacheKey.length > 0 &&
       !withWpo &&
@@ -1419,17 +1421,30 @@ export class RefractiveCausticsPass {
         String(finalGridDim),
         String(Number(hasNormalRt2)),
         String(Number(input.hasMaskedMaterials === true || input.coverageMaterials != null)),
-        String(input.preExposure),
         String(emitters.length)
       ];
       for (const e of emitters) {
+        const rectTag = e.rectNormal
+          ? `,${e.rectRightHalf?.[0]},${e.rectRightHalf?.[1]},${e.rectRightHalf?.[2]},${e.rectUpHalf?.[0]},${e.rectUpHalf?.[1]},${e.rectUpHalf?.[2]},${e.rectNormal[0]},${e.rectNormal[1]},${e.rectNormal[2]},${Number(e.rectTwoSided)}`
+          : "";
         parts.push(
-          `${e.origin[0]},${e.origin[1]},${e.origin[2]},${e.basisDir[0]},${e.basisDir[1]},${e.basisDir[2]},${e.spanU},${e.spanV},${e.maxTraceOrRangeM},${e.radiometry[0]},${e.radiometry[1]},${e.radiometry[2]},${Number(e.isPunctual)}`
+          `${e.origin[0]},${e.origin[1]},${e.origin[2]},${e.basisDir[0]},${e.basisDir[1]},${e.basisDir[2]},${e.spanU},${e.spanV},${e.maxTraceOrRangeM},${e.radiometry[0]},${e.radiometry[1]},${e.radiometry[2]},${Number(e.isPunctual)}${rectTag}`
         );
       }
       fullStaticPhotonKey = parts.join("|");
     }
-    const staticPhotonCacheHit = fullStaticPhotonKey !== null && this.lastStaticPhotonKey === fullStaticPhotonKey;
+    const targetStaticAccum = anyRectEmitter ? 4 : 1;
+    const staticKeyMatches = fullStaticPhotonKey !== null && this.lastStaticPhotonKey === fullStaticPhotonKey;
+    const staticPhotonCacheHit = staticKeyMatches && this.staticPhotonAccumCount >= targetStaticAccum;
+    const staticPhotonAccumContinue =
+      staticKeyMatches && !staticPhotonCacheHit && this.staticPhotonAccumCount > 0;
+    const nextStaticAccumCount = canCacheStaticPhotons
+      ? staticPhotonCacheHit
+        ? this.staticPhotonAccumCount
+        : staticPhotonAccumContinue
+          ? this.staticPhotonAccumCount + 1
+          : 1
+      : 1;
     const worldArena=this.ensureWorldArena(input.command,emitters,finalGridDim,sourceLease,input.worldPhotonBudgetBytes??0,thresholdCulledEmitterCount+culledIlluminatedCasterCount+(input.unsupportedWorldCasterCount??0));
     const mediumEntries=this.mediumBindings(input);
 
@@ -1464,15 +1479,18 @@ export class RefractiveCausticsPass {
           sunTanRadius: input.sunTanRadius,
           sourceHasAir: !!input.sourceAir,
           sourceClouds: input.sourceClouds,
+          accumCount: nextStaticAccumCount,
           emitters: batch
         },
         this.paramsData
       );
       input.command.writeBuffer(paramsBuf, 0, packed, 0, REFRACTIVE_CAUSTICS_PARAMS_BYTES);
     } else {
-    input.command.writeBuffer(indirectBuf, 0, CAUSTIC_INDIRECT_INIT.buffer, 0, CAUSTIC_INDIRECT_BYTES);
-    input.command.gpu_encoder.clearBuffer(accumBuf, 0, this.accumBytes);
-    input.command.gpu_encoder.clearBuffer(tileWordsBuf, 0, this.tileWordsBytes);
+    if (!staticPhotonAccumContinue) {
+      input.command.writeBuffer(indirectBuf, 0, CAUSTIC_INDIRECT_INIT.buffer, 0, CAUSTIC_INDIRECT_BYTES);
+      input.command.gpu_encoder.clearBuffer(accumBuf, 0, this.accumBytes);
+      input.command.gpu_encoder.clearBuffer(tileWordsBuf, 0, this.tileWordsBytes);
+    }
     if (alphaOwner === null && !hasMask) {
       this.alphaTelemetry = {
         active: false,
@@ -1486,8 +1504,11 @@ export class RefractiveCausticsPass {
       for (let base = 0, chunkIdx = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS, chunkIdx++) {
         const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
         const temporalCausticJitter = worldRequested || batch.some((emitter) => emitter.rectNormal !== undefined);
+        const jitterIndex = canCacheStaticPhotons
+          ? nextStaticAccumCount - 1
+          : (input.receiverFrameIndex ?? 0);
         const sampleSeed =
-          ((temporalCausticJitter ? (input.receiverFrameIndex ?? 0) : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
+          ((temporalCausticJitter ? jitterIndex : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
         const packed = packRefractiveCausticsParams(
           {
             viewProjection: input.viewProjection,
@@ -1504,6 +1525,7 @@ export class RefractiveCausticsPass {
             sunTanRadius: input.sunTanRadius,
             sourceHasAir: !!input.sourceAir,
             sourceClouds: input.sourceClouds,
+            accumCount: nextStaticAccumCount,
             emitters: batch
           },
           this.paramsData
@@ -1548,8 +1570,11 @@ export class RefractiveCausticsPass {
       for (let base = 0; base < emitters.length; base += REFRACTIVE_CAUSTICS_MAX_EMITTERS) {
         const batch = emitters.slice(base, base + REFRACTIVE_CAUSTICS_MAX_EMITTERS);
         const temporalCausticJitter = worldRequested || batch.some((emitter) => emitter.rectNormal !== undefined);
+        const jitterIndex = canCacheStaticPhotons
+          ? nextStaticAccumCount - 1
+          : (input.receiverFrameIndex ?? 0);
         const sampleSeed =
-          ((temporalCausticJitter ? (input.receiverFrameIndex ?? 0) : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
+          ((temporalCausticJitter ? jitterIndex : 0) ^ Math.imul(base, 0x9e3779b9)) >>> 0;
         const packed = packRefractiveCausticsParams(
           {
             viewProjection: input.viewProjection,
@@ -1566,6 +1591,7 @@ export class RefractiveCausticsPass {
             sunTanRadius: input.sunTanRadius,
             sourceHasAir: !!input.sourceAir,
             sourceClouds: input.sourceClouds,
+            accumCount: nextStaticAccumCount,
             emitters: batch
           },
           this.paramsData
@@ -1616,18 +1642,24 @@ export class RefractiveCausticsPass {
     }
     if (fullStaticPhotonKey !== null) {
       const committedKey = fullStaticPhotonKey;
+      const prevCount = staticPhotonAccumContinue ? this.staticPhotonAccumCount : 0;
       this.lastStaticPhotonKey = committedKey;
+      this.staticPhotonAccumCount = nextStaticAccumCount;
       (
         input.command as {
           readonly onAborted?: { addOne(cb: () => void): void };
         }
       ).onAborted?.addOne(() => {
-        if (this.lastStaticPhotonKey === committedKey) {
-          this.lastStaticPhotonKey = null;
+        if (this.lastStaticPhotonKey === committedKey && this.staticPhotonAccumCount === nextStaticAccumCount) {
+          this.staticPhotonAccumCount = prevCount;
+          if (prevCount === 0) {
+            this.lastStaticPhotonKey = null;
+          }
         }
       });
     } else {
       this.lastStaticPhotonKey = null;
+      this.staticPhotonAccumCount = 0;
     }
     }
 

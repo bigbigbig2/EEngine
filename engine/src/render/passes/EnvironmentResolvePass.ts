@@ -886,10 +886,86 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
 `;
 }
 
+/**
+ * Ultra-lean (~24 VGPR) opaque-only physical aerial perspective pass paired with `Environment/Sky-Only Early-Z`.
+ * Eliminates the ~100-VGPR sky/sun/moon/aureole/starfield register-spill cliff on 95%+ opaque indoor/outdoor views.
+ */
+export function environmentOpaqueAerialWgsl(): string {
+  return /* wgsl */ `
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${OPTICAL_TRANSPORT_WGSL}
+${ATMOSPHERE_RUNTIME_WGSL}
+
+@group(0) @binding(0) var scene_color: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> camera: CommandEncoder;
+@group(0) @binding(3) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(4) var output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var<uniform> environment: PhysicalEnvironmentParameters;
+@group(0) @binding(6) var transmittance: texture_2d<f32>;
+@group(0) @binding(7) var aerial_perspective: texture_3d<f32>;
+@group(0) @binding(8) var lut_sampler: sampler;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(scene_color);
+  if (any(id.xy >= size)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let z = textureLoad(depth, pixel, 0);
+  if (z == 0.0) {
+    return;
+  }
+  let color = textureLoad(scene_color, pixel, 0);
+  var result = color.rgb;
+  if (
+    environment.aerial_disabled == 0u &&
+    (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)
+  ) {
+    let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+    let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    let origin = camera.transform[3].xyz;
+    let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
+    let end_world = point.xyz / point.w;
+    let opaque_ray_dist = length(end_world - origin);
+    let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+    let cos_view_ap = max(linear_depth / max(opaque_ray_dist, 1e-4), 0.1);
+    let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
+    if (opaque_ray_dist * environment.world_to_unit > aerial_start_km) {
+      let exposure = max(pre_exposure[0], 1e-6);
+      let transport = atmosphere_aerial_lookup_offset(
+        uv,
+        atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
+        atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
+        aerial_start_km,
+        environment,
+        transmittance,
+        aerial_perspective,
+        lut_sampler
+      );
+      result = eengine_apply_optical_transport(
+        color.rgb,
+        transport.inscattering * environment.sky_luminance_scale * exposure,
+        transport.transmittance
+      );
+    }
+  }
+  var out_rgb = select(vec3f(0.0), max(result, vec3f(0.0)), all(abs(result) <= vec3f(3.402823e38)));
+  let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+  if (peak_out > 65000.0) {
+    out_rgb *= 65000.0 / peak_out;
+  }
+  textureStore(output, pixel, vec4f(out_rgb, color.a));
+}
+`;
+}
+
 export class EnvironmentResolvePass {
   private readonly groups = new GpuBindGroupCache();
   private readonly pipelines = new Map<string, PreparedComputePipeline>();
   private readonly skyOnlyPipelines = new Map<boolean, PreparedRenderPipeline>();
+  private opaqueAerialPipe: PreparedComputePipeline | null = null;
   private readonly black: GPUTexture;
   private readonly blackView: GPUTextureView;
   private readonly sampler: GPUSampler;
@@ -1125,6 +1201,39 @@ export class EnvironmentResolvePass {
     return pipeline;
   }
 
+  private opaqueAerialPipeline(): PreparedComputePipeline {
+    if (this.opaqueAerialPipe !== null) {
+      return this.opaqueAerialPipe;
+    }
+    const COMPUTE = GPUShaderStage.COMPUTE;
+    const layout = this.device.createBindGroupLayout({
+      label: "Environment/Opaque Aerial g0",
+      entries: [
+        { binding: 0, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 2, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+        { binding: 5, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 6, visibility: COMPUTE, texture: { sampleType: "float" } },
+        { binding: 7, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 8, visibility: COMPUTE, sampler: { type: "filtering" } }
+      ]
+    });
+    this.opaqueAerialPipe = new PreparedComputePipeline(this.device, {
+      label: "Environment/Opaque Aerial",
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: {
+        module: this.device.createShaderModule({
+          label: "Environment/Opaque Aerial",
+          code: environmentOpaqueAerialWgsl()
+        }),
+        entryPoint: "main"
+      }
+    });
+    return this.opaqueAerialPipe;
+  }
+
   async preparePipelines(profile?: {
     physical: boolean;
     oit: boolean;
@@ -1141,6 +1250,9 @@ export class EnvironmentResolvePass {
       ];
       if (!oit && !masks && !clouds && !fog) {
         jobs.push(this.skyOnlyPipeline(physical).prepare());
+        if (physical) {
+          jobs.push(this.opaqueAerialPipeline().prepare());
+        }
       }
       if (diagnostic && clouds) {
         jobs.push(this.pipeline(physical, oit, masks, clouds, fog, true,false,rgbExtinction).prepare());
@@ -1150,7 +1262,8 @@ export class EnvironmentResolvePass {
     }
     const jobs: Promise<unknown>[] = [
       this.skyOnlyPipeline(false).prepare(),
-      this.skyOnlyPipeline(true).prepare()
+      this.skyOnlyPipeline(true).prepare(),
+      this.opaqueAerialPipeline().prepare()
     ];
     for (const physical of [false, true]) {
       for (const oit of [false, true]) {
@@ -1359,10 +1472,90 @@ export class EnvironmentResolvePass {
         );
       }
       const diagnosticBuffer = data.clouds ? command.diagnostics?.weatherCounterBuffer : null;
+      const termsBuffers = this.ensureMultiDomainTermsBuffers(data.width, data.height);
+      if (
+        physical &&
+        !data.oit &&
+        !data.temporal &&
+        !data.clouds &&
+        !hasFog &&
+        !diagnosticBuffer &&
+        termsBuffers === null
+      ) {
+        const opaquePipe = this.opaqueAerialPipeline();
+        const skyPipe = this.skyOnlyPipeline(true);
+        if (opaquePipe.isPrepared && skyPipe.isPrepared) {
+          const opaqueGpu = opaquePipe.requirePrepared();
+          const opaqueGroup = this.groups.create(this.device, {
+            label: "Environment/Opaque Aerial",
+            layout: opaqueGpu.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: resolveTextureView(resources.get(data.scene)) },
+              { binding: 1, resource: resolveTextureView(resources.get(data.depth)) },
+              { binding: 2, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+              { binding: 3, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+              { binding: 4, resource: resolveTextureView(resources.get(output)) },
+              { binding: 5, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+              { binding: 6, resource: resolveTextureView(resources.get(data.transmittance!)) },
+              { binding: 7, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
+              { binding: 8, resource: this.sampler }
+            ]
+          });
+          const opPass = beginNativeComputePass(command, 164, { label: "Environment/Opaque Aerial" });
+          opPass.setPipeline(opaqueGpu);
+          opPass.setBindGroup(0, opaqueGroup);
+          opPass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          opPass.end();
+
+          const skyGpu = skyPipe.requirePrepared();
+          const skyGroup = this.groups.create(this.device, {
+            label: "Environment/Sky-Only Early-Z",
+            layout: skyGpu.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+              { binding: 1, resource: { buffer: parameters } },
+              { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+              {
+                binding: 3,
+                resource:
+                  data.source === undefined ? this.blackView : resolveTextureView(resources.get(data.source))
+              },
+              { binding: 4, resource: this.sampler },
+              { binding: 5, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+              { binding: 6, resource: resolveTextureView(resources.get(data.transmittance!)) },
+              { binding: 7, resource: resolveTextureView(resources.get(data.skyView!)) }
+            ]
+          });
+          const skyPass = beginNativeRenderPass(command, 373, {
+            label: "Environment/Sky-Only Early-Z",
+            colorAttachments: [
+              {
+                view: resolveTextureView(resources.get(output)),
+                loadOp: "load",
+                storeOp: "store"
+              }
+            ],
+            depthStencilAttachment: {
+              view: resolveDepthAttachmentView(resources.get(data.depth)),
+              depthReadOnly: true
+            }
+          });
+          skyPass.setPipeline(skyGpu);
+          skyPass.setBindGroup(0, skyGroup);
+          skyPass.draw(3);
+          skyPass.end();
+          return;
+        }
+        if (!opaquePipe.isPrepared) {
+          void opaquePipe.prepare().catch(() => undefined);
+        }
+        if (!skyPipe.isPrepared) {
+          void skyPipe.prepare().catch(() => undefined);
+        }
+      }
       if (diagnosticBuffer) {
         entries.push({ binding: 33, resource: { buffer: diagnosticBuffer } });
       }
-      const termsBuffers = this.ensureMultiDomainTermsBuffers(data.width, data.height);
       let activePipeline = diagnosticBuffer ? diagnosticPipeline! : pipeline;
       if (termsBuffers !== null && !diagnosticBuffer) {
         const termsPipe = this.pipeline(

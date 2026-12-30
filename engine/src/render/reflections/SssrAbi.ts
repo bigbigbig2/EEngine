@@ -740,10 +740,9 @@ export function planSssrCapacity(
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
   const hitLightChunkSize=sharedTransport?reflectionSharedChunkSize(admittedSharedChunkSize):REFL_HITLIGHT_CHUNK_SIZE;
   const texChunkCap=Math.min(rayQueueCapacity,hitLightChunkSize);
-  // Reflection owns only the true compact first-hit endpoint/identity and
-  // actual args. Native, source height and primary/continuation rays are
-  // already charged to the shared physical transport owner.
-  const hitWorkBytes = Math.max(rayAndMissBytes,texChunkCap*32);
+  // Reflection owns the 16 B/ray compact world-hit handoff buffer (WorldTraceCore8 -> WorldShadeCore8)
+  // aliased with chunked HitLight scratch and A-Trous L2.
+  const hitWorkBytes = Math.max(rayQueueCapacity * 16, texChunkCap * 32);
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
   const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
   if (

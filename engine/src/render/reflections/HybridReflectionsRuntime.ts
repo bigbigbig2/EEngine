@@ -34,7 +34,8 @@ import {
   reflPlanSecondaryBatchesWgsl,
   reflPrepareWorldArgsWgsl,
   reflTraceHizGeomWgsl,
-  reflWorldTraceShadeCore8Wgsl
+  reflWorldTraceCore8Wgsl,
+  reflWorldShadeCore8Wgsl
 } from "../../shaders/reflections/refl_intersect.js";
 import {
   reflAtrousWgsl,
@@ -284,7 +285,8 @@ interface HybridReflectionsPrograms {
   readonly traceHizG3Layout: GPUBindGroupLayout;
   readonly prepareWorldG0Layout: GPUBindGroupLayout;
   readonly compact64G0Layout: GPUBindGroupLayout;
-  readonly worldCore8G0Layout: GPUBindGroupLayout;
+  readonly worldTraceG0Layout: GPUBindGroupLayout;
+  readonly worldShadeG0Layout: GPUBindGroupLayout;
   readonly sharcReadLayout: GPUBindGroupLayout;
   readonly shadeG2Layouts: Readonly<Record<OpticalProfile, GPUBindGroupLayout>>;
   readonly shadeG3Layout: GPUBindGroupLayout;
@@ -596,8 +598,23 @@ export class HybridReflectionsRuntime {
         label: "Refl/compact64Bin g0",
         entries: [uniform(0), uniform(1), storage(2, false), storage(3, true), storage(4, true)]
       });
-      const worldCore8G0Layout = device.createBindGroupLayout({
-        label: "Refl/worldCore8 g0",
+      const worldTraceG0Layout = device.createBindGroupLayout({
+        label: "Refl/worldTraceCore8 g0",
+        entries: [
+          uniform(0),
+          uniform(1),
+          storage(2, false),
+          sampled(3, "unfilterable-float"),
+          sampled(4, "uint"),
+          sampled(5, "depth"),
+          sampled(6, "uint"),
+          storage(7, false),
+          storage(8, false),
+          storage(9, true)
+        ]
+      });
+      const worldShadeG0Layout = device.createBindGroupLayout({
+        label: "Refl/worldShadeCore8 g0",
         entries: [
           uniform(0),
           uniform(1),
@@ -608,7 +625,8 @@ export class HybridReflectionsRuntime {
           sampled(6, "depth"),
           sampled(7, "uint"),
           storage(8, true),
-          storage(9, true)
+          storage(9, true),
+          storage(10, false)
         ]
       });
       const sharcReadLayout = device.createBindGroupLayout({
@@ -745,7 +763,8 @@ export class HybridReflectionsRuntime {
         traceHizG3Layout,
         prepareWorldG0Layout,
         compact64G0Layout,
-        worldCore8G0Layout,
+        worldTraceG0Layout,
+        worldShadeG0Layout,
         sharcReadLayout,
         shadeG2Layouts,
         shadeG3Layout,shadeG3FogLayout,
@@ -790,11 +809,19 @@ export class HybridReflectionsRuntime {
 
   private readonly traceHizPipes = new Map<string, GPUComputePipeline>();
   private readonly traceHizPending = new Map<string, Promise<GPUComputePipeline>>();
-  private readonly worldCore8Pipes = new Map<
+  private readonly worldTraceCore8Pipes = new Map<
     string,
     { readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }
   >();
-  private readonly worldCore8Pending = new Map<
+  private readonly worldTraceCore8Pending = new Map<
+    string,
+    Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }>
+  >();
+  private readonly worldShadeCore8Pipes = new Map<
+    string,
+    { readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }
+  >();
+  private readonly worldShadeCore8Pending = new Map<
     string,
     Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }>
   >();
@@ -852,24 +879,20 @@ export class HybridReflectionsRuntime {
     return pending;
   }
 
-  private prepareWorldCore8(
-    profile: OpticalProfile,
-    hasSharc: boolean,
+  private prepareWorldTraceCore8(
     withWpo = false,
     partial = false
   ): Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }> {
-    const key = `${profile}/${Number(hasSharc)}/${Number(withWpo)}/${Number(partial)}`;
-    const ready = this.worldCore8Pipes.get(key);
+    const key = `${Number(withWpo)}/${Number(partial)}`;
+    const ready = this.worldTraceCore8Pipes.get(key);
     if (ready) {
       return Promise.resolve(ready);
     }
-    let pending = this.worldCore8Pending.get(key);
+    let pending = this.worldTraceCore8Pending.get(key);
     if (pending) {
       return pending;
     }
-    const air = profile !== "none";
-    const fog = profile.startsWith("cloud");
-    const label = `HybridRefl/WorldCore8/${key}`;
+    const label = `HybridRefl/WorldTraceCore8/${key}`;
     const g1Layout = this.device.createBindGroupLayout({
       label: `${label}/g1`,
       entries: [
@@ -881,19 +904,68 @@ export class HybridReflectionsRuntime {
         ...core8WindLayout(withWpo)
       ]
     });
-    const code = reflWorldTraceShadeCore8Wgsl(
+    const code = reflWorldTraceCore8Wgsl(withWpo, partial);
+    const layout = this.device.createPipelineLayout({
+      label,
+      bindGroupLayouts: [this.programs.worldTraceG0Layout, g1Layout]
+    });
+    pending = PipelineCompilationQueue.forDevice(this.device)
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label,
+            layout,
+            compute: { module: this.device.createShaderModule({ label, code }), entryPoint: "main" }
+          }),
+        label,
+        PipelineCompilationPriority.Normal
+      )
+      .then((pipeline) => {
+        const entry = { pipeline, g1Layout };
+        this.worldTraceCore8Pipes.set(key, entry);
+        return entry;
+      });
+    this.worldTraceCore8Pending.set(key, pending);
+    void pending.catch(() => {
+      if (this.worldTraceCore8Pending.get(key) === pending) {
+        this.worldTraceCore8Pending.delete(key);
+      }
+    });
+    return pending;
+  }
+
+  private prepareWorldShadeCore8(
+    profile: OpticalProfile,
+    hasSharc: boolean,
+    withWpo = false
+  ): Promise<{ readonly pipeline: GPUComputePipeline; readonly g1Layout: GPUBindGroupLayout }> {
+    const key = `${profile}/${Number(hasSharc)}/${Number(withWpo)}`;
+    const ready = this.worldShadeCore8Pipes.get(key);
+    if (ready) {
+      return Promise.resolve(ready);
+    }
+    let pending = this.worldShadeCore8Pending.get(key);
+    if (pending) {
+      return pending;
+    }
+    const air = profile !== "none";
+    const fog = profile.startsWith("cloud");
+    const label = `HybridRefl/WorldShadeCore8/${key}`;
+    const g1Layout = this.device.createBindGroupLayout({
+      label: `${label}/g1`,
+      entries: [storage(0, false), storage(1, false), uniform(2), ...core8WindLayout(withWpo)]
+    });
+    const code = reflWorldShadeCore8Wgsl(
       air,
       fog,
       profile === "cloud-rgb",
       profile === "cloud-incident",
-      hasSharc,
-      withWpo,
-      partial
+      hasSharc
     );
     const layout = this.device.createPipelineLayout({
       label,
       bindGroupLayouts: [
-        this.programs.worldCore8G0Layout,
+        this.programs.worldShadeG0Layout,
         g1Layout,
         this.programs.shadeG2Layouts[profile],
         hasSharc ? this.programs.sharcReadLayout : this.programs.emptyLayout
@@ -912,16 +984,28 @@ export class HybridReflectionsRuntime {
       )
       .then((pipeline) => {
         const entry = { pipeline, g1Layout };
-        this.worldCore8Pipes.set(key, entry);
+        this.worldShadeCore8Pipes.set(key, entry);
         return entry;
       });
-    this.worldCore8Pending.set(key, pending);
+    this.worldShadeCore8Pending.set(key, pending);
     void pending.catch(() => {
-      if (this.worldCore8Pending.get(key) === pending) {
-        this.worldCore8Pending.delete(key);
+      if (this.worldShadeCore8Pending.get(key) === pending) {
+        this.worldShadeCore8Pending.delete(key);
       }
     });
     return pending;
+  }
+
+  private prepareWorldCore8(
+    profile: OpticalProfile,
+    hasSharc: boolean,
+    withWpo = false,
+    partial = false
+  ): Promise<void> {
+    return Promise.all([
+      this.prepareWorldTraceCore8(withWpo, partial),
+      this.prepareWorldShadeCore8(profile, hasSharc, withWpo)
+    ]).then(() => undefined);
   }
   private compileStage(
     stage: Stage,
@@ -1546,7 +1630,7 @@ export class HybridReflectionsRuntime {
         Math.max(8, capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const hitWorkBytes = Math.max(capacity.rayQueueCapacity * REFL_RAY_ENTRY_BYTES, hlChunkCap*32);
+      const hitWorkBytes = Math.max(capacity.rayQueueCapacity * 16, hlChunkCap * 32);
       const hitWorkBuf = makeBuf(
         "miss scratch / current compact first-hit receipt / A-Trous L2",
         hitWorkBytes,
@@ -1734,8 +1818,9 @@ export class HybridReflectionsRuntime {
     if (!this.traceHizPipes.has(traceHizKey)) {
       void this.prepareTraceHiz(opticalProfile, hasSharcData).catch(() => undefined);
     }
-    const worldCore8Key = `${opticalProfile}/${Number(hasSharcData)}/${Number(withWpo)}/${Number(partial)}`;
-    if (cwbvhReady && !this.worldCore8Pipes.has(worldCore8Key)) {
+    const worldTraceKey = `${Number(withWpo)}/${Number(partial)}`;
+    const worldShadeKey = `${opticalProfile}/${Number(hasSharcData)}/${Number(withWpo)}`;
+    if (cwbvhReady && (!this.worldTraceCore8Pipes.has(worldTraceKey) || !this.worldShadeCore8Pipes.has(worldShadeKey))) {
       void this.prepareWorldCore8(opticalProfile, hasSharcData, withWpo, partial).catch(() => undefined);
     }
 
@@ -1746,7 +1831,8 @@ export class HybridReflectionsRuntime {
     const scatterPipe = this.programs.pipelines.scatter;
     const traceHizPipe = this.traceHizPipes.get(traceHizKey) ?? this.traceHizPipes.get(`${opticalProfile}/0`);
     const traceHizUsesSharc = traceHizPipe !== undefined && traceHizPipe === this.traceHizPipes.get(`${opticalProfile}/1`);
-    const worldCore8Entry = cwbvhReady ? this.worldCore8Pipes.get(worldCore8Key) : undefined;
+    const worldTraceEntry = cwbvhReady ? this.worldTraceCore8Pipes.get(worldTraceKey) : undefined;
+    const worldShadeEntry = cwbvhReady ? this.worldShadeCore8Pipes.get(worldShadeKey) : undefined;
     const prepareWorldPipe = this.programs.pipelines.prepareWorldArgs;
     const compact64Pipe = this.programs.pipelines.compact64Bin;
     const denoisePipe = this.programs.pipelines.denoise;
@@ -1772,13 +1858,21 @@ export class HybridReflectionsRuntime {
       throw new Error("Hybrid Reflections core pipeline was not prepared");
     }
 
-    const worldG1 =
-      cwbvhReady && worldCore8Entry !== undefined && pending.command !== undefined
-        ? shadowQuery!.encodeInlineCore8ShadowGroup(pending.command, worldCore8Entry.g1Layout, {
+    const worldTraceG1 =
+      cwbvhReady && worldTraceEntry !== undefined && pending.command !== undefined
+        ? shadowQuery!.encodeInlineCore8ShadowGroup(pending.command, worldTraceEntry.g1Layout, {
             smoothNormals: true
           })
         : null;
-    const route = { cwbvh: worldG1 !== null && worldCore8Entry !== undefined, sdf: false, flags: Number(worldG1 !== null && worldCore8Entry !== undefined) << 1 };
+    const worldShadeG1 =
+      cwbvhReady && worldShadeEntry !== undefined && pending.command !== undefined
+        ? shadowQuery!.encodeInlineCore8ShadeGroup(pending.command, worldShadeEntry.g1Layout, {
+            smoothNormals: true
+          })
+        : null;
+    const worldCwbvhActive =
+      worldTraceG1 !== null && worldShadeG1 !== null && worldTraceEntry !== undefined && worldShadeEntry !== undefined;
+    const route = { cwbvh: worldCwbvhActive, sdf: false, flags: Number(worldCwbvhActive) << 1 };
     pending.screenCurrentReady = true;
     this.packFrame(pending, route.flags);
     recordNativeFact(encoder, "refl.currentScreenCurrentReady", 1);
@@ -1990,9 +2084,26 @@ export class HybridReflectionsRuntime {
         { binding: 4, resource: { buffer: set.rayAndMissBuf } }
       ]
     });
-    const worldCore8G0 = route.cwbvh
+    const worldTraceG0 = route.cwbvh
       ? this.groups.create(this.device, {
-          layout: this.programs.worldCore8G0Layout,
+          layout: this.programs.worldTraceG0Layout,
+          entries: [
+            { binding: 0, resource: { buffer: set.uniform } },
+            { binding: 1, resource: { buffer: set.args } },
+            { binding: 2, resource: { buffer: set.rayAndMissBuf } },
+            { binding: 3, resource: this.view(input.gbufRt1) },
+            { binding: 4, resource: this.view(input.gbufRt2) },
+            { binding: 5, resource: this.view(input.depth) },
+            { binding: 6, resource: reflectionLobes },
+            { binding: 7, resource: { buffer: set.rawAndAux } },
+            { binding: 8, resource: { buffer: set.secondaryBase } },
+            { binding: 9, resource: { buffer: set.hitWorkBuf } }
+          ]
+        })
+      : null;
+    const worldShadeG0 = route.cwbvh
+      ? this.groups.create(this.device, {
+          layout: this.programs.worldShadeG0Layout,
           entries: [
             { binding: 0, resource: { buffer: set.uniform } },
             { binding: 1, resource: { buffer: set.args } },
@@ -2003,7 +2114,8 @@ export class HybridReflectionsRuntime {
             { binding: 6, resource: this.view(input.depth) },
             { binding: 7, resource: reflectionLobes },
             { binding: 8, resource: { buffer: set.rawAndAux } },
-            { binding: 9, resource: { buffer: set.secondaryBase } }
+            { binding: 9, resource: { buffer: set.secondaryBase } },
+            { binding: 10, resource: { buffer: set.hitWorkBuf } }
           ]
         })
       : null;
@@ -2027,11 +2139,23 @@ export class HybridReflectionsRuntime {
         }
         traceHizPass.end();
 
-        if (route.cwbvh && worldCore8Entry !== undefined && worldCore8G0 !== null && worldG1 !== null) {
+        if (
+          route.cwbvh &&
+          worldTraceEntry !== undefined &&
+          worldShadeEntry !== undefined &&
+          worldTraceG0 !== null &&
+          worldShadeG0 !== null &&
+          worldTraceG1 !== null &&
+          worldShadeG1 !== null
+        ) {
           const worldPass = beginNativeComputePass(encoder, 392, { label: "Refl/WorldTraceShadeCore8" });
-          worldPass.setPipeline(worldCore8Entry.pipeline);
-          worldPass.setBindGroup(0, worldCore8G0);
-          worldPass.setBindGroup(1, worldG1);
+          worldPass.setPipeline(worldTraceEntry.pipeline);
+          worldPass.setBindGroup(0, worldTraceG0);
+          worldPass.setBindGroup(1, worldTraceG1);
+          worldPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);
+          worldPass.setPipeline(worldShadeEntry.pipeline);
+          worldPass.setBindGroup(0, worldShadeG0);
+          worldPass.setBindGroup(1, worldShadeG1);
           worldPass.setBindGroup(2, shadeG2);
           worldPass.setBindGroup(3, hasSharcData && sharcReadGroup ? sharcReadGroup : this.emptyBindGroup);
           worldPass.dispatchWorkgroupsIndirect(set.args, REFL_CWBVH_ARGS_OFFSET);

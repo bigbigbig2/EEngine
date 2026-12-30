@@ -100,6 +100,7 @@ export interface RefractiveCausticsParamsInput {
   readonly sourceClouds?:boolean;
   readonly sunTanRadius?:number;
   readonly flags?: number;
+  readonly accumCount?: number;
   readonly emitters?: readonly RefractiveCausticEmitterGpuJob[];
   // Legacy single-emitter fields retained for compatibility:
   readonly lightOrigin?: readonly [number, number, number];
@@ -167,7 +168,8 @@ export function packRefractiveCausticsParams(
   u32[42] = (input.flags ?? 0) >>> 0;
   u32[43] = (input.sampleSeed??0)>>>0;
   u32[44]=(input.sourceJobBase??0)>>>0;u32[45]=(input.sourceLease??0)>>>0;
-  f32[46]=input.sunTanRadius??0.00465;u32[47]=Number(input.sourceHasAir===true)|(Number(input.sourceClouds===true)<<1);
+  const accumDiv = Math.min(Math.max(input.accumCount ?? 1, 1), 255) >>> 0;
+  f32[46]=input.sunTanRadius??0.00465;u32[47]=(Number(input.sourceHasAir===true)|(Number(input.sourceClouds===true)<<1)|(accumDiv<<8))>>>0;
 
   for (let i = 0; i < emitterCount; i++) {
     const e = fallbackEmitters[i]!;
@@ -2212,7 +2214,8 @@ fn main(
     textureStore(hdr_out, pixel_coord, base_hdr);
     return;
   }
-  let filtered_irr = accum_irr / weight_sum;
+  let accum_div = f32(max((params.world_meta.w >> 8u) & 255u, 1u));
+  let filtered_irr = accum_irr / (weight_sum * accum_div);
   if (max(filtered_irr.r, max(filtered_irr.g, filtered_irr.b)) <= 1.0e-6) {
     textureStore(hdr_out, pixel_coord, base_hdr);
     return;
