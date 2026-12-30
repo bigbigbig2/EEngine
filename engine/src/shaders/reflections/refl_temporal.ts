@@ -278,11 +278,11 @@ fn candidate(
   let revert_fast_bilinear = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-fast-bilinear"]}u) != 0u;
 
   // M4 Task 5 / M6 Anti-Diffusion Bijection: use exact 1-tap nearest ONLY when truly stationary (v_eff < 0.05 px)
-  // or sub-pixel aligned (< 0.03 px) so static mirrors keep 100% MTF50 while moving glossy floors NEVER quantize
-  // sub-pixel virtual velocities into integer-stepped S-shaped waves across periodic reflected verticals!
-  let prefer_nearest = !revert_anti_diff && rate_u == 1u && select(
+  // or sub-pixel aligned (< 0.03 px) so static mirrors keep 100% MTF50 and half-res (rate_u == 2) static frames
+  // avoid 4x redundant bilinear history lookups when coordinate is already centered on nearest!
+  let prefer_nearest = !revert_anti_diff && select(
     v_eff_px < 0.05 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.03)),
-    curr_alpha < 0.0225 || v_eff_px < 1.25 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.16)),
+    rate_u == 1u && (curr_alpha < 0.0225 || v_eff_px < 1.25 || all(abs(coordinate - vec2f(nearest)) < vec2f(0.16))),
     revert_fast_bilinear
   );
   if (prefer_nearest) {
@@ -1404,7 +1404,8 @@ fn main(
       wg_hd_f16[lane] = pack2x16float(vec2f(clamp(hit_dist, 0.0, 65000.0), 0.0)) & 0xffffu;
     }
     if (center_packed != REFL_RADIANCE_INVALID) {
-      full_px = refl_work_to_full_pixel(work_xy,refl_current_work_sub(work_xy));
+      let c_sub = refl_current_work_sub(work_xy);
+      full_px = refl_work_to_full_pixel(work_xy, c_sub);
       surf = refl_denoise_read_surface(full_px);
       if (surf.eligible) {
         curr_r = sqrt(max(surf.alpha, 0.0));
@@ -1412,7 +1413,7 @@ fn main(
         wg_at_rad[inner_slot] = center_packed;
         wg_at_z[inner_slot] = surf.z;
         wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
-        wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
+        wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u) | ((c_sub & 3u) << 18u);
         if (curr_r > 0.04 || is_stoch_b2) {
           let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
           let h_dims = refl_half_dims();
@@ -1492,14 +1493,15 @@ fn main(
       if (hx >= 0 && hx <= work_max.x && hy >= 0 && hy <= work_max.y) {
         let h_rad = atrous_read(vec2i(hx, hy));
         if (h_rad != REFL_RADIANCE_INVALID) {
-          let h_fpx = refl_work_to_full_pixel(vec2u(u32(hx), u32(hy)),refl_current_work_sub(vec2u(u32(hx), u32(hy))));
+          let h_sub = refl_current_work_sub(vec2u(u32(hx), u32(hy)));
+          let h_fpx = refl_work_to_full_pixel(vec2u(u32(hx), u32(hy)), h_sub);
           let hs = refl_denoise_read_surface(h_fpx);
           if (hs.eligible) {
             let hr = sqrt(max(hs.alpha, 0.0));
             wg_at_rad[h_slot] = h_rad;
             wg_at_z[h_slot] = hs.z;
             wg_at_n[h_slot] = pack2x16snorm(clamp(deferred_oct_encode(hs.normal), vec2f(-1.0), vec2f(1.0)));
-            wg_at_meta[h_slot] = (u32(round(clamp(hr, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((hs.lobe & 1u) << 16u) | (1u << 17u);
+            wg_at_meta[h_slot] = (u32(round(clamp(hr, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((hs.lobe & 1u) << 16u) | (1u << 17u) | ((h_sub & 3u) << 18u);
           } else {
             wg_at_rad[h_slot] = REFL_RADIANCE_INVALID;
             wg_at_meta[h_slot] = 0u;
@@ -1578,7 +1580,7 @@ fn main(
             continue;
           }
           let nx = pixel.x + ox;
-          let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)),refl_current_work_sub(vec2u(u32(nx), u32(ny))));
+          let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)), (n_meta >> 18u) & 3u);
           let nz = wg_at_z[slot];
           let n_uv = (vec2f(n_fpx) + vec2f(0.5)) * inv_dims;
           let n_ndc = vec2f(n_uv.x * 2.0 - 1.0, 1.0 - n_uv.y * 2.0);
@@ -1713,89 +1715,83 @@ fn main(
             var acc = center_rgb * 0.25;
             var wsum = 0.25;
             let is_base_lobe = surf.lobe == 0u;
-            for (var oy = -1; oy <= 1; oy++) {
-              let wy = select(0.25, 0.5, oy == 0);
-              let ny = pixel.y + oy * eff_stride;
-              if (ny < 0 || ny > work_max.y) {
+            // Alternating 5-tap separable À-Trous (L2: cardinal '+' stride 2; L3: diagonal 'x' stride 4):
+            // cuts uncached global G-buffer fetches 2x while preserving full isotropic 2D kernel support.
+            let tap_offs = ${level === 2 ? "array<vec2i, 4>(vec2i(-2, 0), vec2i(2, 0), vec2i(0, -2), vec2i(0, 2))" : "array<vec2i, 4>(vec2i(-4, -4), vec2i(4, -4), vec2i(-4, 4), vec2i(4, 4))"};
+            let tap_w = ${level === 2 ? "0.1875" : "0.125"};
+            for (var ti = 0u; ti < 4u; ti++) {
+              let nx = pixel.x + tap_offs[ti].x;
+              let ny = pixel.y + tap_offs[ti].y;
+              if (nx < 0 || nx > work_max.x || ny < 0 || ny > work_max.y) {
                 continue;
               }
-              for (var ox = -1; ox <= 1; ox++) {
-                if (ox == 0 && oy == 0) {
+              let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)), refl_current_work_sub(vec2u(u32(nx), u32(ny))));
+              var n_norm: vec3f;
+              var nr: f32;
+              var nz: f32;
+              if (is_base_lobe) {
+                let n_rt2 = textureLoad(gbuf_rt2, vec2i(n_fpx), 0).xy;
+                if (!deferred_is_valid_pixel(n_rt2.y, frame.dimensions.w) || ((n_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u)) {
                   continue;
                 }
-                let wx = select(0.25, 0.5, ox == 0);
-                let nx = pixel.x + ox * eff_stride;
-                if (nx < 0 || nx > work_max.x) {
+                nr = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
+                if (${level === 3 ? "nr <= 0.065 || " : ""}nr * nr >= frame.settings.x) {
                   continue;
                 }
-                let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)),refl_current_work_sub(vec2u(u32(nx), u32(ny))));
-                var n_norm: vec3f;
-                var nr: f32;
-                var nz: f32;
-                if (is_base_lobe) {
-                  let n_rt2 = textureLoad(gbuf_rt2, vec2i(n_fpx), 0).xy;
-                  if (!deferred_is_valid_pixel(n_rt2.y, frame.dimensions.w) || ((n_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u)) {
-                    continue;
-                  }
-                  nr = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(n_fpx), 0).a);
-                  if (${level === 3 ? "nr <= 0.065 || " : ""}nr * nr >= frame.settings.x) {
-                    continue;
-                  }
-                  n_norm = deferred_oct_decode(unpack2x16snorm(n_rt2.x));
-                  nz = textureLoad(final_depth, vec2i(n_fpx), 0);
-                } else {
-                  let ns = refl_denoise_read_surface(n_fpx);
-                  if (!ns.eligible || ns.lobe != surf.lobe) {
-                    continue;
-                  }
-                  n_norm = ns.normal;
-                  nr = sqrt(max(ns.alpha, 0.0));
-                  if (${level === 3 ? "nr <= 0.065 || " : ""}false) {
-                    continue;
-                  }
-                  nz = ns.z;
-                }
-                let n_packed = atrous_read(vec2i(nx, ny));
-                if (n_packed == REFL_RADIANCE_INVALID) {
+                n_norm = deferred_oct_decode(unpack2x16snorm(n_rt2.x));
+                nz = textureLoad(final_depth, vec2i(n_fpx), 0);
+              } else {
+                let ns = refl_denoise_read_surface(n_fpx);
+                if (!ns.eligible || ns.lobe != surf.lobe) {
                   continue;
                 }
-                let n_dot = dot(n_norm, surf.normal);
-                if (n_dot < 0.50) {
+                n_norm = ns.normal;
+                nr = sqrt(max(ns.alpha, 0.0));
+                if (${level === 3 ? "nr <= 0.065 || " : ""}false) {
                   continue;
                 }
-                let dr = abs(nr - curr_r);
-                if (dr > 0.16) {
-                  continue;
-                }
-                let n_uv = (vec2f(n_fpx) + vec2f(0.5)) * inv_dims;
-                let n_ndc = vec2f(n_uv.x * 2.0 - 1.0, 1.0 - n_uv.y * 2.0);
-                let n_w = inv_p23 * nz + inv_p33;
-                let inv_nw = 1.0 / select(select(-1e-6, 1e-6, n_w >= 0.0), n_w, abs(n_w) > 1e-6);
-                let n_vp = vec3f(
-                  (n_ndc.x * inv_p00 + inv_p30) * inv_nw,
-                  (n_ndc.y * inv_p11 + inv_p31) * inv_nw,
-                  (inv_p22 * nz + inv_p32) * inv_nw
-                );
-                let dp_v = n_vp - view_pos;
-                let d_plane = abs(dot(dp_v, view_n));
-                if (d_plane > plane_hard) {
-                  continue;
-                }
-                let n_rgb = deferred_unpack_rgb9e5(n_packed);
-                let pd = d_plane / plane_tol;
-                let w_z = exp2(-pd * pd * 1.44269504);
-                let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
-                let w_r = exp2((-dr / sigma_r) * 1.44269504);
-                var w_l = 1.0;
-                if (luma_stop_w > 1e-3) {
-                  let n_l = sssr_luma(n_rgb, exp_cur);
-                  let dl = abs(log(1.0 + n_l) - center_log);
-                  w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
-                }
-                let w = (wx * wy) * w_z * w_n * w_r * w_l;
-                acc += n_rgb * w;
-                wsum += w;
+                nz = ns.z;
               }
+              let n_packed = atrous_read(vec2i(nx, ny));
+              if (n_packed == REFL_RADIANCE_INVALID) {
+                continue;
+              }
+              let n_dot = dot(n_norm, surf.normal);
+              if (n_dot < 0.50) {
+                continue;
+              }
+              let dr = abs(nr - curr_r);
+              if (dr > 0.16) {
+                continue;
+              }
+              let n_uv = (vec2f(n_fpx) + vec2f(0.5)) * inv_dims;
+              let n_ndc = vec2f(n_uv.x * 2.0 - 1.0, 1.0 - n_uv.y * 2.0);
+              let n_w = inv_p23 * nz + inv_p33;
+              let inv_nw = 1.0 / select(select(-1e-6, 1e-6, n_w >= 0.0), n_w, abs(n_w) > 1e-6);
+              let n_vp = vec3f(
+                (n_ndc.x * inv_p00 + inv_p30) * inv_nw,
+                (n_ndc.y * inv_p11 + inv_p31) * inv_nw,
+                (inv_p22 * nz + inv_p32) * inv_nw
+              );
+              let dp_v = n_vp - view_pos;
+              let d_plane = abs(dot(dp_v, view_n));
+              if (d_plane > plane_hard) {
+                continue;
+              }
+              let n_rgb = deferred_unpack_rgb9e5(n_packed);
+              let pd = d_plane / plane_tol;
+              let w_z = exp2(-pd * pd * 1.44269504);
+              let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
+              let w_r = exp2((-dr / sigma_r) * 1.44269504);
+              var w_l = 1.0;
+              if (luma_stop_w > 1e-3) {
+                let n_l = sssr_luma(n_rgb, exp_cur);
+                let dl = abs(log(1.0 + n_l) - center_log);
+                w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
+              }
+              let w = tap_w * w_z * w_n * w_r * w_l;
+              acc += n_rgb * w;
+              wsum += w;
             }
             let filtered = acc / max(wsum, 1.0e-5);
             let blend_cone = smoothstep(min_cone_for_stride, min_cone_for_stride * 2.0, eff_cone_px);

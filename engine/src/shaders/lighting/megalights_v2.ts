@@ -6251,7 +6251,10 @@ fn ml_hist_write(pi: u32, _np: u32, d: vec2u, s: vec2u) {
   hist_io[base + 2u] = (ml_scale_pair(d, s) & 65535u) | ((ml_current_partition & 65535u) << 16u);
 }
 fn ml_hist_invalidate_partition(pi: u32, _np: u32) {
-  hist_io[3u * pi + 2u] &= 65535u;
+  let meta_idx = 3u * pi + 2u;
+  if ((hist_io[meta_idx] >> 16u) != 0u) {
+    hist_io[meta_idx] &= 65535u;
+  }
 }
 @group(0) @binding(7) var<storage, read> ml_ray_req_in: array<vec4u>;
 @group(0) @binding(8) var<uniform> shading_view: NativeShadingView;
@@ -6264,21 +6267,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= dims) || (lighting_mode != 0u && lighting_mode != 4u)) {
     return;
   }
+  let flags = ml_params.flags_frame.y;
+  let px_idx = id.y * dims.x + id.x;
+  let np = dims.x * dims.y;
+  if (ml_has_receiver_demand(flags) && (ml_det_demand[ml_det_demand_index(px_idx, np)] & ml_det_demand_bit(px_idx)) == 0u) {
+    ml_hist_invalidate_partition(px_idx, np);
+    return;
+  }
   let p = vec2i(id.xy);
   let z_raw = textureLoad(scene_depth, p, 0);
   let frame_idx = ml_params.flags_frame.x;
-  let flags = ml_params.flags_frame.y;
   let has_prev_depth = (flags & ML_FLAG_HAS_PREV_DEPTH) != 0u;
   let is_active =
     ((id.x & 1u) == ((frame_idx ^ (id.y >> 1u)) & 1u)) &&
     ((id.y & 1u) == (((frame_idx >> 1u) ^ (id.x >> 1u)) & 1u));
-  let px_idx = id.y * dims.x + id.x;
 
   ml_current_partition = 0x8000u;
   if ((flags & ML_FLAG_HAS_DET) != 0u) {
-    ml_current_partition = ml_partition_read(ml_det_demand[ml_partition_index(px_idx, dims.x * dims.y)], px_idx);
+    ml_current_partition = ml_partition_read(ml_det_demand[ml_partition_index(px_idx, np)], px_idx);
   }
-  if ml_has_receiver_demand(flags) && (ml_det_demand[ml_det_demand_index(px_idx,dims.x*dims.y)]&ml_det_demand_bit(px_idx))==0u {ml_hist_invalidate_partition(px_idx,dims.x*dims.y);return;}
   // In-place static updates the selected receiver and fills disoccluded/cold 2x2 quad siblings from
   // the coplanar active pixel so frames 0..2 never leave 2x2 checkerboard holes in temporal history.
   if (!is_active) {
@@ -6443,7 +6450,10 @@ fn ml_hist_write(pi: u32, _np: u32, d: vec2u, s: vec2u) {
   curr_hist_out[base + 2u] = (ml_scale_pair(d, s) & 65535u) | ((ml_current_partition & 65535u) << 16u);
 }
 fn ml_hist_invalidate_partition(pi: u32, _np: u32) {
-  curr_hist_out[3u * pi + 2u] = 0u;
+  let meta_idx = 3u * pi + 2u;
+  if (curr_hist_out[meta_idx] != 0u) {
+    curr_hist_out[meta_idx] = 0u;
+  }
 }
 @group(0) @binding(9) var<storage, read> ml_ray_req_in: array<vec4u>;
 @group(0) @binding(10) var<uniform> shading_view: NativeShadingView;
@@ -6459,17 +6469,18 @@ fn main(
     return;
   }
   let px_idx = id.y * dims.x + id.x;
+  let np = dims.x * dims.y;
+  let flags = ml_params.flags_frame.y;
+  let demand_zero = ml_has_receiver_demand(flags) && (ml_det_demand[ml_det_demand_index(px_idx, np)] & ml_det_demand_bit(px_idx)) == 0u;
+  if (demand_zero) {
+    ml_hist_invalidate_partition(px_idx, np);
+    return;
+  }
   let p = vec2i(id.xy);
   let z_raw = textureLoad(scene_depth, p, 0);
-  let flags = ml_params.flags_frame.y;
   ml_current_partition = 0x8000u;
   if ((flags & ML_FLAG_HAS_DET) != 0u) {
-    ml_current_partition = ml_partition_read(ml_det_demand[ml_partition_index(px_idx, dims.x * dims.y)], px_idx);
-  }
-  let demand_zero = ml_has_receiver_demand(flags) && (ml_det_demand[ml_det_demand_index(px_idx, dims.x * dims.y)] & ml_det_demand_bit(px_idx)) == 0u;
-  if (demand_zero) {
-    ml_hist_invalidate_partition(px_idx, dims.x * dims.y);
-    return;
+    ml_current_partition = ml_partition_read(ml_det_demand[ml_partition_index(px_idx, np)], px_idx);
   }
   if (!(z_raw > 0.0 && z_raw <= 1.0)) {
     ml_hist_write(px_idx, dims.x * dims.y, vec2u(0u), vec2u(0u));
@@ -7186,14 +7197,23 @@ fn ml_init_reblur_tap_lds(t: u32) {
 var<workgroup> wg_demand_any:atomic<u32>;
 var<workgroup> wg_demand_uniform:u32;
 fn ml_store_det_only(id:vec2u,dims:vec2u){
- let pixel=vec2i(id);
+ let pixel=vec2i(id);${
+   lightingTerms
+     ? `
  let rz=textureLoad(scene_depth,pixel,0);
  if !(rz>0.0&&rz<=1.0)||!deferred_is_valid_pixel(textureLoad(deferred_rt2,pixel,0).y,shading_view.frame_index){
-   textureStore(local_direct_out,pixel,vec4f(0.0));${T("\n   textureStore(local_terms_out,pixel,vec4u(0u));")}
+   textureStore(local_direct_out,pixel,vec4f(0.0));
+   textureStore(local_terms_out,pixel,vec4u(0u));
    return;
+ }`
+     : ""
  }
  let pi=id.y*dims.x+id.x;let np=dims.x*dims.y;
  let pk=vec2u(ml_det_in[2u*pi],ml_det_in[2u*pi+1u]);
+ if (pk.x == 0u && pk.y == 0u) {
+   textureStore(local_direct_out,pixel,vec4f(0.0));${T("\n   textureStore(local_terms_out,pixel,vec4u(0u,0u,0u,1u));")}
+   return;
+ }
  let scale=(ml_det_in[2u*np+(pi>>1u)]>>((pi&1u)*16u))&65535u;
  let pending=!ml_history_has_radiance(pk.x)||!ml_history_has_radiance(pk.y);
  let d=clamp(ml_unpack_radiance(pk.x,scale),vec3f(0.0),vec3f(65504.0));

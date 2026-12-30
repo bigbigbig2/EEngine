@@ -4048,8 +4048,7 @@ fn deferred_upsample_half_gi(
 
 var<workgroup> wg_env_spill_lo: u32;
 var<workgroup> wg_env_spill_hi: u32;
-var<workgroup> wg_env_s1_active: u32;
-var<workgroup> wg_env_eon_active: u32;
+var<workgroup> wg_env_tile_flags: u32;
 ${fastSplit ? "var<workgroup> wg_env_ext_lo: atomic<u32>;\nvar<workgroup> wg_env_ext_hi: atomic<u32>;\nvar<workgroup> wg_env_fast_any: atomic<u32>;\nvar<workgroup> wg_env_fast_any_u: u32;" : ""}
 ${extSplit ? "var<workgroup> wg_env_ext_valid: u32;\nvar<workgroup> wg_env_ext_tile: u32;\nvar<workgroup> wg_env_ext_lo_r: u32;\nvar<workgroup> wg_env_ext_hi_r: u32;" : ""}
 
@@ -4118,15 +4117,31 @@ fn main(
       }
       wg_env_spill_lo = s_lo;
       wg_env_spill_hi = s_hi;
+      let s1_e = deferred_closure_pool[1u].x;
+      var s1_on = 0u;
+      if (tiles_x != 0u && s1_e != 0u) {
+        let tidx_e = tile_xy.y * tiles_x + tile_xy.x;
+        let hv_e = ${SPARSE_CLOSURE_POOL_META_V4}u + tidx_e * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        if (hv_e < arrayLength(&deferred_closure_pool) && deferred_closure_pool[hv_e].w != 0u) {
+          s1_on = 1u;
+        }
+      }
+      let eon_on = select(0u, 2u, tiles_x != 0u && deferred_closure_pool[2u].x != 0u);
+      let all_spilled = select(0u, 4u, s_lo == 0xffffffffu && s_hi == 0xffffffffu);
+      wg_env_tile_flags = s1_on | eon_on | all_spilled;
+      ${fastSplit ? "atomicStore(&wg_env_ext_lo, 0u);\n      atomicStore(&wg_env_ext_hi, 0u);\n      atomicStore(&wg_env_fast_any, 0u);" : ""}
     }
-    spill_lo = workgroupUniformLoad(&wg_env_spill_lo);
-    spill_hi = workgroupUniformLoad(&wg_env_spill_hi);
-    if (spill_lo == 0xffffffffu && spill_hi == 0xffffffffu) {
+    let init_tile_flags = workgroupUniformLoad(&wg_env_tile_flags);
+    spill_lo = wg_env_spill_lo;
+    spill_hi = wg_env_spill_hi;
+    if ((init_tile_flags & 4u) != 0u) {
       return;
     }
   }`
   }
-  if (lid == 0u) {
+  ${
+    extSplit
+      ? `if (lid == 0u) {
     let tx_e = deferred_closure_pool[0u].x;
     let s1_e = deferred_closure_pool[1u].x;
     var s1_on = 0u;
@@ -4137,12 +4152,29 @@ fn main(
         s1_on = 1u;
       }
     }
-    wg_env_s1_active = s1_on;
-    wg_env_eon_active = select(0u, 1u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
-    ${fastSplit ? "atomicStore(&wg_env_ext_lo, 0u);\n    atomicStore(&wg_env_ext_hi, 0u);\n    atomicStore(&wg_env_fast_any, 0u);" : ""}
+    wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
   }
-  let tile_s1_active = workgroupUniformLoad(&wg_env_s1_active) != 0u;
-  let tile_eon_active = workgroupUniformLoad(&wg_env_eon_active) != 0u;
+  let tile_flags_u = workgroupUniformLoad(&wg_env_tile_flags);`
+      : `if (CLOSURE_WAVE_SPILL) {
+    if (lid == 0u) {
+      let tx_e = deferred_closure_pool[0u].x;
+      let s1_e = deferred_closure_pool[1u].x;
+      var s1_on = 0u;
+      if (tx_e != 0u && s1_e != 0u) {
+        let tidx_e = tile_xy.y * tx_e + tile_xy.x;
+        let hv_e = ${SPARSE_CLOSURE_POOL_META_V4}u + tidx_e * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        if (hv_e < arrayLength(&deferred_closure_pool) && deferred_closure_pool[hv_e].w != 0u) {
+          s1_on = 1u;
+        }
+      }
+      wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
+    }
+    workgroupBarrier();
+  }
+  let tile_flags_u = wg_env_tile_flags;`
+  }
+  let tile_s1_active = (tile_flags_u & 1u) != 0u;
+  let tile_eon_active = (tile_flags_u & 2u) != 0u;
   let pixel = ${extSplit ? "tile_xy * 8u + local_id.xy" : "select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL)"};
   ${
     fastSplit
