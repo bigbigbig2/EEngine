@@ -61,7 +61,7 @@ import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
 
-const SCOPE_SHADOW_CSM = 343;
+const SCOPE_SHADOW_CSM = 402;
 
 export const UNIFIED_SHADOW_ATLAS_SIZE = 4096;
 
@@ -698,11 +698,14 @@ export class UnifiedShadowSystem {
         basis.s[1] - this.lastSunDir[1],
         basis.s[2] - this.lastSunDir[2]
       ) > 1e-4;
+    const sunStreamCooldown =
+      inputs.streamingContentRevision !== this.lastSunStreamRev &&
+      (this.lastSunStreamRev < 0 || (inputs.frameIndex & 63) === 0);
     const globalDirty =
       inputs.forceRefresh ||
       sunMoved ||
       inputs.staticSceneVersion !== this.lastSunSceneRev ||
-      inputs.streamingContentRevision !== this.lastSunStreamRev;
+      sunStreamCooldown;
 
     const cam = inputs.cameraPosition;
     const camLX = cam[0] * basis.r[0] + cam[1] * basis.r[1] + cam[2] * basis.r[2];
@@ -945,12 +948,15 @@ export class UnifiedShadowSystem {
         dynamicHit = true;
       }
 
+      const localStreamDirty =
+        cache.streamRev !== inputs.streamingContentRevision &&
+        (cache.streamRev < 0 || (inputs.demandFrameIndex & 63) === 0);
       const dirty =
         inputs.forceRefresh ||
         !cache.valid ||
         cache.transformGen !== transformGen ||
         cache.sceneRev !== inputs.staticSceneVersion ||
-        cache.streamRev !== inputs.streamingContentRevision ||
+        localStreamDirty ||
         dynamicHit;
 
       if (dirty && dirtyViews.length < UNIFIED_SHADOW_MAX_VIEWS) {

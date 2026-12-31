@@ -718,7 +718,8 @@ export class OpaqueDeferredLightingPass {
     rectProfile?: OpaqueDeferredLightingDescriptorProfile
   ): Promise<void> {
     const hasRect = rectProfile !== undefined;
-    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(hasRect)}`;
+    const hasInd = rectProfile?.hasIndependentSourceClosures === true;
+    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(hasRect)}/${Number(hasInd)}`;
     const existing = this.localFastPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -782,7 +783,8 @@ export class OpaqueDeferredLightingPass {
   }
 
   private getReadyLocalFastOrKickAsync(localShadows: boolean, localContactShadows: boolean, rectProfile?: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(rectProfile !== undefined)}`;
+    const hasInd = rectProfile?.hasIndependentSourceClosures === true;
+    const key = `${Number(localShadows)}/${Number(localContactShadows)}/${Number(rectProfile !== undefined)}/${Number(hasInd)}`;
     const existing = this.localFastPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
@@ -1897,17 +1899,20 @@ export class OpaqueDeferredLightingPass {
       const hasShadowedRect = frame.hasShadowedRectAreaLights === true;
       const hasUnshadowedRect = frame.hasUnshadowedRectAreaLights === true;
       const hasRectLights = hasShadowedRect || hasUnshadowedRect;
+      const hasIndLocal = frame.hasIndependentSourceClosures === true;
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
         localShadows === frame.profile.localShadows &&
         localContactShadows === frame.profile.localContactShadows &&
         localTerms === (frame.profile.lightingTerms === true) &&
-        hasRectLights === (frame.profile.hasRectAreaLights !== false)
+        hasRectLights === (frame.profile.hasRectAreaLights !== false) &&
+        hasIndLocal === (frame.profile.hasIndependentSourceClosures === true)
           ? frame.profile
           : {
               ...frame.profile,
               localShadows,
               localContactShadows,
               hasRectAreaLights: hasRectLights,
+              hasIndependentSourceClosures: hasIndLocal,
               lightingTerms: localTerms
             };
 
@@ -1939,7 +1944,9 @@ export class OpaqueDeferredLightingPass {
         }
         const resolveEntry = this.localShadowResolvePipeline;
         if (resolveEntry?.pipeline !== undefined) {
-          localShadowMaskView = this.ensureLocalShadowMaskView(frame.width, frame.height);
+          const halfShW = Math.max(1, (frame.width + 1) >> 1);
+          const halfShH = Math.max(1, (frame.height + 1) >> 1);
+          localShadowMaskView = this.ensureLocalShadowMaskView(halfShW, halfShH);
           const dirEntry = frame.lightingEntries.find((e) => e.binding === 2);
           const rangesEntry = frame.lightingEntries.find((e) => e.binding === 9);
           const atlasEntry = frame.lightingEntries.find((e) => e.binding === 10);
@@ -1963,7 +1970,7 @@ export class OpaqueDeferredLightingPass {
             });
             resolvePass.setPipeline(resolveEntry.pipeline);
             resolvePass.setBindGroup(0, resolveG0);
-            resolvePass.dispatchWorkgroups(groupsX, groupsY);
+            resolvePass.dispatchWorkgroups(Math.ceil(halfShW / 8), Math.ceil(halfShH / 8));
             resolvePass.end();
           }
         }
@@ -2035,7 +2042,7 @@ export class OpaqueDeferredLightingPass {
             layout: compiledLocalExt!.layouts[1]!,
             entries: buildG1Entries(hasRectLights)
           });
-          const extPass = beginNativeComputePass(encoder, 342, {
+          const extPass = beginNativeComputePass(encoder, 403, {
             label: "Opaque deferred/ClusteredLocalExt"
           });
           extPass.setPipeline(compiledLocalExt!.pipeline!);
@@ -2553,11 +2560,15 @@ export class OpaqueDeferredLightingPass {
       pass.setBindGroup(0, envFastG0);
       pass.setBindGroup(1, envG1);
       pass.dispatchWorkgroups(groupsX, groupsY);
-      pass.setPipeline(compiledEnv.extPipeline!);
-      pass.setBindGroup(0, envExtG0);
-      pass.setBindGroup(1, envG1);
-      pass.dispatchWorkgroupsIndirect(envExtBuf, 0);
       pass.end();
+      const extPass = beginNativeComputePass(encoder, 405, {
+        label: "Opaque deferred/GI & environment (Ext)"
+      });
+      extPass.setPipeline(compiledEnv.extPipeline!);
+      extPass.setBindGroup(0, envExtG0);
+      extPass.setBindGroup(1, envG1);
+      extPass.dispatchWorkgroupsIndirect(envExtBuf, 0);
+      extPass.end();
     } else {
       const pass = beginNativeComputePass(encoder, 345, {
         label: "Opaque deferred/GI & environment"

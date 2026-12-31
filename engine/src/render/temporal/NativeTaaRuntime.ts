@@ -2858,6 +2858,9 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(18) var output_history: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(19) var next_convergence: texture_storage_2d<rg8unorm, write>;
 @group(0) @binding(20) var<storage, read_write> ext_jobs: array<atomic<u32>>;
+@group(0) @binding(21) var previous_depth: texture_depth_2d;
+
+${HISTORY_SAMPLE_CATMULL_ROM_5TAP_WGSL}
 
 var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
 var<workgroup> tile_depth: array<f32, 100>;
@@ -3026,20 +3029,43 @@ fn main(
     let uv = (vec2f(global_id.xy) + vec2f(0.5)) * params.inv_resolution;
     var extra_reactive = 0.0;
     var fast_passthrough = false;
+    var id_prev_uv = uv - params.jitter_delta_uv;
+    var unjittered_motion = vec2f(0.0);
+    var motion_px = 0.0;
     if (fast_ok) {
       let curr_id = textureLoad(current_identity, pixel, 0).x;
-      let id_prev_uv = uv - params.jitter_delta_uv;
+      let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
       if (is_sky) {
-        if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat && inside_unit_uv(id_prev_uv)) {
-          let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
-          let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
-          let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
-          let same_px = all(id_round == pixel);
-          fast_ok = prev_id_near == curr_id &&
-            (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
-          if (fast_ok) {
-            let sky_luma = clamp(own_ycocg.x * wg_sf_inv_exp, 0.0, FP16_MAX_SAFE);
-            extra_reactive = smoothstep(8.0, 40.0, sky_luma) * 0.85;
+        if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat) {
+          let point = seed_view.current_inverse_projection * vec4f(ndc, 1.0, 1.0);
+          let sky_dir = normalize(point.xyz / max(abs(point.w), 1e-6));
+          let sky_world = seed_view.current_inverse_view * vec4f(sky_dir, 0.0);
+          let sky_clip = seed_view.previous_projection * (seed_view.previous_view * sky_world);
+          if (all(abs(sky_clip) < vec4f(3.402823466e38)) && sky_clip.w > 1e-6) {
+            id_prev_uv = sky_clip.xy / sky_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+            unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
+            motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+          } else {
+            fast_ok = false;
+          }
+          if (fast_ok && inside_unit_uv(id_prev_uv) && inside_unit_uv(uv - unjittered_motion)) {
+            let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
+            let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
+            let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
+            let same_px = all(id_round == pixel);
+            if (motion_px <= 0.08) {
+              fast_ok = prev_id_near == curr_id &&
+                (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
+            } else {
+              fast_ok = prev_id_near == curr_id &&
+                (params.has_previous_depth == 0u || textureLoad(previous_depth, id_round, 0) <= 1e-6);
+            }
+            if (fast_ok) {
+              let sky_luma = clamp(own_ycocg.x * wg_sf_inv_exp, 0.0, FP16_MAX_SAFE);
+              extra_reactive = smoothstep(8.0, 40.0, sky_luma) * 0.85;
+            }
+          } else {
+            fast_ok = false;
           }
         } else {
           fast_ok = false;
@@ -3060,35 +3086,78 @@ fn main(
             (curr_rev.w & 7u) == 1u &&
             prev_rev.x == curr_rev.x &&
             (prev_rev.z != curr_rev.z || prev_rev.y == curr_rev.y);
-          if (rev_ok && inside_unit_uv(id_prev_uv)) {
-            let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
-            let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
-            let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
-            let same_px = all(id_round == pixel);
-            fast_ok = prev_id_near == curr_id &&
-              (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
-            if (fast_ok && (!depth_flat || center_facts.z > 0.75)) {
-              let same_cross =
-                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id &&
-                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id &&
-                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
-                textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
-              if (!depth_flat) {
-                if (!same_cross) {
-                  fast_ok = false;
+          if (rev_ok) {
+            let ndc4 = vec4f(ndc, center_depth, 1.0);
+            let w_cv = dot(seed_view.curr_inv_proj_row3, ndc4);
+            let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
+            let prev_clip = (seed_view.prev_clip_from_curr_ndc * ndc4) * inv_w;
+            let expected_view_z = max(dot(seed_view.prev_neg_z_from_curr_ndc, ndc4) * inv_w, 0.0);
+            if (
+              all(abs(prev_clip) < vec4f(3.402823466e38)) &&
+              prev_clip.w > 1e-6 &&
+              prev_clip.z >= 0.0 &&
+              prev_clip.z <= prev_clip.w &&
+              expected_view_z > 0.0
+            ) {
+              id_prev_uv = prev_clip.xy / prev_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+              unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
+              motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+              if (inside_unit_uv(id_prev_uv) && inside_unit_uv(uv - unjittered_motion)) {
+                let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
+                let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
+                let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
+                if (motion_px <= 0.08) {
+                  let same_px = all(id_round == pixel);
+                  fast_ok = prev_id_near == curr_id &&
+                    (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
+                  if (fast_ok && (!depth_flat || center_facts.z > 0.75)) {
+                    let same_cross =
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
+                    if (!depth_flat) {
+                      if (!same_cross) {
+                        fast_ok = false;
+                      } else {
+                        let dil_px = sf_clamp_render_pixel(pixel + nearest_offset);
+                        let dil_prev_uv = (vec2f(dil_px) + vec2f(0.5)) * params.inv_resolution - params.jitter_delta_uv;
+                        if (!inside_unit_uv(dil_prev_uv)) {
+                          fast_ok = false;
+                        } else {
+                          let dil_round = sf_clamp_render_pixel(vec2i(round(dil_prev_uv * vec2f(params.resolution) - vec2f(0.5))));
+                          fast_ok = textureLoad(previous_identity, dil_round, 0).x == curr_id;
+                        }
+                      }
+                    } else if (!same_cross) {
+                      extra_reactive = 0.15;
+                    }
+                  }
                 } else {
-                  let dil_px = sf_clamp_render_pixel(pixel + nearest_offset);
-                  let dil_prev_uv = (vec2f(dil_px) + vec2f(0.5)) * params.inv_resolution - params.jitter_delta_uv;
-                  if (!inside_unit_uv(dil_prev_uv)) {
-                    fast_ok = false;
-                  } else {
-                    let dil_round = sf_clamp_render_pixel(vec2i(round(dil_prev_uv * vec2f(params.resolution) - vec2f(0.5))));
-                    fast_ok = textureLoad(previous_identity, dil_round, 0).x == curr_id;
+                  fast_ok = depth_flat && prev_id_near == curr_id;
+                  if (fast_ok && params.has_previous_depth != 0u) {
+                    let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
+                    let z_tol = max(expected_view_z, 0.05) * 0.035;
+                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
+                      fast_ok = false;
+                    }
+                  }
+                  if (fast_ok && center_facts.z > 0.75) {
+                    let same_cross =
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
+                      textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
+                    if (!same_cross) {
+                      extra_reactive = 0.15;
+                    }
                   }
                 }
-              } else if (!same_cross) {
-                extra_reactive = 0.15;
+              } else {
+                fast_ok = false;
               }
+            } else {
+              fast_ok = false;
             }
           } else {
             fast_ok = false;
@@ -3119,7 +3188,7 @@ fn main(
         extra_reactive = max(extra_reactive, vm_opt_react * mix(0.72, 0.96, smoothstep(0.70, 0.95, vm_opt_react)));
         let vm_w_dom = clamp(vm.z, 0.0, 1.0);
         if (vm_w_dom > 0.25) {
-          let v_diff_px = length((vm.xy - params.jitter_delta_uv) * vec2f(params.output_resolution));
+          let v_diff_px = length((vm.xy - (uv - id_prev_uv)) * vec2f(params.output_resolution));
           if (v_diff_px > 0.15) {
             fast_ok = false;
           }
@@ -3141,11 +3210,15 @@ fn main(
       }
 
       let delta_pre_exposure = wg_sf_delta_exp;
-
-      let raw_hist = textureLoad(previous_history, pixel, 0);
-      let history_ycocg = rgb_to_ycocg(sanitize_hdr(raw_hist.rgb * delta_pre_exposure));
-      var lock = clamp(raw_hist.a, 0.0, 2.0);
-      let conv_rg = textureLoad(prev_convergence, pixel, 0).rg;
+      let history_uv = uv - unjittered_motion;
+      let hist_sample = sample_history_catmull_rom_5tap(history_uv, delta_pre_exposure);
+      let history_ycocg = rgb_to_ycocg(hist_sample.rgb);
+      var lock = hist_sample.a;
+      let conv_rg = select(
+        textureSampleLevel(prev_convergence, linear_clamp, history_uv, 0.0).rg,
+        textureLoad(prev_convergence, pixel, 0).rg,
+        motion_px < 0.02
+      );
       let prev_ct = clamp(conv_rg.x, 0.0, 1.0);
       let prev_st = clamp(conv_rg.y, 0.0, 1.0);
 
@@ -3213,7 +3286,7 @@ fn main(
       } else {
         let k = wg_sf_knee_k;
 
-        let is_steady = shading_change < 0.05 && reactive < 0.05 && det_j > 0.98;
+        let is_steady = motion_px < 0.15 && shading_change < 0.05 && reactive < 0.05 && det_j > 0.98;
         let next_st = select(0.0, clamp(prev_st + 1.0 / phase_count, 0.0, 1.0), is_steady);
         let instability = select(0.0, raw_instability, ct > 0.85) * (1.0 - shading_change);
         let frozen_history = ct >= 0.85 && next_st >= 0.90 && is_steady && instability < 0.15;
@@ -3225,7 +3298,8 @@ fn main(
           edge_contrast_ratio <= 1.5 &&
           ((luma_drift <= 0.01) || (shading_change < 0.02 && luma_drift <= 0.08));
 
-        let box_scale_t = max((1.0 - ct) * 0.45, max(sqrt(reactive), shading_change));
+        let motion_tighten = smoothstep(0.25, 3.0, motion_px) * 0.45;
+        let box_scale_t = max(max((1.0 - ct) * 0.45, motion_tighten), max(sqrt(reactive), shading_change));
         let box_scale = mix(3.0, 1.0, box_scale_t);
         let scaled_box = max(sigma * vec3f(1.7, 1.0, 1.0) * box_scale, vec3f(1e-4));
         let ellip = (history_ycocg - mean) / scaled_box;
@@ -3993,7 +4067,8 @@ export class NativeTaaRuntime {
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "rg8unorm", access: "write-only" }
           },
-          { binding: 20, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+          { binding: 20, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          { binding: 21, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } }
         ]
       });
     this.tsr1xStaticFastPipeline =
@@ -4637,8 +4712,7 @@ export class NativeTaaRuntime {
       historyValid &&
       frame.inlineClassify &&
       !t2Passthrough &&
-      !revertUnified &&
-      cameraStatic;
+      !revertUnified;
     this.pending = {
       jitter,
       frameIndex: nextFrameIndex,
@@ -5183,7 +5257,8 @@ export class NativeTaaRuntime {
                 { binding: 17, resource: { buffer: revsBuf } },
                 { binding: 18, resource: outHistView },
                 { binding: 19, resource: outConvView },
-                { binding: 20, resource: { buffer: extBuf } }
+                { binding: 20, resource: { buffer: extBuf } },
+                { binding: 21, resource: prevDepthView }
               ]
             });
             const extGroup = runtime.bindGroups.create(runtime.device, {

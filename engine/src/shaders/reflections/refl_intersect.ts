@@ -166,9 +166,14 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
   pos = origin + dist * direction;
 
   let is_rough = alpha >= 0.0225;
+  let is_mirror = alpha < ${REFL_MIRROR_EXACT_MAX_ALPHA};
   let max_mip = i32(min(frame.dimensions.z, lighting.flags.w));
-  var mip = select(min(1, max_mip), min(2, max_mip), is_rough);
-  let max_steps = select(20u, 12u, is_rough);
+  var mip = select(select(min(1, max_mip), 0, is_mirror), min(2, max_mip), is_rough);
+  let max_steps = select(select(20u, 32u, is_mirror), 12u, is_rough);
+
+  let p22 = frame.projection[2].z;
+  let p32 = frame.projection[3].z;
+  let min_delta_uv = 2.0 / dims0;
 
   for (var iter = 0u; iter < max_steps; iter++) {
     if (!sssr_finite3(pos) || !sssr_inside(pos.xy) || pos.z < 0.0 || pos.z > 1.0) {
@@ -199,6 +204,30 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
       mip = min(mip + 1, max_mip);
     } else {
       if (mip == 0) {
+        let cell_step = min(isect.x, isect.y);
+        if (!any(abs(pos.xy - origin.xy) >= min_delta_uv)) {
+          if (cell_step > dist + 1.0e-7) {
+            dist = cell_step;
+            pos = origin + dist * direction;
+            continue;
+          }
+          return HizHit(pos, false);
+        }
+        if (surf_z > 0.0 && p32 > 0.0) {
+          let ray_lin = p32 / max(pos.z + p22, 1.0e-6);
+          let surf_lin = p32 / max(surf_z + p22, 1.0e-6);
+          let thick_tol = clamp(max(frame.settings.y, ray_lin * 0.03), 0.04, 0.42);
+          if (ray_lin - surf_lin > thick_tol) {
+            // Ray passed behind a thin foreground occluder (e.g. stepping stone / railing / ring):
+            // step past this cell and keep marching to resolve the true on-screen surface behind it!
+            if (cell_step > dist + 1.0e-7) {
+              dist = cell_step;
+              pos = origin + dist * direction;
+              continue;
+            }
+            return HizHit(pos, false);
+          }
+        }
         return HizHit(pos, true);
       }
       mip -= 1;
@@ -235,7 +264,7 @@ fn refl_trace_wrf_or_sky(
   // Returns rgb = linear Rec.2020 un-exposed radiance, a = encoded hit distance (negative = sky).
   if (has_wrf) {
     let dda_ro = wrf_safe_dda_origin(world_pos, geom_n, ray_dir, 0.02);
-    let dda = wrf_trace_dda(dda_ro, ray_dir, 0.0, 96.0, 0u, false, true);
+    let dda = wrf_trace_dda(dda_ro, ray_dir, 0.0, 64.0, 0u, false, true);
     if (dda.hit) {
       return vec4f(max(sssr_to2020(dda.radiance), vec3f(0.0)), max(dda.t, 0.01));
     }
@@ -323,9 +352,11 @@ fn refl_trace_hiz_wrf(
       if (has_prev_hdr && target_r < 0.25) {
         let p_bias = world_pos + geom_n * max(0.012, view_depth * 0.0025);
         // Clip reflection ray end strictly in front of camera near plane in view space so clip.w > 0 always!
+        // Use full 64 m world reach for rays moving away from camera so planar pools (e.g. Atrium) resolve
+        // on-screen walls & hero geometry in Hi-Z SSR instead of escalating 100k rays to Core8 CWBVH-8.
         let v_orig = (frame.view * vec4f(p_bias, 1.0)).xyz;
         let v_dir = (frame.view * vec4f(refl_dir, 0.0)).xyz;
-        var ray_len = max(view_depth * 0.65, 1.5);
+        var ray_len = 64.0;
         if (v_dir.z > 1.0e-4) {
           let max_fwd = (-0.18 - v_orig.z) / v_dir.z;
           ray_len = min(ray_len, max_fwd);
@@ -366,10 +397,10 @@ fn refl_trace_hiz_wrf(
                         let fov_b = 0.045 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
                         let b_xy = smoothstep(vec2f(0.0), fov_b, prev_ss.xy) *
                           (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
-                        let thick_w = 1.0 - smoothstep(0.0, eff_thick, err_d);
+                        let thick_w = 1.0 - smoothstep(eff_thick * 0.55, eff_thick, err_d);
                         let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
                         ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe);
-                        ssr_conf = b_xy.x * b_xy.y * thick_w * thick_w;
+                        ssr_conf = b_xy.x * b_xy.y * thick_w;
                         ssr_dist = length(hit_world - world_pos);
                       }
                     }
@@ -392,8 +423,8 @@ fn refl_trace_hiz_wrf(
       var sky_frac = 0.0;
 
       if (ssr_conf < 0.96) {
-        if (is_mirror_lobe && has_mirror_cwbvh) {
-          // Escalate smooth off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
+        if (is_mirror_lobe && has_mirror_cwbvh && ssr_conf < 0.35) {
+          // Escalate genuine off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
           push_mirror = true;
           mirror_dir = refl_dir;
           let r5 = u32(round(clamp(target_r * 4.0, 0.0, 1.0) * 31.0)) & 31u;
@@ -662,7 +693,7 @@ fn refl_mirror_exact(
   let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
 
   // Exact Core8 CWBVH-8 opaque triangle intersection (mask = 1u skips alpha-foliage traversal blowout).
-  let q = rfr_trace_with_alpha_candidate(ro, rd, 0.0, 64.0, 1u, 0xffffffffu, false, false, false, lid, vec3u(0u));
+  let q = rfr_trace_with_alpha_candidate(ro, rd, 0.0, 40.0, 1u, 0xffffffffu, false, false, false, lid, vec3u(0u));
   let hit_ok = (q.status == RFR_QUERY_HIT || q.status == RFR_QUERY_ALPHA) && q.key.y < 0xfffffffeu;
 
   var rad_2020 = vec3f(0.0);

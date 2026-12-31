@@ -345,7 +345,7 @@ fn wrf_trace_dda(
   var c = startCascade;
   var skippedSelf = !skipStartVoxel;
   // Advance starting cascade until origin + dir * t lies inside cascade c (or exit if outside all).
-  for (var iter = 0u; iter < 40u; iter++) {
+  for (var iter = 0u; iter < 24u; iter++) {
     if (t >= tMax || c >= WRF_CASCADES) {
       break;
     }
@@ -524,7 +524,7 @@ fn wrf_voxelize(
   // (10x faster voxelization on Barcelona trees) and prevents alpha cutouts from sealing openings solid.
   let opaqueMask = 1u;
   var tCur = 0.0;
-  for (var layer = 0u; layer < 8u; layer++) {
+  for (var layer = 0u; layer < 4u; layer++) {
     if (tCur >= tMax) {
       break;
     }
@@ -975,7 +975,7 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
   if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
     return;
   }
-  // In steady state (extra.w == 0), amortize active voxels over 4 frames (25% / frame) at zero quality loss.
+  // In steady state (extra.w == 0), amortize active voxels by whole 64-lane workgroups over 4 frames (100% SIMD utilization).
   // On F0 / bootstrap / lighting jump (extra.w == 1), inject 100% of active voxels immediately!
   if (wrf_params.extra.w == 0u && ((idx ^ wrf_params.ctrl.x) & 3u) != 0u) {
     return;

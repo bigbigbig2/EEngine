@@ -84,7 +84,7 @@ function summarizeCapture(cap) {
     unattributedMs: cap.gpuUnattributedMs ?? null,
     hostWallMs: cap.hostAttemptWallMs ?? null,
     frameSamples: cap.frameSamples ?? null,
-    topScopes: (cap.topScopes ?? []).slice(0, 20)
+    topScopes: (cap.allScopes ?? cap.topScopes ?? []).slice(0, 60)
   };
 }
 

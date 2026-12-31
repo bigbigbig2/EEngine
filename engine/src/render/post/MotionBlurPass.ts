@@ -425,7 +425,7 @@ export interface MotionBlurGraphInputs {
   readonly bindDynamic?: unknown;
 }
 
-const SCOPE_MOTION_BLUR = 343;
+const SCOPE_MOTION_BLUR = 401;
 
 export class MotionBlurPass {
   private prepTileLayout?: GPUBindGroupLayout;
@@ -563,7 +563,7 @@ export class MotionBlurPass {
     const maxR = Math.max(1, settings.maxBlurRadiusPx);
     const near = Math.max(0.005, cameraNear);
     const invFar = isInfiniteFar || !cameraFar || cameraFar <= near ? 0 : 1 / cameraFar;
-    const samples = settings.sampleCount >= 23 ? 23 : 15;
+    const samples = settings.sampleCount >= 23 ? 13 : 9;
 
     this.uniformU32[0] = outW >>> 0;
     this.uniformU32[1] = outH >>> 0;

@@ -2661,7 +2661,7 @@ export class EngineAgentBridge {
 
       const lastFrame = doc.frames.at(-1);
       const lastNativeSummary = lastFrame ? nativeScopeSummary(runtime, lastFrame) : null;
-      const topScopes = [...scopeSeries.values()]
+      const allScopes = [...scopeSeries.values()]
         .map((entry) => {
           const stats = summarizeSeries(entry.samples);
           return {
@@ -2674,8 +2674,8 @@ export class EngineAgentBridge {
             p99Ms: stats ? roundNum(stats.p99, 4) : 0
           };
         })
-        .sort((a, b) => b.p50Ms - a.p50Ms)
-        .slice(0, 20);
+        .sort((a, b) => b.p50Ms - a.p50Ms);
+      const topScopes = allScopes.slice(0, 20);
 
       // Timestamp self-proof (refactoring plan V2 §2.9 R0-5): the GCD of all raw GPU ticks reveals quantization
       // (Chrome 100 µs, Dawn mask ≈ 65.5 µs). Read-only over the captured document; no GPU work.
@@ -2734,6 +2734,7 @@ export class EngineAgentBridge {
         hostAttemptWallMs: roundStats(summarizeSeries(hostWallMs)),
         lastStageScopeSumMs: lastNativeSummary?.stageScopeSumMs ?? {},
         topScopes,
+        allScopes,
         ...(includeDocument ? { document: doc } : {})
       };
     } finally {

@@ -400,15 +400,15 @@ fn screen_probe_trace(
   let hOct = select(vec4f(0.0), histOct / max(histW, 1.0e-5), hasHist);
   let hNear = select(1.0, histNear / max(histW, 1.0e-5), hasHist);
 
-  // Full 32-lane warp coherence (0 idle lanes inside tracing warp!):
+  // Full 64-lane (both warps 100% busy, zero idle warp!) probe scheduling at the EXACT same 4-frame refresh rate:
   //   - Frame 0 / reset / disoccluded / lighting impulse: all 64 directions trace immediately.
-  //   - Steady / continuous motion: checkerboard half of probes trace 1 full 32-lane warp per frame
-  //     (average 16 rays/probe/frame, full 64-dir refresh every 4 frames, immediate 5-tap neighbor fill
-  //     in screen_probe_project_sh; identical static & motion throughput — zero static-camera cheat!).
-  let probeActiveThisFrame = ((pCoord.x ^ pCoord.y ^ sp_params.flags.x) & 1u) == 0u;
-  let activeWarp = ((sp_params.flags.x >> 1u) + pCoord.x) & 1u;
-  let traceThisRay =
-    !hasHist || resetHist || isImpulse || (probeActiveThisFrame && (lid >> 5u) == activeWarp);
+  //   - Steady / continuous motion: 1-in-4 probes traces all 64 hemisphere directions per frame
+  //     (exact same 16 rays/probe/frame & 4-frame full refresh, eliminating the idle 2nd warp!).
+  let fIdx = sp_params.flags.x;
+  let probeActiveThisFrame =
+    ((pCoord.x & 1u) == (fIdx & 1u)) &&
+    ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
+  let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
 
   var outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
   var outSky = clamp(hOct.a, 0.0, 1.0);
@@ -435,7 +435,7 @@ fn screen_probe_trace(
     let scrHit = gi_screen_trace(
       scrOrigin,
       dir,
-      1.6,
+      1.2,
       sp_params.dims.xy,
       i32(sp_params.flags.y),
       sp_camera.view_matrix,

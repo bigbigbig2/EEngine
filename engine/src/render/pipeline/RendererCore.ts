@@ -5864,7 +5864,6 @@ export class Renderer {
       }
       if (
         coverageChanged ||
-        (firstWorldView && viewDependentCoverageChanged) ||
         (patchResult !== null && patchResult.dirtyInstanceCount > 0)
       ) {
         const previousCasterRevision = world.casterRevision;

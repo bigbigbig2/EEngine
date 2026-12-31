@@ -179,7 +179,7 @@ fn gi_screen_trace(
       if hasDirY { tInit.y = (initPlane.y - origin.y) * invDirY; }
       var dist = max(min(tInit.x, tInit.y), 0.0);
       var pos = origin + direction * dist;
-      var mip = 0;
+      var mip = select(0, min(1, maxMip), abs(viewOrigin.z) > 10.0);
       let towardCamera = direction.z > 0.0;
       let spanPx = max(abs(direction.x) * dims0.x, abs(direction.y) * dims0.y);
       let baseSteps = select(24u, 12u, towardCamera);

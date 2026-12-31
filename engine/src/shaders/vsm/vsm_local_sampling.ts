@@ -296,6 +296,9 @@ var<workgroup> wg_hdr: array<LocalVsmLightHeader, 16>;
 var<workgroup> wg_faces: array<CachedFaceProj, 48>;
 var<workgroup> wg_light_count: u32;
 var<workgroup> wg_face_count: u32;
+var<workgroup> wg_aabb_min: array<vec3f, 64>;
+var<workgroup> wg_aabb_max: array<vec3f, 64>;
+var<workgroup> wg_tile_any_valid: atomic<u32>;
 
 fn load_face_from_dir(fi: u32) -> CachedFaceProj {
   let base = lighting_ranges.local_shadow_meta.z + fi * LOCAL_VSM_FACE_PROJ_WORDS;
@@ -394,6 +397,7 @@ fn main(
   if (lid == 0u) {
     wg_light_count = min(lighting_ranges.local_shadow_meta.y, 16u);
     wg_face_count = min(lighting_ranges.local_shadow_meta.w, MAX_LDS_FACES);
+    atomicStore(&wg_tile_any_valid, 0u);
   }
   workgroupBarrier();
   let light_count = wg_light_count;
@@ -404,39 +408,58 @@ fn main(
   if (lid < face_count_lds) {
     wg_faces[lid] = load_face_from_dir(lid);
   }
-  workgroupBarrier();
 
   let dims = settings.dimensions.xy;
-  if (gid.x >= dims.x || gid.y >= dims.y) {
-    return;
-  }
-  let pixel = gid.xy;
+  let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
+  let in_bounds = gid.x < half_dims.x && gid.y < half_dims.y;
+  let half_px = vec2i(gid.xy);
+  let pixel = min(gid.xy * 2u, dims - vec2u(1u));
   let pixel_i = vec2i(pixel);
 
-  if (light_count == 0u) {
-    textureStore(out_mask, pixel_i, vec4u(0xffffffffu));
+  var valid_receiver = false;
+  var world_pos = vec3f(0.0);
+  var rt2 = vec2u(0u);
+  if (in_bounds && light_count > 0u) {
+    let rz = textureLoad(depth_tex, pixel_i, 0);
+    if (rz > 0.0 && rz <= 1.0) {
+      rt2 = textureLoad(rt2_tex, pixel_i, 0).xy;
+      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
+        world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
+        valid_receiver = true;
+        atomicStore(&wg_tile_any_valid, 1u);
+      }
+    }
+  }
+
+  // Parallel 8x8 tile 3D world AABB reduction in LDS for uniform per-tile light sphere culling.
+  wg_aabb_min[lid] = select(vec3f(1.0e30), world_pos, valid_receiver);
+  wg_aabb_max[lid] = select(vec3f(-1.0e30), world_pos, valid_receiver);
+  workgroupBarrier();
+  for (var stride = 32u; stride > 0u; stride >>= 1u) {
+    if (lid < stride) {
+      wg_aabb_min[lid] = min(wg_aabb_min[lid], wg_aabb_min[lid + stride]);
+      wg_aabb_max[lid] = max(wg_aabb_max[lid], wg_aabb_max[lid + stride]);
+    }
+    workgroupBarrier();
+  }
+
+  if (!in_bounds) {
+    return;
+  }
+  if (light_count == 0u || !valid_receiver) {
+    textureStore(out_mask, half_px, vec4u(0xffffffffu));
     return;
   }
 
-  let rz = textureLoad(depth_tex, pixel_i, 0);
-  if (rz <= 0.0 || rz > 1.0) {
-    textureStore(out_mask, pixel_i, vec4u(0xffffffffu));
-    return;
-  }
-  let rt2 = textureLoad(rt2_tex, pixel_i, 0).xy;
-  if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) == 0u) {
-    textureStore(out_mask, pixel_i, vec4u(0xffffffffu));
-    return;
-  }
-
-  let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
+  let tile_min = wg_aabb_min[0];
+  let tile_max = wg_aabb_max[0];
   let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
   let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
   let inv_atlas = vec2f(1.0) / max(atlas_dims, vec2f(1.0));
 
   let frame_f = f32(settings.dimensions.z & 31u);
-  let p_ign = vec2f(pixel) + vec2f(frame_f * 5.588238, frame_f * 5.588238);
+  let p_ign = vec2f(gid.xy) + vec2f(frame_f * 5.588238, frame_f * 5.588238);
   let ang = fract(52.9829189 * fract(0.06711056 * p_ign.x + 0.00583715 * p_ign.y)) * 6.2831853;
   let rot_cs = vec2f(cos(ang), sin(ang));
 
@@ -456,6 +479,15 @@ fn main(
       let far_d = max(hdr.params.y, 0.1);
       let light_radius = max(hdr.params.z, 0.02);
       let bias_scale = max(hdr.params.w, 1.0);
+
+      // Uniform tile-level sphere vs AABB reject (skips out-of-range lights across all 64 lanes!).
+      let fp_cull = get_face(first_face, face_count_lds);
+      let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
+      let cl_p = clamp(fp_cull.light_pos_range.xyz, tile_min, tile_max);
+      let td = cl_p - fp_cull.light_pos_range.xyz;
+      if (dot(td, td) >= cull_r * cull_r) {
+        continue;
+      }
 
       if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
         if (face_count > 1u) {
@@ -482,16 +514,16 @@ fn main(
             vis = vis_sum / w_sum;
           }
         } else {
-          let fp = get_face(first_face, face_count_lds);
+          let fp = fp_cull;
           let to_l = fp.light_pos_range.xyz - world_pos;
           let d2 = dot(to_l, to_l);
           if (d2 < far_d * far_d) {
             let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-            vis = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 6u, true);
+            vis = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
           }
         }
       } else {
-        let fp0 = get_face(first_face, face_count_lds);
+        let fp0 = fp_cull;
         let to_l = fp0.light_pos_range.xyz - world_pos;
         let d2 = dot(to_l, to_l);
         if (d2 < far_d * far_d) {
@@ -520,7 +552,7 @@ fn main(
     packed[word_i] = (packed[word_i] & clear_mask) | (q << shift);
   }
 
-  textureStore(out_mask, pixel_i, packed);
+  textureStore(out_mask, half_px, packed);
 }
 `;
 }

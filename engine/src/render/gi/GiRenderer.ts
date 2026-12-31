@@ -572,7 +572,7 @@ export class GiRenderer {
         const revoxelizeNearOnly =
           !forceRevoxelize &&
           g3aStep.hasMacroOccluderMotion &&
-          (frame.sampleFrameIndex & 7) === 0;
+          (frame.sampleFrameIndex & 15) === 0;
         const forceBootstrap =
           input.resetHistory ||
           forceRevoxelize ||

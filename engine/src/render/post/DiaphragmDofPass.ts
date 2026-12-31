@@ -593,7 +593,7 @@ export interface DiaphragmDofGraphInputs {
   readonly bindDynamic?: unknown;
 }
 
-const SCOPE_DOF = 342;
+const SCOPE_DOF = 404;
 
 export class DiaphragmDofPass {
   private setupLayout?: GPUBindGroupLayout;

@@ -769,4 +769,9 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 398, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR edge rcas", domain: "gpu", role: "production" },
   { id: 399, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR resurrection snapshot", domain: "gpu", role: "production" },
   { id: 400, owner: "SecondaryTransport", name: "Shared secondary/transport", domain: "gpu", role: "production" },
+  { id: 401, owner: "MotionBlurPass", name: "Post/MotionBlur", domain: "gpu", role: "production" },
+  { id: 402, owner: "UnifiedShadowSystem", name: "Shadow/UnifiedAtlasRaster", domain: "gpu", role: "production" },
+  { id: 403, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ClusteredLocalExt", domain: "gpu", role: "production" },
+  { id: 404, owner: "DiaphragmDofPass", name: "Post/DiaphragmDoF", domain: "gpu", role: "production" },
+  { id: 405, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment (Ext)", domain: "gpu", role: "production" },
 ];
