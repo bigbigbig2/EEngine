@@ -46,34 +46,65 @@ export async function bindSourceMaterialProduct(
       binding.entries.length!==contracts.length) throw new Error("Source material contract product identity mismatch");
   const byName=new Map(contracts.map(c=>[c.material,c]));
   if(byName.size!==contracts.length) throw new Error("Duplicate source material contract");
-  const bound=new Map<number,BoundSourceMaterial>(), images=new Map<string,Promise<AuthoredHeightPlanes>>();
+  const bound=new Map<number,BoundSourceMaterial>(), images=new Map<string,Promise<AuthoredHeightPlanes>>(), packedImages=new Map<string,Promise<Texture>>();
   const imageSources:ImageTextureSource[]=[];
   const close=()=>{for(const image of imageSources)image.close();imageSources.length=0;};
   const byImage=new Map(products.map(p=>[p.sourceSha256,p]));
-  const openExactSource=async (i:SourceImage,product:AuthoredHeightProduct|undefined,sourceColor=false):Promise<AuthoredHeightPlanes>=>{
+  const openExactChannels=async (i:SourceImage,product:AuthoredHeightProduct|undefined,sourceColor=false):Promise<[ImageTextureSource,ImageTextureSource,ImageTextureSource]>=>{
       if(!product||product.schema!=="eengine-authored-height-product-v1"||
           product.sourceSha256!==i.sha256||product.width!==i.size[0]||product.height!==i.size[1]||product.channels.length!==3||
           (sourceColor&&(product.sourceEncodedColor!==true||! /^[a-f0-9]{64}$/.test(product.decodedRgbaSha256??"")||i.colorSpace!=="sRGB")))
         throw new Error("Missing qualified source exact RGB product");
+      const opened:ImageTextureSource[]=[];
+      try{
+        for(let k=0;k<3;k++){
+          const channel=product.channels[k]!;
+          if(channel.channel!==k||!/^[a-f0-9]{64}$/.test(channel.sha256)||
+            channel.directory!=="source-material-assets/height-"+i.sha256+"/"+["r","g","b"][k]+".eimg")
+            throw new Error("Source exact channel identity mismatch");
+          const raw=await ImageTextureSource.open(new URL(channel.directory,assetBase).href,channel.sha256,channel.bytes,signal);
+          if(!raw.directory.planes.some(p=>p.semantic==="exact-r"&&p.target==="r8"))throw new Error("Source exact channel plane mismatch");
+          if(raw.directory.width!==i.size[0]||raw.directory.height!==i.size[1])throw new Error("Source exact channel dimensions mismatch");
+          opened.push(raw);
+        }
+        return opened as [ImageTextureSource,ImageTextureSource,ImageTextureSource];
+      }catch(error){
+        for(const raw of opened)raw.close();
+        throw error;
+      }
+  };
+  const openExactSource=async (i:SourceImage,product:AuthoredHeightProduct|undefined,sourceColor=false):Promise<AuthoredHeightPlanes>=>{
       const cacheKey=i.sha256;
       let pending=images.get(cacheKey);
       if(!pending){
         pending=(async()=>{
+          const channels=await openExactChannels(i,product,sourceColor);
           const result:Texture[]=[];
-          for(let k=0;k<3;k++){
-            const channel=product.channels[k]!;
-            if(channel.channel!==k||!/^[a-f0-9]{64}$/.test(channel.sha256)||
-              channel.directory!=="source-material-assets/height-"+i.sha256+"/"+["r","g","b"][k]+".eimg")
-              throw new Error("Source exact channel identity mismatch");
-            const raw=await ImageTextureSource.open(new URL(channel.directory,assetBase).href,channel.sha256,channel.bytes,signal);
-            if(!raw.directory.planes.some(p=>p.semantic==="exact-r"&&p.target==="r8"))throw new Error("Source exact channel plane mismatch");
-            if(raw.directory.width!==i.size[0]||raw.directory.height!==i.size[1])throw new Error("Source exact channel dimensions mismatch");
+          for(const raw of channels){
             imageSources.push(raw);
             const texture=Texture.fromImageSource(raw);texture.wrapS=1;texture.wrapT=1;
             result.push(texture);
           }
           return result as unknown as AuthoredHeightPlanes;
         })();images.set(cacheKey,pending);
+      }
+      return pending;
+  };
+  const openExactPackedColor=async (i:SourceImage,product:AuthoredHeightProduct|undefined):Promise<Texture>=>{
+      const cacheKey=i.sha256;
+      let pending=packedImages.get(cacheKey);
+      if(!pending){
+        pending=(async()=>{
+          const channels=await openExactChannels(i,product,true);
+          try{
+            const packed=await ImageTextureSource.packExactRgb(channels,signal);
+            imageSources.push(packed);
+            const texture=Texture.fromImageSource(packed);texture.wrapS=1;texture.wrapT=1;
+            return texture;
+          }finally{
+            for(const raw of channels)raw.close();
+          }
+        })();packedImages.set(cacheKey,pending);
       }
       return pending;
   };
@@ -109,13 +140,13 @@ export async function bindSourceMaterialProduct(
       if(nodeSupplement.geometryColor&&(nodeSupplement.geometryColor.sourceSha256!==binding.sourceSha256||! /^[a-f0-9]{64}$/.test(nodeSupplement.geometryColor.proofSha256)||nodeSupplement.geometryColor.attribute!=="Col"||nodeSupplement.geometryColor.quantization!=="linear-unorm8"||nodeSupplement.geometryColor.allPrimitivesQualified!==true))throw new Error("Source geometry color product identity mismatch");
     }
     const independent=source as SourceProfile & IndependentClosureSource;
-    const closureTextures=new Map<string,AuthoredHeightPlanes>();
+    const closureTextures=new Map<string,Texture>();
     if(c.closureTextureProducts?.length){
       const sourceImages=new Map((independent.sourceNodes??[]).flatMap(n=>n.image?[[n.image.sha256,n.image as SourceImage] as const]:[]));
       for(const product of c.closureTextureProducts){
         const image=sourceImages.get(product.sourceSha256);
         if(!image||closureTextures.has(product.sourceSha256)||! /^[a-f0-9]{64}$/.test(image.sha256))throw new Error("Unbound source closure texture product");
-        closureTextures.set(product.sourceSha256,await openExactSource(image,product,true));
+        closureTextures.set(product.sourceSha256,await openExactPackedColor(image,product));
       }
     }
     const closure=lowerIndependentClosureGraph(independent,nodeSupplement,closureTextures);

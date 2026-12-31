@@ -437,9 +437,10 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
           }),
         "sampler",
       );
+    const isExactRgba = binding.texture.image_source?.directory.planes[0]?.semantic === "exact-rgba";
     const sampler =
       !virtual && needsColor
-        ? obtainMaterialSampler(needsColor && filter === "linear" && !virtual ? 8 : 1)
+        ? obtainMaterialSampler(needsColor && filter === "linear" && !virtual && !isExactRgba ? 8 : 1)
         : "";
     // Exact alpha must match Visibility/VSM sampling; only RGB gets anisotropy.
     const alphaSampler = needsAlpha ? obtainMaterialSampler(1, alphaMaxLod) : sampler;

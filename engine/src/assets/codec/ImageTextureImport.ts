@@ -14,7 +14,7 @@ export interface ImageTextureImportTask {
   readonly mime?: string;
   readonly width: number;
   readonly height: number;
-  readonly semantic: Exclude<ImageTextureSemantic, "exact-r">;
+  readonly semantic: Exclude<ImageTextureSemantic, "exact-r" | "exact-rgba">;
   readonly exactAlpha: boolean;
   /** Optional Castano/NVTT coverage-preserving alpha cutoff in (0, 1) for runtime MASK textures. */
   readonly coverageCutoff?: number;

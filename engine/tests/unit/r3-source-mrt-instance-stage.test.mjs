@@ -32,6 +32,7 @@ test("R3 source object displacement alone expands frame-instance fragment visibi
    const read=/frame_instances\[fragment\.identity\.x\]\.affine_0/.test(tail);assert.equal(read,needs);
    if(needs)assert.match(tail,/length\(vec3f\(dot\(frame_instances\[fragment\.identity\.x\]\.affine_0\.xyz,normal\)/);
   }
-  if(kind==="height"||kind==="object")assert.equal(canUseMicroVisAttr(program,{compact:true,deferredLighting:true}),false);
+  if(kind==="object")assert.equal(canUseMicroVisAttr(program,{compact:true,deferredLighting:true}),false);
+  if(kind==="height")assert.equal(canUseMicroVisAttr(program,{compact:true,deferredLighting:true,finalPixel:true}),true);
  }
 });

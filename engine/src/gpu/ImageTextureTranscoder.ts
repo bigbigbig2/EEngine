@@ -193,6 +193,8 @@ export function imageGpuFormat(semantic: ImageTextureSemantic, compressed = true
       return compressed ? "bc4-r-unorm" : "r16unorm";
     case "exact-r":
       return "r8unorm";
+    case "exact-rgba":
+      return "rgba8unorm";
   }
 }
 
@@ -406,7 +408,7 @@ export class ImageTextureTranscoder {
   async prepare(planes: readonly ImageTexturePlane[]): Promise<void> {
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>();
     for (const plane of planes) {
-      if (plane.target !== "r8") {
+      if (plane.target !== "r8" && plane.target !== "rgba8") {
         jobs.add(this.#restore);
         this.#addEncoderJobs(plane.target, jobs);
         if (!this.#device.features.has("texture-compression-bc")) {
@@ -649,7 +651,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     }
     const { item, directory, result } = lease;
     const plane = directory.planes[item.plane]!;
-    if (result.representation !== "decoded-image" || plane.target === "r8") {
+    if (result.representation !== "decoded-image" || plane.target === "r8" || plane.target === "rgba8") {
       throw new Error("BC recorder requires a decoded image receipt");
     }
     const mipCount = plane.mips === "runtime" ? directory.mipCount : 1;
@@ -818,8 +820,11 @@ ${PORTABLE_BC_DECODE_WGSL}
   }
 
   preparePortableBc(semantics: readonly ImageTextureSemantic[]): Promise<void[]> {
-    return Promise.all(semantics.filter((semantic) => semantic !== "exact-r")
-      .map((semantic) => this.#unpackPipeline(semantic).prepare()));
+    return Promise.all(
+      semantics
+        .filter((semantic) => semantic !== "exact-r" && semantic !== "exact-rgba")
+        .map((semantic) => this.#unpackPipeline(semantic).prepare())
+    );
   }
 
   recordPortableBc(
@@ -846,7 +851,7 @@ ${PORTABLE_BC_DECODE_WGSL}
       const blockBytes = imageTarget(semantic) === "bc4-r" ? 8 : 16;
       const span = pitch * Math.ceil(height / 4);
       this.#unpackPipeline(semantic).requirePrepared();
-      if (semantic === "exact-r" || destination.texture.format !== imageGpuFormat(semantic, false) ||
+      if (semantic === "exact-r" || semantic === "exact-rgba" || destination.texture.format !== imageGpuFormat(semantic, false) ||
           !(destination.texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) || !(blocks.usage & GPUBufferUsage.STORAGE) ||
           offset % this.#device.limits.minStorageBufferOffsetAlignment !== 0 || pitch % blockBytes !== 0 ||
           Math.ceil(width / 4) * blockBytes > pitch || span > this.#device.limits.maxStorageBufferBindingSize ||
@@ -899,7 +904,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     }
     const { item, directory, result } = lease;
     const plane = directory.planes[item.plane]!;
-    if (result.representation !== "decoded-image" || plane.target === "r8") {
+    if (result.representation !== "decoded-image" || plane.target === "r8" || plane.target === "rgba8") {
       throw new Error("BC region recorder requires a decoded image receipt");
     }
     if (regions.length < 1 || regions.length > 64) {
@@ -1058,14 +1063,17 @@ ${PORTABLE_BC_DECODE_WGSL}
     const { item, result, directory } = lease;
     const plane = directory.planes[item.plane]!;
     const texture = destination.texture;
+    const isRgba8 = plane.target === "rgba8";
+    const expectedFormat: GPUTextureFormat = isRgba8 ? "rgba8unorm" : "r8unorm";
+    const bytesPerPixel = isRgba8 ? 4 : 1;
     if (
       this.#disposed ||
       result.representation !== "exact-bytes" ||
-      plane.target !== "r8" ||
-      texture.format !== "r8unorm" ||
+      (plane.target !== "r8" && !isRgba8) ||
+      texture.format !== expectedFormat ||
       !(texture.usage & GPUTextureUsage.COPY_DST)
     ) {
-      throw new Error("Exact image recorder requires a live exact R8 receipt/target");
+      throw new Error("Exact image recorder requires a live exact R8/RGBA8 receipt/target");
     }
     checkedImageInteger(destination.mip, 0, texture.mipLevelCount - 1);
     checkedImageInteger(destination.layer, 0, texture.depthOrArrayLayers - 1);
@@ -1079,7 +1087,8 @@ ${PORTABLE_BC_DECODE_WGSL}
       0,
       Math.max(1, Math.floor(texture.height / 2 ** destination.mip)) - item.height
     );
-    const pitch = Math.ceil(item.width / 256) * 256;
+    const rowBytes = item.width * bytesPerPixel;
+    const pitch = Math.ceil(rowBytes / 256) * 256;
     const size = pitch * item.height;
     if (size > this.#blockLimit || size > this.#device.limits.maxBufferSize) {
       throw new RangeError("Exact plane staging exceeds negotiated capacity");
@@ -1096,14 +1105,14 @@ ${PORTABLE_BC_DECODE_WGSL}
       return "needs-drain";
     }
     const buffer = this.#device.createBuffer({
-      label: "Exact R8 hidden staging",
+      label: isRgba8 ? "Exact RGBA8 hidden staging" : "Exact R8 hidden staging",
       size,
       usage: GPUBufferUsage.COPY_SRC,
       mappedAtCreation: true
     });
     const bytes = new Uint8Array(buffer.getMappedRange());
     for (let row = 0; row < item.height; row++) {
-      bytes.set(new Uint8Array(result.bytes, row * item.width, item.width), row * pitch);
+      bytes.set(new Uint8Array(result.bytes, row * rowBytes, rowBytes), row * pitch);
     }
     buffer.unmap();
     this.#blockBytes += size;
@@ -1565,7 +1574,7 @@ ${PORTABLE_BC_DECODE_WGSL}
     const width = Math.max(1, Math.floor(texture.width / 2 ** destination.mip));
     const height = Math.max(1, Math.floor(texture.height / 2 ** destination.mip));
     const compressed = this.#device.features.has("texture-compression-bc");
-    const block = plane.target === "r8" || !compressed ? 1 : 4;
+    const block = plane.target === "r8" || plane.target === "rgba8" || !compressed ? 1 : 4;
     checkedImageInteger(
       destination.x,
       0,

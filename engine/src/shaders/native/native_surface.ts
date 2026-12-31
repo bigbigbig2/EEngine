@@ -2,7 +2,7 @@ import { GI_RECEIVER_ATLAS_ADDRESS_WGSL } from "../gi/gi_receiver_atlas.js";
 import { NATIVE_FORWARD_GI_BINDINGS, NATIVE_FORWARD_GI_WGSL, NATIVE_FORWARD_GI_MODE, NATIVE_FORWARD_GI_READY } from "./native_forward_gi.js";
 export { NATIVE_FORWARD_GI_BINDINGS } from "./native_forward_gi.js";
 import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthoredSourceGraph.js";
-import { sourceIndependentHasHeight, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
+import { sourceIndependentHasHeight, sourceIndependentNeedsInstanceScale, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
 import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
@@ -218,7 +218,7 @@ export function canUseMicroVisAttr(
   program: NativeMaterialProgram,
   profile: NativeSurfaceShaderProfile
 ): boolean {
-  if (!isDeferredLightingProfile(profile) || !profile.compact || sourceIndependentHasHeight(program)) {
+  if (!isDeferredLightingProfile(profile) || !profile.compact || sourceIndependentNeedsInstanceScale(program)) {
     return false;
   }
   // MicroVisAttr carries center position/normal/tangent/geom/viewDir/viewPos/viewNormal/cameraPos +
@@ -1467,7 +1467,31 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
 ${sourceIndependentNormalWgsl(program)}
 ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING,profile.reflectionF90===true)}
 `;
-    const deferredMaterial = /* wgsl */ `
+    const isIndependent = program.outputs._eeClosureDistribution !== undefined;
+    const independentMaterialBlock = isIndependent
+      ? /* wgsl */ `
+  let metallic = 0.0;
+  var mapped_normal = normal;
+  var material: StandardMaterial;
+  material.specularF90 = 1.0;
+  material.energyCompensation = vec3f(1.0);
+  material.translucency = vec3f(0.0);
+  material.subsurfacePower = 12.0;
+  material.subsurfaceThickness = 0.35;
+  material.coatRoughness = 1.0;
+  material.coatNormal = normal;
+  material.f82Tint = vec3f(1.0);
+  material.coatTint = vec3f(1.0);
+  material.coatIor = 1.5;
+  material.coatDarkening = 1.0;
+  material.thinFilmThicknessNm = 0.0;
+  material.thinFilmIor = 1.3;
+  material.fuzzRoughness = 0.5;
+  material.fuzzColor = vec3f(1.0);
+  material.anisoTangent = vec3f(0.0);
+  ${sourceIndependentMaterialWgsl(program,"select(resolved.world_plane.xyz,-resolved.world_plane.xyz,dot(resolved.world_plane.xyz,native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal))<0.0)","native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal)","length(vec3f(dot(frame_instances[work.instance_slot].affine_0.xyz,normal),dot(frame_instances[work.instance_slot].affine_1.xyz,normal),dot(frame_instances[work.instance_slot].affine_2.xyz,normal)))")}
+`
+      : /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
   ${
@@ -1552,10 +1576,11 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING,profile.reflectionF90===true)}
     aniso_t0
   );`
       : `material.anisoTangent = vec3f(0.0);`
-  }
-  ${sourceIndependentMaterialWgsl(program,"select(resolved.world_plane.xyz,-resolved.world_plane.xyz,dot(resolved.world_plane.xyz,native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal))<0.0)","native_safe_normal(select(vec3f(settings.view_matrix[0].z,settings.view_matrix[1].z,settings.view_matrix[2].z),settings.camera_position_exposure.xyz-position,dot(vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w),vec3f(settings.view_projection[0].w,settings.view_projection[1].w,settings.view_projection[2].w))>1e-20),normal)","length(vec3f(dot(frame_instances[work.instance_slot].affine_0.xyz,normal),dot(frame_instances[work.instance_slot].affine_1.xyz,normal),dot(frame_instances[work.instance_slot].affine_2.xyz,normal)))")}
+  }`;
+    const deferredMaterial = /* wgsl */ `
+${independentMaterialBlock}
   ${
-    foliageOptics
+    foliageOptics && !isIndependent
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0, vec3f(0.0), 1.0);
   if (
     (resolved.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u ||
@@ -1601,7 +1626,7 @@ ${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING,profile.reflectionF90===true)}
       : ""
   }
   ${
-    foliageOptics
+    foliageOptics && !isIndependent
       ? `var canopy_atten = 1.0;
   if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
     canopy_atten = mix(0.26, 1.0, foliage_canopy.canopy_ao);
@@ -2292,6 +2317,20 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   if (length2 > 1e-20) { return value * inverseSqrt(length2); }
   return fallback;
 }
+${
+  sourceIndependentHasHeight(program)
+    ? `fn micro_source_plane_delta(col: vec4f, col_z: vec4f, p: vec3f, gn: vec3f) -> vec3f {
+  let h0 = col + col_z;
+  let h1 = col + col_z * 0.5;
+  let r0 = h0.xyz / select(min(h0.w, -1e-20), max(h0.w, 1e-20), h0.w >= 0.0);
+  let r1 = h1.xyz / select(min(h1.w, -1e-20), max(h1.w, 1e-20), h1.w >= 0.0);
+  let rd = r1 - r0;
+  let denom = dot(rd, gn);
+  if (abs(denom) <= 1e-12) { return vec3f(0.0); }
+  return r0 + rd * (dot(p - r0, gn) / denom) - p;
+}`
+    : ""
+}
 struct MicroResolvedProxy {
   world_plane: vec4f,
   flags: u32,
@@ -2387,6 +2426,16 @@ ${microInputs.join("\n")}
         let values = native_material_evaluate(entry.constant_base, inputs);
         let position = attr.world_pos;
         let normal = attr.normal;
+        ${
+          sourceIndependentHasHeight(program)
+            ? `let inv_dim = vec2f(1.0) / max(vec2f(settings.dimensions.xy), vec2f(1.0));
+        let ndc_c = vec2f((f32(pixel.x) + 0.5) * inv_dim.x * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) * inv_dim.y * 2.0);
+        let ivp = settings.inverse_view_projection;
+        let col_c = ivp[0] * ndc_c.x + ivp[1] * ndc_c.y + ivp[3];
+        let source_pos_dx = micro_source_plane_delta(col_c + ivp[0] * (2.0 * inv_dim.x), ivp[2], position, attr.geometric);
+        let source_pos_dy = micro_source_plane_delta(col_c + ivp[1] * (-2.0 * inv_dim.y), ivp[2], position, attr.geometric);`
+            : ""
+        }
         ${needShadingTangent ? "let tangent = attr.tangent;\n        let basis = mat3x3f(tangent.xyz, cross(normal, tangent.xyz) * tangent.w, normal);" : ""}
 ${microMaterial}
       }

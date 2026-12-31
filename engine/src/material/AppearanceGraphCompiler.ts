@@ -312,7 +312,7 @@ export function compileAppearanceGraph(
               ? 1
               : primary.target === "bc5-rg"
                 ? 2
-                : primary.target === "bc7-rgba"
+                : primary.target === "bc7-rgba" || primary.target === "rgba8"
                   ? 4
                   : 3;
         const primaryAllConstant = primary !== undefined && imagePlaneConstant(primary);

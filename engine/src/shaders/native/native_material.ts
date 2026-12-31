@@ -301,14 +301,77 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph,pointHeight
       node.args.slice(3).every((arg) => points(arg) === 1)
     ) {
       usedNoiseGradient = true;
+      const constVal = (arg: number): number | undefined => {
+        const inst = program.instructions[arg];
+        return inst && inst.kind === "constant" && !inst.dataConstant ? inst.value : undefined;
+      };
+      const scaleVal = constVal(node.args[3]!);
+      const detailVal = constVal(node.args[4]!);
+      const roughVal = constVal(node.args[5]!);
+      const lacVal = constVal(node.args[6]!);
+      const chVal = constVal(node.args[7]!);
+      const zZero = constVal(node.args[2]!) === 0 && points(node.args[2]!) === 1;
+      const n0 = `n_${ref}_0`;
+      const n1 = `n_${ref}_1`;
+      const n2 = `n_${ref}_2`;
+      if (
+        scaleVal !== undefined &&
+        detailVal !== undefined &&
+        roughVal !== undefined &&
+        lacVal !== undefined &&
+        chVal !== undefined &&
+        Number.isFinite(scaleVal) &&
+        Number.isInteger(detailVal) &&
+        detailVal >= 0 &&
+        detailVal <= 15 &&
+        roughVal >= 0 &&
+        roughVal <= 1 &&
+        lacVal > 0 &&
+        Number.isFinite(lacVal)
+      ) {
+        const detailU = detailVal | 0;
+        let norm = 0;
+        let amp = 1;
+        for (let oct = 0; oct <= detailU; oct++) {
+          norm = Math.fround(norm + amp);
+          amp = Math.fround(amp * Math.fround(roughVal));
+        }
+        const inv2Norm = Math.fround(0.5 / norm);
+        const maxFreq = Math.max(1.0, Math.pow(Math.max(lacVal, 1.0), detailU));
+        const maxSafe = Math.fround(99999.0 / maxFreq);
+        const cxyName = `ncxy_${ref}`;
+        if (zZero) {
+          const co0xy = `vec2f(${expression(node.args[0]!, 0)}, ${expression(node.args[1]!, 0)})`;
+          const co1xy = `vec2f(${expression(node.args[0]!, 1)}, ${expression(node.args[1]!, 1)})`;
+          const co2xy = `vec2f(${expression(node.args[0]!, 2)}, ${expression(node.args[1]!, 2)})`;
+          if (chVal === 0) {
+            lines.push(
+              `  let ${cxyName} = ee_source_noise_fbm_cxy_z0(${co0xy}, ${co1xy} - ${co0xy}, ${co2xy} - ${co0xy}, ${scaleVal}, ${detailU}u, ${roughVal}, ${lacVal}, ${inv2Norm}, ${maxSafe});`
+            );
+          } else {
+            lines.push(
+              `  let ${cxyName} = ee_source_noise_fbm_cxy_xy(${co0xy}, ${co1xy} - ${co0xy}, ${co2xy} - ${co0xy}, ${scaleVal}, ${detailU}u, ${roughVal}, ${lacVal}, ${inv2Norm}, ${chVal}, ${maxSafe});`
+            );
+          }
+        } else {
+          const co0 = `vec3f(${expression(node.args[0]!, 0)}, ${expression(node.args[1]!, 0)}, ${expression(node.args[2]!, 0)})`;
+          const co1 = `vec3f(${expression(node.args[0]!, 1)}, ${expression(node.args[1]!, 1)}, ${expression(node.args[2]!, 1)})`;
+          const co2 = `vec3f(${expression(node.args[0]!, 2)}, ${expression(node.args[1]!, 2)}, ${expression(node.args[2]!, 2)})`;
+          lines.push(
+            `  let ${cxyName} = ee_source_noise_fbm_cxy_3d(${co0}, ${co1} - ${co0}, ${co2} - ${co0}, ${scaleVal}, ${detailU}u, ${roughVal}, ${lacVal}, ${inv2Norm}, ${chVal}, ${maxSafe});`
+          );
+        }
+        lines.push(`  let ${n0}: f32 = ${cxyName}.x;`);
+        lines.push(`  let ${n1}: f32 = ${cxyName}.y;`);
+        lines.push(`  let ${n2}: f32 = ${cxyName}.z;`);
+        expressions.push([n0, n1, n2]);
+        continue;
+      }
       const co0 = `vec3f(${expression(node.args[0]!, 0)}, ${expression(node.args[1]!, 0)}, ${expression(node.args[2]!, 0)})`;
       const co1 = `vec3f(${expression(node.args[0]!, 1)}, ${expression(node.args[1]!, 1)}, ${expression(node.args[2]!, 1)})`;
       const co2 = `vec3f(${expression(node.args[0]!, 2)}, ${expression(node.args[1]!, 2)}, ${expression(node.args[2]!, 2)})`;
       const tail = node.args.slice(3).map((arg) => expression(arg, 0)).join(", ");
       const gName = `ng_${ref}`;
-      const n0 = `n_${ref}_0`;
-      const n1 = `n_${ref}_1`;
-      const n2 = `n_${ref}_2`;
       lines.push(`  let ${gName} = ee_source_noise_fbm_gradient(${co0}, ${tail});`);
       lines.push(`  let ${n0}: f32 = ${gName}.x;`);
       lines.push(`  var ${n1}: f32;`);

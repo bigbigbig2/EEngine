@@ -29,7 +29,7 @@ export const MATERIAL_TEXTURE_PROPERTIES = [
 ] as const;
 type Property = (typeof MATERIAL_TEXTURE_PROPERTIES)[number];
 
-export function materialTextureSemantic(property: Property): Exclude<ImageTextureSemantic, "exact-r"> {
+export function materialTextureSemantic(property: Property): Exclude<ImageTextureSemantic, "exact-r" | "exact-rgba"> {
   if (property === "texture_albedo" || property === "texture_specular_color") {
     return "color-rgba";
   }
@@ -95,7 +95,7 @@ export async function prepareMaterialTextureProducts(
   };
   const prepare = async (
     texture: Texture,
-    semantic: Exclude<ImageTextureSemantic, "exact-r">,
+    semantic: Exclude<ImageTextureSemantic, "exact-r" | "exact-rgba">,
     exactAlpha: boolean,
     coverageCutoff?: number
   ) => {
@@ -277,7 +277,7 @@ export async function prepareMaterialTextureProducts(
           }
           if (semantic === "exact-r")
             throw new Error("Exact-only image cannot serve a general graph texture");
-          const texture = await prepare(b.texture, semantic, exactAlpha);
+          const texture = semantic === "exact-rgba" ? b.texture : await prepare(b.texture, semantic, exactAlpha);
           const binding = snapshotAppearanceTexture(
             texture,
             b.decode,

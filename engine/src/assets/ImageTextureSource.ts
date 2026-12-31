@@ -164,6 +164,166 @@ export class ImageTextureSource {
     }
   }
 
+  /** Pack three authenticated exact-r channel sources into one lossless resident exact-rgba
+   * source (RGB from the three channels, A=255) preserving every mip tile byte-for-byte. */
+  static async packExactRgb(
+    channels: readonly [ImageTextureSource, ImageTextureSource, ImageTextureSource],
+    signal?: AbortSignal,
+    preparation = cookedAssetPreparation()
+  ): Promise<ImageTextureSource> {
+    const [rSrc, gSrc, bSrc] = channels;
+    const dirs = [rSrc.directory, gSrc.directory, bSrc.directory] as const;
+    const baseDir = dirs[0];
+    const planeIndices = dirs.map((dir) =>
+      dir.planes.findIndex((plane) => plane.semantic === "exact-r" && plane.target === "r8" && plane.mode === "resident")
+    );
+    if (planeIndices.some((idx) => idx < 0)) {
+      throw new Error("Exact RGB packing requires resident exact-r planes on all three channels");
+    }
+    for (let k = 1; k < 3; k++) {
+      const dir = dirs[k]!;
+      if (
+        dir.width !== baseDir.width ||
+        dir.height !== baseDir.height ||
+        dir.mipCount !== baseDir.mipCount ||
+        dir.quality !== baseDir.quality
+      ) {
+        throw new Error("Exact RGB channel dimensions or mip counts disagree");
+      }
+    }
+    const channelItems = dirs.map((dir, k) =>
+      dir.items
+        .filter((item) => item.plane === planeIndices[k])
+        .sort((a, b) => a.mip - b.mip || a.y - b.y || a.x - b.x)
+    );
+    const itemCount = channelItems[0]!.length;
+    if (channelItems[1]!.length !== itemCount || channelItems[2]!.length !== itemCount) {
+      throw new Error("Exact RGB channel tile counts disagree");
+    }
+    const payloads = new Map<string, ArrayBuffer>();
+    const packedItems: import("./ImageTextureProduct.js").ImageTextureItem[] = [];
+    for (let i = 0; i < itemCount; i++) {
+      signal?.throwIfAborted();
+      const rItem = channelItems[0]![i]!;
+      const gItem = channelItems[1]![i]!;
+      const bItem = channelItems[2]![i]!;
+      if (
+        gItem.mip !== rItem.mip ||
+        bItem.mip !== rItem.mip ||
+        gItem.x !== rItem.x ||
+        bItem.x !== rItem.x ||
+        gItem.y !== rItem.y ||
+        bItem.y !== rItem.y ||
+        gItem.width !== rItem.width ||
+        bItem.width !== rItem.width ||
+        gItem.height !== rItem.height ||
+        bItem.height !== rItem.height
+      ) {
+        throw new Error("Exact RGB channel tile grids disagree");
+      }
+      const [rLeases, gLeases, bLeases] = await Promise.all([
+        rSrc.read([rItem.id], signal, 0),
+        gSrc.read([gItem.id], signal, 0),
+        bSrc.read([bItem.id], signal, 0)
+      ]);
+      const rLease = rLeases[0];
+      const gLease = gLeases[0];
+      const bLease = bLeases[0];
+      try {
+        if (
+          !rLease ||
+          !gLease ||
+          !bLease ||
+          rLease.result.representation !== "exact-bytes" ||
+          gLease.result.representation !== "exact-bytes" ||
+          bLease.result.representation !== "exact-bytes"
+        ) {
+          throw new Error("Exact RGB channel read did not return exact-bytes");
+        }
+        const pixelCount = rItem.width * rItem.height;
+        const rBytes = new Uint8Array(rLease.result.bytes);
+        const gBytes = new Uint8Array(gLease.result.bytes);
+        const bBytes = new Uint8Array(bLease.result.bytes);
+        if (rBytes.length !== pixelCount || gBytes.length !== pixelCount || bBytes.length !== pixelCount) {
+          throw new Error("Exact RGB tile byte length mismatch");
+        }
+        const rgba = new Uint8Array(pixelCount * 4);
+        for (let p = 0, o = 0; p < pixelCount; p++, o += 4) {
+          rgba[o] = rBytes[p]!;
+          rgba[o + 1] = gBytes[p]!;
+          rgba[o + 2] = bBytes[p]!;
+          rgba[o + 3] = 255;
+        }
+        const sha256 = await imageTextureHash(rgba);
+        payloads.set(sha256, rgba.buffer);
+        packedItems.push({
+          id: i,
+          plane: 0,
+          mip: rItem.mip,
+          x: rItem.x,
+          y: rItem.y,
+          width: rItem.width,
+          height: rItem.height,
+          kind: "exact",
+          codec: "raw",
+          bytes: rgba.byteLength,
+          decodedBytes: rgba.byteLength,
+          sha256
+        });
+      } finally {
+        for (const lease of rLeases) lease.close();
+        for (const lease of gLeases) lease.close();
+        for (const lease of bLeases) lease.close();
+      }
+    }
+    const rPlane = baseDir.planes[planeIndices[0]!]!;
+    const encoder = new TextEncoder();
+    const sourceRevision = await imageTextureHash(
+      encoder.encode(`${rSrc.identity}:${gSrc.identity}:${bSrc.identity}`)
+    );
+    const recipe = await imageTextureHash(encoder.encode("exact-rgba-pack-v1"));
+    const directory: ImageTextureDirectory = {
+      schemaVersion: 6,
+      sourceRevision,
+      recipe,
+      width: baseDir.width,
+      height: baseDir.height,
+      mipCount: baseDir.mipCount,
+      quality: baseDir.quality,
+      logicalSemantic: "exact-rgba",
+      planes: [
+        {
+          semantic: "exact-rgba",
+          mode: "resident",
+          mips: "provided",
+          target: "rgba8",
+          addressU: rPlane.addressU,
+          addressV: rPlane.addressV,
+          alphaScales: [],
+          constants: [null, null, null, null]
+        }
+      ],
+      items: packedItems
+    };
+    signal?.throwIfAborted();
+    const identity = await imageTextureHash(writeImageTextureDirectory(directory));
+    signal?.throwIfAborted();
+    const source = new ImageTextureSource(
+      identity,
+      "https://local.invalid/exact-rgba/",
+      directory,
+      preparation
+    );
+    try {
+      preparation.registerLocalImagePayloads(source.#session, source.directory, payloads);
+      source.#hasLocalPayloads = true;
+    } catch (error) {
+      source.close();
+      throw error;
+    }
+    return source;
+  }
+
   read(
     items: readonly number[],
     signal?: AbortSignal,

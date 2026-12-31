@@ -8,7 +8,8 @@ export type ImageTextureSemantic =
   | "data-rgba"
   | "moment-xyz"
   | "scalar-r"
-  | "exact-r";
+  | "exact-r"
+  | "exact-rgba";
 
 export const IMAGE_TEXTURE_LIMITS = Object.freeze({
   directoryBytes: 8 * 1024 * 1024,
@@ -37,7 +38,7 @@ export interface ImageTexturePlane {
   readonly semantic: ImageTextureSemantic;
   readonly mode: "resident" | "virtual";
   readonly mips: "runtime" | "provided";
-  readonly target: "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r" | "r8";
+  readonly target: "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r" | "r8" | "rgba8";
   readonly addressU: "clamp-to-edge" | "repeat" | "mirror-repeat";
   readonly addressV: "clamp-to-edge" | "repeat" | "mirror-repeat";
   readonly alphaScales: readonly number[];
@@ -98,6 +99,8 @@ export function imageTarget(semantic: ImageTextureSemantic): ImageTexturePlane["
       return "bc4-r";
     case "exact-r":
       return "r8";
+    case "exact-rgba":
+      return "rgba8";
     default:
       throw new Error("Unknown image texture semantic");
   }
@@ -186,10 +189,16 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       throw new Error("Image plane semantic/profile mismatch");
     }
     if (
-      (plane.mode === "virtual" || plane.semantic === "moment-xyz" || plane.semantic === "exact-r") &&
+      (plane.mode === "virtual" ||
+        plane.semantic === "moment-xyz" ||
+        plane.semantic === "exact-r" ||
+        plane.semantic === "exact-rgba") &&
       plane.mips !== "provided"
     ) {
       throw new Error("Special/virtual semantics require canonical provided mips");
+    }
+    if (plane.semantic === "exact-rgba" && plane.mode !== "resident") {
+      throw new Error("Exact RGBA plane must remain resident");
     }
     for (const address of [plane.addressU, plane.addressV]) {
       if (!["clamp-to-edge", "repeat", "mirror-repeat"].includes(address)) {
@@ -376,11 +385,12 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       ) {
         throw new Error("Image owners must respect the finite 128-texel spatial grid");
       }
-      const exact = plane.semantic === "exact-r";
+      const exact = plane.semantic === "exact-r" || plane.semantic === "exact-rgba";
+      const exactBytesPerPixel = plane.semantic === "exact-rgba" ? 4 : 1;
       if (
         item.kind !== (exact ? "exact" : "image") ||
         (exact ? !["raw", "zstd"].includes(item.codec) : !["avif", "png"].includes(item.codec)) ||
-        item.decodedBytes !== item.width * item.height * (exact ? 1 : 4)
+        item.decodedBytes !== item.width * item.height * (exact ? exactBytesPerPixel : 4)
       ) {
         throw new Error("Image item encoded/decoded domain mismatch");
       }
@@ -638,7 +648,7 @@ export function imagePlaneConstant(plane: ImageTexturePlane): boolean {
       ? 1
       : plane.target === "bc5-rg"
         ? 2
-        : plane.target === "bc7-rgba"
+        : plane.target === "bc7-rgba" || plane.target === "rgba8"
           ? 4
           : 3;
   return plane.constants.slice(0, count).every((value) => value !== null);

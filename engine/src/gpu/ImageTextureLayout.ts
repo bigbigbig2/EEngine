@@ -45,9 +45,19 @@ export function imageTextureResidentLayout(
     throw new Error("Resident texture layout requires a resident image plane");
   }
   const format = imageGpuFormat(plane.semantic, compressed);
-  const block = plane.target === "r8" || !compressed ? 1 : 4;
-  const bytesPerBlock = plane.target === "r8" ? 1 : !compressed ? (plane.target === "bc4-r" ? 2 : 4)
-    : plane.target === "bc4-r" ? 8 : 16;
+  const block = plane.target === "r8" || plane.target === "rgba8" || !compressed ? 1 : 4;
+  const bytesPerBlock =
+    plane.target === "r8"
+      ? 1
+      : plane.target === "rgba8"
+        ? 4
+        : !compressed
+          ? plane.target === "bc4-r"
+            ? 2
+            : 4
+          : plane.target === "bc4-r"
+            ? 8
+            : 16;
   const width = unaligned ? directory.width : Math.ceil(directory.width / block) * block;
   const height = unaligned ? directory.height : Math.ceil(directory.height / block) * block;
   if (Math.max(width, height) > limits.maxTextureDimension2D) {

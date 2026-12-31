@@ -1,7 +1,7 @@
 import { AppearanceGraphBuilder, snapshotAppearanceTexture, type AppearanceGraph, type AppearanceRef } from "../../engine/src/material/AppearanceGraph.ts";
 
 import type { Texture } from "../../engine/src/texture/Texture.ts";
-export type SourceClosureTexturePlanes=readonly [Texture,Texture,Texture];
+export type SourceClosureTexturePlanes=Texture|readonly [Texture,Texture,Texture];
 export interface SourceSocket {
   readonly identifier: string;
   readonly value: unknown;
@@ -211,9 +211,14 @@ export function lowerIndependentClosureGraph(source: IndependentClosureSource, e
       }else if(n.type==="ShaderNodeTexImage"&&output==="Color"){
         if(n.extension!=="REPEAT"||n.interpolation!=="Linear"||n.projection!=="FLAT"||n.image?.colorSpace!=="sRGB")return undefined;
         const planes=textures?.get(n.image.sha256);const uv=textureCoords(n);if(!planes||uv===undefined)return undefined;
-        if(planes.length!==3)return undefined;
-        const samples=planes.map(t=>builder.swizzle(builder.texture(snapshotAppearanceTexture(t,"linear-alpha",[0,0],[1,1],0,{low:0,high:1},[0,0,0,0]),uv),[3]));
-        result=op("source-srgb",builder.combine(...samples));
+        if(Array.isArray(planes)){
+          if(planes.length!==3)return undefined;
+          const samples=planes.map(t=>builder.swizzle(builder.texture(snapshotAppearanceTexture(t,"linear-alpha",[0,0],[1,1],0,{low:0,high:1},[0,0,0,0]),uv),[3]));
+          result=op("source-srgb",builder.combine(...samples));
+        }else{
+          const sampled=builder.texture(snapshotAppearanceTexture(planes as Texture,"linear-rgb",[0,0],[1,1],0,{low:0,high:1},[0,0,0,1]),uv);
+          result=op("source-srgb",builder.swizzle(sampled,[0,1,2]));
+        }
       }else if(n.type==="ShaderNodeValToRGB"&&output==="Color"){
         const r=n.colorRamp;
         // The actual admitted source ramps have two linear RGB stops.

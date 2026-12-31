@@ -201,7 +201,7 @@ export function checkMicroNtcEligibility(input: MicroNtcEligibilityInput): {
   if (input.cookProfile !== "release") {
     return { eligible: false, reason: "cook:dev zero-training fast path -> bc-page" };
   }
-  if (input.hasExactCoveragePlane || input.semantics.includes("exact-r")) {
+  if (input.hasExactCoveragePlane || input.semantics.includes("exact-r") || input.semantics.includes("exact-rgba")) {
     return { eligible: false, reason: "guardrail-1: exact-r coverage plane must remain lossless bypass" };
   }
   if (!input.materialExclusive) {

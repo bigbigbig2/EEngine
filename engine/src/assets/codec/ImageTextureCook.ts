@@ -60,7 +60,7 @@ export interface BcPageCookOutput {
 }
 
 export interface ImageTextureCookRequest {
-  readonly semantic: Exclude<ImageTextureSemantic, "exact-r">;
+  readonly semantic: Exclude<ImageTextureSemantic, "exact-r" | "exact-rgba">;
   readonly quality: "high" | "extreme";
   readonly mode: "resident" | "virtual";
   readonly mips: "runtime" | "provided";

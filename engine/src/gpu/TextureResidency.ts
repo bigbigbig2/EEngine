@@ -664,7 +664,7 @@ export class TextureResidency {
                 if (command.closed || this.destroyed) {
                   throw new Error("Image bootstrap was cancelled before recording");
                 }
-                return profile.target === "r8"
+                return profile.target === "r8" || profile.target === "rgba8"
                   ? this.transcoder!.recordExact(hidden, lease, destinations[0]!)
                   : this.transcoder!.record(hidden, lease, destinations);
               });
@@ -794,7 +794,7 @@ export class TextureResidency {
       for (const product of fresh) {
         const dir = product.source.directory;
         const p0 = dir.planes[0];
-        if (!p0 || p0.mode !== "virtual" || imagePlaneConstant(p0) || p0.target === "r8") continue;
+        if (!p0 || p0.mode !== "virtual" || imagePlaneConstant(p0) || p0.target === "r8" || p0.target === "rgba8") continue;
         if (dir.width < 4 || dir.height < 4 || dir.width > 1024 || dir.height > 1024) continue;
         if ((dir.width & (dir.width - 1)) !== 0 || (dir.height & (dir.height - 1)) !== 0) continue;
         if (dir.planes.some((p, idx) => idx > 0 && p.mode === "virtual" && !imagePlaneConstant(p))) continue;
