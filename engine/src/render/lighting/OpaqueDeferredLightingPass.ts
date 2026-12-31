@@ -64,6 +64,7 @@ import {
   megaLightsV2Cwbvh8TraceWgsl,
   megaLightsV2InlineAlphaResolveWgsl,
   megaLightsV2DetVsmVisWgsl,
+  megaLightsV2DetDirectHalfWgsl,
   megaLightsV2DetDirectFastWgsl,
   megaLightsV2DetDirectWgsl,
   megaLightsV2LitIndirectFinalizeWgsl,
@@ -175,10 +176,15 @@ interface LocalPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
   readonly fastLayouts?: readonly GPUBindGroupLayout[];
   readonly fastPuncLayouts?: readonly GPUBindGroupLayout[];
+  readonly halfLayouts?: readonly GPUBindGroupLayout[];
+  readonly halfPuncLayouts?: readonly GPUBindGroupLayout[];
+  readonly waveLayouts?: readonly GPUBindGroupLayout[];
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
   fastPipeline?: GPUComputePipeline;
   fastPuncPipeline?: GPUComputePipeline;
+  halfPipeline?: GPUComputePipeline;
+  halfPuncPipeline?: GPUComputePipeline;
   wavePipeline?: GPUComputePipeline;
 }
 
@@ -196,6 +202,7 @@ interface EnvPipelineEntry {
 const COMPUTE = GPUShaderStage.COMPUTE;
 const ML_COUNTS_RESET = new Uint32Array(4 + MEGALIGHTS_V2_SORT_BINS);
 const ML_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
+const ML_DET_EXACT_JOBS_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 const LOCAL_VSM_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 const LOCAL_VSM_MASK_INDIRECT_RESET = new Uint32Array(24);
 LOCAL_VSM_MASK_INDIRECT_RESET[1] = 1;
@@ -281,7 +288,8 @@ export class OpaqueDeferredLightingPass {
   private megaLightsV2ReblurTermsPipeline: LocalPipelineEntry | null = null;
   private megaV2RayReqBuffer: GPUBuffer | null = null;
   private megaV2DetBuffer: GPUBuffer | null = null;
-  private megaV2DetExtJobsBuffer: GPUBuffer | null = null;
+  private megaV2DetHalfBuffer: GPUBuffer | null = null;
+  private megaV2DetExactJobsBuffer: GPUBuffer | null = null;
   private megaV2DetVsmVisBuffer: GPUBuffer | null = null;
   private megaV2SortedIdsBuffer: GPUBuffer | null = null;
   private megaV2LitIdsBuffer: GPUBuffer | null = null;
@@ -1532,7 +1540,20 @@ export class OpaqueDeferredLightingPass {
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, fastLayouts, fastPuncLayouts, source, fastSource, fastPuncSource } = this.buildMegaLightsV2DetDirectResources(
+    const {
+      layouts,
+      fastLayouts,
+      fastPuncLayouts,
+      halfLayouts,
+      halfPuncLayouts,
+      waveLayouts,
+      source,
+      fastSource,
+      fastPuncSource,
+      halfSource,
+      halfPuncSource,
+      waveSource
+    } = this.buildMegaLightsV2DetDirectResources(
       localShadows,
       hasDetRect,
       hasShadowedRect,
@@ -1541,24 +1562,36 @@ export class OpaqueDeferredLightingPass {
       hasDirectionalLights,
       hasPunctualLights
     );
-    const entry: LocalPipelineEntry = { layouts, fastLayouts, fastPuncLayouts, ready: Promise.resolve() };
+    const entry: LocalPipelineEntry = {
+      layouts,
+      fastLayouts,
+      fastPuncLayouts,
+      halfLayouts,
+      halfPuncLayouts,
+      waveLayouts,
+      ready: Promise.resolve()
+    };
     const ready = Promise.all([
-      this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectFast/${key}`, fastLayouts, fastSource, priority),
+      this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectRefine/${key}`, fastLayouts, fastSource, priority),
+      this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectExt/${key}`, layouts, source, priority),
       this.compileComputePipeline(
-        `Opaque deferred MegaLightsV2 DetDirectExt/${key}`, layouts, source, priority, { EXT_TILE_DISPATCH: 1 }
-      ),
-      this.compileComputePipeline(
-        `Opaque deferred MegaLightsV2 DetDirect wave/${key}`, layouts, source, priority, { CLOSURE_WAVE_SPILL: 1 }
+        `Opaque deferred MegaLightsV2 DetDirect wave/${key}`, waveLayouts, waveSource, priority, { CLOSURE_WAVE_SPILL: 1 }
       ),
       ...(fastPuncSource !== undefined && fastPuncLayouts !== undefined
-        ? [this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectFastPunc/${key}`, fastPuncLayouts, fastPuncSource, priority)]
+        ? [this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectRefinePunc/${key}`, fastPuncLayouts, fastPuncSource, priority)]
+        : [Promise.resolve(undefined)]),
+      this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectHalf/${key}`, halfLayouts, halfSource, priority),
+      ...(halfPuncSource !== undefined && halfPuncLayouts !== undefined
+        ? [this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectHalfPunc/${key}`, halfPuncLayouts, halfPuncSource, priority)]
         : [Promise.resolve(undefined)])
     ])
-      .then(([fastPipeline, pipeline, wavePipeline, fastPuncPipeline]) => {
+      .then(([fastPipeline, pipeline, wavePipeline, fastPuncPipeline, halfPipeline, halfPuncPipeline]) => {
         entry.fastPipeline = fastPipeline;
         entry.pipeline = pipeline;
         entry.wavePipeline = wavePipeline;
         entry.fastPuncPipeline = fastPuncPipeline;
+        entry.halfPipeline = halfPipeline;
+        entry.halfPuncPipeline = halfPuncPipeline;
       })
       .catch((error) => {
         if (this.megaLightsV2DetDirectPipelines.get(key) === entry) {
@@ -2050,9 +2083,15 @@ export class OpaqueDeferredLightingPass {
     readonly layouts: GPUBindGroupLayout[];
     readonly fastLayouts: GPUBindGroupLayout[];
     readonly fastPuncLayouts?: GPUBindGroupLayout[];
+    readonly halfLayouts: GPUBindGroupLayout[];
+    readonly halfPuncLayouts?: GPUBindGroupLayout[];
+    readonly waveLayouts: GPUBindGroupLayout[];
     readonly source: string;
     readonly fastSource: string;
     readonly fastPuncSource?: string;
+    readonly halfSource: string;
+    readonly halfPuncSource?: string;
+    readonly waveSource: string;
   } {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -2086,8 +2125,9 @@ export class OpaqueDeferredLightingPass {
       read(10),
       ...(localShadows ? [read(11)] : [])
     ];
-    const g0Ext: GPUBindGroupLayoutEntry[] = [...g0Base, read(8)];
-    const g0Fast: GPUBindGroupLayoutEntry[] = [...g0Base, rw(8)];
+    const g0Half: GPUBindGroupLayoutEntry[] = [...g0Base, rw(8), rw(9)];
+    const g0HalfPunc: GPUBindGroupLayoutEntry[] = [...g0Base, rw(8)];
+    const g0Exact: GPUBindGroupLayoutEntry[] = [...g0Base, read(8)];
     const g1Base: GPUBindGroupLayoutEntry[] = [
       read(0),
       uniform(1),
@@ -2114,30 +2154,35 @@ export class OpaqueDeferredLightingPass {
         : [])
     ];
     const g1Layout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g1", entries: g1 });
+    const g1BaseLayout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectPunc/g1", entries: g1Base });
+    const g0HalfLayout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectHalf/g0", entries: g0Half });
+    const g0HalfPuncLayout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectHalfPunc/g0", entries: g0HalfPunc });
+    const g0ExactLayout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectExact/g0", entries: g0Exact });
+    const g0WaveLayout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectWave/g0", entries: g0Base });
     const splitFast =
       hasDetRect && (hasPunctualLights || hasDirectionalLights) && (hasIndependent || hasShadowedRect);
-    const fastPuncLayouts = splitFast
-      ? [
-          this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFastPunc/g0", entries: g0Base }),
-          this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFastPunc/g1", entries: g1Base })
-        ]
-      : undefined;
+    const fastPuncLayouts = splitFast ? [g0ExactLayout, g1BaseLayout] : undefined;
+    const halfPuncLayouts = splitFast ? [g0HalfPuncLayout, g1BaseLayout] : undefined;
     return {
-      layouts: [
-        this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectExt/g0", entries: g0Ext }),
-        g1Layout
-      ],
-      fastLayouts: [
-        this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFast/g0", entries: g0Fast }),
-        g1Layout
-      ],
+      layouts: [g0ExactLayout, g1Layout],
+      fastLayouts: [g0ExactLayout, g1Layout],
       fastPuncLayouts,
-      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, true, true, hasPunctualLights),
+      halfLayouts: [g0HalfLayout, g1Layout],
+      halfPuncLayouts,
+      waveLayouts: [g0WaveLayout, g1Layout],
+      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, false, true, hasPunctualLights, true),
+      waveSource: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, false, true, hasPunctualLights, false),
       fastSource: splitFast
-        ? megaLightsV2DetDirectFastWgsl(localShadows, true, hasShadowedRect, hasAuthoredRect, hasIndependent, false, false, false)
-        : megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights, hasPunctualLights, false),
+        ? megaLightsV2DetDirectFastWgsl(localShadows, true, hasShadowedRect, hasAuthoredRect, hasIndependent, false, false, false, true)
+        : megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights, hasPunctualLights, false, true),
       fastPuncSource: splitFast
-        ? megaLightsV2DetDirectFastWgsl(localShadows, false, false, false, hasIndependent, hasDirectionalLights, hasPunctualLights, true)
+        ? megaLightsV2DetDirectFastWgsl(localShadows, false, false, false, hasIndependent, hasDirectionalLights, hasPunctualLights, true, true)
+        : undefined,
+      halfSource: splitFast
+        ? megaLightsV2DetDirectHalfWgsl(localShadows, true, hasShadowedRect, hasAuthoredRect, hasIndependent, false, false, false)
+        : megaLightsV2DetDirectHalfWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights, hasPunctualLights, false),
+      halfPuncSource: splitFast
+        ? megaLightsV2DetDirectHalfWgsl(localShadows, false, false, false, hasIndependent, hasDirectionalLights, hasPunctualLights, true)
         : undefined
     };
   }
@@ -2422,11 +2467,13 @@ export class OpaqueDeferredLightingPass {
       uniform(9),
       ...(lightingTerms
         ? [{ binding: 10, visibility: COMPUTE, storageTexture: { format: "rgba32uint" as const, access: "write-only" as const } }]
-        : [])
+        : []),
+      read(11),
+      read(12)
     ];
     return {
       layouts: [this.device.createBindGroupLayout({ label: "MegaLightsV2/ReBlurLite/g0", entries: g0 })],
-      source: megaLightsV2ReblurLiteWgsl(lightingTerms)
+      source: megaLightsV2ReblurLiteWgsl(lightingTerms, true)
     };
   }
 
@@ -2441,11 +2488,14 @@ export class OpaqueDeferredLightingPass {
   ): LocalPipelineEntry | null {
     const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}/${Number(hasPunctualLights)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
+    const splitFast = hasDetRect && (hasPunctualLights || hasDirectionalLights) && (hasIndependent || hasShadowedRect);
     if (
       existing !== undefined &&
       existing.pipeline !== undefined &&
+      existing.wavePipeline !== undefined &&
       existing.fastPipeline !== undefined &&
-      (!(hasDetRect && (hasPunctualLights || hasDirectionalLights) && (hasIndependent || hasShadowedRect)) || existing.fastPuncPipeline !== undefined)
+      existing.halfPipeline !== undefined &&
+      (!splitFast || (existing.fastPuncPipeline !== undefined && existing.halfPuncPipeline !== undefined))
     ) {
       return existing;
     }
@@ -2605,7 +2655,8 @@ export class OpaqueDeferredLightingPass {
     readonly currHistBuffer: GPUBuffer;
     readonly rayReqBuffer: GPUBuffer;
     readonly detBuffer: GPUBuffer;
-    readonly detExtJobsBuffer: GPUBuffer;
+    readonly detHalfBuffer: GPUBuffer;
+    readonly detExactJobsBuffer: GPUBuffer;
     readonly detVsmVisBuffer: GPUBuffer;
     readonly sortedIdsBuffer: GPUBuffer;
     readonly litIdsBuffer: GPUBuffer;
@@ -2614,11 +2665,16 @@ export class OpaqueDeferredLightingPass {
     readonly resized: boolean;
   } {
     let resized = false;
-    const detExtJobsBytes = hasDetWork
-      ? Math.max(16, 16 + Math.ceil(width / 8) * Math.ceil(height / 8) * 12)
-      : 16;
+    const np = width * height;
+    const exactWords = Math.ceil(np / 32);
+    const detExactJobsBytes = hasDetWork
+      ? Math.max(32, (8 + exactWords + 2 * np) * 4)
+      : 32;
     const detVsmHalfW = Math.max(1, (width + 1) >> 1);
     const detVsmHalfH = Math.max(1, (height + 1) >> 1);
+    const detHalfBytes = hasDetWork
+      ? Math.max(16, detVsmHalfW * detVsmHalfH * 5 * 4)
+      : 16;
     const detVsmTilesX = Math.max(1, (detVsmHalfW + 7) >> 3);
     const detVsmTilesY = Math.max(1, (detVsmHalfH + 7) >> 3);
     const detVsmVisBytes = hasDetWork && hasLocalVsm
@@ -2629,7 +2685,8 @@ export class OpaqueDeferredLightingPass {
       this.megaV2HistB === null ||
       this.megaV2RayReqBuffer === null ||
       this.megaV2DetBuffer === null ||
-      this.megaV2DetExtJobsBuffer === null ||
+      this.megaV2DetHalfBuffer === null ||
+      this.megaV2DetExactJobsBuffer === null ||
       this.megaV2DetVsmVisBuffer === null ||
       this.megaV2SortedIdsBuffer === null ||
       this.megaV2LitIdsBuffer === null ||
@@ -2640,7 +2697,8 @@ export class OpaqueDeferredLightingPass {
       this.megaV2Compact !== compactSort ||
       this.megaV2Visible !== visible ||
       (hasDetWork && this.megaV2DetBuffer.size < megaLightsDetRadianceBufferBytes(width * height)) ||
-      (hasDetWork && this.megaV2DetExtJobsBuffer.size < detExtJobsBytes) ||
+      (hasDetWork && this.megaV2DetHalfBuffer.size < detHalfBytes) ||
+      (hasDetWork && this.megaV2DetExactJobsBuffer.size < detExactJobsBytes) ||
       (hasDetWork && hasLocalVsm && this.megaV2DetVsmVisBuffer.size < detVsmVisBytes)
     ) {
       this.destroyMegaLightsV2History();
@@ -2692,14 +2750,25 @@ export class OpaqueDeferredLightingPass {
         "MegaLightsV2",
         "work-cache"
       );
-      this.megaV2DetExtJobsBuffer = this.trackBuffer(
+      this.megaV2DetHalfBuffer = this.trackBuffer(
         this.device.createBuffer({
-          label: "MegaLightsV2/det direct extended-closure tile jobs",
-          size: detExtJobsBytes,
+          label: "MegaLightsV2/det direct half-res demodulated carry",
+          size: detHalfBytes,
+          usage: GPUBufferUsage.STORAGE
+        }),
+        detHalfBytes,
+        "MegaLightsV2/det direct half-res demodulated carry",
+        "MegaLightsV2",
+        "work-cache"
+      );
+      this.megaV2DetExactJobsBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "MegaLightsV2/det direct exact mask + flat pixel jobs",
+          size: detExactJobsBytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
         }),
-        detExtJobsBytes,
-        "MegaLightsV2/det direct extended-closure tile jobs",
+        detExactJobsBytes,
+        "MegaLightsV2/det direct exact mask + flat pixel jobs",
         "MegaLightsV2",
         "work-cache"
       );
@@ -2781,7 +2850,8 @@ export class OpaqueDeferredLightingPass {
           currHistBuffer: this.megaV2HistB!,
           rayReqBuffer: this.megaV2RayReqBuffer!,
           detBuffer: this.megaV2DetBuffer!,
-          detExtJobsBuffer: this.megaV2DetExtJobsBuffer!,
+          detHalfBuffer: this.megaV2DetHalfBuffer!,
+          detExactJobsBuffer: this.megaV2DetExactJobsBuffer!,
           detVsmVisBuffer: this.megaV2DetVsmVisBuffer!,
           sortedIdsBuffer: this.megaV2SortedIdsBuffer!,
           litIdsBuffer: this.megaV2LitIdsBuffer!,
@@ -2794,7 +2864,8 @@ export class OpaqueDeferredLightingPass {
           currHistBuffer: this.megaV2HistA!,
           rayReqBuffer: this.megaV2RayReqBuffer!,
           detBuffer: this.megaV2DetBuffer!,
-          detExtJobsBuffer: this.megaV2DetExtJobsBuffer!,
+          detHalfBuffer: this.megaV2DetHalfBuffer!,
+          detExactJobsBuffer: this.megaV2DetExactJobsBuffer!,
           detVsmVisBuffer: this.megaV2DetVsmVisBuffer!,
           sortedIdsBuffer: this.megaV2SortedIdsBuffer!,
           litIdsBuffer: this.megaV2LitIdsBuffer!,
@@ -2810,7 +2881,8 @@ export class OpaqueDeferredLightingPass {
       this.megaV2HistB !== null ||
       this.megaV2RayReqBuffer !== null ||
       this.megaV2DetBuffer !== null ||
-      this.megaV2DetExtJobsBuffer !== null ||
+      this.megaV2DetHalfBuffer !== null ||
+      this.megaV2DetExactJobsBuffer !== null ||
       this.megaV2DetVsmVisBuffer !== null ||
       this.megaV2SortedIdsBuffer !== null ||
       this.megaV2LitIdsBuffer !== null ||
@@ -2822,7 +2894,8 @@ export class OpaqueDeferredLightingPass {
       this.releaseTracked(this.megaV2HistB, immediate);
       this.releaseTracked(this.megaV2RayReqBuffer, immediate);
       this.releaseTracked(this.megaV2DetBuffer, immediate);
-      this.releaseTracked(this.megaV2DetExtJobsBuffer, immediate);
+      this.releaseTracked(this.megaV2DetHalfBuffer, immediate);
+      this.releaseTracked(this.megaV2DetExactJobsBuffer, immediate);
       this.releaseTracked(this.megaV2DetVsmVisBuffer, immediate);
       this.releaseTracked(this.megaV2SortedIdsBuffer, immediate);
       this.releaseTracked(this.megaV2LitIdsBuffer, immediate);
@@ -2833,7 +2906,8 @@ export class OpaqueDeferredLightingPass {
       this.megaV2HistB = null;
       this.megaV2RayReqBuffer = null;
       this.megaV2DetBuffer = null;
-      this.megaV2DetExtJobsBuffer = null;
+      this.megaV2DetHalfBuffer = null;
+      this.megaV2DetExactJobsBuffer = null;
       this.megaV2DetVsmVisBuffer = null;
       this.megaV2SortedIdsBuffer = null;
       this.megaV2LitIdsBuffer = null;
@@ -4189,14 +4263,18 @@ export class OpaqueDeferredLightingPass {
             this.megaV2DetDemandDirty = false;
           }
           if (hasDetWork && compiledDetDirect !== null) {
-            this.device.queue.writeBuffer(hist.detExtJobsBuffer, 0, LOCAL_VSM_INDIRECT_RESET);
+            this.device.queue.writeBuffer(hist.detExactJobsBuffer, 0, ML_DET_EXACT_JOBS_RESET);
+            encoder.clearBuffer(hist.detBuffer, detDemandOffsetBytes, detDemandBytes);
+            encoder.clearBuffer(hist.detExactJobsBuffer, 32, detDemandBytes);
           }
+          let megaDetWave: OpaqueDeferredWaveSpillContext["local"];
           const prepPass = beginNativeComputePass(encoder, 382, {
             label: "MegaLights/PrepAndDirect"
           });
-          let megaDetWave: OpaqueDeferredWaveSpillContext["local"];
           if (hasDetWork && compiledDetDirect !== null) {
             this.megaV2DetDemandDirty = true;
+            const vsmGroupsX = Math.max(1, Math.ceil(((frame.width + 1) >> 1) / 8));
+            const vsmGroupsY = Math.max(1, Math.ceil(((frame.height + 1) >> 1) / 8));
             if (hasVsmAtlasEntry && compiledDetVsmVis !== null) {
               const vsmVisG0 = this.bindGroups.create(this.device, {
                 layout: compiledDetVsmVis.layouts[0]!,
@@ -4219,31 +4297,8 @@ export class OpaqueDeferredLightingPass {
               prepPass.setPipeline(compiledDetVsmVis.pipeline!);
               prepPass.setBindGroup(0, vsmVisG0);
               prepPass.setBindGroup(1, vsmVisG1);
-              const vsmGroupsX = Math.max(1, Math.ceil(((frame.width + 1) >> 1) / 8));
-              const vsmGroupsY = Math.max(1, Math.ceil(((frame.height + 1) >> 1) / 8));
               prepPass.dispatchWorkgroups(vsmGroupsX, vsmGroupsY);
             }
-            const detBaseEntries: GPUBindGroupEntry[] = [
-              { binding: 0, resource: { buffer: frame.settings } },
-              { binding: 1, resource: frame.deferredGbuf.rt0View },
-              { binding: 2, resource: depthView },
-              { binding: 3, resource: frame.deferredGbuf.rt1View },
-              { binding: 4, resource: frame.deferredGbuf.rt2View },
-              { binding: 5, resource: { buffer: paramsBuf } },
-              { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-              { binding: 7, resource: { buffer: hist.detBuffer } },
-              { binding: 8, resource: { buffer: hist.detExtJobsBuffer } },
-              { binding: 10, resource: { buffer: closureCtrlBuffer } },
-              ...(hasVsmAtlasEntry ? [{ binding: 11, resource: { buffer: hist.detVsmVisBuffer } }] : [])
-            ];
-            const detFastG0 = this.bindGroups.create(this.device, {
-              layout: compiledDetDirect.fastLayouts![0]!,
-              entries: detBaseEntries
-            });
-            const detExtG0 = this.bindGroups.create(this.device, {
-              layout: compiledDetDirect.layouts[0]!,
-              entries: detBaseEntries
-            });
             const detShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
             const detG1 = this.bindGroups.create(this.device, {
               layout: compiledDetDirect.layouts[1]!,
@@ -4252,29 +4307,81 @@ export class OpaqueDeferredLightingPass {
                 ...(hasDetRect ? this.ensureLtcLutEntries() : [])
               ]
             });
-            prepPass.setPipeline(compiledDetDirect.fastPipeline!);
-            prepPass.setBindGroup(0, detFastG0);
+            const detHalfBaseEntries: GPUBindGroupEntry[] = [
+              { binding: 0, resource: { buffer: frame.settings } },
+              { binding: 1, resource: frame.deferredGbuf.rt0View },
+              { binding: 2, resource: depthView },
+              { binding: 3, resource: frame.deferredGbuf.rt1View },
+              { binding: 4, resource: frame.deferredGbuf.rt2View },
+              { binding: 5, resource: { buffer: paramsBuf } },
+              { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
+              { binding: 7, resource: { buffer: hist.detHalfBuffer } },
+              { binding: 8, resource: { buffer: hist.detBuffer } },
+              { binding: 10, resource: { buffer: closureCtrlBuffer } },
+              ...(hasVsmAtlasEntry ? [{ binding: 11, resource: { buffer: hist.detVsmVisBuffer } }] : [])
+            ];
+            const detHalfG0 = this.bindGroups.create(this.device, {
+              layout: compiledDetDirect.halfLayouts![0]!,
+              entries: [...detHalfBaseEntries, { binding: 9, resource: { buffer: hist.detExactJobsBuffer } }]
+            });
+            prepPass.setPipeline(compiledDetDirect.halfPipeline!);
+            prepPass.setBindGroup(0, detHalfG0);
             prepPass.setBindGroup(1, detG1);
-            prepPass.dispatchWorkgroups(groupsX, groupsY);
-            if (compiledDetDirect.fastPuncPipeline !== undefined && compiledDetDirect.fastPuncLayouts !== undefined) {
-              const detFastPuncG0 = this.bindGroups.create(this.device, {
-                layout: compiledDetDirect.fastPuncLayouts[0]!,
-                entries: detBaseEntries.filter((entry) => entry.binding !== 8)
+            prepPass.dispatchWorkgroups(vsmGroupsX, vsmGroupsY);
+
+            const detPuncG1 =
+              compiledDetDirect.halfPuncLayouts !== undefined
+                ? this.bindGroups.create(this.device, {
+                    layout: compiledDetDirect.halfPuncLayouts[1]!,
+                    entries: frame.lightingEntries.filter((entry) => detShadeG1Wanted.has(entry.binding))
+                  })
+                : null;
+            if (compiledDetDirect.halfPuncPipeline !== undefined && compiledDetDirect.halfPuncLayouts !== undefined && detPuncG1 !== null) {
+              const detHalfPuncG0 = this.bindGroups.create(this.device, {
+                layout: compiledDetDirect.halfPuncLayouts[0]!,
+                entries: detHalfBaseEntries
               });
-              const detFastPuncG1 = this.bindGroups.create(this.device, {
-                layout: compiledDetDirect.fastPuncLayouts[1]!,
-                entries: frame.lightingEntries.filter((entry) => detShadeG1Wanted.has(entry.binding))
-              });
+              prepPass.setPipeline(compiledDetDirect.halfPuncPipeline);
+              prepPass.setBindGroup(0, detHalfPuncG0);
+              prepPass.setBindGroup(1, detPuncG1);
+              prepPass.dispatchWorkgroups(vsmGroupsX, vsmGroupsY);
+            }
+
+            const detCommonEntries: GPUBindGroupEntry[] = [
+              { binding: 0, resource: { buffer: frame.settings } },
+              { binding: 1, resource: frame.deferredGbuf.rt0View },
+              { binding: 2, resource: depthView },
+              { binding: 3, resource: frame.deferredGbuf.rt1View },
+              { binding: 4, resource: frame.deferredGbuf.rt2View },
+              { binding: 5, resource: { buffer: paramsBuf } },
+              { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
+              { binding: 7, resource: { buffer: hist.detBuffer } },
+              { binding: 10, resource: { buffer: closureCtrlBuffer } },
+              ...(hasVsmAtlasEntry ? [{ binding: 11, resource: { buffer: hist.detVsmVisBuffer } }] : [])
+            ];
+            const detExactG0 = this.bindGroups.create(this.device, {
+              layout: compiledDetDirect.fastLayouts![0]!,
+              entries: [...detCommonEntries, { binding: 8, resource: { buffer: hist.detExactJobsBuffer } }]
+            });
+            const detWaveG0 = this.bindGroups.create(this.device, {
+              layout: compiledDetDirect.waveLayouts![0]!,
+              entries: detCommonEntries
+            });
+            prepPass.setPipeline(compiledDetDirect.fastPipeline!);
+            prepPass.setBindGroup(0, detExactG0);
+            prepPass.setBindGroup(1, detG1);
+            prepPass.dispatchWorkgroupsIndirect(hist.detExactJobsBuffer, 0);
+            if (compiledDetDirect.fastPuncPipeline !== undefined && detPuncG1 !== null) {
               prepPass.setPipeline(compiledDetDirect.fastPuncPipeline);
-              prepPass.setBindGroup(0, detFastPuncG0);
-              prepPass.setBindGroup(1, detFastPuncG1);
-              prepPass.dispatchWorkgroups(groupsX, groupsY);
+              prepPass.setBindGroup(0, detExactG0);
+              prepPass.setBindGroup(1, detPuncG1);
+              prepPass.dispatchWorkgroupsIndirect(hist.detExactJobsBuffer, 0);
             }
             prepPass.setPipeline(compiledDetDirect.pipeline!);
-            prepPass.setBindGroup(0, detExtG0);
+            prepPass.setBindGroup(0, detExactG0);
             prepPass.setBindGroup(1, detG1);
-            prepPass.dispatchWorkgroupsIndirect(hist.detExtJobsBuffer, 0);
-            megaDetWave = { pipeline: compiledDetDirect.wavePipeline!, g0: detExtG0, g1: detG1 };
+            prepPass.dispatchWorkgroupsIndirect(hist.detExactJobsBuffer, 16);
+            megaDetWave = { pipeline: compiledDetDirect.wavePipeline!, g0: detWaveG0, g1: detG1 };
           }
           prepPass.setPipeline(compiledRayGen.pipeline!);
           prepPass.setBindGroup(0, rayGenG0);
@@ -4516,7 +4623,9 @@ export class OpaqueDeferredLightingPass {
               { binding: 7, resource: { buffer: resolvedHistBuffer } },
               { binding: 8, resource: { buffer: hist.detBuffer } },
               { binding: 9, resource: shadingViewEntry.resource },
-              ...(localTermsView !== null ? [{ binding: 10, resource: localTermsView }] : [])
+              ...(localTermsView !== null ? [{ binding: 10, resource: localTermsView }] : []),
+              { binding: 11, resource: { buffer: hist.detHalfBuffer } },
+              { binding: 12, resource: { buffer: hist.detExactJobsBuffer } }
             ]
           });
           reblurPass.setPipeline(compiledReblur.pipeline!);

@@ -307,7 +307,7 @@ fn local_vsm_tile_may_need_exact(shadow_id:u32,light_pos:vec3f,bmin:vec3f,bmax:v
 export const LOCAL_VSM_QUALIFICATION_WGSL = `${LOCAL_VSM_ABI_WGSL}
 ${LOCAL_VSM_DIRECTORY_QUALIFICATION_WGSL}`;
 
-export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
+export function vsmLocalSamplingWgsl(singleTapOnly = false, halfResFast = false): string {
   const singleTapBody = `  let v = LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
   let off = vec2f(rot_cs.x * v.x - rot_cs.y * v.y, rot_cs.y * v.x + rot_cs.x * v.y);
   let target_s = page_uv * page_size + off;
@@ -323,8 +323,9 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     ? singleTapBody
     : `  let page_texel = page_uv * page_size;
   let axis_u_cur = u32(axis_f);
-  // Fast 2-tap (6-face cube) / 4-tap (spot) golden-angle rotated Vogel hardware bilinear PCF
-  // with an interior-page branchless fast path (>88% of pixels avoid cross-tap VGPRs & divergence).
+  // Fast golden-angle rotated Vogel hardware bilinear PCF with an interior-page branchless fast path
+  // (>88% of pixels avoid cross-tap VGPRs & divergence). Half-res DetVsmVis uses 1 rotated Vogel HW
+  // 2x2 bilinear tap (4 texels x 2x2 bilateral upsample = 16 texels) with full cross-page fallback.
   let filter_radius_texels = select(
     1.85,
     clamp((h0.params.z / max(world_texel, 1e-4)) * 0.35, 1.5, 2.75),
@@ -336,7 +337,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   if (all_interior && center_empty) {
     return LocalVsmVisibility(horizon_vis, true);
   }
-  let tap_count = 2u;
+  let tap_count = ${halfResFast ? "1u" : "2u"};
   let tap_step = 4u;
   let tap_bias = phase & 3u;
   var visibility = 0.0;
@@ -345,8 +346,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
     for (var t = 0u; t < tap_count; t++) {
       let vt = LOCAL_VSM_VOGEL_8[(t * tap_step + tap_bias) & 7u] * filter_radius_texels;
       let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
-      let plane_delta = off.x * drz_du + off.y * drz_dv;
-      let tap_ref = clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0);
+      let tap_ref = ${halfResFast ? "ref_depth" : "clamp(ref_depth + max(off.x * drz_du + off.y * drz_dv, 0.0), 0.0, 1.0)"};
       visibility += local_vsm_sample_depth_bilinear(origin + page_texel + off, slot_min, slot_max, atlas_inv_size, tap_ref);
     }
     return LocalVsmVisibility((visibility / f32(tap_count)) * horizon_vis, true);
@@ -354,8 +354,7 @@ export function vsmLocalSamplingWgsl(singleTapOnly = false): string {
   for (var t = 0u; t < tap_count; t++) {
     let vt = LOCAL_VSM_VOGEL_8[(t * tap_step + tap_bias) & 7u] * filter_radius_texels;
     let off = vec2f(rot_cs.x * vt.x - rot_cs.y * vt.y, rot_cs.y * vt.x + rot_cs.x * vt.y);
-    let plane_delta = off.x * drz_du + off.y * drz_dv;
-    let tap_ref = clamp(ref_depth + max(plane_delta, 0.0), 0.0, 1.0);
+    let tap_ref = ${halfResFast ? "ref_depth" : "clamp(ref_depth + max(off.x * drz_du + off.y * drz_dv, 0.0), 0.0, 1.0)"};
     let target_local = page_texel + off;
     if (all(target_local >= vec2f(0.5)) && all(target_local <= vec2f(page_size - 0.5))) {
       visibility += select(
@@ -864,7 +863,10 @@ fn vsm_sample_local_shadow_qualified(
   let angle = local_vsm_ign(pixel_xy, phase) * 6.2831853;
   let rot_cs = vec2f(cos(angle), sin(angle));
 
-  // Exact closed-form projective Reverse-Z receiver-plane gradient per shadow texel (6 scalar ops,
+  ${
+    singleTapOnly || halfResFast
+      ? ""
+      : `// Exact closed-form projective Reverse-Z receiver-plane gradient per shadow texel (6 scalar ops,
   // 0 extra normalize/plane-intersect calls -> eliminates slope acne AND Turing VGPR pressure):
   //   d(rz)/d(tex_u) = (2*near*far / ((far-near)*face_texels*f)) * (R.N / (biased_delta.N))
   //   d(rz)/d(tex_v) = -(2*near*far / ((far-near)*face_texels*f)) * (U.N / (biased_delta.N)).
@@ -897,6 +899,7 @@ fn vsm_sample_local_shadow_qualified(
         drz_dv = clamp(-s_base * dot(f_u, geom_normal) * inv_f2, -max_drz, max_drz);
       }
     }
+  }`
   }
 
 ${multiTapBody}
@@ -1011,7 +1014,7 @@ fn vsm_sample_local_rect_shadow_qualified(
     let slot_min = vec2f(sx * stride + 0.5, sy * stride + 0.5);
     let slot_max = vec2f((sx + 1.0) * stride - 0.5, (sy + 1.0) * stride - 0.5);
     let rad_tx = clamp((h0.params.z / max(world_texel, 1e-4)) * 0.35, 1.5, 2.75);
-    let tap_count = select(2u, 1u, face_count > 1u);
+    let tap_count = ${singleTapOnly || halfResFast ? "1u" : "select(2u, 1u, face_count > 1u)"};
     let tap_step = 4u;
     var pvis = 0.0;
     for (var t = 0u; t < tap_count; t++) {
