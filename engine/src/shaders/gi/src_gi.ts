@@ -2736,15 +2736,20 @@ ${giWorldEnvironmentWgsl(physical).replaceAll("@group(2)", "@group(1)")}
 @group(0) @binding(7) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
 
-var<workgroup> wg_sh_r: array<vec4f, 64>;
-var<workgroup> wg_sh_g: array<vec4f, 64>;
-var<workgroup> wg_sh_b: array<vec4f, 64>;
-var<workgroup> wg_env_r: array<vec4f, 64>;
-var<workgroup> wg_env_g: array<vec4f, 64>;
-var<workgroup> wg_env_b: array<vec4f, 64>;
-var<workgroup> wg_aux: array<vec4f, 64>;
+var<workgroup> wg_sh_r: array<vec4f, 32>;
+var<workgroup> wg_sh_g: array<vec4f, 32>;
+var<workgroup> wg_sh_b: array<vec4f, 32>;
+var<workgroup> wg_env_r: array<vec4f, 32>;
+var<workgroup> wg_env_g: array<vec4f, 32>;
+var<workgroup> wg_env_b: array<vec4f, 32>;
+var<workgroup> wg_aux: array<vec4f, 32>;
 var<workgroup> wg_sp_tile: array<vec2i, 5>;
 var<workgroup> wg_sp_w: array<f32, 5>;
+var<workgroup> wg_probe_pos: vec3f;
+var<workgroup> wg_probe_t: vec3f;
+var<workgroup> wg_probe_b: vec3f;
+var<workgroup> wg_probe_n: vec3f;
+var<workgroup> wg_probe_valid: u32;
 
 @compute @workgroup_size(8, 8, 1)
 fn src_gi_spatial_project_sh(
@@ -2755,26 +2760,29 @@ fn src_gi_spatial_project_sh(
   let inBounds = all(wgId.xy < c1Dims);
   let probeCoord = vec2i(wgId.xy);
   let lid = localId.y * 8u + localId.x;
-  let probeIdx = select(0u, wgId.y * c1Dims.x + wgId.x, inBounds);
-  let cGeom = c1_probes[probeIdx];
-  let probeValid = inBounds && cGeom.normalValid.w > 0.5;
   let octOutCoord = probeCoord * ${SRC_GI_OCT_SIZE} + vec2i(localId.xy);
 
-  wg_sh_r[lid] = vec4f(0.0);
-  wg_sh_g[lid] = vec4f(0.0);
-  wg_sh_b[lid] = vec4f(0.0);
-  wg_env_r[lid] = vec4f(0.0);
-  wg_env_g[lid] = vec4f(0.0);
-  wg_env_b[lid] = vec4f(0.0);
-  wg_aux[lid] = vec4f(0.0);
-
   if (lid < 5u) {
+    let probeIdx = select(0u, wgId.y * c1Dims.x + wgId.x, inBounds);
+    let cGeom = c1_probes[probeIdx];
+    let pValid = inBounds && cGeom.normalValid.w > 0.5;
+    if (lid == 0u) {
+      wg_probe_valid = select(0u, 1u, pValid);
+      if (pValid) {
+        let cN = cGeom.normalValid.xyz;
+        let basis = src_probe_basis(cN);
+        wg_probe_pos = cGeom.positionDepth.xyz;
+        wg_probe_t = basis[0];
+        wg_probe_b = basis[1];
+        wg_probe_n = basis[2];
+      }
+    }
     var nw = 0.0;
     let offs5 = array<vec2i, 5>(vec2i(0, 0), vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
     let off = offs5[lid];
     let nc = probeCoord + off;
     wg_sp_tile[lid] = nc * ${SRC_GI_OCT_SIZE};
-    if (probeValid && all(nc >= vec2i(0)) && all(nc < vec2i(c1Dims))) {
+    if (pValid && all(nc >= vec2i(0)) && all(nc < vec2i(c1Dims))) {
       if (lid == 0u) {
         nw = 1.0;
       } else {
@@ -2795,24 +2803,23 @@ fn src_gi_spatial_project_sh(
   }
   workgroupBarrier();
 
+  let probeValid = wg_probe_valid != 0u;
   var octOutVal = vec4f(0.0, 0.0, 0.0, -1.0);
-  var myEnvRad = vec3f(0.0);
-  var myWorldMom = vec3f(0.0);
-  var myOmega = 0.0;
-  var myNearVisCos = 0.0;
-  var myNearCosOmega = 0.0;
+  var myShR = vec4f(0.0);
+  var myShG = vec4f(0.0);
+  var myShB = vec4f(0.0);
+  var myEnvR = vec4f(0.0);
+  var myEnvG = vec4f(0.0);
+  var myEnvB = vec4f(0.0);
+  var myAux = vec4f(0.0);
 
   if (probeValid) {
-    let cPos = cGeom.positionDepth.xyz;
-    let cN = cGeom.normalValid.xyz;
-    let basis = src_probe_basis(cN);
     let octE = ((vec2f(localId.xy) + vec2f(0.5)) * (1.0 / ${SRC_GI_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
     let localDir = src_hemi_oct_decode(octE);
-    let dCenter = normalize(basis * localDir);
+    let dCenter = normalize(wg_probe_t * localDir.x + wg_probe_b * localDir.y + wg_probe_n * localDir.z);
 
     let dOmega = (6.28318530718 / 64.0);
-    myOmega = dOmega;
-    myWorldMom = dCenter * dOmega;
+    let myWorldMom = dCenter * dOmega;
 
     let localPx = vec2i(localId.xy);
     var diffRadSum = vec3f(0.0);
@@ -2820,8 +2827,6 @@ fn src_gi_spatial_project_sh(
     var diffW = 0.0;
     let centerNear = clamp(textureLoad(cur_near_tex, wg_sp_tile[0] + localPx, 0).x, 0.0, 1.0);
 
-    // Single-pass 5-tap coplanar cross probe reuse + center near-vis (-67% texture loads vs 3x3x2;
-    // subsequent 3-pass 15x15 coplanar probe A-Trous SH-L1 wavelet handles wide diffuse smoothing).
     for (var k = 0u; k < 5u; k++) {
       let w = wg_sp_w[k];
       if (w <= 1.0e-4) {
@@ -2843,28 +2848,53 @@ fn src_gi_spatial_project_sh(
       let invDiffW = 1.0 / diffW;
       let diffRad = clamp(diffRadSum * invDiffW, vec3f(0.0), vec3f(65000.0));
       let diffSky = clamp(diffSkySum * invDiffW, 0.0, 1.0);
-      let cellNear = centerNear;
       octOutVal = vec4f(diffRad, diffSky);
+      var myEnvRad = vec3f(0.0);
       if (diffSky > 1.0e-4) {
-        myEnvRad = max(gi_environment(cPos, dCenter), vec3f(0.0)) * (diffSky * src_params.exposureCtrl.x);
+        myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * src_params.exposureCtrl.x);
       }
       let cosW = max(localDir.z, 0.0) * dOmega;
-      myNearVisCos = cellNear * cosW;
-      myNearCosOmega = cosW;
-      wg_sh_r[lid] = vec4f(diffRad.r * dOmega, diffRad.r * myWorldMom);
-      wg_sh_g[lid] = vec4f(diffRad.g * dOmega, diffRad.g * myWorldMom);
-      wg_sh_b[lid] = vec4f(diffRad.b * dOmega, diffRad.b * myWorldMom);
-      wg_env_r[lid] = vec4f(myEnvRad.r * myOmega, myEnvRad.r * myWorldMom);
-      wg_env_g[lid] = vec4f(myEnvRad.g * myOmega, myEnvRad.g * myWorldMom);
-      wg_env_b[lid] = vec4f(myEnvRad.b * myOmega, myEnvRad.b * myWorldMom);
-      wg_aux[lid] = vec4f(diffSky * dOmega, dOmega, myNearVisCos, myNearCosOmega);
+      let myNearVisCos = centerNear * cosW;
+      myShR = vec4f(diffRad.r * dOmega, diffRad.r * myWorldMom);
+      myShG = vec4f(diffRad.g * dOmega, diffRad.g * myWorldMom);
+      myShB = vec4f(diffRad.b * dOmega, diffRad.b * myWorldMom);
+      myEnvR = vec4f(myEnvRad.r * dOmega, myEnvRad.r * myWorldMom);
+      myEnvG = vec4f(myEnvRad.g * dOmega, myEnvRad.g * myWorldMom);
+      myEnvB = vec4f(myEnvRad.b * dOmega, myEnvRad.b * myWorldMom);
+      myAux = vec4f(diffSky * dOmega, dOmega, myNearVisCos, cosW);
     } else {
       octOutVal = vec4f(0.0, 0.0, 0.0, 1.0);
     }
   }
+
+  if (inBounds) {
+    textureStore(out_oct_filtered, octOutCoord, octOutVal);
+  }
+
+  // Half-LDS (3.58 KiB vs 7.17 KiB -> 2x Turing SM occupancy) 2-half reduction over 32 slots.
+  if (lid < 32u) {
+    wg_sh_r[lid] = myShR;
+    wg_sh_g[lid] = myShG;
+    wg_sh_b[lid] = myShB;
+    wg_env_r[lid] = myEnvR;
+    wg_env_g[lid] = myEnvG;
+    wg_env_b[lid] = myEnvB;
+    wg_aux[lid] = myAux;
+  }
+  workgroupBarrier();
+  if (lid >= 32u) {
+    let dst = lid - 32u;
+    wg_sh_r[dst] += myShR;
+    wg_sh_g[dst] += myShG;
+    wg_sh_b[dst] += myShB;
+    wg_env_r[dst] += myEnvR;
+    wg_env_g[dst] += myEnvG;
+    wg_env_b[dst] += myEnvB;
+    wg_aux[dst] += myAux;
+  }
   workgroupBarrier();
 
-  for (var stride = 32u; stride > 0u; stride >>= 1u) {
+  for (var stride = 16u; stride > 0u; stride >>= 1u) {
     if (lid < stride) {
       wg_sh_r[lid] += wg_sh_r[lid + stride];
       wg_sh_g[lid] += wg_sh_g[lid + stride];
@@ -2875,10 +2905,6 @@ fn src_gi_spatial_project_sh(
       wg_aux[lid] += wg_aux[lid + stride];
     }
     workgroupBarrier();
-  }
-
-  if (inBounds) {
-    textureStore(out_oct_filtered, octOutCoord, octOutVal);
   }
 
   if (!inBounds || lid != 0u) {

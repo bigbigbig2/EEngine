@@ -2552,11 +2552,13 @@ export class GpuNativeMaterialScene {
         (this.surfaceWeather ? 1 : 0) +
         (foliageOptics ? 3 : Number(sourceIndependentNeedsInstanceScale(program))) +
         matGroup3StorageCount;
-      // EON alone is not a fragment closure write. Unknown per-pixel EON must
-      // take the existing Vis/Native compute route, even with other native MRT data.
+      // Route all Slab1 extended materials through 1.0x-coverage Visibility-Buffer compute ([193])
+      // rather than fragment-UAV `extended-sparse` HW MRT, preserving hardware Early-Z across 100%
+      // of Fast HW MRT ([364]) draws and eliminating hidden-surface / 2x2 quad overshading.
       const emitFastMrt = isDeferredMrtCandidate && !needsSlab1 && !eonNeedsCompute;
-      const emitExtendedSparseMrt =
-        isDeferredMrtCandidate && needsSlab1 && !fractionalF90 && !(foliageOptics&&hasTrans) && !eonNeedsCompute && extFragStorageNeeded <= maxFragStorage;
+      const emitExtendedSparseMrt = false;
+      void maxFragStorage;
+      void extFragStorageNeeded;
       const extTileFlagsHint =
         (hasEmissive ? 1 : 0) |
         (hasCoat ? 2 : 0) |

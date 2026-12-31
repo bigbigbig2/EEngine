@@ -1,6 +1,5 @@
 import type {CompiledAppearanceGraph} from "../../material/AppearanceGraphCompiler.js";
 import {operationWgsl} from "../appearance_operations.js";
-import {AUTHORED_NOISE_GRADIENT_WGSL} from "../../material/InternalAuthoredProcedural.js";
 
 /** Private intrinsic point-height scalar IR. x=value, yz=actual tangent derivatives.
  * Only height ancestry carries dual values; finite-footprint Native remains intact. */
@@ -128,7 +127,7 @@ export function nativePointHeightWgsl(graph:CompiledAppearanceGraph,info:Info):{
  for(const [name,refs] of Object.entries(graph.outputs))for(const id of refs){
   result.push(value(id));if(info.heightOutputs.has(name))result.push(p(id)+".y",p(id)+".z");
  }
- const source=DUAL+(info.curveSlots.size?CURVE:"")+(graph.instructions.some(n=>n.op==="source-noise-fbm")?AUTHORED_NOISE_GRADIENT_WGSL+NOISE:"")+
+ const source=DUAL+(info.curveSlots.size?CURVE:"")+(graph.instructions.some(n=>n.op==="source-noise-fbm")?NOISE:"")+
    "fn native_material_evaluate_point(material_base:u32,inputs:NativeMaterialInputs)->array<f32,"+info.width+">{\n"+lines.join("\n")+"\nreturn array<f32,"+info.width+">("+result.join(",")+");\n}\n";
  return {source,samples:Object.freeze([...requiredSamples].sort((a,b)=>a-b))};
 }

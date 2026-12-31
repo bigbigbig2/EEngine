@@ -6,7 +6,7 @@ import type {
   CompiledAppearanceInput
 } from "../../material/AppearanceGraphCompiler.js";
 import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../../material/AppearanceGraphCompiler.js";
-import {AUTHORED_NOISE_WGSL,AUTHORED_SATURATION_WGSL} from "../../material/InternalAuthoredProcedural.js";
+import {AUTHORED_NOISE_GRADIENT_WGSL,AUTHORED_NOISE_WGSL,AUTHORED_SATURATION_WGSL} from "../../material/InternalAuthoredProcedural.js";
 import { operationWgsl } from "../appearance_operations.js";
 import {nativePointHeightWgsl} from "./native_point_height.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../appearance_normal_filter.js";
@@ -153,6 +153,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph,pointHeight
   if (program.authoredSky) constants.push(...program.authoredSky.words);
   const evaluatedSkyPoints = new Map<number, string>();
   const sourceCurveSlots=new Map<string,number>();
+  let usedNoiseGradient = false;
   const spatial = DEPENDENCY.Surface | DEPENDENCY.Geometry | DEPENDENCY.View | DEPENDENCY.Nonlocal;
   const points = (ref: number): number =>
     neighbors[ref] && (program.instructions[ref]!.dependency & spatial) !== 0 ? 3 : 1;
@@ -292,6 +293,36 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph,pointHeight
       }
       continue;
     }
+    if (
+      node.kind === "operation" &&
+      node.op === "source-noise-fbm" &&
+      points(ref) === 3 &&
+      node.args.length === 8 &&
+      node.args.slice(3).every((arg) => points(arg) === 1)
+    ) {
+      usedNoiseGradient = true;
+      const co0 = `vec3f(${expression(node.args[0]!, 0)}, ${expression(node.args[1]!, 0)}, ${expression(node.args[2]!, 0)})`;
+      const co1 = `vec3f(${expression(node.args[0]!, 1)}, ${expression(node.args[1]!, 1)}, ${expression(node.args[2]!, 1)})`;
+      const co2 = `vec3f(${expression(node.args[0]!, 2)}, ${expression(node.args[1]!, 2)}, ${expression(node.args[2]!, 2)})`;
+      const tail = node.args.slice(3).map((arg) => expression(arg, 0)).join(", ");
+      const gName = `ng_${ref}`;
+      const n0 = `n_${ref}_0`;
+      const n1 = `n_${ref}_1`;
+      const n2 = `n_${ref}_2`;
+      lines.push(`  let ${gName} = ee_source_noise_fbm_gradient(${co0}, ${tail});`);
+      lines.push(`  let ${n0}: f32 = ${gName}.x;`);
+      lines.push(`  var ${n1}: f32;`);
+      lines.push(`  var ${n2}: f32;`);
+      lines.push(`  if (ee_source_noise_gradient_valid(${gName})) {`);
+      lines.push(`    ${n1} = ${gName}.x + dot(${gName}.yzw, ${co1} - ${co0});`);
+      lines.push(`    ${n2} = ${gName}.x + dot(${gName}.yzw, ${co2} - ${co0});`);
+      lines.push(`  } else {`);
+      lines.push(`    ${n1} = ee_source_noise_fbm(${co1}, ${tail});`);
+      lines.push(`    ${n2} = ee_source_noise_fbm(${co2}, ${tail});`);
+      lines.push(`  }`);
+      expressions.push([n0, n1, n2]);
+      continue;
+    }
     expressions.push(
       Array.from({ length: points(ref) }, (_, point) => {
         const name = `n_${ref}_${point}`;
@@ -351,9 +382,11 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph,pointHeight
   }
   const inputCount = Math.max(actualInputs.length, 1);
   const width = Math.max(result.length, 1);
+  const hasNoiseFbm = program.instructions.some(i => i.op === "source-noise-fbm");
   const source =
     (program.authoredSky ? authoredDirectionalSkyWgsl("native_material_constant") : "") +
-    (program.instructions.some(i=>i.op==="source-noise-fbm")?AUTHORED_NOISE_WGSL:"")+
+    (hasNoiseFbm ? AUTHORED_NOISE_WGSL : "") +
+    (hasNoiseFbm && (usedNoiseGradient || pointHeight) ? AUTHORED_NOISE_GRADIENT_WGSL : "") +
     (program.instructions.some(i=>i.op==="source-saturation")?AUTHORED_SATURATION_WGSL:"")+
     (sourceCurveSlots.size?/* wgsl */`
 fn native_material_source_curve(base:u32,slot:u32,v:f32)->f32 {
