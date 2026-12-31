@@ -2169,6 +2169,7 @@ function compileSceneGraph(
           contactEnabled,
           contactThicknessM,
           wpoActive: Boolean(frame.vsmWpo?.enabled),
+          wpoTicked: Boolean(frame.vsmWpo?.windTicked),
           wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
           shadowQuery: resolveInlineQuery(frame),
           broadUncertainRisk:(frame.worldQuery?.owner.prepareCurrentRisk(command)??null),

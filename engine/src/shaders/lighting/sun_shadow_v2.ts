@@ -100,7 +100,8 @@ export const SUN_SHADOW_V2_FLAGS = Object.freeze({
   disableTileEvidence: 1 << 20,
   transparentPending:1<<21,
   opticsChanged:1<<22,
-  disableHardHistoryAudit:1<<23
+  disableHardHistoryAudit:1<<23,
+  staticUniformHold:1<<24
 } as const);
 
 /** R2.10 explicit 8x8 tile solar shadow certificate ABI (`16 B / tile`: state/reasons, blocker [min,max] m, receiver span m). */
@@ -245,6 +246,7 @@ export interface SunShadowV2ParamsInput {
   /** R2.10 ABBA isolation switch: skips writing TileEvidence to measure its isolated generation cost. */
   readonly disableTileEvidence?: boolean;
   readonly disableHardHistoryForAudit?: boolean;
+  readonly staticUniformHold?: boolean;
   /** Actual device per-dimension indirect dispatch bound (diagnostic lower limit may be used). */
   readonly dispatchLimit?: number;
   /** Same-command real scene risk publication; zero keeps strict reference. */
@@ -344,6 +346,7 @@ export function packSunShadowV2Params(
     flags |= SUN_SHADOW_V2_FLAGS.certAuditForceTrace;
   }
   if (input.disableHardHistoryForAudit) flags |= SUN_SHADOW_V2_FLAGS.disableHardHistoryAudit;
+  if (input.staticUniformHold) flags |= SUN_SHADOW_V2_FLAGS.staticUniformHold;
   if (input.disableTileEvidence) {
     flags |= SUN_SHADOW_V2_FLAGS.disableTileEvidence;
   }
@@ -600,6 +603,7 @@ const SUN_FLAG_HAS_ALPHA_TESTED: u32 = ${SUN_SHADOW_V2_FLAGS.hasAlphaTested}u;
 const SUN_FLAG_HAS_UNBACKED_ALPHA: u32 = ${SUN_SHADOW_V2_FLAGS.hasUnbackedAlpha}u;
 const SUN_FLAG_CERT_AUDIT_FORCE_TRACE: u32 = ${SUN_SHADOW_V2_FLAGS.certAuditForceTrace}u;
 const SUN_FLAG_DISABLE_HARD_HISTORY_AUDIT:u32=${SUN_SHADOW_V2_FLAGS.disableHardHistoryAudit}u;
+const SUN_FLAG_STATIC_UNIFORM_HOLD:u32=${SUN_SHADOW_V2_FLAGS.staticUniformHold}u;
 const SUN_FLAG_DISABLE_TILE_EVIDENCE: u32 = ${SUN_SHADOW_V2_FLAGS.disableTileEvidence}u;
 const SUN_NO_HIT_DIST: f32 = 65000.0;
 
@@ -1741,6 +1745,7 @@ var<workgroup> wg_sun_vsm_primary_ok:u32;
 var<workgroup> wg_sun_root_lo:vec3f;
 var<workgroup> wg_sun_root_hi:vec3f;
 var<workgroup> wg_tile_any_valid:atomic<u32>;
+var<workgroup> wg_tile_static_hold:u32;
 fn sun_fast_scene_exit_wg(o:vec3f,d:vec3f,tMax:f32)->GiBroadSceneExit{
  var out:GiBroadSceneExit;
  if !(tMax>0.0&&tMax<=3.402823466e38)||!all(abs(o)<=vec3f(1e25))||
@@ -1820,7 +1825,7 @@ fn main(
       ? `if (lid == 0u) {
     atomicStore(&wg_tile_needs_cwbvh, 0u);
     atomicStore(&wg_tile_vis_flags, 0u);
-    ${primarySmrt ? "atomicStore(&wg_tile_any_valid, 0u);" : ""}
+    ${primarySmrt ? "atomicStore(&wg_tile_any_valid, 0u);\n    wg_tile_static_hold = 0u;" : ""}
     ${typedLanes?"for(var i=0u;i<4u;i++){atomicStore(&wg_sun_lane_masks[i],0u);}":""}
   }
   workgroupBarrier();
@@ -1848,9 +1853,49 @@ fn main(
   var tile_depth=0.0;var tile_position=vec3f(0);
   if in_bounds&&evaluate_sun{tile_depth=textureLoad(contact_depth,vec2i(id.xy),0);}
   let tile_valid=tile_depth>0.0&&tile_depth<=1.0;
-  ${!certPixelAudit ? `if tile_valid { atomicStore(&wg_tile_any_valid, 1u); }
+  ${!certPixelAudit ? `atomicOr(&wg_tile_any_valid, select(2u, 1u, tile_valid));
+  if (lid == 0u && (flags & SUN_FLAG_STATIC_UNIFORM_HOLD) != 0u) {
+    let h_phase = (wg_id.x & 1u) | ((wg_id.y & 1u) << 1u);
+    if (h_phase != (sun_params.flags_frame.x & 3u)) {
+      let max_tiles = sun_params.flags_frame.z;
+      let ping = select(0u, 1u, (flags & SUN_FLAG_HIST_PING) != 0u);
+      let prev_tbase = (1u + ping) * max_tiles;
+      let tiles_x = (dims.x + 7u) >> 3u;
+      let tiles_y = (dims.y + 7u) >> 3u;
+      let max_tx = i32(tiles_x) - 1;
+      let max_ty = i32(tiles_y) - 1;
+      let tx_i = i32(wg_id.x);
+      let ty_i = i32(wg_id.y);
+      let tf_len = arrayLength(&tile_flags);
+      var tf_or = 0u;
+      var ok_3x3 = true;
+      for (var dy = -1; dy <= 1 && ok_3x3; dy++) {
+        let ny = u32(clamp(ty_i + dy, 0, max_ty));
+        for (var dx = -1; dx <= 1 && ok_3x3; dx++) {
+          let nx = u32(clamp(tx_i + dx, 0, max_tx));
+          let nidx = ny * tiles_x + nx;
+          if (nidx >= max_tiles || prev_tbase + nidx >= tf_len) {
+            ok_3x3 = false;
+          } else {
+            let tf_w = tile_flags[prev_tbase + nidx];
+            let vf = tf_w & 3u;
+            if ((tf_w & 4u) != 0u || (vf != 1u && vf != 2u)) {
+              ok_3x3 = false;
+            } else {
+              tf_or |= vf;
+            }
+          }
+        }
+      }
+      if (ok_3x3 && (tf_or == 1u || tf_or == 2u)) {
+        wg_tile_static_hold = tf_or;
+      }
+    }
+  }
   workgroupBarrier();
-  if (workgroupUniformLoad(&wg_tile_any_valid) == 0u) {
+  let any_valid_bits = workgroupUniformLoad(&wg_tile_any_valid);
+  let static_hold_cls = workgroupUniformLoad(&wg_tile_static_hold);
+  if ((any_valid_bits & 1u) == 0u) {
     if (in_bounds) {
       raw_vis_dist[id.y * dims.x + id.x] = sun_pack_raw(1.0, SUN_NO_HIT_DIST, false);
     }
@@ -1869,6 +1914,33 @@ fn main(
           tile_flags[tidx] = 1u | (1u << 2u) | ((min_blk_d14 & 0x3fffu) << 8u);
         } else {
           tile_flags[tidx] = 1u | 32u;
+        }
+      }
+    }
+    return;
+  }
+  if (any_valid_bits == 1u && static_hold_cls != 0u) {
+    let is_lit_h = static_hold_cls == 1u;
+    let h_dist = select(1.0, SUN_NO_HIT_DIST, is_lit_h);
+    if (in_bounds) {
+      raw_vis_dist[id.y * dims.x + id.x] = sun_pack_raw(select(0.0, 1.0, is_lit_h), h_dist, false);
+    }
+    if (lid == 0u) {
+      let tiles_x = (dims.x + 7u) >> 3u;
+      let tidx = wg_id.y * tiles_x + wg_id.x;
+      let max_tiles = sun_params.flags_frame.z;
+      ${typedLanes ? `let route_base = SUN_ACTIVE_HEADER_WORDS + 2u * max_tiles + 4u * tidx;
+      if (tidx < max_tiles && route_base + 3u < arrayLength(&active_tiles)) {
+        for (var i = 0u; i < 4u; i++) { atomicStore(&active_tiles[route_base + i], 0u); }
+      }` : ""}
+      if (tidx < max_tiles) {
+        let min_blk_d14 = sun_encode_d14(h_dist);
+        if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < arrayLength(&tile_evidence)) {
+          let meta_bits = ((static_hold_cls & 3u) << 2u) | (1u << 20u);
+          tile_evidence[tidx] = SunShadowTileEvidence(meta_bits, h_dist, h_dist, 0.0);
+          tile_flags[tidx] = static_hold_cls | (static_hold_cls << 2u) | 16u | ((min_blk_d14 & 0x3fffu) << 8u);
+        } else {
+          tile_flags[tidx] = static_hold_cls | 32u;
         }
       }
     }
@@ -1933,15 +2005,8 @@ fn main(
       let backface_rough = !is_translucent && sun_ndl_g <= -0.12;
 
       // Stage 1A: 0-25 cm full-res linear Reverse-Z screen-depth pre-march (0 mat4x4 inside loop,
-      // 0 VSM VGPRs live across loop).
-      // Physical derivation (M2 2026-12-16 1:1 Cycles audit):
-      //   When CWBVH-8 is active (cam_dist <= range_params.z), exact 3D triangles trace from
-      //   range_params.x (1.5 cm) to 45 m with ZERO screen-space thickness error; marching screen
-      //   depth 25 cm with loose thickness (0.014 * cam_dist = 12 cm) creates false occlusion halos
-      //   on thin grass/rods/table-legs AND suppresses CWBVH-8. So when CWBVH-8 is active, Stage 1A
-      //   tightly seals ONLY the 0..3.75 cm sub-t_min contact seam (3 steps, thick_m <= 2.2 cm);
-      //   when CWBVH-8 is off/far (VSM-only), Stage 1A spans the full decoupled 0..25 cm
-      //   (jitter_contact_params.z) to bridge VSM texel bias.
+      // 0 VSM/shading-normal VGPRs live across loop). When CWBVH-8 covers (3.75 cm contact seam),
+      // cutoff at 8 m since 3.75 cm is sub-pixel past 8 m; VSM-only keeps full 18 m contact coverage.
       var contact_vis = 1.0;
       var contact_dist = SUN_NO_HIT_DIST;
       var ground_contact=false;
@@ -1950,7 +2015,7 @@ fn main(
         isDebug
           ? ""
           : `let cwbvh_covers = native_receiver&&(flags & SUN_FLAG_CWBVH) != 0u && cam_dist <= sun_params.range_params.z;
-      if (receives_shadow && !backface_rough && (flags & SUN_FLAG_CONTACT) != 0u && cam_dist < 18.0 && (!cwbvh_covers || sun_ndl_g > 0.12)) {
+      if (receives_shadow && !backface_rough && (flags & SUN_FLAG_CONTACT) != 0u && cam_dist < select(18.0, 8.0, cwbvh_covers) && (!cwbvh_covers || sun_ndl_g > 0.12)) {
         // M2: decoupled 0-25 cm screen-depth contact pre-march (independent of 1.5 cm CWBVH-8 range_params.x).
         let max_contact_raw = sun_params.jitter_contact_params.z;
         let max_contact_m = select(
@@ -1960,7 +2025,7 @@ fn main(
         );
         let steps = select(
           select(min(sun_params.flags_frame.w, 6u), 3u, cam_dist > 8.0),
-          select(min(sun_params.flags_frame.w, 3u), 2u, cam_dist > 10.0),
+          min(sun_params.flags_frame.w, 3u),
           cwbvh_covers
         );
         let jitter = sun_stbn_2d(pixel, sun_params.flags_frame.x).x;
@@ -2011,10 +2076,7 @@ fn main(
       }`
       }
 
-      // Decode the receiver facts once. The exact query's geometric/raw source
-      // normal and the validity-qualified raster receiver are two views of the
-      // same input, not two texture/closure decodes. Invalid RT2 retains the
-      // raster's view-normal fallback without modifying the exact query facts.
+      // Decode the receiver facts after Stage 1A so shading_normal/sun_bias_n never stay live across the contact loop.
       let raw_mapped_normal = ${hasRt2 ? "deferred_oct_decode(unpack2x16snorm(rt2_x_packed))" : "geometry_normal"};
       let raw_source_normal = ${independentSource && hasRt2 ? "sun_source_support_normal(pixel,raw_mapped_normal,sun_dir)" : "raw_mapped_normal"};
       let shading_normal = ${hasRt2?"select(view_dir,raw_source_normal,rt2_valid)":"raw_source_normal"};
@@ -2889,7 +2951,8 @@ fn main(@builtin(global_invocation_id) gid:vec3u) {
  */
 export function sunShadowTemporalAccumWgsl(
   transmissive: boolean,
-  hasMovingInstances = true
+  hasMovingInstances = true,
+  revertM2fEdge = false
 ): string {
   const tintBindings = transmissive
     ? /* wgsl */ `
@@ -2991,10 +3054,10 @@ ${tintBindings}
 ${movingBindings}
 @group(0) @binding(14) var<storage, read_write> tile_flags: array<u32>;
 
-var<workgroup> wg_raw_vis: array<f32, 100>;
+${revertM2fEdge ? `var<workgroup> wg_raw_vis: array<f32, 100>;
 var<workgroup> wg_raw_linz: array<f32, 100>;
 var<workgroup> wg_need_clamp_a: atomic<u32>;
-var<workgroup> wg_need_clamp_u: u32;
+var<workgroup> wg_need_clamp_u: u32;` : ""}
 var<workgroup> wg_fast_mode: u32;
 var<workgroup> wg_tile_s0: u32;
 var<workgroup> wg_prev_tf: u32;
@@ -3043,7 +3106,7 @@ fn main(
   let curr_tbase = (2u - ping) * max_tiles;
 
   if (lid == 0u) {
-    atomicStore(&wg_need_clamp_a, 0u);
+    ${revertM2fEdge ? "atomicStore(&wg_need_clamp_a, 0u);" : ""}
     atomicStore(&wg_out_vis_flags, 0u);
     ${transmissive ? "atomicStore(&wg_out_has_tint, 0u);" : ""}
     var fast_mode = 0u;
@@ -3348,13 +3411,15 @@ ${movingReprojBlock}
       // but its proved current visibility must remain black immediately even
       // on the slow (distance-promoted) history path.
       if(reproj_ok&&((center_s0>>2u)&3u)==SUN_CERT_ALL_DARK&&raw_vis==0.0&&prev_data.x>0.0){reproj_ok=false;}
-      if (revert_m2f_edge && reproj_ok && dyn_reproj && abs(raw_vis - prev_data.x) > 0.04) {
+      ${revertM2fEdge ? `if (revert_m2f_edge && reproj_ok && dyn_reproj && abs(raw_vis - prev_data.x) > 0.04) {
         atomicStore(&wg_need_clamp_a, 1u);
-      }
+      }` : ""}
       }
     }
   }
-  workgroupBarrier();
+  ${
+    revertM2fEdge
+      ? `workgroupBarrier();
   if (lid == 0u) {
     wg_need_clamp_u = atomicLoad(&wg_need_clamp_a);
   }
@@ -3376,6 +3441,8 @@ ${movingReprojBlock}
       }
     }
     workgroupBarrier();
+  }`
+      : ""
   }
 
   if (valid_surf) {
@@ -3387,10 +3454,9 @@ ${movingReprojBlock}
     if (reproj_ok) {
       if (dyn_reproj) {
         let max_n = max_n_param;
-        if (!revert_m2f_edge || abs(raw_vis - prev_data.x) <= 0.04) {
-          // M2f: when sun and casters are static (max_n > 1.5) and depth/ID disocclusion passed,
-          // accumulate with an unbiased linear running average (no 3x3 Bernoulli neighborhood snap
-          // that clipped static soft penumbra tails at p=0.15/0.85).
+        ${
+          revertM2fEdge
+            ? `if (!revert_m2f_edge || abs(raw_vis - prev_data.x) <= 0.04) {
           n_eff = min(prev_data.z + 1.0, max_n);
           alpha = 1.0 / max(n_eff, 1.0);
           mean_vis = mix(prev_data.x, raw_vis, alpha);
@@ -3453,6 +3519,18 @@ ${movingReprojBlock}
               hit_dist = prev_data.y;
             }
           }
+        }`
+            : `// M2f: unbiased linear running average without dead 10x10 LDS halo or extra barrier.
+        n_eff = min(prev_data.z + 1.0, max_n);
+        alpha = 1.0 / max(n_eff, 1.0);
+        mean_vis = mix(prev_data.x, raw_vis, alpha);
+        if (raw_dist < SUN_NO_HIT_DIST * 0.5 && prev_data.y < SUN_NO_HIT_DIST * 0.5) {
+          hit_dist = mix(prev_data.y, raw_dist, max(alpha, 0.35));
+        } else if (raw_dist < SUN_NO_HIT_DIST * 0.5) {
+          hit_dist = raw_dist;
+        } else {
+          hit_dist = prev_data.y;
+        }`
         }
       } else {
         let diff = abs(raw_vis - prev_data.x);
@@ -4268,11 +4346,10 @@ fn main(
     dot(tang_world_raw, tang_world_raw) > 1.0e-6
   );
   let p_step = position + tang_world * max(px_size * 2.0, 0.02);
-  let clip0 = settings.view_projection * vec4f(position, 1.0);
   let clip1 = settings.view_projection * vec4f(p_step, 1.0);
   let uv0 = (vec2f(pixel) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
   var e_par = vec2f(1.0, 0.0);
-  if (clip0.w > 1.0e-5 && clip1.w > 1.0e-5) {
+  if (clip1.w > 1.0e-5) {
     let uv1 = (clip1.xy / clip1.w) * vec2f(0.5, -0.5) + vec2f(0.5);
     let duv = (uv1 - uv0) * vec2f(dims);
     let dlen = length(duv);
@@ -4296,7 +4373,7 @@ fn main(
   let z_tol = max(0.08, 0.05 * lin_z);
 
   let inv_z_tol2 = 1.0 / max(z_tol * z_tol, 1.0e-6);
-  let tap_count = select(8u, 4u, (n_eff >= 4.0 && mip_lo >= 1u) || (n_eff >= 2.0 && sigma_par <= 6.0));
+  let tap_count = select(8u, 4u, n_eff >= 4.0 || (n_eff >= 2.0 && sigma_par <= 6.0));
   // Inverse-variance center weight: 1-SPP center gets 0.25 vs 2x2 bilateral pyr0 taps (0.6065 each).
   let w_center = select(1.0, 0.25, n_eff < 1.5 && mip_lo >= 1u);
   var acc = mean_vis * w_center;

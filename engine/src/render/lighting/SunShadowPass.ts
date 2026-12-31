@@ -215,6 +215,7 @@ export interface SunShadowEncodeInputs {
   readonly contactEnabled: boolean;
   readonly contactThicknessM?: number;
   readonly wpoActive: boolean;
+  readonly wpoTicked?: boolean;
   readonly wpoDisableDistanceM: number;
   readonly shadowQuery?: GiSceneQuery | null;
   readonly broadUncertainRisk?:GiBroadUncertainRiskResources|null;
@@ -347,6 +348,7 @@ export class SunShadowPass {
 
   private historyIndex = 0;
   private historyValid = false;
+  private staticStableFrames = 0;
   private prevJitter: readonly [number, number] = [0, 0];
   private prevSunDir: readonly [number, number, number] | null = null;
   private prevShadowOpticsEpoch: number | null = null;
@@ -878,9 +880,10 @@ export class SunShadowPass {
   private ensureTemporalPipeline(
     transmissive: boolean,
     hasMovingInstances: boolean,
-    priority = PipelineCompilationPriority.Normal
+    priority = PipelineCompilationPriority.Normal,
+    revertM2fEdge = false
   ): PipelineEntry {
-    const key = `${Number(transmissive)}/${Number(hasMovingInstances)}`;
+    const key = `${Number(transmissive)}/${Number(hasMovingInstances)}/${Number(revertM2fEdge)}`;
     let entry = this.temporalPipelines.get(key);
     if (entry !== undefined) {
       return entry;
@@ -919,7 +922,7 @@ export class SunShadowPass {
     const queue = PipelineCompilationQueue.forDevice(this.device);
     const mod = this.device.createShaderModule({
       label: `SunShadow/temporal/${key}`,
-      code: sunShadowTemporalAccumWgsl(transmissive, hasMovingInstances)
+      code: sunShadowTemporalAccumWgsl(transmissive, hasMovingInstances, revertM2fEdge)
     });
     const created: PipelineEntry = {
       layouts,
@@ -1885,7 +1888,9 @@ export class SunShadowPass {
       !this.disableTileEvidence
         ? this.ensureDistanceHaloPipeline(this.certPixelAuditEnabled, PipelineCompilationPriority.Normal, typedLanes)
         : null;
-    const temporalEntry = !bypassSigma ? this.ensureTemporalPipeline(useTint, hasMovingInstances) : null;
+    const temporalEntry = !bypassSigma
+      ? this.ensureTemporalPipeline(useTint, hasMovingInstances, PipelineCompilationPriority.Normal, revertM2fEdge)
+      : null;
     const [dilateEntry, pyrDownEntry, pyrDown12Entry] = !bypassSigma
       ? this.ensureDilateAndPyrPipelines(useTint)
       : [null, null, null];
@@ -1941,6 +1946,20 @@ export class SunShadowPass {
       dynamicMaxNeff >= SUN_SHADOW_V2_MAX_NEFF - 0.01 &&
       inputs.temporalSeedView !== undefined &&
       inputs.temporalSeedView !== null;
+    const opticsChangedNow =
+      useTint &&
+      shadowQuery !== null &&
+      this.prevShadowOpticsEpoch !== null &&
+      shadowQuery.shadowOpticsEpoch !== this.prevShadowOpticsEpoch;
+    const canTrackStaticHold =
+      staticCamera &&
+      !opticsChangedNow &&
+      !bypassSigma &&
+      !this.certAuditForceTrace &&
+      !this.disableTileEvidence &&
+      !this.disableHardHistoryForAudit &&
+      !(inputs.wpoActive && inputs.wpoTicked !== false);
+    const staticUniformHold = canTrackStaticHold && this.staticStableFrames >= 3;
 
     packSunShadowV2Params(
       {
@@ -1967,8 +1986,7 @@ export class SunShadowPass {
         maxNeff: dynamicMaxNeff,
         hasTransparent:transparentDemand,
         transparentPending:transparentDemand&&!useTint,
-        opticsChanged: useTint && shadowQuery !== null && this.prevShadowOpticsEpoch !== null &&
-          shadowQuery.shadowOpticsEpoch !== this.prevShadowOpticsEpoch,
+        opticsChanged: opticsChangedNow,
         bypassSigma,
         hasRt2: inputs.deferredRt2View !== undefined && inputs.deferredRt2View !== null,
         temporalValid: this.historyValid && inputs.temporalSeedView !== undefined && inputs.temporalSeedView !== null,
@@ -1993,6 +2011,7 @@ export class SunShadowPass {
         certAuditForceTrace: this.certAuditForceTrace,
         disableTileEvidence: this.disableTileEvidence,
         disableHardHistoryForAudit: this.disableHardHistoryForAudit,
+        staticUniformHold,
         alphaTilesPerBatch,
         primarySmrtLease:primarySmrt?risk!.lease:0,
         dispatchLimit
@@ -2466,6 +2485,7 @@ export class SunShadowPass {
 
     this.historyIndex = currIdx;
     this.historyValid = true;
+    this.staticStableFrames = canTrackStaticHold ? Math.min(this.staticStableFrames + 1, 64) : 0;
     this.prevJitter = [currJitter[0], currJitter[1]];
     this.prevSunDir = sNorm;
     this.prevShadowOpticsEpoch = shadowQuery?.shadowOpticsEpoch ?? null;

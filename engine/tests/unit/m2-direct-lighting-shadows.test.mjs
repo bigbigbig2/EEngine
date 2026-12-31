@@ -109,7 +109,9 @@ test("M2-1 SunShadow: decoupled contact pre-march (0-25 cm) vs CWBVH-8 start (1.
   assert.match(tempWgsl, /source_instances/);
   assert.match(tempWgsl, /eengine_instance_motion_identity/);
   assert.match(tempWgsl, /eengine_instance_previous_from_current/);
-  assert.match(tempWgsl, /wg_raw_vis: array<f32, 100>/);
+  assert.doesNotMatch(tempWgsl, /wg_raw_vis: array<f32, 100>/);
+  const tempRevertWgsl = sunShadowTemporalAccumWgsl(false, true, true);
+  assert.match(tempRevertWgsl, /wg_raw_vis: array<f32, 100>/);
 
   // Stage 3B must stay in integer d14/vis_q inside separable 9-tap passes (no exp2 inside loops).
   const mainStart = SUN_SHADOW_DILATE_AND_PYR0_WGSL.indexOf("fn main");

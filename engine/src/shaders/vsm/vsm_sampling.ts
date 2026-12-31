@@ -419,10 +419,10 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   if !(rawRayStart>=-0.0001&&rawRayStart<=1.0001){return invalid;}
   let rayStart=clamp(rawRayStart,0.0,1.0);
   let invSlopeZ=1.0/max(-ld.z*invRange,1e-10);
-  let marchFinish=min(finish,effNearT+28.0);
-  let span=length(ld.xy)*(marchFinish-effNearT)/max(baseTexel,1e-6);
+  var marchFinish=min(finish,effNearT+28.0);
+  var span=length(ld.xy)*(marchFinish-effNearT)/max(baseTexel,1e-6);
 
-  // Stage A: Receiver-plane blocker probe + O(1) PageHZB empty/clear fast-out.
+  // Stage A: Receiver-plane blocker probe + O(1) PageHZB empty/clear fast-out + exact HZB max-height clamp.
   let p0=lo+ld*effNearT;
   let pEnd=lo+ld*marchFinish;
   let q0=vsm_lookup_primary(baseLevel,p0.xy);
@@ -441,8 +441,9 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     let hzbEps=max(0.02*invRange,1.0/65535.0);
     if samePageEnd{
       let darkBias=max(max(vsm_constants.filter_params.y,4.0)*baseTexel,0.06)*invRange;
+      let litBias=max(vsm_constants.filter_params.y,1.0)*baseTexel*invRange;
       let slotMm=vsm_cull_aux_page_slot_minmax(slot0);
-      if slotMm.y+hzbEps<rayStart{
+      if slotMm.y+hzbEps<=rayStart+litBias{
         return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
       }
       if slotMm.x>rayStart+darkBias{
@@ -453,11 +454,16 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
       let b0=vec2u(uv0H*8.0);let bE=vec2u(uvEH*8.0);
       if all(b0==bE){
         let blkMm=vsm_cull_aux_page_hzb_minmax(slot0,b0.x,b0.y);
-        if blkMm.y+hzbEps<rayStart{
+        if blkMm.y+hzbEps<=rayStart+litBias{
           return VsmSmrtSample(1.0,1.0e4,true,baseStatus,vsm_tap_receipt);
         }
         if blkMm.x>rayStart+darkBias{
           return VsmSmrtSample(0.0,max((blkMm.x-rayStart)*invSlopeZ+effNearT,0.02),true,baseStatus,vsm_tap_receipt);
+        }
+        let tHzbMax=max(effNearT,(blkMm.y+hzbEps-rayStart)*invSlopeZ+effNearT+baseTexel*2.0);
+        if tHzbMax<marchFinish{
+          marchFinish=tHzbMax;
+          span=length(ld.xy)*(marchFinish-effNearT)/max(baseTexel,1e-6);
         }
       }
     }
@@ -500,7 +506,7 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
   // (STBN jitter + 8-frame temporal accumulation = 32 stratified depth samples along 28m).
   // Tracks active page at the resolved (cachedPage.level, cachedPage.mip) so coarse fallback
   // pages stay cached across all steps without re-querying the descriptor table.
-  let steps=4u;
+  let steps=select(4u,2u,samePageEnd&&span<=2.5);
   var prevRay=rayStart;var prevT=effNearT;
   var sawMissing=false;
   var lastCoord=vec2i(-1);var lastSlot=vec2u(0xffffffffu);var lastLevel=0xffffffffu;var lastMip=0xffffffffu;
