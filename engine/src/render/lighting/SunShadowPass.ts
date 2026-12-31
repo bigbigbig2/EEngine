@@ -1115,7 +1115,8 @@ export class SunShadowPass {
         ? [{ binding: 9, visibility: COMPUTE, buffer: { type: "read-only-storage" } } as GPUBindGroupLayoutEntry]
         : []),
       { binding: 10, visibility: COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm" } },
-      { binding: 11, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+      { binding: 11, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 12, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
     ];
     const layouts = [
       this.device.createBindGroupLayout({
@@ -1388,11 +1389,11 @@ export class SunShadowPass {
         "SunShadow/SIGMA pyr0"
       );
       this.pyr1 = this.trackBuffer(
-        this.device.createBuffer({ label: "SunShadow/SIGMA pyr1", size: Math.max(16, p1w * p1h * 8), usage: GPUBufferUsage.STORAGE }),
+        this.device.createBuffer({ label: "SunShadow/SIGMA pyr1", size: Math.max(16, p1w * p1h * 4), usage: GPUBufferUsage.STORAGE }),
         "SunShadow/SIGMA pyr1"
       );
       this.pyr2 = this.trackBuffer(
-        this.device.createBuffer({ label: "SunShadow/SIGMA pyr2", size: Math.max(16, p2w * p2h * 8), usage: GPUBufferUsage.STORAGE }),
+        this.device.createBuffer({ label: "SunShadow/SIGMA pyr2", size: Math.max(16, p2w * p2h * 4), usage: GPUBufferUsage.STORAGE }),
         "SunShadow/SIGMA pyr2"
       );
       this.pyrDims = [p0w, p0h, p1w, p1h, p2w, p2h];
@@ -2379,7 +2380,8 @@ export class SunShadowPass {
       { binding: 8, resource: { buffer: this.pyr2! } },
       ...(useTint ? [{ binding: 9, resource: { buffer: currTintBuf! } }] : []),
       { binding: 10, resource: outView },
-      { binding: 11, resource: { buffer: this.activeTilesBuffer! } }
+      { binding: 11, resource: { buffer: this.activeTilesBuffer! } },
+      { binding: 12, resource: { buffer: this.tileFlagsBuffer! } }
     ];
     const sigmaBg = this.bindGroups.create(this.device, {
       label: "SunShadow/sigma-g0",

@@ -1740,6 +1740,7 @@ var<workgroup> wg_sun_root_state:u32;
 var<workgroup> wg_sun_vsm_primary_ok:u32;
 var<workgroup> wg_sun_root_lo:vec3f;
 var<workgroup> wg_sun_root_hi:vec3f;
+var<workgroup> wg_tile_any_valid:atomic<u32>;
 fn sun_fast_scene_exit_wg(o:vec3f,d:vec3f,tMax:f32)->GiBroadSceneExit{
  var out:GiBroadSceneExit;
  if !(tMax>0.0&&tMax<=3.402823466e38)||!all(abs(o)<=vec3f(1e25))||
@@ -1819,6 +1820,7 @@ fn main(
       ? `if (lid == 0u) {
     atomicStore(&wg_tile_needs_cwbvh, 0u);
     atomicStore(&wg_tile_vis_flags, 0u);
+    ${primarySmrt ? "atomicStore(&wg_tile_any_valid, 0u);" : ""}
     ${typedLanes?"for(var i=0u;i<4u;i++){atomicStore(&wg_sun_lane_masks[i],0u);}":""}
   }
   workgroupBarrier();
@@ -1846,6 +1848,32 @@ fn main(
   var tile_depth=0.0;var tile_position=vec3f(0);
   if in_bounds&&evaluate_sun{tile_depth=textureLoad(contact_depth,vec2i(id.xy),0);}
   let tile_valid=tile_depth>0.0&&tile_depth<=1.0;
+  ${!certPixelAudit ? `if tile_valid { atomicStore(&wg_tile_any_valid, 1u); }
+  workgroupBarrier();
+  if (workgroupUniformLoad(&wg_tile_any_valid) == 0u) {
+    if (in_bounds) {
+      raw_vis_dist[id.y * dims.x + id.x] = sun_pack_raw(1.0, SUN_NO_HIT_DIST, false);
+    }
+    if (lid == 0u) {
+      let tiles_x = (dims.x + 7u) >> 3u;
+      let tidx = wg_id.y * tiles_x + wg_id.x;
+      let max_tiles = sun_params.flags_frame.z;
+      ${typedLanes ? `let route_base = SUN_ACTIVE_HEADER_WORDS + 2u * max_tiles + 4u * tidx;
+      if (tidx < max_tiles && route_base + 3u < arrayLength(&active_tiles)) {
+        for (var i = 0u; i < 4u; i++) { atomicStore(&active_tiles[route_base + i], 0u); }
+      }` : ""}
+      if (tidx < max_tiles) {
+        let min_blk_d14 = sun_encode_d14(SUN_NO_HIT_DIST);
+        if ((flags & SUN_FLAG_DISABLE_TILE_EVIDENCE) == 0u && tidx < arrayLength(&tile_evidence)) {
+          tile_evidence[tidx] = SunShadowTileEvidence(1u | (1u << 2u), SUN_NO_HIT_DIST, SUN_NO_HIT_DIST, 0.0);
+          tile_flags[tidx] = 1u | (1u << 2u) | ((min_blk_d14 & 0x3fffu) << 8u);
+        } else {
+          tile_flags[tidx] = 1u | 32u;
+        }
+      }
+    }
+    return;
+  }` : ""}
   if tile_valid{tile_position=deferred_reconstruct_position(id.xy,dims,tile_depth,settings.inverse_view_projection);}
   if lid==0u{
     wg_sun_tile_risk_clear=0u;
@@ -1992,7 +2020,7 @@ fn main(
       let shading_normal = ${hasRt2?"select(view_dir,raw_source_normal,rt2_valid)":"raw_source_normal"};
       let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
       let sun_back_tol = clamp(sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0)) * 0.55, 0.0, 0.12);
-      let backface_culled = !is_translucent && sun_ndl_g <= -sun_back_tol;
+      let backface_culled = !is_translucent && (sun_ndl_g <= -sun_back_tol || (sun_ndl_g <= 0.0 && dot(shading_normal, sun_dir) <= 0.0));
       let term_fade = select(
         1.0,
         smoothstep(-sun_back_tol, max(sun_back_tol * 0.5, 0.03), sun_ndl_g),
@@ -3093,34 +3121,27 @@ fn main(
   let prev_tf_c = workgroupUniformLoad(&wg_prev_tf);
   let in_bounds = all(id.xy < dims);
   if (fast_mode != 0u) {
-    if (in_bounds) {
-      let max_n = max(sun_params.jitter_contact_params.w, 1.0);
-      let is_lit = fast_mode == 1u;
-      let expect_tf = select(2u, 1u, is_lit);
-      let is_sky_tile = (center_s0 & 16u) == 0u;
-      let is_dyn_tile = (center_s0 & 32u) != 0u;
-      // Preserve converged max_n on static hard-shadow halos (matches SIGMA width); snap to 1.0 on
-      // sky, dynamic cones, or occlusion flips (prev_tf_c != expect_tf) for 0-frame lag!
-      let n_out = select(max_n, 1.0, is_sky_tile || is_dyn_tile || prev_tf_c != expect_tf);
-      let pidx = id.y * dims.x + id.x;
-      var packed_u: u32;
-      if (is_lit) {
-        packed_u = sun_pack_history(1.0, SUN_NO_HIT_DIST, n_out);
-      } else if (fast_mode == 2u) {
-        // This tile proves black, not a nearest distance. The interior has no
-        // local SIGMA distance demand. Publish unavailable distance instead of
-        // a proxy that could be blended into a real edge in a later frame.
-        packed_u = sun_pack_history(0.0, SUN_NO_HIT_DIST, n_out);
-      } else {
-        let rw=raw_vis_dist[pidx];
-        let d_px=select(max(sun_unpack_raw_dist(rw),0.05),SUN_NO_HIT_DIST,(rw&SUN_RAW_VSM_UNQUALIFIED)!=0u);
-        packed_u = sun_pack_history(0.0, d_px, n_out);
+    let is_lit = fast_mode == 1u;
+    let expect_tf = select(2u, 1u, is_lit);
+    let is_sky_tile = (center_s0 & 16u) == 0u;
+    let is_dyn_tile = (center_s0 & 32u) != 0u;
+    let use_max_n = !(is_sky_tile || is_dyn_tile || prev_tf_c != expect_tf);
+    if (fast_mode == 3u) {
+      if (in_bounds) {
+        let max_n = max(sun_params.jitter_contact_params.w, 1.0);
+        let n_out = select(1.0, max_n, use_max_n);
+        let pidx = id.y * dims.x + id.x;
+        let rw = raw_vis_dist[pidx];
+        let d_px = select(max(sun_unpack_raw_dist(rw), 0.05), SUN_NO_HIT_DIST, (rw & SUN_RAW_VSM_UNQUALIFIED) != 0u);
+        curr_history[pidx] = sun_pack_history(0.0, d_px, n_out);
       }
-      curr_history[pidx] = packed_u;
-    }
-    if (lid == 0u && tile_idx < max_tiles) {
-      // Bit 2 (4u) == 0 -> white tint; downstream passes skip curr_tint reads completely.
-      tile_flags[curr_tbase + tile_idx] = select(2u, 1u, fast_mode == 1u);
+      if (lid == 0u && tile_idx < max_tiles) {
+        tile_flags[curr_tbase + tile_idx] = 2u;
+      }
+    } else if (lid == 0u && tile_idx < max_tiles) {
+      // Uniform ALL_LIT / 3x3-interior ALL_DARK: skip all 64 curr_history writes (-6..7 MB DRAM/frame!)
+      // and publish bit 8u (UNIFORM_SKIP_HIST) + bit 16u (UNIFORM_MAX_NEFF) for zero-read synthesis.
+      tile_flags[curr_tbase + tile_idx] = expect_tf | 8u | select(0u, 16u, use_max_n);
     }
     return;
   }
@@ -3188,15 +3209,21 @@ fn main(
             sample_ok = prev_rz > 0.0 && prev_rz <= 1.0 && abs(prev_rz - reverse_z) / max(reverse_z, 1.0e-5) < 0.035;
           }
           if (sample_ok) {
-            prev_data = sun_unpack_history(prev_history[pixel_idx]);
-            reproj_ok = prev_data.z >= 0.25;
-            ${
-              transmissive
-                ? `if (tile_idx < max_tiles && (tile_flags[prev_tbase + tile_idx] & 4u) != 0u) {
-              let ptw = prev_tint_in[pixel_idx];
-              prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
-            }`
-                : ""
+            let ptf_s = select(0u, tile_flags[prev_tbase + tile_idx], tile_idx < max_tiles);
+            if ((ptf_s & 8u) != 0u) {
+              prev_data = vec3f(select(0.0, 1.0, (ptf_s & 3u) == 1u), SUN_NO_HIT_DIST, select(1.0, max_n_param, (ptf_s & 16u) != 0u));
+              reproj_ok = true;
+            } else {
+              prev_data = sun_unpack_history(prev_history[pixel_idx]);
+              reproj_ok = prev_data.z >= 0.25;
+              ${
+                transmissive
+                  ? `if ((ptf_s & 4u) != 0u) {
+                let ptw = prev_tint_in[pixel_idx];
+                prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
+              }`
+                  : ""
+              }
             }
           }
         } else {
@@ -3231,16 +3258,22 @@ ${movingReprojBlock}
               }
               if (sample_ok) {
                 let prev_idx = u32(prev_px.y) * dims.x + u32(prev_px.x);
-                prev_data = sun_unpack_history(prev_history[prev_idx]);
-                reproj_ok = prev_data.z >= 0.25;
-                ${
-                  transmissive
-                    ? `let p_tidx = (u32(prev_px.y) >> 3u) * tiles_x + (u32(prev_px.x) >> 3u);
-                if (p_tidx < max_tiles && (tile_flags[prev_tbase + p_tidx] & 4u) != 0u) {
-                  let ptw = prev_tint_in[prev_idx];
-                  prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
-                }`
-                    : ""
+                let p_tidx = (u32(prev_px.y) >> 3u) * tiles_x + (u32(prev_px.x) >> 3u);
+                let ptf_m = select(0u, tile_flags[prev_tbase + p_tidx], p_tidx < max_tiles);
+                if ((ptf_m & 8u) != 0u) {
+                  prev_data = vec3f(select(0.0, 1.0, (ptf_m & 3u) == 1u), SUN_NO_HIT_DIST, select(1.0, max_n_param, (ptf_m & 16u) != 0u));
+                  reproj_ok = true;
+                } else {
+                  prev_data = sun_unpack_history(prev_history[prev_idx]);
+                  reproj_ok = prev_data.z >= 0.25;
+                  ${
+                    transmissive
+                      ? `if ((ptf_m & 4u) != 0u) {
+                    let ptw = prev_tint_in[prev_idx];
+                    prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
+                  }`
+                      : ""
+                  }
                 }
               }
             } else {
@@ -3263,7 +3296,13 @@ ${movingReprojBlock}
                 }
                 if (d_ok) {
                   let tidx = u32(tp.y) * dims.x + u32(tp.x);
-                  let pd = sun_unpack_history(prev_history[tidx]);
+                  let p_tidx = (u32(tp.y) >> 3u) * tiles_x + (u32(tp.x) >> 3u);
+                  let ptf_b = select(0u, tile_flags[prev_tbase + p_tidx], p_tidx < max_tiles);
+                  let pd = select(
+                    sun_unpack_history(prev_history[tidx]),
+                    vec3f(select(0.0, 1.0, (ptf_b & 3u) == 1u), SUN_NO_HIT_DIST, select(1.0, max_n_param, (ptf_b & 16u) != 0u)),
+                    (ptf_b & 8u) != 0u
+                  );
                   if (pd.z >= 0.25) {
                     let wk = select(1.0 - f.x, f.x, ox != 0) * select(1.0 - f.y, f.y, oy != 0);
                     w_sum += wk;
@@ -3272,8 +3311,7 @@ ${movingReprojBlock}
                     dist_min = min(dist_min, pd.y);
                     ${
                       transmissive
-                        ? `let p_tidx = (u32(tp.y) >> 3u) * tiles_x + (u32(tp.x) >> 3u);
-                    if (p_tidx < max_tiles && (tile_flags[prev_tbase + p_tidx] & 4u) != 0u) {
+                        ? `if ((ptf_b & 4u) != 0u) {
                       let ptw = prev_tint_in[tidx];
                       t_sum += select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u) * wk;
                     } else {
@@ -3496,7 +3534,7 @@ ${SUN_SHADOW_COMPACT_LIST_WGSL}
 @group(0) @binding(1) var contact_depth: texture_depth_2d;
 @group(0) @binding(2) var<storage, read> curr_history: array<u32>;
 @group(0) @binding(3) var<storage, read_write> dilated_meta_out: array<u32>;
-@group(0) @binding(4) var<storage, read_write> pyr0_out: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> pyr0_out: array<u32>;
 @group(0) @binding(5) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var<storage, read_write> sigma_active_tiles: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> sigma_indirect: array<atomic<u32>>;
@@ -3508,15 +3546,18 @@ var<workgroup> wg_hist: array<u32, 256>;
 var<workgroup> wg_linz: array<f32, 256>;
 var<workgroup> wg_row_hit: array<u32, 128>;
 var<workgroup> wg_row_vm: array<u32, 128>;
+var<workgroup> wg_nb_tf: array<u32, 9>;
 var<workgroup> wg_tile_uniform: u32;
 var<workgroup> wg_center_tint: u32;
 var<workgroup> wg_need_sigma: atomic<u32>;
 
-fn pyr_pack(v: vec4f) -> vec2u {
-  return vec2u(
-    pack2x16float(vec2f(clamp(v.x, 0.0, 1.0), clamp(v.y, 0.0, 65000.0))),
-    pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), clamp(v.w, 0.0, 1.0)))
-  );
+// Compact 4-byte SIGMA pyramid element: bits 0..9 = vis (10b), bits 10..15 = weight*60 (6b, exact quarters),
+// bits 16..31 = f16(lin_z). Drops unused hit_dist to halve pyramid bandwidth (-2.73 MB/frame).
+fn pyr_pack(v: vec4f) -> u32 {
+  let vq = u32(round(clamp(v.x, 0.0, 1.0) * 1023.0)) & 0x3ffu;
+  let wq = u32(round(clamp(v.w, 0.0, 1.0) * 60.0)) & 0x3fu;
+  let zh = pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), 0.0)) & 0xffffu;
+  return vq | (wq << 10u) | (zh << 16u);
 }
 
 @compute @workgroup_size(8, 8)
@@ -3546,6 +3587,7 @@ fn main(
         let nx = u32(clamp(tx_i + dx, 0, max_tx));
         let nidx = ny * tiles_x + nx;
         let tf_w = select(3u, tile_flags[curr_tbase + nidx], nidx < max_tiles);
+        wg_nb_tf[u32((dy + 1) * 3 + (dx + 1))] = tf_w;
         tf_or |= (tf_w & 3u);
         if (dx == 0 && dy == 0) {
           center_tint = select(0u, 1u, (tf_w & 4u) != 0u);
@@ -3574,10 +3616,9 @@ fn main(
           let dom_z = select(-1.0, sun_view_z_from_rz(crz, settings.inverse_view_projection), crz > 0.0 && crz <= 1.0);
           let out_idx = out_xy.y * pyr_dims.x + out_xy.x;
           if (dom_z > 0.0) {
-            let u_hit = select(0.25, 65000.0, fast_tf == 1u);
-            pyr0_out[out_idx] = pyr_pack(vec4f(u_vis, u_hit, dom_z, 1.0));
+            pyr0_out[out_idx] = pyr_pack(vec4f(u_vis, 0.0, dom_z, 1.0));
           } else {
-            pyr0_out[out_idx] = pyr_pack(vec4f(1.0, 65000.0, 0.0, 0.0));
+            pyr0_out[out_idx] = pyr_pack(vec4f(1.0, 0.0, 0.0, 0.0));
           }
         }
       }
@@ -3586,15 +3627,25 @@ fn main(
   }
 
   let base_px = vec2i(wg_id.xy * 8u) - vec2i(4, 4);
+  let max_n_d = max(sun_params.jitter_contact_params.w, 1.0);
   for (var i = 0u; i < 4u; i++) {
     let idx = flat_lid + i * 64u;
     let tx = i32(idx & 15u);
     let ty = i32(idx >> 4u);
     let spx = clamp(base_px + vec2i(tx, ty), vec2i(0), vec2i(dims) - vec2i(1));
-    wg_hist[idx] = curr_history[u32(spx.y) * dims.x + u32(spx.x)];
+    let ntx = u32(clamp(i32(u32(spx.x) >> 3u) - i32(wg_id.x) + 1, 0, 2));
+    let nty = u32(clamp(i32(u32(spx.y) >> 3u) - i32(wg_id.y) + 1, 0, 2));
+    let ntf = wg_nb_tf[nty * 3u + ntx];
+    var hw: u32;
+    if ((ntf & 8u) != 0u) {
+      hw = sun_pack_history(select(0.0, 1.0, (ntf & 3u) == 1u), SUN_NO_HIT_DIST, select(1.0, max_n_d, (ntf & 16u) != 0u));
+    } else {
+      hw = curr_history[u32(spx.y) * dims.x + u32(spx.x)];
+    }
+    wg_hist[idx] = hw;
     let rz = textureLoad(contact_depth, spx, 0);
     wg_linz[idx] = select(-1.0, sun_view_z_from_rz(rz, settings.inverse_view_projection),
-      rz > 0.0 && rz <= 1.0 && (wg_hist[idx] >> 26u) != 0u);
+      rz > 0.0 && rz <= 1.0 && (hw >> 26u) != 0u);
   }
   workgroupBarrier();
 
@@ -3698,7 +3749,6 @@ fn main(
         var vis_sum = 0.0;
         var w_sum = 0.0;
         var z_sum = 0.0;
-        var h_min_d14 = 16383u;
         if (dom_z > 0.0) {
           let dom_tol = max(0.08, 0.05 * dom_z);
           for (var k = 0u; k < 4u; k++) {
@@ -3708,16 +3758,15 @@ fn main(
               let hwk = wg_hist[ik];
               vis_sum += f32(hwk & 0xfffu) * (1.0 / 4095.0);
               z_sum += zk;
-              h_min_d14 = min(h_min_d14, (hwk >> 12u) & 0x3fffu);
               w_sum += 1.0;
             }
           }
         }
         let out_idx = out_xy.y * pyr_dims.x + out_xy.x;
         if (w_sum > 0.0) {
-          pyr0_out[out_idx] = pyr_pack(vec4f(vis_sum / w_sum, min(sun_decode_d14(h_min_d14), 65000.0), z_sum / w_sum, w_sum * 0.25));
+          pyr0_out[out_idx] = pyr_pack(vec4f(vis_sum / w_sum, 0.0, z_sum / w_sum, w_sum * 0.25));
         } else {
-          pyr0_out[out_idx] = pyr_pack(vec4f(1.0, 65000.0, 0.0, 0.0));
+          pyr0_out[out_idx] = pyr_pack(vec4f(1.0, 0.0, 0.0, 0.0));
         }
       }
     }
@@ -3736,24 +3785,25 @@ export const SUN_SHADOW_DILATE_AND_PYR0_WGSL = sunShadowDilateAndPyr0Wgsl(false)
 
 /**
  * Stage 3C (`SunShadow/PyrDown`, WG 8x8, <= 24 VGPR):
- * Dominant-plane bilateral 2x2 downsample (`pyr0 -> pyr1`, `pyr1 -> pyr2`) on packed `vec2u` buffers.
+ * Dominant-plane bilateral 2x2 downsample (`pyr0 -> pyr1`, `pyr1 -> pyr2`) on compact 4-byte `u32` buffers.
  */
 export const SUN_SHADOW_PYR_DOWN_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<uniform> pyr_dims: vec4u; // srcW, srcH, dstW, dstH
-@group(0) @binding(1) var<storage, read> src_pyr: array<vec2u>;
-@group(0) @binding(2) var<storage, read_write> dst_pyr: array<vec2u>;
+@group(0) @binding(1) var<storage, read> src_pyr: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_pyr: array<u32>;
 
-fn pyr_unpack(p: vec2u) -> vec4f {
-  let lo = unpack2x16float(p.x);
-  let hi = unpack2x16float(p.y);
-  return vec4f(lo.x, lo.y, hi.x, hi.y);
+fn pyr_unpack(p: u32) -> vec4f {
+  let vis = f32(p & 0x3ffu) * (1.0 / 1023.0);
+  let w = f32((p >> 10u) & 0x3fu) * (1.0 / 60.0);
+  let lin_z = unpack2x16float(p >> 16u).x;
+  return vec4f(vis, 0.0, lin_z, w);
 }
 
-fn pyr_pack(v: vec4f) -> vec2u {
-  return vec2u(
-    pack2x16float(vec2f(clamp(v.x, 0.0, 1.0), clamp(v.y, 0.0, 65000.0))),
-    pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), clamp(v.w, 0.0, 1.0)))
-  );
+fn pyr_pack(v: vec4f) -> u32 {
+  let vq = u32(round(clamp(v.x, 0.0, 1.0) * 1023.0)) & 0x3ffu;
+  let wq = u32(round(clamp(v.w, 0.0, 1.0) * 60.0)) & 0x3fu;
+  let zh = pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), 0.0)) & 0xffffu;
+  return vq | (wq << 10u) | (zh << 16u);
 }
 
 fn pyr_load(c: vec2i, sdims: vec2i) -> vec4f {
@@ -3774,13 +3824,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let s01 = pyr_load(base + vec2i(0, 1), sdims);
   let s11 = pyr_load(base + vec2i(1, 1), sdims);
   let out_idx = id.y * ddims.x + id.x;
-  // Uniform 2x2 fast-path (~80% of pyr1/pyr2): skips 4x4 dominance loop cleanly with 0 error.
   if (
     s00.w >= 0.99 && s10.w >= 0.99 && s01.w >= 0.99 && s11.w >= 0.99 &&
     s00.x == s10.x && s00.x == s01.x && s00.x == s11.x &&
     (s00.x == 1.0 || s00.x == 0.0)
   ) {
-    dst_pyr[out_idx] = pyr_pack(vec4f(s00.x, min(min(s00.y, s10.y), min(s01.y, s11.y)), s00.z, 1.0));
+    dst_pyr[out_idx] = pyr_pack(vec4f(s00.x, 0.0, s00.z, 1.0));
     return;
   }
   let samples = array<vec4f, 4>(s00, s10, s01, s11);
@@ -3807,7 +3856,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   if (dom_z <= 0.0) {
-    dst_pyr[out_idx] = pyr_pack(vec4f(1.0, 65000.0, 0.0, 0.0));
+    dst_pyr[out_idx] = pyr_pack(vec4f(1.0, 0.0, 0.0, 0.0));
     return;
   }
 
@@ -3815,50 +3864,48 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var v_sum = 0.0;
   var z_sum = 0.0;
   var w_sum = 0.0;
-  var h_min = 65000.0;
   for (var i = 0u; i < 4u; i++) {
     let si = samples[i];
     if (si.w > 0.0 && si.z > 0.0 && abs(si.z - dom_z) <= tol) {
       v_sum += si.x * si.w;
       z_sum += si.z * si.w;
-      h_min = min(h_min, si.y);
       w_sum += si.w;
     }
   }
   if (w_sum > 0.0) {
-    dst_pyr[out_idx] = pyr_pack(vec4f(v_sum / w_sum, h_min, z_sum / w_sum, min(w_sum * 0.25, 1.0)));
+    dst_pyr[out_idx] = pyr_pack(vec4f(v_sum / w_sum, 0.0, z_sum / w_sum, min(w_sum * 0.25, 1.0)));
   } else {
-    dst_pyr[out_idx] = pyr_pack(vec4f(1.0, 65000.0, 0.0, 0.0));
+    dst_pyr[out_idx] = pyr_pack(vec4f(1.0, 0.0, 0.0, 0.0));
   }
 }
 `;
 
 /**
- * Fused Stage 3C+3D (`SunShadow/PyrDown12`, WG 8x8, 1 KiB LDS):
+ * Fused Stage 3C+3D (`SunShadow/PyrDown12`, WG 8x8, 256 B LDS):
  * Computes both `pyr0 -> pyr1` (480x270) and `pyr1 -> pyr2` (240x135) in ONE compute dispatch
- * using workgroup LDS (zero intermediate `pyr1` DRAM readback, zero inter-pass barrier) and
- * early-outs immediately when `sigma_active_tiles[2] == 0`.
+ * on compact 4-byte `u32` elements and early-outs immediately when `sigma_active_tiles[2] == 0`.
  */
 export const SUN_SHADOW_PYR_DOWN_12_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<uniform> pyr1_dims: vec4u; // p0W, p0H, p1W, p1H
-@group(0) @binding(1) var<storage, read> src_pyr0: array<vec2u>;
-@group(0) @binding(2) var<storage, read_write> dst_pyr1: array<vec2u>;
-@group(0) @binding(3) var<storage, read_write> dst_pyr2: array<vec2u>;
+@group(0) @binding(1) var<storage, read> src_pyr0: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_pyr1: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst_pyr2: array<u32>;
 @group(0) @binding(4) var<storage, read> sigma_active_tiles: array<u32>;
 
-var<workgroup> wg_p1: array<vec4f, 64>;
+var<workgroup> wg_p1: array<u32, 64>;
 
-fn pyr_unpack(p: vec2u) -> vec4f {
-  let lo = unpack2x16float(p.x);
-  let hi = unpack2x16float(p.y);
-  return vec4f(lo.x, lo.y, hi.x, hi.y);
+fn pyr_unpack(p: u32) -> vec4f {
+  let vis = f32(p & 0x3ffu) * (1.0 / 1023.0);
+  let w = f32((p >> 10u) & 0x3fu) * (1.0 / 60.0);
+  let lin_z = unpack2x16float(p >> 16u).x;
+  return vec4f(vis, 0.0, lin_z, w);
 }
 
-fn pyr_pack(v: vec4f) -> vec2u {
-  return vec2u(
-    pack2x16float(vec2f(clamp(v.x, 0.0, 1.0), clamp(v.y, 0.0, 65000.0))),
-    pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), clamp(v.w, 0.0, 1.0)))
-  );
+fn pyr_pack(v: vec4f) -> u32 {
+  let vq = u32(round(clamp(v.x, 0.0, 1.0) * 1023.0)) & 0x3ffu;
+  let wq = u32(round(clamp(v.w, 0.0, 1.0) * 60.0)) & 0x3fu;
+  let zh = pack2x16float(vec2f(clamp(v.z, 0.0, 65000.0), 0.0)) & 0xffffu;
+  return vq | (wq << 10u) | (zh << 16u);
 }
 
 fn pyr_load0(c: vec2i, sdims: vec2i) -> vec4f {
@@ -3872,7 +3919,7 @@ fn pyr_reduce4(s00: vec4f, s10: vec4f, s01: vec4f, s11: vec4f) -> vec4f {
     s00.x == s10.x && s00.x == s01.x && s00.x == s11.x &&
     (s00.x == 1.0 || s00.x == 0.0)
   ) {
-    return vec4f(s00.x, min(min(s00.y, s10.y), min(s01.y, s11.y)), s00.z, 1.0);
+    return vec4f(s00.x, 0.0, s00.z, 1.0);
   }
   let samples = array<vec4f, 4>(s00, s10, s01, s11);
   var dom_z = 0.0;
@@ -3896,26 +3943,24 @@ fn pyr_reduce4(s00: vec4f, s10: vec4f, s01: vec4f, s11: vec4f) -> vec4f {
     }
   }
   if (dom_z <= 0.0) {
-    return vec4f(1.0, 65000.0, 0.0, 0.0);
+    return vec4f(1.0, 0.0, 0.0, 0.0);
   }
   let tol = max(0.10, 0.06 * dom_z);
   var v_sum = 0.0;
   var z_sum = 0.0;
   var w_sum = 0.0;
-  var h_min = 65000.0;
   for (var i = 0u; i < 4u; i++) {
     let si = samples[i];
     if (si.w > 0.0 && si.z > 0.0 && abs(si.z - dom_z) <= tol) {
       v_sum += si.x * si.w;
       z_sum += si.z * si.w;
-      h_min = min(h_min, si.y);
       w_sum += si.w;
     }
   }
   if (w_sum > 0.0) {
-    return vec4f(v_sum / w_sum, h_min, z_sum / w_sum, min(w_sum * 0.25, 1.0));
+    return vec4f(v_sum / w_sum, 0.0, z_sum / w_sum, min(w_sum * 0.25, 1.0));
   }
-  return vec4f(1.0, 65000.0, 0.0, 0.0);
+  return vec4f(1.0, 0.0, 0.0, 0.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -3928,19 +3973,20 @@ fn main(
   }
   let p1dims = pyr1_dims.zw;
   let in_p1 = all(id.xy < p1dims);
-  var p1_val = vec4f(1.0, 65000.0, 0.0, 0.0);
+  var p1_packed = pyr_pack(vec4f(1.0, 0.0, 0.0, 0.0));
   if (in_p1) {
     let sdims = vec2i(pyr1_dims.xy);
     let base = vec2i(id.xy * 2u);
-    p1_val = pyr_reduce4(
+    let p1_val = pyr_reduce4(
       pyr_load0(base + vec2i(0, 0), sdims),
       pyr_load0(base + vec2i(1, 0), sdims),
       pyr_load0(base + vec2i(0, 1), sdims),
       pyr_load0(base + vec2i(1, 1), sdims)
     );
-    dst_pyr1[id.y * p1dims.x + id.x] = pyr_pack(p1_val);
+    p1_packed = pyr_pack(p1_val);
+    dst_pyr1[id.y * p1dims.x + id.x] = p1_packed;
   }
-  wg_p1[lid.y * 8u + lid.x] = p1_val;
+  wg_p1[lid.y * 8u + lid.x] = p1_packed;
   workgroupBarrier();
 
   if ((lid.x & 1u) == 0u && (lid.y & 1u) == 0u) {
@@ -3950,10 +3996,10 @@ fn main(
       let x1 = select(lid.x, lid.x + 1u, id.x + 1u < p1dims.x);
       let y1 = select(lid.y, lid.y + 1u, id.y + 1u < p1dims.y);
       let p2_val = pyr_reduce4(
-        wg_p1[lid.y * 8u + lid.x],
-        wg_p1[lid.y * 8u + x1],
-        wg_p1[y1 * 8u + lid.x],
-        wg_p1[y1 * 8u + x1]
+        pyr_unpack(wg_p1[lid.y * 8u + lid.x]),
+        pyr_unpack(wg_p1[lid.y * 8u + x1]),
+        pyr_unpack(wg_p1[y1 * 8u + lid.x]),
+        pyr_unpack(wg_p1[y1 * 8u + x1])
       );
       dst_pyr2[out2.y * p2dims.x + out2.x] = pyr_pack(p2_val);
     }
@@ -3994,12 +4040,13 @@ ${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
 @group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
 @group(0) @binding(4) var<storage, read> curr_history: array<u32>;
 @group(0) @binding(5) var<storage, read> dilated_meta: array<u32>;
-@group(0) @binding(6) var<storage, read> pyr0: array<vec2u>;
-@group(0) @binding(7) var<storage, read> pyr1: array<vec2u>;
-@group(0) @binding(8) var<storage, read> pyr2: array<vec2u>;
+@group(0) @binding(6) var<storage, read> pyr0: array<u32>;
+@group(0) @binding(7) var<storage, read> pyr1: array<u32>;
+@group(0) @binding(8) var<storage, read> pyr2: array<u32>;
 ${tintBinding}
 @group(0) @binding(10) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(11) var<storage, read> sigma_active_tiles: array<u32>;
+@group(0) @binding(12) var<storage, read> tile_flags: array<u32>;
 
 const SIGMA_OFFSETS = array<vec2f, 8>(
   vec2f(1.0, 0.0),
@@ -4012,10 +4059,20 @@ const SIGMA_OFFSETS = array<vec2f, 8>(
   vec2f(-0.7071, -0.7071)
 );
 
-fn sigma_unpack_pyr(p: vec2u) -> vec4f {
-  let lo = unpack2x16float(p.x);
-  let hi = unpack2x16float(p.y);
-  return vec4f(lo.x, lo.y, hi.x, hi.y);
+fn sigma_load_history(spx: vec2u, dims: vec2u, tiles_x: u32, max_tiles: u32, curr_tbase: u32, max_n: f32) -> vec3f {
+  let tidx = (spx.y >> 3u) * tiles_x + (spx.x >> 3u);
+  let tf = select(0u, tile_flags[curr_tbase + tidx], tidx < max_tiles);
+  if ((tf & 8u) != 0u) {
+    return vec3f(select(0.0, 1.0, (tf & 3u) == 1u), SUN_NO_HIT_DIST, select(1.0, max_n, (tf & 16u) != 0u));
+  }
+  return sun_unpack_history(curr_history[spx.y * dims.x + spx.x]);
+}
+
+fn sigma_unpack_pyr(p: u32) -> vec4f {
+  let vis = f32(p & 0x3ffu) * (1.0 / 1023.0);
+  let w = f32((p >> 10u) & 0x3fu) * (1.0 / 60.0);
+  let lin_z = unpack2x16float(p >> 16u).x;
+  return vec4f(vis, 0.0, lin_z, w);
 }
 
 fn sigma_sample_pyr_bilinear(
@@ -4040,7 +4097,7 @@ fn sigma_sample_pyr_bilinear(
       let wx = select(1.0 - f.x, f.x, dx == 1);
       let spx = clamp(p0 + vec2i(dx, dy), vec2i(0), pmax);
       let idx = u32(spx.y) * pdims.x + u32(spx.x);
-      var raw_p: vec2u;
+      var raw_p: u32;
       if (level == 1u) {
         raw_p = pyr0[idx];
       } else if (level == 2u) {
@@ -4075,7 +4132,11 @@ fn sigma_sample_level(
   ref_z: f32,
   z_tol: f32,
   ref_n: vec3f,
-  check_normal: bool
+  check_normal: bool,
+  tiles_x: u32,
+  max_tiles: u32,
+  curr_tbase: u32,
+  max_n: f32
 ) -> vec3f {
   if (level == 0u) {
     let spx = clamp(vec2i(floor(full_uv * vec2f(dims))), vec2i(0), vec2i(dims) - vec2i(1));
@@ -4095,7 +4156,7 @@ fn sigma_sample_level(
     }`
         : ""
     }
-    let h = sun_unpack_history(curr_history[u32(spx.y) * dims.x + u32(spx.x)]);
+    let h = sigma_load_history(vec2u(spx), dims, tiles_x, max_tiles, curr_tbase, max_n);
     if h.z == 0.0 { return vec3f(1.0,0.0,0.0); }
     let lz = sun_view_z_from_rz(rz, settings.inverse_view_projection);
     return vec3f(h.x, lz, nw);
@@ -4134,7 +4195,12 @@ fn main(
     return;
   }
   let pixel_idx = pixel.y * dims.x + pixel.x;
-  let ch = sun_unpack_history(curr_history[pixel_idx]);
+  let max_tiles = sun_params.flags_frame.z;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  let ping = select(0u, 1u, (sun_params.flags_frame.y & SUN_FLAG_HIST_PING) != 0u);
+  let curr_tbase = (2u - ping) * max_tiles;
+  let max_n_s = max(sun_params.jitter_contact_params.w, 1.0);
+  let ch = sigma_load_history(pixel, dims, tiles_x, max_tiles, curr_tbase, max_n_s);
   if ch.z == 0.0 { textureStore(sun_shadow_out,vec2i(pixel),vec4f(0.0,0.0,0.0,0.25));return; }
   let dmeta = unpack2x16float(dilated_meta[pixel_idx]);
   let dilated_hit = dmeta.x;
@@ -4245,7 +4311,7 @@ fn main(
     if (any(suv < vec2f(0.0)) || any(suv >= vec2f(1.0))) {
       continue;
     }
-    let tap = sigma_sample_level(mip_lo, suv, dims, lin_z, z_tol, surf_n, !revert_m2f_edge);
+    let tap = sigma_sample_level(mip_lo, suv, dims, lin_z, z_tol, surf_n, !revert_m2f_edge, tiles_x, max_tiles, curr_tbase, max_n_s);
     if (tap.z <= 0.0 || tap.y <= 0.0) {
       continue;
     }

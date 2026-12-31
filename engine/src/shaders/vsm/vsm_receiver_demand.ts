@@ -144,8 +144,13 @@ fn project_world_to_pages(world:vec3f)->vec2u {
   receiver_light_xy = light.xy;
   receiver_light_z_ordered = vsm_ordered_depth(light.z);
   let caster_minimum = select(constants.depth_range.x, constants.caster_depth.x, constants.caster_depth.w != 0.0);
-  let blur = select(vsm_pcss_blur(light.z - caster_minimum, light.z, constants.viewport.z, constants.pcss_projection),
-    max(0.0,light.z-constants.depth_range.x)*constants.footprint.y,constants.viewport.w==2.0);
+  // Clamp SMRT support expansion depth span to 28.0 m to match vsm_sample_primary_smrt's exact
+  // marchFinish = effNearT + 28.0 m (prevents grazing-sun scenes from over-expanding pages).
+  let blur = select(
+    vsm_pcss_blur(light.z - caster_minimum, light.z, constants.viewport.z, constants.pcss_projection),
+    min(max(0.0, light.z - constants.depth_range.x), 28.0) * constants.footprint.y,
+    constants.viewport.w == 2.0
+  );
   receiver_pcss_blur_bits = bitcast<u32>(blur);
   let selected = vsm_select_clip(length(world - constants.selector.xyz),
     constants.clip_origin_extent[0].z, constants.selector.w, constants.control.x, constants.dimensions.w);
