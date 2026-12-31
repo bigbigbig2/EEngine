@@ -6061,13 +6061,28 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   bankCount = 1,
   canonicalOrdinary = false,
   coneClusterLodMinT = 0,
-  coneAlphaClusterLod = false
+  coneAlphaClusterLod = false,
+  dynamicConeLod = false
 ): string {
   if(canonicalOrdinary&&(!withAlphaCandidateHit||withWpo||alphaFrontier))throw new Error("Canonical raw ordinary requires complete zero-Alpha static geometry");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
   const ldsReplay = effectiveStackDepth >= 8;
+  const coneMinTExpr = dynamicConeLod ? "rfr_cone_lod_min_t" : coneClusterLodMinT.toFixed(3);
+  const coneInstRatioExpr = dynamicConeLod
+    ? (coneAlphaClusterLod ? "select(rfr_cone_lod_inst_ratio, 0.24, isAlpha)" : "rfr_cone_lod_inst_ratio")
+    : (coneAlphaClusterLod ? "select(0.42, 0.24, isAlpha)" : "0.42");
+  const coneLeafRatioExpr = dynamicConeLod ? "rfr_cone_lod_leaf_ratio" : "0.45";
   return /* wgsl */ `
 ${GI_CWBVH8_STRUCTS_WGSL}
+${
+  dynamicConeLod && coneClusterLodMinT > 0
+    ? `
+var<private> rfr_cone_lod_min_t: f32 = ${coneClusterLodMinT.toFixed(3)};
+var<private> rfr_cone_lod_inst_ratio: f32 = 0.42;
+var<private> rfr_cone_lod_leaf_ratio: f32 = 0.45;
+`
+    : ""
+}
 
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
@@ -6735,9 +6750,9 @@ fn rfr_trace_with_alpha_candidate(
                     unresT = min(unresT, worldBox.x);
                   } else if (rootNode < 0xfffffffeu) {
                     ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
-                    if (!anyHit && !isTransparent && ${coneAlphaClusterLod ? "(!isAlpha || worldBox.x >= 6.0)" : "!isAlpha"} && worldBox.x >= ${coneClusterLodMinT.toFixed(3)}) {
+                    if (!anyHit && !isTransparent && ${coneAlphaClusterLod ? "(!isAlpha || worldBox.x >= 6.0)" : "!isAlpha"} && worldBox.x >= ${coneMinTExpr}) {
                       let instExt = topN.high - topN.low;
-                      if (max(instExt.x, max(instExt.y, instExt.z)) <= worldBox.x * ${coneAlphaClusterLod ? "select(0.42, 0.24, isAlpha)" : "0.42"}) {
+                      if (max(instExt.x, max(instExt.y, instExt.z)) <= worldBox.x * ${coneInstRatioExpr}) {
                         let lodInstT = max(tMin, worldBox.x);
                         if (lodInstT < bestT) {
                           let tSlab0 = (topN.low - rayOrigin) * worldInvDir;
@@ -7099,7 +7114,7 @@ fn rfr_trace_with_alpha_candidate(
                 }
               } else {
                 ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
-                if (!anyHit && ${coneAlphaClusterLod ? "true" : "(curInstPack & 0x80000000u) == 0u"} && tn >= ${coneClusterLodMinT.toFixed(3)} && (tf - tn) <= tn * 0.45) {
+                if (!anyHit && ${coneAlphaClusterLod ? "true" : "(curInstPack & 0x80000000u) == 0u"} && tn >= ${coneMinTExpr} && (tf - tn) <= tn * ${coneLeafRatioExpr}) {
                   let leafAt = (shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu) + off;
                   if (leafAt < arrayLength(&shi_cwbvh8_leaves)) {
                     let leafVal = shi_cwbvh8_leaves[leafAt];

@@ -33,16 +33,18 @@ const FOG_INV_4PI: f32 = 0.07957747154594767;
 fn fog_hg_phase(g: f32, cos_theta: f32) -> f32 {
   let g2 = g * g;
   let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
-  return FOG_INV_4PI * (1.0 - g2) / (denom * sqrt(denom));
+  let inv_s = inverseSqrt(denom);
+  return FOG_INV_4PI * (1.0 - g2) * (inv_s * inv_s * inv_s);
 }
 
 // Jendersie & d'Eon (SIGGRAPH 2023): Draine phase function.
 fn fog_draine_phase(g: f32, alpha: f32, cos_theta: f32) -> f32 {
   let g2 = g * g;
   let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
+  let inv_s = inverseSqrt(denom);
   let num = (1.0 - g2) * (1.0 + alpha * cos_theta * cos_theta);
   let norm = 1.0 + alpha * (1.0 + 2.0 * g2) / 3.0;
-  return FOG_INV_4PI * num / (denom * sqrt(denom) * max(norm, 1e-5));
+  return FOG_INV_4PI * num * (inv_s * inv_s * inv_s) / max(norm, 1e-5);
 }
 
 // Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine physical Mie blend for fog/cloud droplets.

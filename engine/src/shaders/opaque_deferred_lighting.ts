@@ -3703,9 +3703,13 @@ fn deferred_sample_reflection(
     if (packed == 0u) {
       return vec4f(0.0);
     }
-    let pm = deferred_reflection_meta(r_coord);
+    ${
+      fastSplit
+        ? ""
+        : `let pm = deferred_reflection_meta(r_coord);
     if (!refl_primary_meta_valid(pm) || refl_primary_meta_lobe(pm) != target_lobe) {
       return vec4f(0.0);
+    }`
     }
     return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
   }
@@ -4424,14 +4428,18 @@ fn main(
   }
   var fast_s1_f90 = -1.0;
   if (run_env_px) {
-    var env_s1_chk = ClosureSlab1Load(false, vec4u(0u), 0u, 0u, 0u);
-    if (tile_s1_active) {
-      env_s1_chk = closure_pool_load_slab1(pixel);
-    }
     let flags_chk = rt2.y;
-    let is_ext_px =
-      ((flags_chk & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) ||
-      (env_s1_chk.valid && (env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM | CLOSURE_PIXEL_FLAG_SLAB2 | CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u);
+    var is_ext_px = (flags_chk & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u;
+    if (!is_ext_px && tile_s1_active) {
+      let env_s1_chk = closure_pool_load_slab1(pixel);
+      if (env_s1_chk.valid) {
+        if ((env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM | CLOSURE_PIXEL_FLAG_SLAB2 | CLOSURE_PIXEL_FLAG_INDEPENDENT}u) != 0u) {
+          is_ext_px = true;
+        } else {
+          fast_s1_f90 = closure_slab1_f90(env_s1_chk, -1.0);
+        }
+      }
+    }
     if (is_ext_px) {
       if (tbit_fast < 32u) {
         atomicOr(&wg_env_ext_lo, 1u << tbit_fast);
@@ -4440,9 +4448,6 @@ fn main(
       }
       run_env_px = false;
     } else {
-      if (env_s1_chk.valid) {
-        fast_s1_f90 = closure_slab1_f90(env_s1_chk, -1.0);
-      }
       atomicStore(&wg_env_fast_any, 1u);
     }
   }
@@ -4867,6 +4872,7 @@ fn main(
             base_atten_sun = vec3f(1.0 - coat_base_f) * mix(vec3f(1.0), coat_tint_s, cf);
           }
         }
+        if ((s1_s.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2 | CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u || (HAS_TRANSLUCENCY && has_translucent)) {
         let s2_s = closure_pool_load_slab2(s1_s);
         if (!revert_m1_openpbr) {
           tf_weight_sun = closure_slab2_thin_film_weight(s1_s, s2_s);
@@ -4898,6 +4904,7 @@ fn main(
             let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
             sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
           }
+        }
         }
       } else if (HAS_COAT && has_coat) {
         let wc_s = deferred_decode_water_coat(flags);
@@ -5081,7 +5088,11 @@ fn main(
     }
     let ao_screen = ${hasAo ? "unpack4x8unorm(vbao_packed0).x" : "1.0"};
     let ao = min(ao_screen, mat_occ);${hasDebugView ? "\n    dbg_ao = ao;" : ""}
-    base_micro_spec=eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"},direction)),mat_occ,mat_roughness);
+    base_micro_spec = select(
+      eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"}, direction)), mat_occ, mat_roughness),
+      1.0,
+      mat_occ >= 0.999
+    );
     let base_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).y" : "1.0"};
     var base_screen_spec=1.0;
     if base_micro_spec>0.0 && base_screen_vis<base_micro_spec {base_screen_spec=base_screen_vis/base_micro_spec;}`
@@ -5101,7 +5112,11 @@ fn main(
           }
     let ao_screen = ${hasAo ? "unpack4x8unorm(vbao_packed0).x" : "1.0"};
     let ao = min(ao_screen, mat_occ);${hasDebugView ? "\n    dbg_ao = ao;" : ""}
-    base_micro_spec=eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"},direction)),mat_occ,mat_roughness);
+    base_micro_spec = select(
+      eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"}, direction)), mat_occ, mat_roughness),
+      1.0,
+      mat_occ >= 0.999
+    );
     let base_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).y" : "1.0"};
     var base_screen_spec=1.0;
     if base_micro_spec>0.0 && base_screen_vis<base_micro_spec {base_screen_spec=base_screen_vis/base_micro_spec;}`
@@ -5609,7 +5624,7 @@ fn main(
     ${
       fastSplit
         ? ""
-        : `if (!revert_m1_openpbr && env_s1.valid) {
+        : `if (!revert_m1_openpbr && env_s1.valid && (env_s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_SLAB2 | CLOSURE_PIXEL_FLAG_THIN_FILM}u) != 0u) {
       tf_nm_p3 = closure_slab1_thin_film_nm(env_s1);
       let s2_p3 = closure_pool_load_slab2(env_s1);
       tf_w_p3 = closure_slab2_thin_film_weight(env_s1, s2_p3);

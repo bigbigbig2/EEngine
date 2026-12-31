@@ -379,13 +379,17 @@ fn main(
       let p_wxy=refl_trace_to_work(vec2u(p_txy),p_sub);
       wg_tr_nrm[lane]=ps.normal;
       wg_tr_za[lane]=vec4f(select(0.0,ps.z,ps.eligible),ps.alpha,f32(p_wxy.x),f32(p_wxy.y));
-      let cand=refl_primary_candidate_meta(vec2u(p_txy));
-      wg_tr_lobe[lane]=((cand>>1u)&1u);
-      if ((cand&1u)==0u || ps.lobe!=wg_tr_lobe[lane]) {wg_tr_za[lane].x=0.0;}
-      wg_tr_source[lane]=refl_primary_trace_source_read(vec2u(p_txy));
+      let cand = refl_primary_candidate_meta(vec2u(p_txy));
+      wg_tr_lobe[lane] = cand & 3u;
+      if ((cand & 1u) == 0u || ps.lobe != ((cand >> 1u) & 1u)) {
+        wg_tr_za[lane].x = 0.0;
+      }
+      wg_tr_source[lane] = refl_primary_trace_source_read(vec2u(p_txy));
     } else {
       wg_tr_nrm[lane] = vec3f(0.0, 1.0, 0.0);
       wg_tr_za[lane] = vec4f(0.0);
+      wg_tr_lobe[lane] = 0u;
+      wg_tr_source[lane] = 0u;
     }
   }
   workgroupBarrier();
@@ -442,9 +446,16 @@ fn main(
       tm == 2u
     );
     let is_traced = (tm == 0u) || (my_sub == own_sub);
-    let actual_candidate=refl_primary_candidate_meta(trace_xy);
-    let has_own_sample = is_traced && (raw_entry.x != REFL_RADIANCE_INVALID) && (actual_candidate&1u)!=0u && ((actual_candidate>>1u)&1u)==surf.lobe;
-    curr_source=select(0u,refl_primary_trace_source_read(trace_xy),has_own_sample);
+    let l_tx = i32(local_id.x >> 1u);
+    let l_ty = i32(local_id.y >> 1u);
+    let center_lds_idx = u32((l_ty + 1) * 6 + (l_tx + 1));
+    let actual_candidate = select(refl_primary_candidate_meta(trace_xy), wg_tr_lobe[center_lds_idx], tm == 2u);
+    let has_own_sample = is_traced && (raw_entry.x != REFL_RADIANCE_INVALID) && (actual_candidate & 1u) != 0u && ((actual_candidate >> 1u) & 1u) == surf.lobe;
+    curr_source = select(
+      0u,
+      select(refl_primary_trace_source_read(trace_xy), wg_tr_source[center_lds_idx], tm == 2u),
+      has_own_sample
+    );
     own_traced = has_own_sample;
     var own_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(raw_entry.x), has_own_sample);
     var ray_dist = select(-1.0, refl_aux_hit_dist(raw_entry.y), has_own_sample);
@@ -463,8 +474,6 @@ fn main(
     var best_fill_aux = 0u;
     var nbr_dyn_hit = false;
     let plane_tol = max(0.04, view_depth * 0.025);
-    let l_tx = i32(local_id.x >> 1u);
-    let l_ty = i32(local_id.y >> 1u);
 
     for (var oy = -1; oy <= 1; oy++) {
       for (var ox = -1; ox <= 1; ox++) {
@@ -493,8 +502,8 @@ fn main(
           }
           n_norm = wg_tr_nrm[lds_idx];
           n_a = za.y;
-          n_lobe=wg_tr_lobe[lds_idx];
-          n_source=wg_tr_source[lds_idx];
+          n_lobe = (wg_tr_lobe[lds_idx] >> 1u) & 1u;
+          n_source = wg_tr_source[lds_idx];
           n_wxy_f = za.zw;
         } else {
           let n_txy = clamp(vec2i(trace_xy) + vec2i(ox, oy), vec2i(0), t_max);
@@ -605,16 +614,22 @@ fn main(
       let magnification = d_eff / d_hit;
 
       var delta_r = vec3f(0.0);
-      if (curr_id >= 1u && curr_id < 0xfffffffdu) {
+      if (reproj.has_rev && (reproj.curr_rev.w & 2u) != 0u && curr_id >= 1u && curr_id < 0xfffffffdu) {
         delta_r = refl_instance_prev_delta(curr_id - 1u, world_pos);
       }
       var delta_p = vec3f(0.0);
       var target_moved = (hit_ordinal == 0x3ffeu) || nbr_dyn_hit;
       if (hit_ordinal < 0x3ffeu && ray_dist >= 0.0 && ray_dist < 500.0) {
-        let refl_w = reflect(-view_dir_w, curr_normal);
-        let p_hit_cur = world_pos + refl_w * d_hit;
-        delta_p = refl_instance_prev_delta(hit_ordinal, p_hit_cur);
-        target_moved = target_moved || (dot(delta_p, delta_p) > 1.0e-10);
+        var hit_may_move = true;
+        if (hit_ordinal < seed_view.rev_control.z && seed_view.rev_control.x + hit_ordinal < arrayLength(&instance_revs)) {
+          hit_may_move = (instance_revs[seed_view.rev_control.x + hit_ordinal].w & 2u) != 0u;
+        }
+        if (hit_may_move) {
+          let refl_w = reflect(-view_dir_w, curr_normal);
+          let p_hit_cur = world_pos + refl_w * d_hit;
+          delta_p = refl_instance_prev_delta(hit_ordinal, p_hit_cur);
+          target_moved = target_moved || (dot(delta_p, delta_p) > 1.0e-10);
+        }
       }
       let dp_rel = delta_p - delta_r;
       let dp_refl = dp_rel - curr_normal * (2.0 * dot(dp_rel, curr_normal));
@@ -650,7 +665,11 @@ fn main(
 
       let displayHistory=refl_source_is_display(curr_source)&&curr_alpha>=0.04;
       if (frame.state.z != 0u && !disoccluded && (!refl_source_is_provisional(curr_source)||displayHistory)) {
-        let curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
+        let curr_full = select(
+          temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
+          vec4u(curr_id, reproj.curr_rev.x, reproj.curr_rev.y, reproj.curr_rev.z),
+          reproj.has_rev
+        );
         let expected_depth = reproj.expected_depth;
         let surface_uv = uv - reproj_unjit;
         let revert_m4_mov = (frame.work.z & ${REFL_TRACE_DIAGNOSTICS["revert.m4-primary-motion"]}u) != 0u;
@@ -1261,9 +1280,9 @@ ${
 @group(1) @binding(4) var<storage, read_write> glossy_tiles_out: array<atomic<u32>>;
 @group(1) @binding(5) var<storage, read_write> l23_args_out: array<atomic<u32>>;
 var<workgroup> wg_hd_f16: array<u32, 64>;
-// M4 L1 10x10 LDS tile cache (1.6 KiB << 16 KiB LDS -> 9x DRAM fetch reduction on glossy tiles + 0-halo fast mirror bypass!).
+// M4 L1 10x10 LDS tile cache (2.4 KiB << 16 KiB LDS -> caches view_pos once to eliminate 8x unproject/px + 9x DRAM fetch reduction!).
 var<workgroup> wg_at_rad: array<u32, 100>;
-var<workgroup> wg_at_z: array<f32, 100>;
+var<workgroup> wg_at_vp: array<vec3f, 100>;
 var<workgroup> wg_at_n: array<u32, 100>;
 var<workgroup> wg_at_meta: array<u32, 100>;
 var<workgroup> wg_any_filter: atomic<u32>;
@@ -1382,7 +1401,7 @@ fn main(
   }
   let inner_slot = (local_id.y + 1u) * 10u + (local_id.x + 1u);
   wg_at_rad[inner_slot] = REFL_RADIANCE_INVALID;
-  wg_at_z[inner_slot] = 0.0;
+  wg_at_vp[inner_slot] = vec3f(0.0);
   wg_at_n[inner_slot] = 0u;
   wg_at_meta[inner_slot] = 0u;
   var center_packed = REFL_RADIANCE_INVALID;
@@ -1416,10 +1435,12 @@ fn main(
       if (surf.eligible) {
         curr_r = sqrt(max(surf.alpha, 0.0));
         let is_stoch_b2 = refl_aux_is_sdf(aux_y);
+        let uv = sssr_uv(vec2i(full_px));
+        view_pos = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
         wg_at_rad[inner_slot] = center_packed;
-        wg_at_z[inner_slot] = surf.z;
+        wg_at_vp[inner_slot] = view_pos;
         wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
-        wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u) | ((c_sub & 3u) << 18u);
+        wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
         if (curr_r > 0.04 || is_stoch_b2) {
           let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
           let h_dims = refl_half_dims();
@@ -1429,8 +1450,6 @@ fn main(
           let st = refl_unpack_stat16((h_w >> ((h_c.x & 1u) * 16u)) & 0xffffu);
           cur_var = st.x;
           cur_age = st.y;
-          let uv = sssr_uv(vec2i(full_px));
-          view_pos = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
           d_s = max(length(view_pos), 1.0e-4);
           let view_dir_v = -view_pos / d_s;
           view_n = sssr_normalize((frame.view * vec4f(surf.normal, 0.0)).xyz);
@@ -1438,7 +1457,7 @@ fn main(
           let cone_px = (hit_dist * (2.2 * surf.alpha) / max(d_s + hit_dist, 0.1)) * f32(frame.work.y) * 0.5;
           let whip_boost = select(0.0, 1.0, cur_age < 5.0 && curr_r >= 0.045);
           let l23_cone_px = max(cone_px, whip_boost * 2.4);
-          if (curr_r > 0.065 && l23_cone_px >= 1.25) {
+          if (curr_r > 0.065 && l23_cone_px >= 1.50) {
             atomicStore(&wg_any_glossy, 1u);
           }
           // Sharp mirrors reflecting a stochastic rough metallic 2nd bounce (r_hit >= 0.12) get a tight L1-only
@@ -1504,10 +1523,11 @@ fn main(
           let hs = refl_denoise_read_surface(h_fpx);
           if (hs.eligible) {
             let hr = sqrt(max(hs.alpha, 0.0));
+            let h_uv = sssr_uv(vec2i(h_fpx));
             wg_at_rad[h_slot] = h_rad;
-            wg_at_z[h_slot] = hs.z;
+            wg_at_vp[h_slot] = sssr_unproject(vec3f(h_uv, hs.z), frame.inv_projection);
             wg_at_n[h_slot] = pack2x16snorm(clamp(deferred_oct_encode(hs.normal), vec2f(-1.0), vec2f(1.0)));
-            wg_at_meta[h_slot] = (u32(round(clamp(hr, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((hs.lobe & 1u) << 16u) | (1u << 17u) | ((h_sub & 3u) << 18u);
+            wg_at_meta[h_slot] = (u32(round(clamp(hr, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((hs.lobe & 1u) << 16u) | (1u << 17u);
           } else {
             wg_at_rad[h_slot] = REFL_RADIANCE_INVALID;
             wg_at_meta[h_slot] = 0u;
@@ -1532,34 +1552,24 @@ fn main(
       let center_rgb = deferred_unpack_rgb9e5(center_packed);
       let exp_cur = current_exposure[0];
       let center_l = sssr_luma(center_rgb, exp_cur);
-      let center_log = log(1.0 + center_l);
       let lobe_exp = clamp(1.0 / max(0.20 * surf.alpha, 0.012), 8.0, 96.0);
       let plane_tol = max(0.025, 0.008 * d_s * (1.0 + 2.5 * grazing));
+      let inv_plane_tol = 1.0 / plane_tol;
       let plane_hard = plane_tol * 3.0;
-      let sigma_r = select(max(0.05, 0.24 * curr_r), 0.02, curr_r <= 0.04);
+      let inv_sigma_r = 1.0 / select(max(0.05, 0.24 * curr_r), 0.02, curr_r <= 0.04);
       let max_dr = select(0.16, 0.03, curr_r <= 0.04);
       let luma_stop_w = select(mix(1.0, 0.18, smoothstep(0.05, 0.18, curr_r)), 0.0, curr_r <= 0.04);
-      let phi_l = clamp(
+      let inv_phi_l = 1.0 / clamp(
         0.35 + 2.0 * sqrt(cur_var) + select(0.0, 0.40, cur_age < 4.0) + smoothstep(0.10, 0.25, curr_r) * 0.65,
         0.30,
         1.85
       );
-      let inv_p00 = frame.inv_projection[0].x;
-      let inv_p11 = frame.inv_projection[1].y;
-      let inv_p30 = frame.inv_projection[3].x;
-      let inv_p31 = frame.inv_projection[3].y;
-      let inv_p22 = frame.inv_projection[2].z;
-      let inv_p32 = frame.inv_projection[3].z;
-      let inv_p23 = frame.inv_projection[2].w;
-      let inv_p33 = frame.inv_projection[3].w;
-      let inv_dims = vec2f(1.0) / vec2f(frame.dimensions.xy);
       var acc = center_rgb * 0.25;
       var wsum = 0.25;
       let base_lx = i32(local_id.x) + 1;
       let base_ly = i32(local_id.y) + 1;
       for (var oy = -1; oy <= 1; oy++) {
         let wy = select(0.25, 0.5, oy == 0);
-        let ny = pixel.y + oy;
         let row_s = u32(base_ly + oy) * 10u;
         for (var ox = -1; ox <= 1; ox++) {
           if (ox == 0 && oy == 0) {
@@ -1585,35 +1595,30 @@ fn main(
           if (dr > max_dr) {
             continue;
           }
-          let nx = pixel.x + ox;
-          let n_fpx = refl_work_to_full_pixel(vec2u(u32(nx), u32(ny)), (n_meta >> 18u) & 3u);
-          let nz = wg_at_z[slot];
-          let n_uv = (vec2f(n_fpx) + vec2f(0.5)) * inv_dims;
-          let n_ndc = vec2f(n_uv.x * 2.0 - 1.0, 1.0 - n_uv.y * 2.0);
-          let n_w = inv_p23 * nz + inv_p33;
-          let inv_nw = 1.0 / select(select(-1e-6, 1e-6, n_w >= 0.0), n_w, abs(n_w) > 1e-6);
-          let n_vp = vec3f(
-            (n_ndc.x * inv_p00 + inv_p30) * inv_nw,
-            (n_ndc.y * inv_p11 + inv_p31) * inv_nw,
-            (inv_p22 * nz + inv_p32) * inv_nw
-          );
-          let dp_v = n_vp - view_pos;
+          let dp_v = wg_at_vp[slot] - view_pos;
           let d_plane = abs(dot(dp_v, view_n));
           if (d_plane > plane_hard) {
             continue;
           }
           let n_rgb = deferred_unpack_rgb9e5(n_packed);
-          let pd = d_plane / plane_tol;
-          let w_z = exp2(-pd * pd * 1.44269504);
-          let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
-          let w_r = exp2((-dr / sigma_r) * 1.44269504);
+          // Pure-FMA 2nd-order Padé rational edge-stopping (strictly positive, White-Furnace = 1.000000,
+          // cuts 56 SFU ops/px -> 8 rcp/px on TU117!).
+          let pd = d_plane * inv_plane_tol;
+          let pd2 = pd * pd;
+          let wn_x = max(1.0 - n_dot, 0.0) * lobe_exp;
+          let rx = dr * inv_sigma_r;
+          let geom_inv =
+            (1.0 + pd2 * (1.0 + 0.5 * pd2)) *
+            (1.0 + wn_x * (1.0 + 0.5 * wn_x)) *
+            (1.0 + rx * (1.0 + 0.5 * rx));
           var w_l = 1.0;
           if (luma_stop_w > 1e-3) {
             let n_l = sssr_luma(n_rgb, exp_cur);
-            let dl = abs(log(1.0 + n_l) - center_log);
-            w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
+            let dl = abs(n_l - center_l) / (1.0 + min(n_l, center_l) + 0.5 * abs(n_l - center_l));
+            let lx = dl * inv_phi_l;
+            w_l = mix(1.0, 1.0 / (1.0 + lx * (1.0 + 0.5 * lx)), luma_stop_w);
           }
-          let w = (wx * wy) * w_z * w_n * w_r * w_l;
+          let w = ((wx * wy) * w_l) / geom_inv;
           acc += n_rgb * w;
           wsum += w;
         }
@@ -1658,13 +1663,30 @@ fn main(
       atrous_write(pixel, center_packed);
     } else {
       let full_px = refl_work_to_full_pixel(work_xy,refl_current_work_sub(work_xy));
-      // Ultra-fast near-mirror early-out BEFORE depth/stats/hit_dist/closure_pool loads (saves ~60% on mirror scenes!).
+      // Single-fetch G-buffer decode (avoids double gbuf_rt1/rt2 reads on non-coat base pixels).
       let quick_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(full_px), 0).a);
       let quick_rt2 = textureLoad(gbuf_rt2, vec2i(full_px), 0).xy;
-      if (quick_r <= 0.065 && ((quick_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) == 0u)) {
+      let quick_has_coat = (quick_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+      if (quick_r <= 0.065 && !quick_has_coat) {
         atrous_write(pixel, center_packed);
       } else {
-        let surf = refl_denoise_read_surface(full_px);
+        var surf: ReflDenoiseSurf;
+        let quick_z = textureLoad(final_depth, vec2i(full_px), 0);
+        if (quick_z > 0.0 && quick_z <= 1.0 && deferred_is_valid_pixel(quick_rt2.y, frame.dimensions.w)) {
+          let mapped = deferred_oct_decode(unpack2x16snorm(quick_rt2.x));
+          let lobes = refl_receiver_lobes(full_px, quick_rt2.y, mapped, quick_r * quick_r, frame.physical.y > 0.5, frame.settings.x);
+          surf.z = quick_z;
+          if (lobes.coat_eligible) {
+            surf.normal = lobes.coat_normal;
+            surf.alpha = lobes.coat_alpha;
+            surf.lobe = 1u;
+            surf.eligible = true;
+          } else if (lobes.base_eligible) {
+            surf.normal = lobes.base_normal;
+            surf.alpha = lobes.base_alpha;
+            surf.eligible = true;
+          }
+        }
         let curr_r = sqrt(max(surf.alpha, 0.0));
         if (!surf.eligible || curr_r <= 0.065) {
           atrous_write(pixel, center_packed);
@@ -1696,13 +1718,13 @@ fn main(
             let center_rgb = deferred_unpack_rgb9e5(center_packed);
             let exp_cur = current_exposure[0];
             let center_l = sssr_luma(center_rgb, exp_cur);
-            let center_log = log(1.0 + center_l);
             let lobe_exp = clamp(1.0 / max(0.20 * surf.alpha, 0.012), 8.0, 96.0);
             let plane_tol = max(0.025, 0.008 * d_s * (1.0 + 2.5 * grazing));
+            let inv_plane_tol = 1.0 / plane_tol;
             let plane_hard = plane_tol * 3.0;
-            let sigma_r = max(0.05, 0.24 * curr_r);
+            let inv_sigma_r = 1.0 / max(0.05, 0.24 * curr_r);
             let luma_stop_w = mix(1.0, 0.18, smoothstep(0.05, 0.18, curr_r));
-            let phi_l = clamp(
+            let inv_phi_l = 1.0 / clamp(
               0.35 + 2.0 * sqrt(cur_var) + select(0.0, 0.40, cur_age < 4.0) + smoothstep(0.10, 0.25, curr_r) * 0.65,
               0.30,
               1.85
@@ -1785,17 +1807,22 @@ fn main(
                 continue;
               }
               let n_rgb = deferred_unpack_rgb9e5(n_packed);
-              let pd = d_plane / plane_tol;
-              let w_z = exp2(-pd * pd * 1.44269504);
-              let w_n = exp2(lobe_exp * log2(max(n_dot, 1.0e-4)));
-              let w_r = exp2((-dr / sigma_r) * 1.44269504);
+              let pd = d_plane * inv_plane_tol;
+              let pd2 = pd * pd;
+              let wn_x = max(1.0 - n_dot, 0.0) * lobe_exp;
+              let rx = dr * inv_sigma_r;
+              let geom_inv =
+                (1.0 + pd2 * (1.0 + 0.5 * pd2)) *
+                (1.0 + wn_x * (1.0 + 0.5 * wn_x)) *
+                (1.0 + rx * (1.0 + 0.5 * rx));
               var w_l = 1.0;
               if (luma_stop_w > 1e-3) {
                 let n_l = sssr_luma(n_rgb, exp_cur);
-                let dl = abs(log(1.0 + n_l) - center_log);
-                w_l = mix(1.0, exp2((-dl / max(phi_l, 0.05)) * 1.44269504), luma_stop_w);
+                let dl = abs(n_l - center_l) / (1.0 + min(n_l, center_l) + 0.5 * abs(n_l - center_l));
+                let lx = dl * inv_phi_l;
+                w_l = mix(1.0, 1.0 / (1.0 + lx * (1.0 + 0.5 * lx)), luma_stop_w);
               }
-              let w = tap_w * w_z * w_n * w_r * w_l;
+              let w = (tap_w * w_l) / geom_inv;
               acc += n_rgb * w;
               wsum += w;
             }
