@@ -914,9 +914,15 @@ fn src_gi_place_probes(
 `;
 }
 
-function srcCore8HelperWgsl(withWpo: boolean, coneLodMinT = 0, groupIndex = 2, coneAlphaClusterLod = false): string {
+function srcCore8HelperWgsl(
+  withWpo: boolean,
+  coneLodMinT = 0,
+  groupIndex = 2,
+  coneAlphaClusterLod = false,
+  coneAlphaClusterLodMinT = 6.0
+): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(64, groupIndex, 16, false, withWpo, false, false, 1, false, coneLodMinT, coneAlphaClusterLod)}
+${giCwbvh8RefractTraceCore8InlineWgsl(64, groupIndex, 16, false, withWpo, false, false, 1, false, coneLodMinT, coneAlphaClusterLod, false, coneAlphaClusterLodMinT)}
 
 struct SrcCore8Hit {
   hit: bool,
@@ -1141,7 +1147,7 @@ fn src_gi_shade_c3(
 export function srcGiTraceOnlyC2Wgsl(withWpo = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
-${srcCore8HelperWgsl(withWpo, 2.25, 1, true)}
+${srcCore8HelperWgsl(withWpo, 2.25, 1, true, 2.0)}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c2_probes: array<SrcGiProbeGeometry>;
@@ -1526,7 +1532,7 @@ fn src_gi_scatter_c1(@builtin(global_invocation_id) gid: vec3u) {
 export function srcGiTraceSortedC1Wgsl(withWpo = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
-${srcCore8HelperWgsl(withWpo, 0.35, 1, true)}
+${srcCore8HelperWgsl(withWpo, 0.35, 1, true, 1.5)}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
@@ -1579,7 +1585,7 @@ fn src_gi_trace_sorted_c1(
 }
 
 /** Pure SHaRC shade + C2 merge + temporal stabilization for Near Cascade C1 (~46 VGPRs, 0 CWBVH-8). */
-export function srcGiShadeC1Wgsl(): string {
+export function srcGiShadeC1Wgsl(useBufStorage = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
 ${SRC_SHARC_SLIM_LOOKUP_WGSL}
@@ -1590,11 +1596,24 @@ ${SRC_SHARC_SLIM_LOOKUP_WGSL}
 @group(0) @binding(4) var<storage, read> in_hits: array<vec4u>;
 @group(0) @binding(9) var sdf_sampler: sampler;
 @group(0) @binding(13) var c2_tex: texture_2d<f32>;
+${useBufStorage ? /* wgsl */ `
+@group(0) @binding(17) var<storage, read_write> cur_oct_buf: array<vec2u>;
+@group(0) @binding(18) var<storage, read_write> cur_near_buf: array<u32>;
+
+fn src_pack_oct_f16(v: vec4f) -> vec2u {
+  return vec2u(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+fn src_unpack_oct_f16(p: vec2u) -> vec4f {
+  return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+` : /* wgsl */ `
 @group(0) @binding(14) var prev_meta_tex: texture_2d<f32>;
 @group(0) @binding(15) var prev_oct_tex: texture_2d<f32>;
 @group(0) @binding(16) var prev_near_tex: texture_2d<f32>;
 @group(0) @binding(17) var out_oct_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_near_tex: texture_storage_2d<rgba8unorm, write>;
+`}
 
 fn src_s1_merge_c2(c1Coord: vec2u, p0: vec3f, viewDepth: f32, n0: vec3f, worldDir: vec3f) -> vec4f {
   let c2Dims = vec2i(src_params.cascadeDims.xy);
@@ -1640,22 +1659,38 @@ fn src_gi_shade_c1(
     return;
   }
   let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let probeIdx = c1Coord.y * c1Dims.x + c1Coord.x;
+  let rayIdx = gid.z * (c1Dims.x * c1Dims.y) + probeIdx;
+  ${useBufStorage ? /* wgsl */ `
+  let cellIdx = probeIdx * 64u + octCell.y * ${SRC_GI_OCT_SIZE}u + octCell.x;
+  ` : /* wgsl */ `
   let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + octCell);
-  let rayIdx = gid.z * (c1Dims.x * c1Dims.y) + c1Coord.y * c1Dims.x + c1Coord.x;
+  `}
   let h = in_hits[rayIdx];
   if ((h.z & 4u) != 0u) {
+    ${useBufStorage ? /* wgsl */ `
+    cur_oct_buf[cellIdx] = src_pack_oct_f16(vec4f(0.0, 0.0, 0.0, -1.0));
+    cur_near_buf[cellIdx] = pack4x8unorm(vec4f(1.0, 0.0, 0.0, 0.0));
+    ` : /* wgsl */ `
     textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
     textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    `}
     return;
   }
-  let probe = c1_probes[c1Coord.y * c1Dims.x + c1Coord.x];
+  let probe = c1_probes[probeIdx];
   let p0 = probe.positionDepth.xyz;
   let viewDepth = probe.positionDepth.w;
   let n0 = probe.normalValid.xyz;
   let resetHist = src_params.flags.w != 0u || src_params.flags.z == 1u;
   let isImpulse = src_params.flags.z != 0u;
   let preExp = src_params.exposureCtrl.x;
+  ${useBufStorage ? /* wgsl */ `
+  let staticInPlace = (src_params.envRowStride.y & 2u) != 0u;
+  let encodeExp = select(preExp, max(src_params.exposureCtrl.y, 1.0e-5), staticInPlace);
+  ` : /* wgsl */ `
+  let encodeExp = preExp;
   let expRatio = preExp / max(src_params.exposureCtrl.y, 1.0e-5);
+  `}
 
   let frameMod = src_params.flags.x & 31u;
   let r2Idx = (frameMod + octCell.x * 7u + octCell.y * 13u) & 31u;
@@ -1668,8 +1703,21 @@ fn src_gi_shade_c1(
   var histNear = 0.0;
   var histW = 0.0;
   if (!resetHist) {
+    ${useBufStorage ? /* wgsl */ `
+    // Probe-contiguous buffer storage: reprojectC1 (or previous staticInPlace frame) already populated cur_oct_buf/cur_near_buf at encodeExp.
+    let po = src_unpack_oct_f16(cur_oct_buf[cellIdx]);
+    if (po.a >= 0.0) {
+      let pn = unpack4x8unorm(cur_near_buf[cellIdx]);
+      let rawW = select(pn.a, 1.0, staticInPlace);
+      if (rawW > 1.0e-3) {
+        histOct = po;
+        histNear = pn.x;
+        histW = rawW;
+      }
+    }
+    ` : /* wgsl */ `
     var staticHit = false;
-    if (src_params.envRowStride.y != 0u) {
+    if ((src_params.envRowStride.y & 1u) != 0u) {
       let pm0 = textureLoad(prev_meta_tex, vec2i(c1Coord), 0);
       if (pm0.a > 0.5 && pm0.b > 0.0) {
         let relD0 = abs(pm0.b - viewDepth) / max(viewDepth, 0.1);
@@ -1719,11 +1767,17 @@ fn src_gi_shade_c1(
         }
       }
     }
+    `}
   }
   let hasHist = histW > 1.0e-3;
+  ${useBufStorage ? /* wgsl */ `
+  let hOct = histOct;
+  let hNear = select(1.0, histNear, hasHist);
+  ` : /* wgsl */ `
   let invHistW = 1.0 / max(histW, 1.0e-5);
   let hOct = select(vec4f(0.0), histOct * invHistW, hasHist);
   let hNear = select(1.0, histNear * invHistW, hasHist);
+  `}
 
   var radLocal = vec3f(0.0);
   var skyVis = 1.0;
@@ -1740,7 +1794,7 @@ fn src_gi_shade_c1(
       let createMask = select(3u, 0u, earlyNom);
       let createFlag = select(0u, 1u, ((octCell.x + octCell.y * 5u + c1Coord.x * 3u + src_params.flags.x) & createMask) == 0u);
       let sharc = gi_world_radiance_probe_cone(evalPoint, hitN, -dir, 0.35, hitT * 0.18, createFlag);
-      let fallbackHist = select(vec3f(0.0), hOct.rgb / max(preExp, 1.0e-5), hasHist && !isImpulse);
+      let fallbackHist = select(vec3f(0.0), hOct.rgb / max(encodeExp, 1.0e-5), hasHist && !isImpulse);
       radLocal = clamp(select(fallbackHist, sharc.Lo, sharc.ready), vec3f(0.0), vec3f(65000.0));
     }
   } else {
@@ -1748,7 +1802,7 @@ fn src_gi_shade_c1(
     radLocal = max(c2Val.rgb, vec3f(0.0));
     skyVis = clamp(c2Val.a, 0.0, 1.0);
   }
-  var outRad = clamp(radLocal * preExp, vec3f(0.0), vec3f(65000.0));
+  var outRad = clamp(radLocal * encodeExp, vec3f(0.0), vec3f(65000.0));
   var outSky = skyVis;
   var outNear = nearVis;
   if (hasHist) {
@@ -1761,8 +1815,13 @@ fn src_gi_shade_c1(
   }
   let realHistConf = select(0.0, clamp(histW, 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 1.0, !hasHist || isImpulse || resetHist);
+  ${useBufStorage ? /* wgsl */ `
+  cur_oct_buf[cellIdx] = src_pack_oct_f16(vec4f(outRad, outSky));
+  cur_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, 1.0));
+  ` : /* wgsl */ `
   textureStore(out_oct_tex, outPx, vec4f(outRad, outSky));
   textureStore(out_near_tex, outPx, vec4f(outNear, realHistConf, realHistRej, 1.0));
+  `}
 }
 `;
 }
@@ -2071,7 +2130,7 @@ fn src_gi_trace_c2(
 
 /** Pass 4A (Core8 direction-major companion): Ultra-lean probe-major temporal reprojection of C1
  *  (zero CWBVH-8 / zero SHaRC VGPRs, ~0.15 ms) with instant C2 world fallback for disoccluded probes. */
-export function srcGiReprojectC1Wgsl(): string {
+export function srcGiReprojectC1Wgsl(useBufStorage = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
 
@@ -2081,15 +2140,30 @@ ${SRC_GI_COMMON_WGSL}
 @group(0) @binding(9) var sdf_sampler: sampler;
 @group(0) @binding(13) var c2_tex: texture_2d<f32>;
 @group(0) @binding(14) var prev_meta_tex: texture_2d<f32>;
+${useBufStorage ? /* wgsl */ `
+@group(0) @binding(15) var<storage, read> prev_oct_buf: array<vec2u>;
+@group(0) @binding(16) var<storage, read> prev_near_buf: array<u32>;
+@group(0) @binding(17) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(18) var<storage, read_write> out_near_buf: array<u32>;
+
+fn src_rp_pack_oct_f16(v: vec4f) -> vec2u {
+  return vec2u(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+fn src_rp_unpack_oct_f16(p: vec2u) -> vec4f {
+  return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+` : /* wgsl */ `
 @group(0) @binding(15) var prev_oct_tex: texture_2d<f32>;
 @group(0) @binding(16) var prev_near_tex: texture_2d<f32>;
 @group(0) @binding(17) var out_oct_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_near_tex: texture_storage_2d<rgba8unorm, write>;
+`}
 
 var<workgroup> wg_rp_c2_tile: array<vec2i, 4>;
 var<workgroup> wg_rp_c2_norm: array<vec4f, 4>;
 var<workgroup> wg_rp_c2_inv_dims: vec2f;
-var<workgroup> wg_rp_hist_pc: array<vec2i, 4>;
+var<workgroup> wg_rp_hist_pc: array<${useBufStorage ? "u32" : "vec2i"}, 4>;
 var<workgroup> wg_rp_hist_w: array<f32, 4>;
 var<workgroup> wg_rp_hist_any: u32;
 var<workgroup> wg_rp_probe_valid: u32;
@@ -2129,15 +2203,19 @@ fn src_gi_reproject_c1(
   let inBounds = all(wgId.xy < c1Dims);
   let c1Coord = wgId.xy;
   let lid = localId.y * 8u + localId.x;
-  let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + localId.xy);
   let probeIdx = select(0u, c1Coord.y * c1Dims.x + c1Coord.x, inBounds);
+  ${useBufStorage ? /* wgsl */ `
+  let cellIdx = probeIdx * 64u + lid;
+  ` : /* wgsl */ `
+  let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + localId.xy);
+  `}
   let probe = c1_probes[probeIdx];
   let probeValid = inBounds && probe.normalValid.w > 0.5;
   let p0 = probe.positionDepth.xyz;
   let viewDepth = probe.positionDepth.w;
   let n0 = probe.normalValid.xyz;
   let resetHist = src_params.flags.w != 0u || src_params.flags.z == 1u;
-  let staticCam = src_params.envRowStride.y != 0u && !resetHist;
+  let staticCam = (src_params.envRowStride.y & 1u) != 0u && !resetHist;
 
   if (lid == 0u) {
     var sOk = 0u;
@@ -2158,13 +2236,31 @@ fn src_gi_reproject_c1(
 
   if (!inBounds) { return; }
   if (workgroupUniformLoad(&wg_rp_probe_valid) == 0u) {
+    ${useBufStorage ? /* wgsl */ `
+    out_oct_buf[cellIdx] = src_rp_pack_oct_f16(vec4f(0.0, 0.0, 0.0, -1.0));
+    out_near_buf[cellIdx] = pack4x8unorm(vec4f(1.0, 0.0, 0.0, 0.0));
+    ` : /* wgsl */ `
     textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
     textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    `}
     return;
   }
   if (workgroupUniformLoad(&wg_rp_static_ok) != 0u) {
     let preExpS = src_params.exposureCtrl.x;
     let expRatioS = preExpS / max(src_params.exposureCtrl.y, 1.0e-5);
+    ${useBufStorage ? /* wgsl */ `
+    let poS = src_rp_unpack_oct_f16(prev_oct_buf[cellIdx]);
+    if (poS.a >= 0.0) {
+      let pnS = unpack4x8unorm(prev_near_buf[cellIdx]).x;
+      let isImpS = src_params.flags.z != 0u;
+      let confS = select(1.0, 0.0, isImpS);
+      out_oct_buf[cellIdx] = src_rp_pack_oct_f16(vec4f(clamp(poS.rgb * expRatioS, vec3f(0.0), vec3f(65000.0)), clamp(poS.a, 0.0, 1.0)));
+      out_near_buf[cellIdx] = pack4x8unorm(vec4f(clamp(pnS, 0.0, 1.0), confS, 1.0 - confS, 1.0));
+    } else {
+      out_oct_buf[cellIdx] = src_rp_pack_oct_f16(vec4f(0.0, 0.0, 0.0, -1.0));
+      out_near_buf[cellIdx] = pack4x8unorm(vec4f(1.0, 0.0, 0.0, 0.0));
+    }
+    ` : /* wgsl */ `
     let poS = textureLoad(prev_oct_tex, outPx, 0);
     if (poS.a >= 0.0) {
       let pnS = textureLoad(prev_near_tex, outPx, 0).x;
@@ -2176,6 +2272,7 @@ fn src_gi_reproject_c1(
       textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
       textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
     }
+    `}
     return;
   }
 
@@ -2218,7 +2315,11 @@ fn src_gi_reproject_c1(
             let pFrac = prevGrid - floor(prevGrid);
             let pc = clamp(pBase + vec2i(dx, dy), vec2i(0), prevMetaDims - vec2i(1));
             let hbw = select(1.0 - pFrac.x, pFrac.x, dx == 1) * select(1.0 - pFrac.y, pFrac.y, dy == 1);
+            ${useBufStorage ? /* wgsl */ `
+            wg_rp_hist_pc[lid] = (u32(pc.y) * u32(prevMetaDims.x) + u32(pc.x)) * 64u;
+            ` : /* wgsl */ `
             wg_rp_hist_pc[lid] = pc * ${SRC_GI_OCT_SIZE};
+            `}
             if (hbw > 1.0e-4) {
               let pm = textureLoad(prev_meta_tex, pc, 0);
               if (pm.a > 0.5 && pm.b > 0.0) {
@@ -2249,14 +2350,21 @@ fn src_gi_reproject_c1(
   var histW = 0.0;
   if (wg_rp_hist_any != 0u) {
     let expRatio = preExp / max(src_params.exposureCtrl.y, 1.0e-5);
-    let localPx = vec2i(localId.xy);
+    ${useBufStorage ? "" : "let localPx = vec2i(localId.xy);"}
     for (var k = 0u; k < 4u; k++) {
       let w = wg_rp_hist_w[k];
       if (w <= 1.0e-4) { continue; }
+      ${useBufStorage ? /* wgsl */ `
+      let tapIdx = wg_rp_hist_pc[k] + lid;
+      let po = src_rp_unpack_oct_f16(prev_oct_buf[tapIdx]);
+      if (po.a < 0.0) { continue; }
+      let pn = unpack4x8unorm(prev_near_buf[tapIdx]).x;
+      ` : /* wgsl */ `
       let tapPx = wg_rp_hist_pc[k] + localPx;
       let po = textureLoad(prev_oct_tex, tapPx, 0);
       if (po.a < 0.0) { continue; }
       let pn = textureLoad(prev_near_tex, tapPx, 0).x;
+      `}
       histOct += vec4f(po.rgb * expRatio, po.a) * w;
       histNear += pn * w;
       histW += w;
@@ -2282,14 +2390,19 @@ fn src_gi_reproject_c1(
   }
   let realHistConf = select(0.0, clamp(histW, 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 1.0, !hasHist || isImpulse || resetHist);
+  ${useBufStorage ? /* wgsl */ `
+  out_oct_buf[cellIdx] = src_rp_pack_oct_f16(vec4f(outRad, outSky));
+  out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, clamp(histW, 0.0, 1.0)));
+  ` : /* wgsl */ `
   textureStore(out_oct_tex, outPx, vec4f(outRad, outSky));
   textureStore(out_near_tex, outPx, vec4f(outNear, realHistConf, realHistRej, 1.0));
+  `}
 }
 `;
 }
 
 /** Pass 4: Near Cascade C0+C1 [0.008, 3.15 m] (Direction-Major 0-deg Coherent Core8 CWBVH-8 or Hi-Z Fallback) + C2 Merge + Temporal Stabilization. */
-export function srcGiTraceC1Wgsl(useCore8 = false, withWpo = false): string {
+export function srcGiTraceC1Wgsl(useCore8 = false, withWpo = false, useBufStorage = false): string {
   if (useCore8) {
     return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
@@ -2496,15 +2609,30 @@ ${!useCore8 ? /* wgsl */ `@group(0) @binding(10) var src_depth: texture_depth_2d
 @group(0) @binding(12) var src_gbuf_rt2: texture_2d<u32>;` : ""}
 @group(0) @binding(13) var c2_tex: texture_2d<f32>;
 @group(0) @binding(14) var prev_meta_tex: texture_2d<f32>;
+${useBufStorage ? /* wgsl */ `
+@group(0) @binding(15) var<storage, read> prev_oct_buf: array<vec2u>;
+@group(0) @binding(16) var<storage, read> prev_near_buf: array<u32>;
+@group(0) @binding(17) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(18) var<storage, read_write> out_near_buf: array<u32>;
+
+fn src_c1_pack_oct_f16(v: vec4f) -> vec2u {
+  return vec2u(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+fn src_c1_unpack_oct_f16(p: vec2u) -> vec4f {
+  return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+` : /* wgsl */ `
 @group(0) @binding(15) var prev_oct_tex: texture_2d<f32>;
 @group(0) @binding(16) var prev_near_tex: texture_2d<f32>;
 @group(0) @binding(17) var out_oct_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_near_tex: texture_storage_2d<rgba8unorm, write>;
+`}
 
 var<workgroup> wg_c1_c2_tile: array<vec2i, 4>;
 var<workgroup> wg_c1_c2_norm: array<vec4f, 4>;
 var<workgroup> wg_c1_c2_inv_dims: vec2f;
-var<workgroup> wg_c1_hist_pc: array<vec2i, 4>;
+var<workgroup> wg_c1_hist_pc: array<${useBufStorage ? "u32" : "vec2i"}, 4>;
 var<workgroup> wg_c1_hist_w: array<f32, 4>;
 var<workgroup> wg_c1_hist_any: u32;
 var<workgroup> wg_c1_probe_valid: u32;
@@ -2550,8 +2678,12 @@ fn src_gi_trace_c1(
   let inBounds = all(wgId.xy < c1Dims);
   let c1Coord = wgId.xy;
   let lid = localId.y * 8u + localId.x;
-  let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + localId.xy);
   let probeIdx = select(0u, c1Coord.y * c1Dims.x + c1Coord.x, inBounds);
+  ${useBufStorage ? /* wgsl */ `
+  let cellIdx = probeIdx * 64u + lid;
+  ` : /* wgsl */ `
+  let outPx = vec2i(c1Coord * ${SRC_GI_OCT_SIZE}u + localId.xy);
+  `}
   let probe = c1_probes[probeIdx];
   let probeValid = inBounds && probe.normalValid.w > 0.5;
   let p0 = probe.positionDepth.xyz;
@@ -2598,7 +2730,11 @@ fn src_gi_trace_c1(
             let pFrac = prevGrid - floor(prevGrid);
             let pc = clamp(pBase + vec2i(dx, dy), vec2i(0), prevMetaDims - vec2i(1));
             let hbw = select(1.0 - pFrac.x, pFrac.x, dx == 1) * select(1.0 - pFrac.y, pFrac.y, dy == 1);
+            ${useBufStorage ? /* wgsl */ `
+            wg_c1_hist_pc[lid] = (u32(pc.y) * u32(prevMetaDims.x) + u32(pc.x)) * 64u;
+            ` : /* wgsl */ `
             wg_c1_hist_pc[lid] = pc * ${SRC_GI_OCT_SIZE};
+            `}
             if (hbw > 1.0e-4) {
               let pm = textureLoad(prev_meta_tex, pc, 0);
               if (pm.a > 0.5 && pm.b > 0.0) {
@@ -2627,8 +2763,13 @@ fn src_gi_trace_c1(
     return;
   }
   if (workgroupUniformLoad(&wg_c1_probe_valid) == 0u) {
+    ${useBufStorage ? /* wgsl */ `
+    out_oct_buf[cellIdx] = src_c1_pack_oct_f16(vec4f(0.0, 0.0, 0.0, -1.0));
+    out_near_buf[cellIdx] = pack4x8unorm(vec4f(1.0, 0.0, 0.0, 0.0));
+    ` : /* wgsl */ `
     textureStore(out_oct_tex, outPx, vec4f(0.0, 0.0, 0.0, -1.0));
     textureStore(out_near_tex, outPx, vec4f(1.0, 0.0, 0.0, 1.0));
+    `}
     return;
   }
   let basis = src_probe_basis(n0);
@@ -2646,18 +2787,27 @@ fn src_gi_trace_c1(
   var histW = 0.0;
   if (wg_c1_hist_any != 0u) {
     let expRatio = preExp / max(src_params.exposureCtrl.y, 1.0e-5);
-    let localPx = vec2i(localId.xy);
+    ${useBufStorage ? "" : "let localPx = vec2i(localId.xy);"}
     for (var k = 0u; k < 4u; k++) {
       let w = wg_c1_hist_w[k];
       if (w <= 1.0e-4) {
         continue;
       }
+      ${useBufStorage ? /* wgsl */ `
+      let tapIdx = wg_c1_hist_pc[k] + lid;
+      let po = src_c1_unpack_oct_f16(prev_oct_buf[tapIdx]);
+      if (po.a < 0.0) {
+        continue;
+      }
+      let pn = unpack4x8unorm(prev_near_buf[tapIdx]).x;
+      ` : /* wgsl */ `
       let tapPx = wg_c1_hist_pc[k] + localPx;
       let po = textureLoad(prev_oct_tex, tapPx, 0);
       if (po.a < 0.0) {
         continue;
       }
       let pn = textureLoad(prev_near_tex, tapPx, 0).x;
+      `}
       histOct += vec4f(po.rgb * expRatio, po.a) * w;
       histNear += pn * w;
       histW += w;
@@ -2815,22 +2965,36 @@ fn src_gi_trace_c1(
     outRad = min(outRad, probeMeanRad * 32.0 + vec3f(4.0));
   }
 
+  ${useBufStorage ? /* wgsl */ `
+  out_oct_buf[cellIdx] = src_c1_pack_oct_f16(vec4f(outRad, outSky));
+  out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, 1.0));
+  ` : /* wgsl */ `
   textureStore(out_oct_tex, outPx, vec4f(outRad, outSky));
   textureStore(out_near_tex, outPx, vec4f(outNear, realHistConf, realHistRej, 1.0));
+  `}
 }
 `;
 }
 
 /** Pass 5: 3x3 Coplanar Probe Directional Reuse + Tree-Reduced SH-L1 & 0-Frame Sky SH-L1 Projection. */
-export function srcGiSpatialProjectShWgsl(physical: boolean): string {
+export function srcGiSpatialProjectShWgsl(physical: boolean, useBufStorage = false): string {
   return /* wgsl */ `
 ${SRC_GI_COMMON_WGSL}
 ${giWorldEnvironmentWgsl(physical).replaceAll("@group(2)", "@group(1)")}
 
 @group(0) @binding(0) var<uniform> src_params: SrcGiParams;
 @group(0) @binding(1) var<storage, read> c1_probes: array<SrcGiProbeGeometry>;
+${useBufStorage ? /* wgsl */ `
+@group(0) @binding(2) var<storage, read> cur_oct_buf: array<vec2u>;
+@group(0) @binding(3) var<storage, read> cur_near_buf: array<u32>;
+
+fn src_sp_unpack_oct_f16(p: vec2u) -> vec4f {
+  return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+` : /* wgsl */ `
 @group(0) @binding(2) var cur_oct_tex: texture_2d<f32>;
 @group(0) @binding(3) var cur_near_tex: texture_2d<f32>;
+`}
 @group(0) @binding(4) var out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(5) var out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(6) var out_oct_filtered: texture_storage_2d<rgba16float, write>;
@@ -2844,7 +3008,7 @@ var<workgroup> wg_env_r: array<vec4f, 32>;
 var<workgroup> wg_env_g: array<vec4f, 32>;
 var<workgroup> wg_env_b: array<vec4f, 32>;
 var<workgroup> wg_aux: array<vec4f, 32>;
-var<workgroup> wg_sp_tile: array<vec2i, 5>;
+var<workgroup> wg_sp_tile: array<${useBufStorage ? "u32" : "vec2i"}, 5>;
 var<workgroup> wg_sp_w: array<f32, 5>;
 var<workgroup> wg_probe_pos: vec3f;
 var<workgroup> wg_probe_t: vec3f;
@@ -2882,12 +3046,20 @@ fn src_gi_spatial_project_sh(
     let offs5 = array<vec2i, 5>(vec2i(0, 0), vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
     let off = offs5[lid];
     let nc = probeCoord + off;
+    ${useBufStorage ? /* wgsl */ `
+    wg_sp_tile[lid] = 0u;
+    ` : /* wgsl */ `
     wg_sp_tile[lid] = nc * ${SRC_GI_OCT_SIZE};
+    `}
     if (pValid && all(nc >= vec2i(0)) && all(nc < vec2i(c1Dims))) {
+      let nProbeIdx = u32(nc.y) * c1Dims.x + u32(nc.x);
+      ${useBufStorage ? /* wgsl */ `
+      wg_sp_tile[lid] = nProbeIdx * 64u;
+      ` : ""}
       if (lid == 0u) {
         nw = 1.0;
       } else {
-        let nGeom = c1_probes[u32(nc.y) * c1Dims.x + u32(nc.x)];
+        let nGeom = c1_probes[nProbeIdx];
         if (nGeom.normalValid.w > 0.5) {
           let cPos = cGeom.positionDepth.xyz;
           let cN = cGeom.normalValid.xyz;
@@ -2922,19 +3094,30 @@ fn src_gi_spatial_project_sh(
     let dOmega = (6.28318530718 / 64.0);
     let myWorldMom = dCenter * dOmega;
 
+    ${useBufStorage ? /* wgsl */ `
+    let staticInPlace = (src_params.envRowStride.y & 2u) != 0u;
+    let octExpScale = select(1.0, src_params.exposureCtrl.x / max(src_params.exposureCtrl.y, 1.0e-5), staticInPlace);
+    let centerNear = clamp(unpack4x8unorm(cur_near_buf[wg_sp_tile[0] + lid]).x, 0.0, 1.0);
+    ` : /* wgsl */ `
+    let octExpScale = 1.0;
     let localPx = vec2i(localId.xy);
+    let centerNear = clamp(textureLoad(cur_near_tex, wg_sp_tile[0] + localPx, 0).x, 0.0, 1.0);
+    `}
     var diffRadSum = vec3f(0.0);
     var diffSkySum = 0.0;
     var diffW = 0.0;
-    let centerNear = clamp(textureLoad(cur_near_tex, wg_sp_tile[0] + localPx, 0).x, 0.0, 1.0);
 
     for (var k = 0u; k < 5u; k++) {
       let w = wg_sp_w[k];
       if (w <= 1.0e-4) {
         continue;
       }
+      ${useBufStorage ? /* wgsl */ `
+      let tapOct = src_sp_unpack_oct_f16(cur_oct_buf[wg_sp_tile[k] + lid]);
+      ` : /* wgsl */ `
       let tapCoord = wg_sp_tile[k] + localPx;
       let tapOct = textureLoad(cur_oct_tex, tapCoord, 0);
+      `}
       if (tapOct.a < 0.0) {
         continue;
       }
@@ -2947,7 +3130,7 @@ fn src_gi_spatial_project_sh(
 
     if (diffW > 1.0e-4) {
       let invDiffW = 1.0 / diffW;
-      let diffRad = clamp(diffRadSum * invDiffW, vec3f(0.0), vec3f(65000.0));
+      let diffRad = clamp(diffRadSum * (invDiffW * octExpScale), vec3f(0.0), vec3f(65000.0));
       let diffSky = clamp(diffSkySum * invDiffW, 0.0, 1.0);
       octOutVal = vec4f(diffRad, diffSky);
       var myEnvRad = vec3f(0.0);
@@ -3031,7 +3214,11 @@ fn src_gi_spatial_project_sh(
     let skyVis = clamp(localAux.x / 6.28318530718, 0.0, 1.0);
     let nearDenom = localAux.w;
     let probeNearVis = select(1.0, clamp(localAux.z / nearDenom, 0.0, 1.0), nearDenom > 1.0e-4);
+    ${useBufStorage ? /* wgsl */ `
+    let centerNearMeta = unpack4x8unorm(cur_near_buf[wg_sp_tile[0]]);
+    ` : /* wgsl */ `
     let centerNearMeta = textureLoad(cur_near_tex, probeCoord * ${SRC_GI_OCT_SIZE}, 0);
+    `}
     let confidence = clamp(centerNearMeta.y, 0.0, 1.0);
     let reactivity = clamp(max(centerNearMeta.z, select(0.0, 0.35, src_params.flags.z == 1u)), 0.0, 1.0);
     let rawLocal = src_pack_sh1(shB, skyVis, confidence, reactivity, confidence);

@@ -142,8 +142,11 @@ interface SrcGiViewResources {
   readonly envDiffuse: GPUTexture;
   readonly envVisibility: GPUTexture;
   readonly metaPingPong: readonly [GPUTexture, GPUTexture];
-  readonly octPingPong: readonly [GPUTexture, GPUTexture];
-  readonly nearPingPong: readonly [GPUTexture, GPUTexture];
+  readonly octPingPong: readonly [GPUTexture, GPUTexture] | null;
+  readonly nearPingPong: readonly [GPUTexture, GPUTexture] | null;
+  readonly octBufPingPong: readonly [GPUBuffer, GPUBuffer] | null;
+  readonly nearBufPingPong: readonly [GPUBuffer, GPUBuffer] | null;
+  readonly octAnchorExpBuf: GPUBuffer | null;
   readonly c3Tex: GPUTexture;
   readonly c2Tex: GPUTexture;
   readonly c1ProbeGeometry: GPUBuffer;
@@ -175,7 +178,7 @@ const core8PipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SrcGiCore
 const shPipelinesCache = new WeakMap<GPUDevice, Map<boolean, Promise<SrcGiShPipelineEntry>>>();
 
 function canDeviceUseSrcGiCore8(device: GPUDevice): boolean {
-  return (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 9;
+  return (device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 13;
 }
 
 function core8VariantKey(withWpo: boolean, partial: boolean): string {
@@ -201,13 +204,14 @@ function compileCorePipelines(
       label: "SRC-GI trace C2 (SDF)",
       code: srcGiTraceC2Wgsl(false, false),
     }));
+    const useBufStorage = canDeviceUseSrcGiCore8(device);
     const c1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI trace C1+C0 (SDF)",
-      code: srcGiTraceC1Wgsl(false, false),
+      code: srcGiTraceC1Wgsl(false, false, useBufStorage),
     }));
     const reprojectC1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI reproject C1",
-      code: srcGiReprojectC1Wgsl(),
+      code: srcGiReprojectC1Wgsl(useBufStorage),
     }));
     const binC1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI bin C1",
@@ -231,7 +235,7 @@ function compileCorePipelines(
     }));
     const shadeC1Mod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI shade C1",
-      code: srcGiShadeC1Wgsl(),
+      code: srcGiShadeC1Wgsl(useBufStorage),
     }));
     const atrousMod = lazyPipelineShaderModule(device, () => ({
       label: "SRC-GI probe A-Trous SH",
@@ -487,9 +491,10 @@ function compileShPipeline(
   let pending = byMode.get(physical);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
+    const useBufStorage = canDeviceUseSrcGiCore8(device);
     const mod = lazyPipelineShaderModule(device, () => ({
       label: `SRC-GI spatial project SH (${physical ? "physical" : "authored"})`,
-      code: srcGiSpatialProjectShWgsl(physical),
+      code: srcGiSpatialProjectShWgsl(physical, useBufStorage),
     }));
     pending = queue
       .run(
@@ -721,7 +726,7 @@ export class SrcGiRuntime {
     return {
       diffuse: res.diffuse,
       visibility: res.visibility,
-      identity: res.metaPingPong[res.ping],
+      identity: res.metaPingPong[0],
       octFiltered: res.octFiltered,
       probeGeometry: res.c1ProbeGeometry,
       envDiffuse: res.envDiffuse,
@@ -741,8 +746,7 @@ export class SrcGiRuntime {
     const core = this.corePipelines!;
     const shEntry = this.shPipelines.get(physical)!;
     const shPipeline = shEntry.pipeline;
-    const curSlot = res.ping;
-    const prevSlot: 0 | 1 = curSlot === 0 ? 1 : 0;
+    const useBufStorage = res.octBufPingPong !== null && res.nearBufPingPong !== null && res.octAnchorExpBuf !== null;
 
     const query = input.query ?? null;
     const core8Entry =
@@ -762,7 +766,7 @@ export class SrcGiRuntime {
         ? query.encodeInlineCore8ShadowGroup(command, core8Entry.c1G1, { smoothNormals: false })
         : null;
     const useCore8 =
-      core8Entry !== null && core8C3G1 !== null && core8C2G1 !== null && core8C1G1 !== null;
+      useBufStorage && core8Entry !== null && core8C3G1 !== null && core8C2G1 !== null && core8C1G1 !== null;
 
     const maxHzbMip = Math.max(0, input.nearest.mipLevelCount);
     const resetHist = input.resetHistory || !res.hasHistory;
@@ -784,6 +788,15 @@ export class SrcGiRuntime {
     } else {
       res.staticFrames = Math.min(res.staticFrames + 1, 1024);
     }
+    const staticInPlace =
+      useCore8 &&
+      useBufStorage &&
+      isStaticCamera &&
+      !hasSceneMotion &&
+      !fullCascadeWarmup &&
+      res.staticFrames >= 1;
+    const prevSlot: 0 | 1 = res.ping;
+    const curSlot: 0 | 1 = staticInPlace ? prevSlot : prevSlot === 0 ? 1 : 0;
     if (resetHist) {
       res.c2Phase = 0;
       res.c3Phase = 0;
@@ -840,16 +853,22 @@ export class SrcGiRuntime {
     this.paramsF32[34] = input.cameraPosition[2];
     this.paramsF32[35] = useCore8 ? 1.0 : 0.0;
     this.paramsU32[36] = res.paddedRowVec4s >>> 0;
-    this.paramsU32[37] = isStaticCamera ? 1 : 0;
+    this.paramsU32[37] = (isStaticCamera ? 1 : 0) | (staticInPlace ? 2 : 0);
     this.paramsU32[38] = c1DirGroups >>> 0;
     this.paramsU32[39] = packedWorldPhase;
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SRC_GI_PARAMS_BYTES);
     if (input.preExposureBuffer !== undefined) {
-      const prevExpBuf = resetHist
-        ? input.preExposureBuffer
-        : (input.prevPreExposureBuffer ?? input.preExposureBuffer);
       command.gpu_encoder.copyBufferToBuffer(input.preExposureBuffer, 0, res.paramsBuf, 28 * 4, 4);
-      command.gpu_encoder.copyBufferToBuffer(prevExpBuf, 0, res.paramsBuf, 29 * 4, 4);
+      if (useBufStorage && !resetHist) {
+        command.gpu_encoder.copyBufferToBuffer(res.octAnchorExpBuf!, 0, res.paramsBuf, 29 * 4, 4);
+      } else {
+        const prevExpBuf = resetHist
+          ? input.preExposureBuffer
+          : (input.prevPreExposureBuffer ?? input.preExposureBuffer);
+        command.gpu_encoder.copyBufferToBuffer(prevExpBuf, 0, res.paramsBuf, 29 * 4, 4);
+      }
+    } else if (useBufStorage && !resetHist) {
+      command.gpu_encoder.copyBufferToBuffer(res.octAnchorExpBuf!, 0, res.paramsBuf, 29 * 4, 4);
     }
 
     const depthView = createNativeTextureView(input.depth, { aspect: "depth-only" });
@@ -875,12 +894,16 @@ export class SrcGiRuntime {
 
     const c3View = createNativeTextureView(res.c3Tex);
     const c2View = createNativeTextureView(res.c2Tex);
-    const curMetaView = createNativeTextureView(res.metaPingPong[curSlot]);
-    const prevMetaView = createNativeTextureView(res.metaPingPong[prevSlot]);
-    const curOctView = createNativeTextureView(res.octPingPong[curSlot]);
-    const prevOctView = createNativeTextureView(res.octPingPong[prevSlot]);
-    const curNearView = createNativeTextureView(res.nearPingPong[curSlot]);
-    const prevNearView = createNativeTextureView(res.nearPingPong[prevSlot]);
+    const curMetaView = createNativeTextureView(res.metaPingPong[0]);
+    const prevMetaView = createNativeTextureView(res.metaPingPong[1]);
+    const curOctView = res.octPingPong !== null ? createNativeTextureView(res.octPingPong[curSlot]) : null;
+    const prevOctView = res.octPingPong !== null ? createNativeTextureView(res.octPingPong[prevSlot]) : null;
+    const curNearView = res.nearPingPong !== null ? createNativeTextureView(res.nearPingPong[curSlot]) : null;
+    const prevNearView = res.nearPingPong !== null ? createNativeTextureView(res.nearPingPong[prevSlot]) : null;
+    const curOctBuf = res.octBufPingPong !== null ? res.octBufPingPong[curSlot] : null;
+    const prevOctBuf = res.octBufPingPong !== null ? res.octBufPingPong[prevSlot] : null;
+    const curNearBuf = res.nearBufPingPong !== null ? res.nearBufPingPong[curSlot] : null;
+    const prevNearBuf = res.nearBufPingPong !== null ? res.nearBufPingPong[prevSlot] : null;
     const diffuseView = createNativeTextureView(res.diffuse);
     const visibilityView = createNativeTextureView(res.visibility);
     const diffuseScratchView = createNativeTextureView(res.diffuseScratch);
@@ -1004,59 +1027,101 @@ export class SrcGiRuntime {
             { binding: 3, resource: { buffer: res.c1SortedBuf } },
             { binding: 4, resource: { buffer: res.c1SortStateBuf } },
           ]
-        : [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 1, resource: { buffer: input.camera } },
-            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 10, resource: depthView },
-            { binding: 11, resource: nearestView },
-            { binding: 12, resource: rt2View },
-            { binding: 13, resource: c2View },
-            { binding: 14, resource: prevMetaView },
-            { binding: 15, resource: prevOctView },
-            { binding: 16, resource: prevNearView },
-            { binding: 17, resource: curOctView },
-            { binding: 18, resource: curNearView },
-          ],
+        : useBufStorage
+          ? [
+              { binding: 0, resource: { buffer: res.paramsBuf } },
+              { binding: 1, resource: { buffer: input.camera } },
+              { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+              { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+              { binding: 9, resource: this.linearSampler },
+              { binding: 10, resource: depthView },
+              { binding: 11, resource: nearestView },
+              { binding: 12, resource: rt2View },
+              { binding: 13, resource: c2View },
+              { binding: 14, resource: prevMetaView },
+              { binding: 15, resource: { buffer: prevOctBuf! } },
+              { binding: 16, resource: { buffer: prevNearBuf! } },
+              { binding: 17, resource: { buffer: curOctBuf! } },
+              { binding: 18, resource: { buffer: curNearBuf! } },
+            ]
+          : [
+              { binding: 0, resource: { buffer: res.paramsBuf } },
+              { binding: 1, resource: { buffer: input.camera } },
+              { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+              { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+              { binding: 9, resource: this.linearSampler },
+              { binding: 10, resource: depthView },
+              { binding: 11, resource: nearestView },
+              { binding: 12, resource: rt2View },
+              { binding: 13, resource: c2View },
+              { binding: 14, resource: prevMetaView },
+              { binding: 15, resource: prevOctView! },
+              { binding: 16, resource: prevNearView! },
+              { binding: 17, resource: curOctView! },
+              { binding: 18, resource: curNearView! },
+            ],
     });
     const shadeC1G0 = useCore8
       ? this.bindGroups.create(this.device, {
           layout: core.shadeC1G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 4, resource: { buffer: res.traceHitsBuf } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 13, resource: c2View },
-            { binding: 14, resource: prevMetaView },
-            { binding: 15, resource: prevOctView },
-            { binding: 16, resource: prevNearView },
-            { binding: 17, resource: curOctView },
-            { binding: 18, resource: curNearView },
-          ],
+          entries: useBufStorage
+            ? [
+                { binding: 0, resource: { buffer: res.paramsBuf } },
+                { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+                { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+                { binding: 4, resource: { buffer: res.traceHitsBuf } },
+                { binding: 9, resource: this.linearSampler },
+                { binding: 13, resource: c2View },
+                { binding: 17, resource: { buffer: curOctBuf! } },
+                { binding: 18, resource: { buffer: curNearBuf! } },
+              ]
+            : [
+                { binding: 0, resource: { buffer: res.paramsBuf } },
+                { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+                { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+                { binding: 4, resource: { buffer: res.traceHitsBuf } },
+                { binding: 9, resource: this.linearSampler },
+                { binding: 13, resource: c2View },
+                { binding: 14, resource: prevMetaView },
+                { binding: 15, resource: prevOctView! },
+                { binding: 16, resource: prevNearView! },
+                { binding: 17, resource: curOctView! },
+                { binding: 18, resource: curNearView! },
+              ],
         })
       : null;
     const shadeC1G1 = useCore8 ? makeSharcGroup(core.shadeC1G1) : makeSharcGroup(core.c1G1);
-    const reprojectC1G0 = useCore8
-      ? this.bindGroups.create(this.device, {
-          layout: core.reprojectC1G0,
-          entries: [
-            { binding: 0, resource: { buffer: res.paramsBuf } },
-            { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
-            { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
-            { binding: 9, resource: this.linearSampler },
-            { binding: 13, resource: c2View },
-            { binding: 14, resource: prevMetaView },
-            { binding: 15, resource: prevOctView },
-            { binding: 16, resource: prevNearView },
-            { binding: 17, resource: curOctView },
-            { binding: 18, resource: curNearView },
-          ],
-        })
-      : null;
+    const reprojectC1G0 =
+      useCore8 && !staticInPlace && !resetHist
+        ? this.bindGroups.create(this.device, {
+            layout: core.reprojectC1G0,
+            entries: useBufStorage
+              ? [
+                  { binding: 0, resource: { buffer: res.paramsBuf } },
+                  { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+                  { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+                  { binding: 9, resource: this.linearSampler },
+                  { binding: 13, resource: c2View },
+                  { binding: 14, resource: prevMetaView },
+                  { binding: 15, resource: { buffer: prevOctBuf! } },
+                  { binding: 16, resource: { buffer: prevNearBuf! } },
+                  { binding: 17, resource: { buffer: curOctBuf! } },
+                  { binding: 18, resource: { buffer: curNearBuf! } },
+                ]
+              : [
+                  { binding: 0, resource: { buffer: res.paramsBuf } },
+                  { binding: 2, resource: { buffer: res.c1ProbeGeometry } },
+                  { binding: 3, resource: { buffer: res.c2ProbeGeometry } },
+                  { binding: 9, resource: this.linearSampler },
+                  { binding: 13, resource: c2View },
+                  { binding: 14, resource: prevMetaView },
+                  { binding: 15, resource: prevOctView! },
+                  { binding: 16, resource: prevNearView! },
+                  { binding: 17, resource: curOctView! },
+                  { binding: 18, resource: curNearView! },
+                ],
+          })
+        : null;
 
     // SpatialProjectSh writes into scratch SH0/SH1, then 3 A-Trous passes (1, 2, 4) ping-pong into final SH0/SH1.
     const shG0 = this.bindGroups.create(this.device, {
@@ -1064,8 +1129,8 @@ export class SrcGiRuntime {
       entries: [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: { buffer: res.c1ProbeGeometry } },
-        { binding: 2, resource: curOctView },
-        { binding: 3, resource: curNearView },
+        { binding: 2, resource: useBufStorage ? { buffer: curOctBuf! } : curOctView! },
+        { binding: 3, resource: useBufStorage ? { buffer: curNearBuf! } : curNearView! },
         { binding: 4, resource: diffuseScratchView },
         { binding: 5, resource: visibilityScratchView },
         { binding: 6, resource: createNativeTextureView(res.octFiltered) },
@@ -1170,12 +1235,22 @@ export class SrcGiRuntime {
     const probeGroupsX = Math.ceil(res.dims.c1W / 8);
     const probeGroupsY = Math.ceil(res.dims.c1H / 8);
 
+    if (!staticInPlace && res.hasHistory) {
+      command.gpu_encoder.copyTextureToTexture(
+        { texture: res.metaPingPong[0] },
+        { texture: res.metaPingPong[1] },
+        [res.dims.c1W, res.dims.c1H, 1]
+      );
+    }
+
     const computePass = beginNativeComputePass(command.gpu_encoder, 241, {
       label: "GI/SRC-GI Place+C3+C2",
     });
-    computePass.setPipeline(core.placeProbes);
-    computePass.setBindGroup(0, placeG0);
-    computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
+    if (!staticInPlace) {
+      computePass.setPipeline(core.placeProbes);
+      computePass.setBindGroup(0, placeG0);
+      computePass.dispatchWorkgroups(probeGroupsX, probeGroupsY, 1);
+    }
 
     const c3GroupsX = Math.ceil(res.dims.c3W / 8);
     const c3GroupsY = Math.ceil(res.dims.c3H / 8);
@@ -1219,7 +1294,7 @@ export class SrcGiRuntime {
     const c1Pass = beginNativeComputePass(command.gpu_encoder, 241, {
       label: "GI/SRC-GI Reproj+C1",
     });
-    if (useCore8 && !fullCascadeWarmup && reprojectC1G0 !== null) {
+    if (useCore8 && !staticInPlace && !resetHist && reprojectC1G0 !== null) {
       c1Pass.setPipeline(core.reprojectC1);
       c1Pass.setBindGroup(0, reprojectC1G0);
       c1Pass.dispatchWorkgroups(res.dims.c1W, res.dims.c1H, 1);
@@ -1287,6 +1362,10 @@ export class SrcGiRuntime {
       [res.dims.c1W, res.dims.c1H, 1]
     );
 
+    if (useBufStorage && !staticInPlace) {
+      command.gpu_encoder.copyBufferToBuffer(res.paramsBuf, 28 * 4, res.octAnchorExpBuf!, 0, 4);
+    }
+
     res.prevViewProj.set(input.viewProjectionMatrix.subarray(0, 16));
     res.prevPreExposure = input.preExposure ?? 1.0;
     if (c2DirGroups > 0) {
@@ -1296,7 +1375,7 @@ export class SrcGiRuntime {
       res.c3Phase = (res.c3Phase + 1) & 0xffff;
     }
     res.hasHistory = true;
-    res.ping = prevSlot;
+    res.ping = curSlot;
     return true;
   }
 
@@ -1435,18 +1514,43 @@ export class SrcGiRuntime {
     const envDiffuse = makeTex("SRC-GI/envDiffuse SH0", dims.c1W, dims.c1H, "rgba32uint", 16, copyTexUsage);
     const envVisibility = makeTex("SRC-GI/envVisibility SH1", dims.c1W, dims.c1H, "rgba32uint", 16, copyTexUsage);
 
+    const useBufStorage = canDeviceUseSrcGiCore8(this.device);
     const metaPingPong: readonly [GPUTexture, GPUTexture] = [
-      makeTex("SRC-GI/meta 0", dims.c1W, dims.c1H, "rgba16float", 8, storageTexUsage),
-      makeTex("SRC-GI/meta 1", dims.c1W, dims.c1H, "rgba16float", 8, storageTexUsage),
+      makeTex("SRC-GI/meta 0", dims.c1W, dims.c1H, "rgba16float", 8, storageTexUsage | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST),
+      makeTex("SRC-GI/meta 1", dims.c1W, dims.c1H, "rgba16float", 8, storageTexUsage | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST),
     ];
-    const octPingPong: readonly [GPUTexture, GPUTexture] = [
-      makeTex("SRC-GI/oct 0", octW, octH, "rgba16float", 8, storageTexUsage),
-      makeTex("SRC-GI/oct 1", octW, octH, "rgba16float", 8, storageTexUsage),
-    ];
-    const nearPingPong: readonly [GPUTexture, GPUTexture] = [
-      makeTex("SRC-GI/near 0", octW, octH, "rgba8unorm", 4, storageTexUsage),
-      makeTex("SRC-GI/near 1", octW, octH, "rgba8unorm", 4, storageTexUsage),
-    ];
+    const octPingPong: readonly [GPUTexture, GPUTexture] | null = useBufStorage
+      ? null
+      : [
+          makeTex("SRC-GI/oct 0", octW, octH, "rgba16float", 8, storageTexUsage),
+          makeTex("SRC-GI/oct 1", octW, octH, "rgba16float", 8, storageTexUsage),
+        ];
+    const nearPingPong: readonly [GPUTexture, GPUTexture] | null = useBufStorage
+      ? null
+      : [
+          makeTex("SRC-GI/near 0", octW, octH, "rgba8unorm", 4, storageTexUsage),
+          makeTex("SRC-GI/near 1", octW, octH, "rgba8unorm", 4, storageTexUsage),
+        ];
+    const octBufBytes = Math.max(256, dims.c1Count * 64 * 8);
+    const nearBufBytes = Math.max(256, dims.c1Count * 64 * 4);
+    const octBufPingPong: readonly [GPUBuffer, GPUBuffer] | null = useBufStorage
+      ? [
+          makeBuf("SRC-GI/octBuf 0", octBufBytes, GPUBufferUsage.STORAGE),
+          makeBuf("SRC-GI/octBuf 1", octBufBytes, GPUBufferUsage.STORAGE),
+        ]
+      : null;
+    const nearBufPingPong: readonly [GPUBuffer, GPUBuffer] | null = useBufStorage
+      ? [
+          makeBuf("SRC-GI/nearBuf 0", nearBufBytes, GPUBufferUsage.STORAGE),
+          makeBuf("SRC-GI/nearBuf 1", nearBufBytes, GPUBufferUsage.STORAGE),
+        ]
+      : null;
+    const octAnchorExpBuf: GPUBuffer | null = useBufStorage
+      ? makeBuf("SRC-GI/octAnchorExp", 16, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST)
+      : null;
+    if (octAnchorExpBuf !== null) {
+      this.device.queue.writeBuffer(octAnchorExpBuf, 0, new Float32Array([1.0, 0.0, 0.0, 0.0]));
+    }
 
     const c3Tex = makeTex(
       "SRC-GI/C3 cascade",
@@ -1507,7 +1611,7 @@ export class SrcGiRuntime {
     const envSh1Buf = makeBuf("SRC-GI/envSh1 staging", envBufBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const envSh0ScratchBuf = makeBuf("SRC-GI/envSh0 scratch", envBufBytes, GPUBufferUsage.STORAGE);
     const envSh1ScratchBuf = makeBuf("SRC-GI/envSh1 scratch", envBufBytes, GPUBufferUsage.STORAGE);
-    const paramsBuf = makeBuf("SRC-GI/params", SRC_GI_PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const paramsBuf = makeBuf("SRC-GI/params", SRC_GI_PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
 
     return {
       dims,
@@ -1525,6 +1629,9 @@ export class SrcGiRuntime {
       metaPingPong,
       octPingPong,
       nearPingPong,
+      octBufPingPong,
+      nearBufPingPong,
+      octAnchorExpBuf,
       c3Tex,
       c2Tex,
       c1ProbeGeometry,
@@ -1566,10 +1673,15 @@ export class SrcGiRuntime {
       res.envVisibility.destroy();
       res.metaPingPong[0].destroy();
       res.metaPingPong[1].destroy();
-      res.octPingPong[0].destroy();
-      res.octPingPong[1].destroy();
-      res.nearPingPong[0].destroy();
-      res.nearPingPong[1].destroy();
+      res.octPingPong?.[0].destroy();
+      res.octPingPong?.[1].destroy();
+      res.nearPingPong?.[0].destroy();
+      res.nearPingPong?.[1].destroy();
+      res.octBufPingPong?.[0].destroy();
+      res.octBufPingPong?.[1].destroy();
+      res.nearBufPingPong?.[0].destroy();
+      res.nearBufPingPong?.[1].destroy();
+      res.octAnchorExpBuf?.destroy();
       res.c3Tex.destroy();
       res.c2Tex.destroy();
       res.c1ProbeGeometry.destroy();
