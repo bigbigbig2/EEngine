@@ -4441,7 +4441,17 @@ export class OpaqueDeferredLightingPass {
           const nodeEntry = frame.lightingEntries.find((entry) => entry.binding === 0)!;
           // Stage 2A (Scope 380): MegaLights/Cwbvh8Trace (Compact Indirect 64-bin sorted rays + lit compaction)
           // No stochastic LocalVSM owner: current qualified maps are deterministic.
-          const alphaPartition = useExactAlpha && runTrace ? alphaSource!.batch.partition(frame.command!,alphaDomain,compactSort?32:64,1,compactSort?hist.countsBuffer:undefined) : null;
+          const alphaPartition = useExactAlpha && runTrace
+            ? alphaSource!.batch.partition(
+                frame.command!,
+                alphaDomain,
+                compactSort ? 32 : 64,
+                1,
+                compactSort ? hist.countsBuffer : undefined,
+                0,
+                compactSort && alphaSource!.batch.capacity >= 65536
+              )
+            : null;
           const alphaAnyHitFrontier = alphaPartition !== null ? alphaSource!.batch.prepareAnyHitFrontier(frame.command!, frame.shadowQuery!) : false;
           if(alphaPartition!==null) alphaSource!.coverage.materials.resetGatedDispatchArgs(frame.command!);
           if (runTrace && compiledTrace !== null && traceG1 !== null) {

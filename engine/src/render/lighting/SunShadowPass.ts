@@ -37,6 +37,9 @@ import {
   sunShadowClassifyAndPreMarchWgsl,
   sunShadowDistanceHaloWgsl,
   sunShadowCwbvh8ActiveTilesWgsl,
+  sunShadowCwbvh8TransCoarseWgsl,
+  sunShadowCwbvh8TransResolveWgsl,
+  sunShadowCwbvh8TransRefineWgsl,
   sunShadowAlphaPartitionWgsl,
   sunShadowInlineAlphaResolveWgsl,
   sunShadowDilateAndPyr0Wgsl,
@@ -237,8 +240,13 @@ interface PipelineEntry {
   layouts?: readonly GPUBindGroupLayout[];
 }
 
-// Two indirect dispatch structs: dimensions only. Exact counts live in the shared active tile header.
-const TILE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
+// Three indirect dispatch structs (48 B): [0..3]=opaque, [4..7]=trans tiles, [8..11]=trans coarse quad-groups.
+const TILE_INDIRECT_RESET = new Uint32Array([
+  0, 1, 1, 0,
+  0, 1, 1, 0,
+  0, 1, 1, 0
+]);
+const SINGLE_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 const ACTIVE_TILE_HEADER_RESET = new Uint32Array(SUN_SHADOW_ACTIVE_TILE_HEADER_WORDS);
 const TRACE_AUDIT_BYTES = SUN_CERT_PIXEL_AUDIT_HEADER_WORDS * 4;
 const STAGE1_VSM_SMRT_BINDINGS = new Set([2, 4, 8, 9, 10, 12]);
@@ -256,6 +264,9 @@ export class SunShadowPass {
   private readonly classifyPipelines = new Map<string, PipelineEntry>();
   private readonly distanceHaloPipelines = new Map<string,PipelineEntry>();
   private readonly cwbvhPipelines = new Map<string, PipelineEntry>();
+  private readonly transCoarsePipelines = new Map<string, PipelineEntry>();
+  private readonly transRefinePipelines = new Map<string, PipelineEntry>();
+  private transResolvePipeline: PipelineEntry | null = null;
   private readonly alphaPipelines = new Map<string, PipelineEntry>();
   private alphaChunkArgs: GPUBuffer | null = null;
   private readonly temporalPipelines = new Map<string, PipelineEntry>();
@@ -277,6 +288,7 @@ export class SunShadowPass {
   private tileFlagsBuffer: GPUBuffer | null = null;
   private tileEvidenceBuffer: GPUBuffer | null = null;
   private tileIndirectBuffer: GPUBuffer | null = null;
+  private transRefineIndirectBuffer: GPUBuffer | null = null;
   private sigmaIndirectBuffer: GPUBuffer | null = null;
   private traceAuditBuffer: GPUBuffer | null = null;
   private maxActiveTiles = 0;
@@ -659,6 +671,169 @@ export class SunShadowPass {
     };
     this.cwbvhPipelines.set(key, created);
     return created;
+  }
+
+  private ensureAdaptiveTransPipelines(
+    hasRt2: boolean,
+    independentSource: boolean,
+    withWpo: boolean,
+    partial: boolean,
+    priority = PipelineCompilationPriority.Normal
+  ): readonly [PipelineEntry, PipelineEntry, PipelineEntry] {
+    const key = `${Number(hasRt2)}/${Number(independentSource)}/${Number(withWpo)}/${Number(partial)}`;
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+
+    let coarseEntry = this.transCoarsePipelines.get(key);
+    if (coarseEntry === undefined) {
+      const g0Entries: GPUBindGroupLayoutEntry[] = [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+        ...(hasRt2 ? [{ binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+        ...(independentSource && hasRt2 ? [{ binding: 12, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+        { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 3, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 6, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 7, visibility: COMPUTE, buffer: { type: "storage" } }
+      ];
+      const layouts = [
+        this.device.createBindGroupLayout({
+          label: `SunShadow/trans-coarse-g0/${key}`,
+          entries: g0Entries
+        }),
+        this.makeInlineShadowLayout(withWpo, partial)
+      ] as const;
+      const mod = this.device.createShaderModule({
+        label: `SunShadow/trans-coarse/${key}`,
+        code: sunShadowCwbvh8TransCoarseWgsl(hasRt2, independentSource, partial)
+      });
+      const created: PipelineEntry = {
+        layouts,
+        ready: queue
+          .run(
+            () =>
+              this.device.createComputePipelineAsync({
+                label: `SunShadow/trans-coarse/${key}`,
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+                compute: { module: mod, entryPoint: "main" }
+              }),
+            `SunShadow/trans-coarse/${key}`,
+            priority
+          )
+          .then((pipeline) => {
+            created.pipeline = pipeline;
+          })
+          .catch((error: unknown) => {
+            if (this.destroyed && error instanceof PipelineDeviceDestroyedError) {
+              return;
+            }
+            throw error;
+          })
+      };
+      this.transCoarsePipelines.set(key, created);
+      coarseEntry = created;
+    }
+
+    if (this.transResolvePipeline === null) {
+      const layouts = [
+        this.device.createBindGroupLayout({
+          label: "SunShadow/trans-resolve-g0",
+          entries: [
+            { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
+            { binding: 2, visibility: COMPUTE, buffer: { type: "uniform" } },
+            { binding: 3, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 5, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 6, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 7, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 8, visibility: COMPUTE, buffer: { type: "storage" } },
+            { binding: 9, visibility: COMPUTE, buffer: { type: "storage" } }
+          ]
+        })
+      ] as const;
+      const mod = this.device.createShaderModule({
+        label: "SunShadow/trans-resolve",
+        code: sunShadowCwbvh8TransResolveWgsl()
+      });
+      const created: PipelineEntry = {
+        layouts,
+        ready: queue
+          .run(
+            () =>
+              this.device.createComputePipelineAsync({
+                label: "SunShadow/trans-resolve",
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+                compute: { module: mod, entryPoint: "main" }
+              }),
+            "SunShadow/trans-resolve",
+            priority
+          )
+          .then((pipeline) => {
+            created.pipeline = pipeline;
+          })
+          .catch((error: unknown) => {
+            if (this.destroyed && error instanceof PipelineDeviceDestroyedError) {
+              return;
+            }
+            throw error;
+          })
+      };
+      this.transResolvePipeline = created;
+    }
+
+    let refineEntry = this.transRefinePipelines.get(key);
+    if (refineEntry === undefined) {
+      const g0Entries: GPUBindGroupLayoutEntry[] = [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+        ...(hasRt2 ? [{ binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+        ...(independentSource && hasRt2 ? [{ binding: 12, visibility: COMPUTE, texture: { sampleType: "uint" as const } }] : []),
+        { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 3, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 4, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 6, visibility: COMPUTE, buffer: { type: "storage" } },
+        { binding: 7, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+      ];
+      const layouts = [
+        this.device.createBindGroupLayout({
+          label: `SunShadow/trans-refine-g0/${key}`,
+          entries: g0Entries
+        }),
+        this.makeInlineShadowLayout(withWpo, partial)
+      ] as const;
+      const mod = this.device.createShaderModule({
+        label: `SunShadow/trans-refine/${key}`,
+        code: sunShadowCwbvh8TransRefineWgsl(hasRt2, independentSource, partial)
+      });
+      const created: PipelineEntry = {
+        layouts,
+        ready: queue
+          .run(
+            () =>
+              this.device.createComputePipelineAsync({
+                label: `SunShadow/trans-refine/${key}`,
+                layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+                compute: { module: mod, entryPoint: "main" }
+              }),
+            `SunShadow/trans-refine/${key}`,
+            priority
+          )
+          .then((pipeline) => {
+            created.pipeline = pipeline;
+          })
+          .catch((error: unknown) => {
+            if (this.destroyed && error instanceof PipelineDeviceDestroyedError) {
+              return;
+            }
+            throw error;
+          })
+      };
+      this.transRefinePipelines.set(key, created);
+      refineEntry = created;
+    }
+
+    return [coarseEntry, this.transResolvePipeline, refineEntry];
   }
 
   private ensureAlphaPipeline(kind: "partition" | "opaque" | "trans", stride: number, audit=false): PipelineEntry {
@@ -1085,10 +1260,18 @@ export class SunShadowPass {
       this.tileIndirectBuffer = this.trackBuffer(
         this.device.createBuffer({
           label: "SunShadow/tile indirect",
-          size: 32,
+          size: 48,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
         }),
         "SunShadow/tile indirect"
+      );
+      this.transRefineIndirectBuffer = this.trackBuffer(
+        this.device.createBuffer({
+          label: "SunShadow/trans refine indirect",
+          size: 16,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+        }),
+        "SunShadow/trans refine indirect"
       );
       this.sigmaIndirectBuffer = this.trackBuffer(
         this.device.createBuffer({
@@ -1319,6 +1502,7 @@ export class SunShadowPass {
     this.releaseTracked(this.pyr1DimsBuffer);
     this.releaseTracked(this.pyr2DimsBuffer);
     this.releaseTracked(this.tileIndirectBuffer);
+    this.releaseTracked(this.transRefineIndirectBuffer);
     this.releaseTracked(this.alphaChunkArgs);
     this.alphaChunkArgs = null;
     this.releaseTracked(this.sigmaIndirectBuffer);
@@ -1332,6 +1516,7 @@ export class SunShadowPass {
     this.pyr1DimsBuffer = null;
     this.pyr2DimsBuffer = null;
     this.tileIndirectBuffer = null;
+    this.transRefineIndirectBuffer = null;
     this.sigmaIndirectBuffer = null;
     this.traceAuditBuffer = null;
     this.dummyCullAux = null;
@@ -1718,7 +1903,17 @@ export class SunShadowPass {
     }
 
     this.ensureResources(w, h, useTint,typedLanes);
-    const alphaChunks = useAlphaBatch ? Math.ceil(this.maxActiveTiles / (alphaSource!.batch.capacity / 64)) : 0;
+    const singleAlphaChunk =
+      useAlphaBatch &&
+      primarySmrt &&
+      this.alphaBatchLanesForTesting === null &&
+      alphaSource!.batch.capacity >= 65536;
+    const alphaChunks = useAlphaBatch
+      ? (singleAlphaChunk ? 1 : Math.ceil(this.maxActiveTiles / (alphaSource!.batch.capacity / 64)))
+      : 0;
+    const alphaTilesPerBatch = useAlphaBatch
+      ? (singleAlphaChunk ? this.maxActiveTiles : alphaSource!.batch.capacity / 64)
+      : 0;
     this.ensureAlphaChunkArgs(alphaChunks, alphaStride);
 
     const currJitter: readonly [number, number] = inputs.temporalJitter ?? [0, 0];
@@ -1742,7 +1937,6 @@ export class SunShadowPass {
     const staticCamera =
       this.historyValid && cameraBitIdentical &&
       !hasMovingInstances &&
-      !useTint &&
       dynamicMaxNeff >= SUN_SHADOW_V2_MAX_NEFF - 0.01 &&
       inputs.temporalSeedView !== undefined &&
       inputs.temporalSeedView !== null;
@@ -1798,7 +1992,7 @@ export class SunShadowPass {
         certAuditForceTrace: this.certAuditForceTrace,
         disableTileEvidence: this.disableTileEvidence,
         disableHardHistoryForAudit: this.disableHardHistoryForAudit,
-        alphaTilesPerBatch: useAlphaBatch ? alphaSource!.batch.capacity / 64 : 0,
+        alphaTilesPerBatch,
         primarySmrtLease:primarySmrt?risk!.lease:0,
         dispatchLimit
       },
@@ -1808,8 +2002,9 @@ export class SunShadowPass {
     // Upload params & reset indirect tile counters BEFORE opening compute passes (WebGPU rule).
     command.writeBuffer(this.paramsBuffer!, 0, this.paramsData, 0, SUN_SHADOW_V2_PARAMS_BYTES);
     command.writeBuffer(this.activeTilesBuffer!, 0, ACTIVE_TILE_HEADER_RESET.buffer, 0, ACTIVE_TILE_HEADER_RESET.byteLength);
-    command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 32);
-    command.writeBuffer(this.sigmaIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, 16);
+    command.writeBuffer(this.tileIndirectBuffer!, 0, TILE_INDIRECT_RESET.buffer, 0, TILE_INDIRECT_RESET.byteLength);
+    command.writeBuffer(this.transRefineIndirectBuffer!, 0, SINGLE_INDIRECT_RESET.buffer, 0, SINGLE_INDIRECT_RESET.byteLength);
+    command.writeBuffer(this.sigmaIndirectBuffer!, 0, SINGLE_INDIRECT_RESET.buffer, 0, SINGLE_INDIRECT_RESET.byteLength);
     if (auditActive && this.traceAuditBuffer !== null) {
       command.clearBuffer(this.traceAuditBuffer);
     }
@@ -1858,6 +2053,21 @@ export class SunShadowPass {
       entries: g1Entries
     });
 
+    const adaptiveTransEligible =
+      primarySmrt &&
+      useTransCwbvh &&
+      !transUsesAlphaBatch &&
+      !auditActive &&
+      !this.certAuditForceTrace;
+    const adaptiveTransEntries = adaptiveTransEligible
+      ? this.ensureAdaptiveTransPipelines(hasRt2, independentSource, queryWpo, queryPartial)
+      : null;
+    const useAdaptiveTrans =
+      adaptiveTransEntries !== null &&
+      adaptiveTransEntries[0].pipeline !== undefined &&
+      adaptiveTransEntries[1].pipeline !== undefined &&
+      adaptiveTransEntries[2].pipeline !== undefined;
+
     const cwbvhOpaqueG1 =
       useCwbvh && shadowQuery !== null
         ? shadowQuery.encodeInlineShadowGroup(command, cwbvhOpaqueEntry!.layouts![1]!)
@@ -1865,6 +2075,14 @@ export class SunShadowPass {
     const cwbvhTransG1 =
       useTransCwbvh && shadowQuery !== null
         ? shadowQuery.encodeInlineShadowGroup(command, cwbvhTransEntry!.layouts![1]!)
+        : null;
+    const transCoarseG1 =
+      useAdaptiveTrans && shadowQuery !== null
+        ? shadowQuery.encodeInlineShadowGroup(command, adaptiveTransEntries[0].layouts![1]!)
+        : null;
+    const transRefineG1 =
+      useAdaptiveTrans && shadowQuery !== null
+        ? shadowQuery.encodeInlineShadowGroup(command, adaptiveTransEntries[2].layouts![1]!)
         : null;
     // R2.12: Stage 2 transmissive writes all 64 in-bounds pixels of every (cb_mask & 2) tile and
     // TemporalAccum gates raw_tint reads on that bit, so normal frames skip the 3.7 MB full-screen clear.
@@ -1934,6 +2152,72 @@ export class SunShadowPass {
         layout:cwbvhTransEntry!.layouts![0]!,
         entries:[...cwbvhBaseG0Entries,{binding:6,resource:{buffer:this.rawTint!}},...(transUsesAlphaBatch ? alphaBindings : [])]
       }) : null;
+      const encodeAdaptiveTrans = (pass: GPUComputePassEncoder): boolean => {
+        if (!useAdaptiveTrans || transCoarseG1 === null || transRefineG1 === null) {
+          return false;
+        }
+        const [coarseEntry, resolveEntry, refineEntry] = adaptiveTransEntries;
+        const coarseG0 = this.bindGroups.create(this.device, {
+          label: "SunShadow/trans-coarse-g0",
+          layout: coarseEntry.layouts![0]!,
+          entries: [
+            { binding: 0, resource: { buffer: inputs.settings } },
+            ...(hasRt2 ? [{ binding: 1, resource: rt2View }] : []),
+            ...(independentSource && hasRt2 ? [{ binding: 12, resource: inputs.independentSourceLobes! }] : []),
+            { binding: 2, resource: contactDepthView },
+            { binding: 3, resource: { buffer: this.paramsBuffer! } },
+            { binding: 4, resource: { buffer: this.activeTilesBuffer! } },
+            { binding: 5, resource: { buffer: this.rawVisDistBuffer! } },
+            { binding: 6, resource: { buffer: this.rawTint! } },
+            { binding: 7, resource: { buffer: this.pyr0! } }
+          ]
+        });
+        const resolveG0 = this.bindGroups.create(this.device, {
+          label: "SunShadow/trans-resolve-g0",
+          layout: resolveEntry.layouts![0]!,
+          entries: [
+            { binding: 0, resource: { buffer: inputs.settings } },
+            { binding: 1, resource: contactDepthView },
+            { binding: 2, resource: { buffer: this.paramsBuffer! } },
+            { binding: 3, resource: { buffer: this.activeTilesBuffer! } },
+            { binding: 4, resource: { buffer: this.tileFlagsBuffer! } },
+            { binding: 5, resource: { buffer: this.pyr0! } },
+            { binding: 6, resource: { buffer: this.rawVisDistBuffer! } },
+            { binding: 7, resource: { buffer: this.rawTint! } },
+            { binding: 8, resource: { buffer: this.dilatedMeta! } },
+            { binding: 9, resource: { buffer: this.transRefineIndirectBuffer! } }
+          ]
+        });
+        const refineG0 = this.bindGroups.create(this.device, {
+          label: "SunShadow/trans-refine-g0",
+          layout: refineEntry.layouts![0]!,
+          entries: [
+            { binding: 0, resource: { buffer: inputs.settings } },
+            ...(hasRt2 ? [{ binding: 1, resource: rt2View }] : []),
+            ...(independentSource && hasRt2 ? [{ binding: 12, resource: inputs.independentSourceLobes! }] : []),
+            { binding: 2, resource: contactDepthView },
+            { binding: 3, resource: { buffer: this.paramsBuffer! } },
+            { binding: 4, resource: { buffer: this.dilatedMeta! } },
+            { binding: 5, resource: { buffer: this.rawVisDistBuffer! } },
+            { binding: 6, resource: { buffer: this.rawTint! } },
+            { binding: 7, resource: { buffer: this.transRefineIndirectBuffer! } }
+          ]
+        });
+        pass.setPipeline(coarseEntry.pipeline!);
+        pass.setBindGroup(0, coarseG0);
+        pass.setBindGroup(1, transCoarseG1);
+        pass.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 32);
+
+        pass.setPipeline(resolveEntry.pipeline!);
+        pass.setBindGroup(0, resolveG0);
+        pass.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!, 16);
+
+        pass.setPipeline(refineEntry.pipeline!);
+        pass.setBindGroup(0, refineG0);
+        pass.setBindGroup(1, transRefineG1);
+        pass.dispatchWorkgroupsIndirect(this.transRefineIndirectBuffer!, 0);
+        return true;
+      };
       const pass2 = beginNativeComputePass(command, SCOPE_SUN_SHADOW_CWBVH8, {
         label: "SunShadow/CWBVH-8 active tiles"
       });
@@ -1945,10 +2229,12 @@ export class SunShadowPass {
         pass2.setBindGroup(1,cwbvhOpaqueG1);
         pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,0);
         if (cwbvhTransG0 !== null && cwbvhTransG1 !== null) {
-          pass2.setPipeline(cwbvhTransEntry!.pipeline!);
-          pass2.setBindGroup(0,cwbvhTransG0);
-          pass2.setBindGroup(1,cwbvhTransG1);
-          pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,16);
+          if (!encodeAdaptiveTrans(pass2)) {
+            pass2.setPipeline(cwbvhTransEntry!.pipeline!);
+            pass2.setBindGroup(0,cwbvhTransG0);
+            pass2.setBindGroup(1,cwbvhTransG1);
+            pass2.dispatchWorkgroupsIndirect(this.tileIndirectBuffer!,16);
+          }
         }
       } else {
         const partition = alphaPartitionEntry!.pipeline!;
@@ -1988,7 +2274,7 @@ export class SunShadowPass {
         if (cwbvhTransG0 !== null && cwbvhTransG1 !== null) {
           if (transUsesAlphaBatch) {
             run(1,alphaChunks,cwbvhTransEntry!.pipeline!,cwbvhTransG0,cwbvhTransG1,alphaTransResolveEntry!);
-          } else {
+          } else if (!encodeAdaptiveTrans(pass2)) {
             pass2.setPipeline(cwbvhTransEntry!.pipeline!);
             pass2.setBindGroup(0,cwbvhTransG0);
             pass2.setBindGroup(1,cwbvhTransG1);
@@ -2201,6 +2487,9 @@ export class SunShadowPass {
     this.classifyPipelines.clear();
     this.distanceHaloPipelines.clear();
     this.cwbvhPipelines.clear();
+    this.transCoarsePipelines.clear();
+    this.transRefinePipelines.clear();
+    this.transResolvePipeline = null;
     this.alphaPipelines.clear();
     this.temporalPipelines.clear();
     this.dilatePyr0Pipelines.clear();

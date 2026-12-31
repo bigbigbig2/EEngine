@@ -526,24 +526,35 @@ const SUN_TILE_OPAQUE_WORK:u32=0x01000000u;
 fn sun_typed_lane_offset(tile:u32,cap:u32,lane:u32,support:bool)->u32{
   return SUN_ACTIVE_HEADER_WORDS+cap*2u+tile*4u+select(0u,2u,support)+(lane>>5u);
 }
-fn sun_compact_append(list: ptr<storage, array<atomic<u32>>, read_write>,
-                      args: ptr<storage, array<atomic<u32>>, read_write>,
-                      countWord: u32, argBase: u32, listBase: u32, capacity: u32,
-                      maxDim: u32, packedTile: u32) {
-  let slot = atomicAdd(&(*list)[countWord], 1u);
-  // One append per producer workgroup and capacity=actual grid; overflow is an
-  // invalid header (consumers check it), rather than silently wrapping identities.
-  if (slot >= capacity) { return; }
-  atomicStore(&(*list)[listBase + slot], packedTile);
-  if (slot < maxDim) {
+fn sun_indirect_bump_group(args: ptr<storage, array<atomic<u32>>, read_write>,
+                           argBase: u32, wgIdx: u32, maxDim: u32) {
+  if (wgIdx < maxDim) {
     atomicAdd(&(*args)[argBase], 1u);
-  } else if (slot % maxDim == 0u) {
-    let row = slot / maxDim;
+  } else if (wgIdx % maxDim == 0u) {
+    let row = wgIdx / maxDim;
     atomicMax(&(*args)[argBase + 1u], min(row + 1u, maxDim));
     if (row >= maxDim && row % maxDim == 0u) {
       atomicMax(&(*args)[argBase + 2u], row / maxDim + 1u);
     }
   }
+}
+fn sun_compact_append_slot(list: ptr<storage, array<atomic<u32>>, read_write>,
+                           args: ptr<storage, array<atomic<u32>>, read_write>,
+                           countWord: u32, argBase: u32, listBase: u32, capacity: u32,
+                           maxDim: u32, packedTile: u32) -> u32 {
+  let slot = atomicAdd(&(*list)[countWord], 1u);
+  // One append per producer workgroup and capacity=actual grid; overflow is an
+  // invalid header (consumers check it), rather than silently wrapping identities.
+  if (slot >= capacity) { return slot; }
+  atomicStore(&(*list)[listBase + slot], packedTile);
+  sun_indirect_bump_group(args, argBase, slot, maxDim);
+  return slot;
+}
+fn sun_compact_append(list: ptr<storage, array<atomic<u32>>, read_write>,
+                      args: ptr<storage, array<atomic<u32>>, read_write>,
+                      countWord: u32, argBase: u32, listBase: u32, capacity: u32,
+                      maxDim: u32, packedTile: u32) {
+  _ = sun_compact_append_slot(list, args, countWord, argBase, listBase, capacity, maxDim, packedTile);
 }
 fn sun_compact_group_index(id: vec3u, extent: vec3u) -> u32 {
   return id.x + extent.x * (id.y + extent.y * id.z);
@@ -1847,7 +1858,7 @@ fn main(
       if r_lim!=0u&&r_lim<=262144u&&(r_lim&(r_lim-1u))==0u&&r_c==r_lim*2u&&r_c<=(r_len-4u)/8u{
         let r_flags=sun_risk[19u];
         let r_mask=16u;
-        if (r_flags&r_mask)==0u{wg_sun_tile_risk_clear=1u;}
+        if (r_flags&r_mask)==0u||(flags&(SUN_FLAG_HAS_MOVING_INSTANCES|SUN_FLAG_WPO))==0u{wg_sun_tile_risk_clear=1u;}
         if (r_flags&1u)==0u{wg_sun_root_state=1u;}
         else{
           let r_round=bitcast<vec3f>(vec3u(sun_risk[4u],sun_risk[5u],sun_risk[6u]));
@@ -2248,7 +2259,10 @@ fn main(
     if (cb_mask != 0u) {
       let packed = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
       if ((cb_mask & 2u) != 0u) {
-        sun_compact_append(&active_tiles, &tile_indirect, 1u, 4u, SUN_ACTIVE_HEADER_WORDS + max_tiles, max_tiles, sun_params.dispatch_limits.x, packed);
+        let trans_slot = sun_compact_append_slot(&active_tiles, &tile_indirect, 1u, 4u, SUN_ACTIVE_HEADER_WORDS + max_tiles, max_tiles, sun_params.dispatch_limits.x, packed);
+        if (trans_slot < max_tiles && (trans_slot & 3u) == 0u) {
+          sun_indirect_bump_group(&tile_indirect, 8u, trans_slot >> 2u, sun_params.dispatch_limits.x);
+        }
       } ${typedLanes?"if ((cb_mask&1u)!=0u)":"else"} {
         sun_compact_append(&active_tiles, &tile_indirect, 0u, 0u, SUN_ACTIVE_HEADER_WORDS, max_tiles, sun_params.dispatch_limits.x, packed);
       }
@@ -3061,6 +3075,10 @@ fn main(
             }
             if (uniform_3x3) {
               fast_mode = vhc;
+            } else if (vhc == 2u) {
+              // Dark tile bordering a penumbra tile: both current & previous frames are uniform 0.0,
+              // so read 1 coalesced raw_vis_dist for exact blocker_dist and skip depth/history reprojection.
+              fast_mode = 3u;
             }
           }
         }
@@ -3161,6 +3179,27 @@ fn main(
       }
 
       if (!px_dyn_instant && (flags & SUN_FLAG_TEMPORAL_VALID) != 0u && seed_view.control.z != 0u) {
+        let has_prev_d = (flags & SUN_FLAG_HAS_PREV_DEPTH) != 0u;
+        if ((flags & SUN_FLAG_STATIC_CAMERA) != 0u) {
+          let prev_px = vec2i(pixel);
+          var sample_ok = true;
+          if (has_prev_d) {
+            let prev_rz = textureLoad(prev_depth, prev_px, 0);
+            sample_ok = prev_rz > 0.0 && prev_rz <= 1.0 && abs(prev_rz - reverse_z) / max(reverse_z, 1.0e-5) < 0.035;
+          }
+          if (sample_ok) {
+            prev_data = sun_unpack_history(prev_history[pixel_idx]);
+            reproj_ok = prev_data.z >= 0.25;
+            ${
+              transmissive
+                ? `if (tile_idx < max_tiles && (tile_flags[prev_tbase + tile_idx] & 4u) != 0u) {
+              let ptw = prev_tint_in[pixel_idx];
+              prev_tint_accum = select(vec3f(1.0), unpack4x8unorm(ptw).rgb, ptw != 0u);
+            }`
+                : ""
+            }
+          }
+        } else {
         let dims_f = max(vec2f(dims), vec2f(1.0));
         let uv = (vec2f(pixel) + vec2f(0.5)) / dims_f;
         let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
@@ -3181,7 +3220,6 @@ ${movingReprojBlock}
           // Cancel Halton(2,3) projection jitter delta so static cameras map 1:1 to pixel with 0 drift & 0 blur!
           let prev_pos = prev_uv * dims_f + sun_params.jitter_contact_params.xy - vec2f(0.5);
           if (all(prev_pos >= vec2f(-0.5)) && all(prev_pos < dims_f - vec2f(0.5))) {
-            let has_prev_d = (flags & SUN_FLAG_HAS_PREV_DEPTH) != 0u;
             let expected_rz = clip.z / clip.w;
             if (!is_moving_body && all(abs(prev_pos - vec2f(pixel)) < vec2f(0.02))) {
               let prev_px = vec2i(pixel);
@@ -3254,6 +3292,7 @@ ${movingReprojBlock}
               }
             }
           }
+        }
         }
       }
       ${transmissive ? /* wgsl */ `// An actual optical publication is an event, not STBN noise.
@@ -3628,7 +3667,11 @@ fn main(
       // A pending visibility is not a black sample. Mark it on the existing
       // output alpha lane, distinct from normal (0) and VSM debug (1).
       textureStore(sun_shadow_out,vec2i(id.xy),vec4f(0.0,0.0,0.0,0.25));
-    } else if (span_5x5 >= 1.0e-3 && dil_dist < SUN_NO_HIT_DIST * 0.5) {
+    } else if (
+      span_5x5 >= 1.0e-3 &&
+      dil_dist < SUN_NO_HIT_DIST * 0.5 &&
+      (cz <= 0.0 || (dil_dist * sun_params.sun_dir_tan.w) / max(cz * sun_params.screen_params.z * 0.18, 1.0e-5) > ${SUN_SHADOW_V2_CONTACT_PASSTHROUGH_PX})
+    ) {
       atomicStore(&wg_need_sigma, 1u);
     } else {
       let u_vis = f32(wg_hist[cidx] & 0xfffu) * (1.0 / 4095.0);
@@ -4187,7 +4230,7 @@ fn main(
   let z_tol = max(0.08, 0.05 * lin_z);
 
   let inv_z_tol2 = 1.0 / max(z_tol * z_tol, 1.0e-6);
-  let tap_count = select(8u, 4u, n_eff >= 2.0 && sigma_par <= 6.0);
+  let tap_count = select(8u, 4u, (n_eff >= 4.0 && mip_lo >= 1u) || (n_eff >= 2.0 && sigma_par <= 6.0));
   // Inverse-variance center weight: 1-SPP center gets 0.25 vs 2x2 bilateral pyr0 taps (0.6065 each).
   let w_center = select(1.0, 0.25, n_eff < 1.5 && mip_lo >= 1u);
   var acc = mean_vis * w_center;
@@ -4222,4 +4265,578 @@ fn main(
   textureStore(sun_shadow_out, vec2i(pixel), vec4f(out_rgb, 0.0));
 }
 `;
+}
+
+/**
+ * Wave 7F Adaptive 2x2 Quad Transmissive Glass-Tint Coarse Tracer (`SunShadow/Cwbvh8TransCoarse`,
+ * WG 64 = 4 tiles x 16 quads = 100% active warps, indirect @ tile_indirect + 32):
+ * Runs exclusively in `primarySmrt` mode (`vsm_certified_opaque`, `eff_ray_mask = 4u`) using the
+ * lean `transOnly = true` CWBVH-8 kernel (2.0 KiB LDS, register-resident glass state, zero OMM/WPO).
+ * Traces 1 leader ray per active 2x2 quad and packs `(T_rgb, leader_sub, hitDist, rz)` into `pyr0`
+ * (reused as Stage-2 scratch with 0 B extra VRAM).
+ */
+export function sunShadowCwbvh8TransCoarseWgsl(
+  hasRt2 = true,
+  independentSource = false,
+  partial = false
+): string {
+  const rt2ReadWgsl = hasRt2
+    ? /* wgsl */ `
+  let rt2_xy = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  let rt2_y = rt2_xy.y;
+  let is_translucent = (rt2_y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
+  let geometry_normal = deferred_unpack_oct8((rt2_y >> 8u) & 0xffffu);
+  let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2_xy.x));
+`
+    : /* wgsl */ `
+  let is_translucent = false;
+  let geometry_normal = sun_reconstruct_normal_2tap(pixel, dims, position, cam_pos, contact_depth, settings.inverse_view_projection);
+  let mapped_normal = geometry_normal;
+`;
+  return giMissingLeafFeedbackWgsl(/* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
+${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
+${giCwbvh8ShadowInlineWgsl(true, 64, 1, true, true, true, false, false, undefined, false, false, false, false, false, 1, partial, true)}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
+${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
+@group(0) @binding(2) var contact_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+${SUN_SHADOW_PARAMS_QUERY_WGSL}
+@group(0) @binding(4) var<storage, read> active_tiles: array<u32>;
+@group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
+@group(0) @binding(6) var<storage, read_write> raw_tint_out: array<u32>;
+@group(0) @binding(7) var<storage, read_write> quad_cache_out: array<vec2u>;
+
+var<workgroup> wg_trans_min: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_max: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_cnt: u32;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let box_cnt = select(
+    0u,
+    min(bitcast<u32>(sun_params.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u),
+    sun_params.trans_aabb_min.w >= 0.5
+  );
+  if (lid < box_cnt) {
+    wg_trans_min[lid] = sun_params.trans_boxes[lid * 2u].xyz - vec3f(0.05);
+    wg_trans_max[lid] = sun_params.trans_boxes[lid * 2u + 1u].xyz + vec3f(0.05);
+  }
+  if (lid == 0u) {
+    wg_trans_cnt = box_cnt;
+  }
+  workgroupBarrier();
+
+  let group_idx = sun_compact_group_index(wg_id, wg_count);
+  let sub_tile = lid >> 4u;
+  let q_local = lid & 15u;
+  let compact_tile_idx = group_idx * 4u + sub_tile;
+  let eligible = active_tiles[1u];
+  let max_tiles = sun_params.flags_frame.z;
+  if (eligible > max_tiles || compact_tile_idx >= eligible) {
+    return;
+  }
+  let tile_idx_in = SUN_ACTIVE_HEADER_WORDS + max_tiles + compact_tile_idx;
+  if (tile_idx_in >= arrayLength(&active_tiles)) {
+    return;
+  }
+  let packed_tile = active_tiles[tile_idx_in];
+  let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let qlx = q_local & 3u;
+  let qly = q_local >> 2u;
+  let dims = settings.dimensions.xy;
+  let q_dims = (dims + vec2u(1u)) >> vec2u(1u);
+  let q_xy = tile_xy * 4u + vec2u(qlx, qly);
+  if (any(q_xy >= q_dims)) {
+    return;
+  }
+  let q_idx = q_xy.y * q_dims.x + q_xy.x;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  let route_tile = tile_xy.y * tiles_x + tile_xy.x;
+  let mask_base = SUN_ACTIVE_HEADER_WORDS + max_tiles * 2u + route_tile * 4u;
+  if (mask_base + 1u >= arrayLength(&active_tiles)) {
+    quad_cache_out[q_idx] = vec2u(0u, 0xffffffffu);
+    return;
+  }
+  let mask0 = active_tiles[mask_base];
+  let mask1 = active_tiles[mask_base + 1u];
+
+  var any_vsm_pending = false;
+  var leader_sub = 4u;
+  var leader_px = vec2u(0u);
+  var leader_raw = 0u;
+  for (var sub = 0u; sub < 4u; sub++) {
+    let sx = qlx * 2u + (sub & 1u);
+    let sy = qly * 2u + (sub >> 1u);
+    let px = tile_xy * 8u + vec2u(sx, sy);
+    if (any(px >= dims)) {
+      continue;
+    }
+    let lane = sx | (sy << 3u);
+    let is_trans = ((select(mask0, mask1, lane >= 32u) >> (lane & 31u)) & 1u) != 0u;
+    if (!is_trans) {
+      continue;
+    }
+    let rw = raw_vis_dist[px.y * dims.x + px.x];
+    if ((rw & 0x80000000u) == 0u) {
+      continue;
+    }
+    if (sun_raw_vsm_unqualified(rw)) {
+      any_vsm_pending = true;
+    } else if (leader_sub >= 4u) {
+      leader_sub = sub;
+      leader_px = px;
+      leader_raw = rw;
+    }
+  }
+
+  if (any_vsm_pending) {
+    quad_cache_out[q_idx] = vec2u(0u, 0xffffffffu);
+    return;
+  }
+  if (leader_sub >= 4u) {
+    quad_cache_out[q_idx] = vec2u(0u, 0u);
+    return;
+  }
+
+  let pixel = leader_px;
+  let pixel_idx = pixel.y * dims.x + pixel.x;
+  let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
+  let cam_pos = settings.camera_position_exposure.xyz;
+  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+  let cam_dist = length(position - cam_pos);
+  ${rt2ReadWgsl}
+  let view_dir = native_safe_normal(cam_pos - position, geometry_normal);
+  let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
+  let source_mapped = ${independentSource && hasRt2 ? "sun_source_support_normal(pixel, mapped_normal, sun_params.sun_dir_tan.xyz)" : "mapped_normal"};
+  let mapped_face = select(source_mapped, -source_mapped, dot(source_mapped, view_dir) < 0.0);
+
+  let flags = sun_params.flags_frame.y;
+  let stbn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
+  let ray = sun_geometry_query_ray(position, sun_face, mapped_face, cam_dist, stbn, flags, ${hasRt2 ? "true" : "false"});
+  let ray_dir = ray.directionFar.xyz;
+  let ray_origin = ray.originNear.xyz;
+  var ray_t_min = sun_params.range_params.x;
+  var ray_t_max = ray.directionFar.w;
+
+  if (sun_params.trans_aabb_min.w >= 0.5) {
+    let inv_rd = vec3f(
+      select(1.0 / ray_dir.x, 1.0e12, abs(ray_dir.x) < 1.0e-8),
+      select(1.0 / ray_dir.y, 1.0e12, abs(ray_dir.y) < 1.0e-8),
+      select(1.0 / ray_dir.z, 1.0e12, abs(ray_dir.z) < 1.0e-8)
+    );
+    var t_enter = 3.4e38;
+    var t_leave = -1.0;
+    let cnt = wg_trans_cnt;
+    if (cnt > 0u) {
+      for (var bi = 0u; bi < cnt; bi++) {
+        let tb0 = (wg_trans_min[bi] - ray_origin) * inv_rd;
+        let tb1 = (wg_trans_max[bi] - ray_origin) * inv_rd;
+        let be = max(max(min(tb0.x, tb1.x), min(tb0.y, tb1.y)), min(tb0.z, tb1.z));
+        let bl = min(min(max(tb0.x, tb1.x), max(tb0.y, tb1.y)), max(tb0.z, tb1.z));
+        if (be <= bl && bl >= ray_t_min && be <= ray_t_max) {
+          t_enter = min(t_enter, be);
+          t_leave = max(t_leave, bl);
+        }
+      }
+    } else {
+      let t0_b = (sun_params.trans_aabb_min.xyz - vec3f(0.05) - ray_origin) * inv_rd;
+      let t1_b = (sun_params.trans_aabb_max.xyz + vec3f(0.05) - ray_origin) * inv_rd;
+      t_enter = max(max(min(t0_b.x, t1_b.x), min(t0_b.y, t1_b.y)), min(t0_b.z, t1_b.z));
+      t_leave = min(min(max(t0_b.x, t1_b.x), max(t0_b.y, t1_b.y)), max(t0_b.z, t1_b.z));
+    }
+    if (t_leave < ray_t_min || t_enter > ray_t_max || t_enter > t_leave) {
+      raw_vis_dist[pixel_idx] = leader_raw & 0x7fffffffu;
+      raw_tint_out[pixel_idx] = 0xffffffffu;
+      quad_cache_out[q_idx] = vec2u(
+        0x00ffffffu | ((4u | leader_sub) << 24u),
+        pack2x16float(vec2f(SUN_NO_HIT_DIST, reverse_z))
+      );
+      return;
+    }
+    ray_t_min = max(ray_t_min, t_enter);
+    ray_t_max = min(ray_t_max, t_leave);
+  }
+
+  let tr = sh_trace_shadow_ray(
+    ray_origin,
+    ray_dir,
+    ray_t_min,
+    ray_t_max,
+    sun_face,
+    select(0.0, 0.015, is_translucent),
+    ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
+    lid
+  );
+  if (tr.w < 0.0) {
+    quad_cache_out[q_idx] = vec2u(0u, 0xffffffffu);
+    return;
+  }
+
+  let tr_rgb = clamp(tr.xyz, vec3f(0.0), vec3f(1.0));
+  let cwbvh_luma = max(tr_rgb.x, max(tr_rgb.y, tr_rgb.z));
+  let final_tint = select(vec3f(1.0), tr_rgb / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);
+  let final_vis = cwbvh_luma * sun_unpack_raw_vis(leader_raw);
+  let final_dist = min(tr.w, sun_unpack_raw_dist(leader_raw));
+  raw_vis_dist[pixel_idx] = sun_pack_raw(final_vis, final_dist, false);
+  raw_tint_out[pixel_idx] = pack4x8unorm(vec4f(final_tint, 1.0));
+  quad_cache_out[q_idx] = vec2u(
+    (pack4x8unorm(vec4f(tr_rgb, 0.0)) & 0x00ffffffu) | ((4u | leader_sub) << 24u),
+    pack2x16float(vec2f(clamp(tr.w, 0.0, SUN_NO_HIT_DIST), reverse_z))
+  );
+}
+`, partial);
+}
+
+/**
+ * Wave 7F Adaptive 2x2 Quad Transmissive Resolver & Edge Compactor (`SunShadow/Cwbvh8TransResolve`,
+ * WG 64 = 1 tile per WG, indirect @ tile_indirect + 16):
+ * Resolves smooth glass-interior pixels directly from the 6x6 LDS quad cache (0 extra rays!)
+ * while compacting boundary/frameless-edge/curved-lens/depth-discontinuity pixels into a flat
+ * 64-lane refine queue (`dilated_meta` reused as Stage-2 scratch) for 100% full-res exact tracing.
+ */
+export function sunShadowCwbvh8TransResolveWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var contact_depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> sun_params: SunShadowV2Params;
+@group(0) @binding(3) var<storage, read> active_tiles: array<u32>;
+@group(0) @binding(4) var<storage, read> tile_flags: array<u32>;
+@group(0) @binding(5) var<storage, read> quad_cache: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> raw_vis_dist: array<u32>;
+@group(0) @binding(7) var<storage, read_write> raw_tint_out: array<u32>;
+@group(0) @binding(8) var<storage, read_write> refine_pixels_out: array<u32>;
+@group(0) @binding(9) var<storage, read_write> refine_indirect: array<atomic<u32>>;
+
+var<workgroup> wg_nbr_trans_mask: u32;
+var<workgroup> wg_quad: array<vec2u, 36>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let compact_idx = sun_compact_group_index(wg_id, wg_count);
+  let eligible = active_tiles[1u];
+  let max_tiles = sun_params.flags_frame.z;
+  if (eligible > max_tiles || compact_idx >= eligible) {
+    return;
+  }
+  let tile_idx_in = SUN_ACTIVE_HEADER_WORDS + max_tiles + compact_idx;
+  if (tile_idx_in >= arrayLength(&active_tiles)) {
+    return;
+  }
+  let packed_tile = active_tiles[tile_idx_in];
+  let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let dims = settings.dimensions.xy;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  let tiles_y = (dims.y + 7u) >> 3u;
+
+  if (lid == 0u) {
+    var mask = 0u;
+    let tx_i = i32(tile_xy.x);
+    let ty_i = i32(tile_xy.y);
+    for (var dy = -1; dy <= 1; dy++) {
+      let ny = ty_i + dy;
+      if (ny < 0 || ny >= i32(tiles_y)) {
+        continue;
+      }
+      for (var dx = -1; dx <= 1; dx++) {
+        let nx = tx_i + dx;
+        if (nx < 0 || nx >= i32(tiles_x)) {
+          continue;
+        }
+        let nidx = u32(ny) * tiles_x + u32(nx);
+        if (nidx < max_tiles && (tile_flags[nidx] & 64u) != 0u) {
+          mask |= 1u << u32((dy + 1) * 3 + (dx + 1));
+        }
+      }
+    }
+    wg_nbr_trans_mask = mask;
+  }
+  let nbr_mask = workgroupUniformLoad(&wg_nbr_trans_mask);
+
+  let q_dims = (dims + vec2u(1u)) >> vec2u(1u);
+  if (lid < 36u) {
+    let bx = lid % 6u;
+    let by = lid / 6u;
+    let nx = select(select(0, 1, bx == 5u), -1, bx == 0u);
+    let ny = select(select(0, 1, by == 5u), -1, by == 0u);
+    let nbr_bit = 1u << u32((ny + 1) * 3 + (nx + 1));
+    let qx = i32(tile_xy.x * 4u) + i32(bx) - 1;
+    let qy = i32(tile_xy.y * 4u) + i32(by) - 1;
+    var qv = vec2u(0u, 0u);
+    if ((nbr_mask & nbr_bit) != 0u && qx >= 0 && qy >= 0 && u32(qx) < q_dims.x && u32(qy) < q_dims.y) {
+      qv = quad_cache[u32(qy) * q_dims.x + u32(qx)];
+    }
+    wg_quad[lid] = qv;
+  }
+  workgroupBarrier();
+
+  let lx = lid & 7u;
+  let ly = lid >> 3u;
+  let pixel = tile_xy * 8u + vec2u(lx, ly);
+  if (any(pixel >= dims)) {
+    return;
+  }
+  let pixel_idx = pixel.y * dims.x + pixel.x;
+  let qlx = lx >> 1u;
+  let qly = ly >> 1u;
+  let q_slot = (qly + 1u) * 6u + (qlx + 1u);
+  let q_c = wg_quad[q_slot];
+  let tag_c = q_c.x >> 24u;
+  let my_sub = (lx & 1u) | ((ly & 1u) << 1u);
+  let raw_w = raw_vis_dist[pixel_idx];
+
+  if ((raw_w & 0x80000000u) == 0u) {
+    if (tag_c < 4u || my_sub != (tag_c & 3u)) {
+      raw_tint_out[pixel_idx] = 0xffffffffu;
+    }
+    return;
+  }
+
+  let route_tile = tile_xy.y * tiles_x + tile_xy.x;
+  let route_offset = sun_typed_lane_offset(route_tile, max_tiles, lid, false);
+  let route_trans = route_offset < arrayLength(&active_tiles) &&
+    ((active_tiles[route_offset] & (1u << (lid & 31u))) != 0u);
+  if (!route_trans || sun_raw_vsm_unqualified(raw_w)) {
+    raw_tint_out[pixel_idx] = 0xffffffffu;
+    return;
+  }
+
+  var quad_smooth = tag_c >= 4u && q_c.y != 0xffffffffu;
+  var tr_c = vec3f(1.0);
+  var dist_c = SUN_NO_HIT_DIST;
+  if (quad_smooth) {
+    tr_c = unpack4x8unorm(q_c.x).rgb;
+    let drz_c = unpack2x16float(q_c.y);
+    dist_c = drz_c.x;
+    let rz_c = drz_c.y;
+    let rz_p = textureLoad(contact_depth, vec2i(pixel), 0);
+    if (abs(rz_p - rz_c) > max(rz_c * 0.04, 1.0e-4)) {
+      quad_smooth = false;
+    }
+    if (quad_smooth) {
+      let has_attenuation = any(tr_c < vec3f(0.985));
+      let n0 = wg_quad[q_slot - 1u];
+      let n1 = wg_quad[q_slot + 1u];
+      let n2 = wg_quad[q_slot - 6u];
+      let n3 = wg_quad[q_slot + 6u];
+      for (var k = 0u; k < 4u; k++) {
+        let qn = select(select(n0, n1, k == 1u), select(n2, n3, k == 3u), k >= 2u);
+        if (qn.y == 0xffffffffu) {
+          quad_smooth = false;
+          break;
+        }
+        if ((qn.x >> 24u) < 4u) {
+          if (has_attenuation) {
+            quad_smooth = false;
+            break;
+          }
+        } else {
+          let tr_n = unpack4x8unorm(qn.x).rgb;
+          if (any(abs(tr_n - tr_c) > vec3f(0.016))) {
+            quad_smooth = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (quad_smooth) {
+    let cwbvh_luma = max(tr_c.x, max(tr_c.y, tr_c.z));
+    let final_tint = select(vec3f(1.0), tr_c / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);
+    let final_vis = cwbvh_luma * sun_unpack_raw_vis(raw_w);
+    let final_dist = min(dist_c, sun_unpack_raw_dist(raw_w));
+    raw_vis_dist[pixel_idx] = sun_pack_raw(final_vis, final_dist, false);
+    raw_tint_out[pixel_idx] = pack4x8unorm(vec4f(final_tint, 1.0));
+  } else {
+    let rslot = atomicAdd(&refine_indirect[3u], 1u);
+    if (rslot < arrayLength(&refine_pixels_out)) {
+      refine_pixels_out[rslot] = pixel_idx;
+      if ((rslot & 63u) == 0u) {
+        sun_indirect_bump_group(&refine_indirect, 0u, rslot >> 6u, sun_params.dispatch_limits.x);
+      }
+    }
+  }
+}
+`;
+}
+
+/**
+ * Wave 7F Flat-64 Adaptive Transmissive Boundary Refiner (`SunShadow/Cwbvh8TransRefine`,
+ * WG 64 100%-active compacted pixels, indirect @ tile_indirect + 48):
+ * Traces exact full-res `transOnly` CWBVH-8 rays strictly on boundary/edge/curved-glass/depth-seam
+ * pixels compacted by `Cwbvh8TransResolve`.
+ */
+export function sunShadowCwbvh8TransRefineWgsl(
+  hasRt2 = true,
+  independentSource = false,
+  partial = false
+): string {
+  const rt2ReadWgsl = hasRt2
+    ? /* wgsl */ `
+  let rt2_xy = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  let rt2_y = rt2_xy.y;
+  let is_translucent = (rt2_y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
+  let geometry_normal = deferred_unpack_oct8((rt2_y >> 8u) & 0xffffu);
+  let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2_xy.x));
+`
+    : /* wgsl */ `
+  let is_translucent = false;
+  let geometry_normal = sun_reconstruct_normal_2tap(pixel, dims, position, cam_pos, contact_depth, settings.inverse_view_projection);
+  let mapped_normal = geometry_normal;
+`;
+  return giMissingLeafFeedbackWgsl(/* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${SUN_SHADOW_V2_COMMON_WGSL}
+${SUN_SHADOW_COMPACT_LIST_WGSL}
+${hasRt2 ? "" : SUN_SHADOW_NORMAL_2TAP_WGSL}
+${giCwbvh8ShadowInlineWgsl(true, 64, 1, true, true, true, false, false, undefined, false, false, false, false, false, 1, partial, true)}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+${hasRt2 ? "@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;" : ""}
+${independentSource && hasRt2 ? SUN_INDEPENDENT_SOURCE_SUPPORT_WGSL : ""}
+@group(0) @binding(2) var contact_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> sun_params: SunShadowV2Params;
+${SUN_SHADOW_PARAMS_QUERY_WGSL}
+@group(0) @binding(4) var<storage, read> refine_pixels: array<u32>;
+@group(0) @binding(5) var<storage, read_write> raw_vis_dist: array<u32>;
+@group(0) @binding(6) var<storage, read_write> raw_tint_out: array<u32>;
+@group(0) @binding(7) var<storage, read> refine_indirect: array<u32>;
+
+var<workgroup> wg_trans_min: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_max: array<vec3f, ${SUN_SHADOW_V2_MAX_TRANS_BOXES}>;
+var<workgroup> wg_trans_cnt: u32;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(num_workgroups) wg_count: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let box_cnt = select(
+    0u,
+    min(bitcast<u32>(sun_params.trans_aabb_max.w), ${SUN_SHADOW_V2_MAX_TRANS_BOXES}u),
+    sun_params.trans_aabb_min.w >= 0.5
+  );
+  if (lid < box_cnt) {
+    wg_trans_min[lid] = sun_params.trans_boxes[lid * 2u].xyz - vec3f(0.05);
+    wg_trans_max[lid] = sun_params.trans_boxes[lid * 2u + 1u].xyz + vec3f(0.05);
+  }
+  if (lid == 0u) {
+    wg_trans_cnt = box_cnt;
+  }
+  workgroupBarrier();
+
+  let flat_idx = sun_compact_group_index(wg_id, wg_count) * 64u + lid;
+  let refine_cnt = min(refine_indirect[3u], arrayLength(&refine_pixels));
+  if (flat_idx >= refine_cnt) {
+    return;
+  }
+  let pixel_idx = refine_pixels[flat_idx];
+  let dims = settings.dimensions.xy;
+  let pixel = vec2u(pixel_idx % dims.x, pixel_idx / dims.x);
+  if (any(pixel >= dims)) {
+    return;
+  }
+  let raw_w = raw_vis_dist[pixel_idx];
+  if ((raw_w & 0x80000000u) == 0u) {
+    return;
+  }
+
+  let reverse_z = textureLoad(contact_depth, vec2i(pixel), 0);
+  let cam_pos = settings.camera_position_exposure.xyz;
+  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+  let cam_dist = length(position - cam_pos);
+  ${rt2ReadWgsl}
+  let view_dir = native_safe_normal(cam_pos - position, geometry_normal);
+  let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
+  let source_mapped = ${independentSource && hasRt2 ? "sun_source_support_normal(pixel, mapped_normal, sun_params.sun_dir_tan.xyz)" : "mapped_normal"};
+  let mapped_face = select(source_mapped, -source_mapped, dot(source_mapped, view_dir) < 0.0);
+
+  let flags = sun_params.flags_frame.y;
+  let stbn = sun_stbn_2d(pixel, sun_params.flags_frame.x);
+  let ray = sun_geometry_query_ray(position, sun_face, mapped_face, cam_dist, stbn, flags, ${hasRt2 ? "true" : "false"});
+  let ray_dir = ray.directionFar.xyz;
+  let ray_origin = ray.originNear.xyz;
+  var ray_t_min = sun_params.range_params.x;
+  var ray_t_max = ray.directionFar.w;
+
+  if (sun_params.trans_aabb_min.w >= 0.5) {
+    let inv_rd = vec3f(
+      select(1.0 / ray_dir.x, 1.0e12, abs(ray_dir.x) < 1.0e-8),
+      select(1.0 / ray_dir.y, 1.0e12, abs(ray_dir.y) < 1.0e-8),
+      select(1.0 / ray_dir.z, 1.0e12, abs(ray_dir.z) < 1.0e-8)
+    );
+    var t_enter = 3.4e38;
+    var t_leave = -1.0;
+    let cnt = wg_trans_cnt;
+    if (cnt > 0u) {
+      for (var bi = 0u; bi < cnt; bi++) {
+        let tb0 = (wg_trans_min[bi] - ray_origin) * inv_rd;
+        let tb1 = (wg_trans_max[bi] - ray_origin) * inv_rd;
+        let be = max(max(min(tb0.x, tb1.x), min(tb0.y, tb1.y)), min(tb0.z, tb1.z));
+        let bl = min(min(max(tb0.x, tb1.x), max(tb0.y, tb1.y)), max(tb0.z, tb1.z));
+        if (be <= bl && bl >= ray_t_min && be <= ray_t_max) {
+          t_enter = min(t_enter, be);
+          t_leave = max(t_leave, bl);
+        }
+      }
+    } else {
+      let t0_b = (sun_params.trans_aabb_min.xyz - vec3f(0.05) - ray_origin) * inv_rd;
+      let t1_b = (sun_params.trans_aabb_max.xyz + vec3f(0.05) - ray_origin) * inv_rd;
+      t_enter = max(max(min(t0_b.x, t1_b.x), min(t0_b.y, t1_b.y)), min(t0_b.z, t1_b.z));
+      t_leave = min(min(max(t0_b.x, t1_b.x), max(t0_b.y, t1_b.y)), max(t0_b.z, t1_b.z));
+    }
+    if (t_leave < ray_t_min || t_enter > ray_t_max || t_enter > t_leave) {
+      raw_vis_dist[pixel_idx] = raw_w & 0x7fffffffu;
+      raw_tint_out[pixel_idx] = 0xffffffffu;
+      return;
+    }
+    ray_t_min = max(ray_t_min, t_enter);
+    ray_t_max = min(ray_t_max, t_leave);
+  }
+
+  let tr = sh_trace_shadow_ray(
+    ray_origin,
+    ray_dir,
+    ray_t_min,
+    ray_t_max,
+    sun_face,
+    select(0.0, 0.015, is_translucent),
+    ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,
+    lid
+  );
+  if (tr.w < 0.0) {
+    return;
+  }
+
+  let tr_rgb = clamp(tr.xyz, vec3f(0.0), vec3f(1.0));
+  let cwbvh_luma = max(tr_rgb.x, max(tr_rgb.y, tr_rgb.z));
+  let final_tint = select(vec3f(1.0), tr_rgb / max(cwbvh_luma, 1.0e-4), cwbvh_luma > 1.0e-4);
+  let final_vis = cwbvh_luma * sun_unpack_raw_vis(raw_w);
+  let final_dist = min(tr.w, sun_unpack_raw_dist(raw_w));
+  raw_vis_dist[pixel_idx] = sun_pack_raw(final_vis, final_dist, false);
+  raw_tint_out[pixel_idx] = pack4x8unorm(vec4f(final_tint, 1.0));
+}
+`, partial);
 }

@@ -496,10 +496,11 @@ fn vsm_sample_primary_smrt(origin:vec3f,direction:vec3f,nearT:f32,farT:f32,
     }
   }
 
-  // Stage B: Compact 4-6 step VSM heightfield march along the 1-SPP disk ray.
+  // Stage B: Compact 4-step VSM heightfield march along the 1-SPP disk ray
+  // (STBN jitter + 8-frame temporal accumulation = 32 stratified depth samples along 28m).
   // Tracks active page at the resolved (cachedPage.level, cachedPage.mip) so coarse fallback
   // pages stay cached across all steps without re-querying the descriptor table.
-  let steps=u32(clamp(ceil(span/6.0),4.0,6.0));
+  let steps=4u;
   var prevRay=rayStart;var prevT=effNearT;
   var sawMissing=false;
   var lastCoord=vec2i(-1);var lastSlot=vec2u(0xffffffffu);var lastLevel=0xffffffffu;var lastMip=0xffffffffu;

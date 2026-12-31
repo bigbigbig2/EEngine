@@ -4217,27 +4217,31 @@ export function giCwbvh8ShadowInlineWgsl(
   leanOpaque=false,
   strictStraight=false,
   bankCount=1,
-  hasMissingSubtrees=true
+  hasMissingSubtrees=true,
+  transOnly=false
 ): string {
   if(strictStraight&&(wantHitDist||hasBackBias||tileCandidates||opaqueWitness))throw new Error("Strict straight NEE is a visibility-only exact segment");
   if(leanOpaque&&(transmissive||tileCandidates||withWpo||!wantHitDist))throw new Error("Lean opaque nearest requires the exact scalar nontransmissive profile");
+  if(transOnly&&(!transmissive||tileCandidates||withWpo||strictStraight||opaqueWitness||leanOpaque))throw new Error("Trans-only shadow inline requires transmissive profile without opaque/WPO/tile candidates");
   if(tileCandidates&&(transmissive||!wantHitDist||!hasBackBias||wgSize!==64))throw new Error("Tile candidate route only supports exact opaque sun nearest queries");
   if(opaqueWitness&&(wantHitDist||hasBackBias))throw new Error("Opaque RGB witness requires a visibility-only exact interval");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
-  const ldsReplay = leanOpaque || effectiveStackDepth >= 8;
+  const ldsReplay = leanOpaque || transOnly || effectiveStackDepth >= 8;
   const fullyBlocked = transmissive ? "all(transmittance == vec3f(0.0))" : "transmittance == 0.0";
   const zeroTransmittance = transmissive ? "vec3f(0.0)" : "0.0";
-  // Turing-optimal 2.00 KiB LDS layout for opaque (`6 * 64 * 4 = 1536 B` stack + `2 * 64 * 4 = 512 B` TLAS ctx):
+  // Turing-optimal 2.00 KiB LDS layout for opaque & transOnly (`6 * 64 * 4 = 1536 B` stack + `2 * 64 * 4 = 512 B` TLAS ctx):
   //   0: tlasNode (bits 0..19) | topSteps (bits 20..31)
   //   1: tlasBitstack
-  //   2..4 (transmissive only): glassEnterT, glassExitT, gCos
+  //   2..4 (general transmissive only; transOnly keeps glassEnterT/ExitT/gCos in registers for 2x occupancy!):
   // Keeping `localInvDir` & `instPacked` in registers avoids per-node LDS loads AND halves LDS from 4 KiB -> 2 KiB,
   // doubling Turing SM block occupancy while preserving the full 32 KiB L1 cache for CWBVH-8 node/tri gathers!
   const tintSlab=transmissive&&!strictStraight;
-  const ctxSlots = tintSlab ? 5 : 2;
+  const glassInRegs = tintSlab && transOnly;
+  const ctxSlots = tintSlab && !glassInRegs ? 5 : 2;
   const glassEnterSlot = 2;
   const glassExitSlot = 3;
   const glassCosSlot = 4;
+  const effAlphaOmm = hasAlphaOmm && !transOnly;
   const fresnelHelper = tintSlab
     ? /* wgsl */ `
 fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
@@ -4251,13 +4255,34 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
 }
 `
     : "";
-  const glassInit = tintSlab
+  const glassInit = glassInRegs
+    ? /* wgsl */ `
+                regGlassEnterT = -1.0;
+                regGlassExitT = -1.0;
+                regGlassCos = vec2f(1.0, 1.0);`
+    : tintSlab
     ? /* wgsl */ `
                 wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
                 wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid] = bitcast<u32>(-1.0);
                 wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid] = pack2x16float(vec2f(1.0, 1.0));`
     : "";
-  const glassHitTrack = strictStraight ? "return vec4f(0.0);" : tintSlab
+  const glassHitTrack = strictStraight ? "return vec4f(0.0);" : glassInRegs
+    ? /* wgsl */ `
+        let nLocal = normalize(cross(e1, e2));
+        let cosInc = abs(dot(nLocal, localDir)) * localInvLen;
+        ${wantHitDist ? "bestHitDist = min(bestHitDist, h.x);" : ""}
+        if (regGlassEnterT < 0.0 || h.x < regGlassEnterT) {
+          if (regGlassEnterT >= 0.0 && (regGlassExitT < 0.0 || regGlassEnterT > regGlassExitT)) {
+            regGlassExitT = regGlassEnterT;
+            regGlassCos.y = regGlassCos.x;
+          }
+          regGlassEnterT = h.x;
+          regGlassCos.x = cosInc;
+        } else if (regGlassExitT < 0.0 || h.x > regGlassExitT) {
+          regGlassExitT = h.x;
+          regGlassCos.y = cosInc;
+        }`
+    : tintSlab
     ? /* wgsl */ `
         let nLocal = normalize(cross(e1, e2));
         let cosInc = abs(dot(nLocal, normalize(${withWpo ? "hitDirection" : "localDir"})));
@@ -4283,11 +4308,9 @@ fn sh_inline_fresnel_t(cosTheta: f32, ior: f32) -> f32 {
   const glassExitBlock = tintSlab
     ? /* wgsl */ `
       let ordinal = instPacked & 0x0fffffffu;
-      let instClassMask = (instPacked >> 28u) & 7u;
-      let glassEnterT = bitcast<f32>(wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid]);
-      if (instClassMask == ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u && glassEnterT >= 0.0) {
-        let glassExitT = bitcast<f32>(wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid]);
-        let gCos = unpack2x16float(wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid]);
+      ${glassInRegs ? "let glassEnterT = regGlassEnterT;" : `let instClassMask = (instPacked >> 28u) & 7u;\n      let glassEnterT = bitcast<f32>(wg_shi_ctx[${glassEnterSlot}u * ${wgSize}u + lid]);`}
+      if (${glassInRegs ? "glassEnterT >= 0.0" : `instClassMask == ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u && glassEnterT >= 0.0`}) {
+        ${glassInRegs ? "let glassExitT = regGlassExitT;\n        let gCos = regGlassCos;" : `let glassExitT = bitcast<f32>(wg_shi_ctx[${glassExitSlot}u * ${wgSize}u + lid]);\n        let gCos = unpack2x16float(wg_shi_ctx[${glassCosSlot}u * ${wgSize}u + lid]);`}
         let matSlot = shi_instances[ordinal].material_handle;
         var optSigmaIor = vec4f(0.0, 0.0, 0.0, 1.5);
         var rawSlab = 0.01;
@@ -4384,10 +4407,10 @@ fn gi_leaf_finite(value:f32)->bool{return (bitcast<u32>(value)&0x7f800000u)!=0x7
 ${GI_WATERTIGHT_WGSL}
 ` : ""}
 
-${hasAlphaOmm ? swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3") : ""}
+${effAlphaOmm ? swOmmEvalTriN3ForBufferWgsl("shi_omm_words", "shi_omm_eval_n3") : ""}
 
 ${tileCandidates ? giShadowTileCandidatesWgsl(wgSize) : ""}
-var<workgroup> wg_shi_stack: array<u32, ${wgSize * (leanOpaque?Math.max(8,effectiveStackDepth):effectiveStackDepth)}>;
+var<workgroup> wg_shi_stack: array<u32, ${wgSize * ((leanOpaque || transOnly)?Math.max(8,effectiveStackDepth):effectiveStackDepth)}>;
 var<workgroup> wg_shi_ctx: array<u32, ${wgSize * ctxSlots}>;${
     auditCounters
       ? `
@@ -4688,7 +4711,7 @@ fn sh_trace_shadow_ray(
   let origin = ${hasBackBias ? "rayOrigin + select(vec3f(0.0), -normalG * backBiasM, dot(rayDir, normalG) < 0.0)" : "rayOrigin"};
   // Respect caller's exact rayMask (e.g. SunShadow clears bit 2 when sun_ray_hits_trans_aabb == false so opaque
   // shadow rays never descend into transparent TLAS subtrees or load shi_optics).
-  let shOccMask = ${transmissive ? "(rayMask & 7u)" : "(rayMask & 3u)"};
+  let shOccMask = ${transOnly ? `${GI_CWBVH8_MASK_TRANSPARENT_TINT}u` : transmissive ? "(rayMask & 7u)" : "(rayMask & 3u)"};
   {
     let safeWDir = select(
       rayDir,
@@ -4717,6 +4740,7 @@ fn sh_trace_shadow_ray(
   var localOrigin = vec3f(0.0);
   var localDir = vec3f(0.0);
   var localInvDir = vec3f(1.0);
+  ${glassInRegs ? "var localInvLen = 1.0;\n  var regGlassEnterT = -1.0;\n  var regGlassExitT = -1.0;\n  var regGlassCos = vec2f(1.0, 1.0);" : ""}
   var bBounds = vec2f(0.0);
   var nodeGroup = 0u;
   var triGroup = 0u;
@@ -4781,7 +4805,14 @@ fn sh_trace_shadow_ray(
               let ordinal = topN.instance;
               if (ordinal >= arrayLength(&shi_instances) || ordinal >= arrayLength(&shi_instance_cwbvh) || ordinal >= arrayLength(&shi_transforms)) { return shi_unresolved_visibility(); }
               let srcFlags = shi_instances[ordinal].flags;
-              let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+              ${transOnly
+                ? `let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
+              let instClassMask = ${GI_CWBVH8_MASK_TRANSPARENT_TINT}u;
+              if (isTransparent &&
+                  (srcFlags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u &&
+                  (srcFlags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) != 0u) {
+                let alphaUnbacked = false;`
+                : `let isTransparent = (srcFlags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u;
               let isAlpha = (srcFlags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
               let instClassMask = select(
                 select(${GI_CWBVH8_MASK_OPAQUE}u, ${GI_CWBVH8_MASK_ALPHA_OMM}u, isAlpha),
@@ -4795,11 +4826,11 @@ fn sh_trace_shadow_ray(
                 var alphaUnbacked = false;
                 if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
                   alphaUnbacked = true;
-                  ${hasAlphaOmm ? `let ommLenTop = arrayLength(&shi_omm_words);
+                  ${effAlphaOmm ? `let ommLenTop = arrayLength(&shi_omm_words);
                   if (ommLenTop >= 4u && shi_omm_words[0u] == 0x4f4d4d33u && ordinal < min(shi_omm_words[1u], (ommLenTop - 2u) / 2u)) {
                     alphaUnbacked = shi_omm_words[2u + ordinal * 2u] > ommLenTop - 4u;
                   }` : ""}
-                }
+                }`}
                 if (!alphaUnbacked || ${wantHitDist ? "worldBox.x < unknownAlphaT" : "!(unknownAlphaT < 3.0e38)"}) {
                 let rootNode = shi_instance_cwbvh[ordinal].x;
                 let trMaskFlags = shi_transforms[ordinal].shardGenerationMaskFlags;
@@ -4830,6 +4861,7 @@ fn sh_trace_shadow_ray(
                     abs(localDir) < vec3f(1.0e-18)
                   );
                   localInvDir = vec3f(1.0) / safeDir;
+                  ${glassInRegs ? "localInvLen = inverseSqrt(max(dot(localDir, localDir), 1.0e-20));" : ""}
                   nodeGroup = (rootNode & 0x00ffffffu) | (1u << 24u);
                   triGroup = 0u;
                   outerTriGroup = 0u;
@@ -5017,7 +5049,9 @@ fn sh_trace_shadow_ray(
         if (h.w < 0.5) {
           continue;
         }
-        if (instClassMask == ${GI_CWBVH8_MASK_OPAQUE}u) {
+        ${transOnly
+          ? glassHitTrack
+          : `if (instClassMask == ${GI_CWBVH8_MASK_OPAQUE}u) {
           ${wantHitDist
             ? `bestHitDist = min(bestHitDist, h.x);
           transmittance = ${zeroTransmittance};
@@ -5026,7 +5060,7 @@ fn sh_trace_shadow_ray(
             : `${opaqueWitness?`if((shi_instances[ordinal].flags&${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u)==0u){shi_opaque_witness=vec2u(ordinal,(clusterIdx<<7u)|origLane);}`:""}return vec4f(0.0);`}
         }
         if (instClassMask == ${GI_CWBVH8_MASK_ALPHA_OMM}u) {
-          var ommState = 3u;${hasAlphaOmm ? `
+          var ommState = 3u;${effAlphaOmm ? `
           let origTriIdx = shi_v5_cluster_orig_tri(0u, shi_limits.z, clusterIdx, origLane);
           if (origTriIdx == 0xffffffffu) { return shi_unresolved_visibility(); }
           var ommBase = 0xffffffffu;
@@ -5053,7 +5087,7 @@ fn sh_trace_shadow_ray(
             ${wantHitDist ? "bBounds.y = min(bBounds.y, unknownAlphaT);" : "triGroup = 0u; outerTriGroup = 0u; outerSp = 0u; nodeGroup = 0u; sp = 0u; replayActive = false; break;"}
           }
           continue;
-        }${glassHitTrack}
+        }${glassHitTrack}`}
       }
     } else if (nodeGroup >= 0x01000000u) {
       if (blasSteps >= arrayLength(&shi_cwbvh8_nodes)) {

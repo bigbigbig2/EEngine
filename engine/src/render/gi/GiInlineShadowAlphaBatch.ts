@@ -136,10 +136,12 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
    * Capacity counts requests, not workgroups, and caller supplies the maximum
    * per unit. A new larger argument buffer retires behind the command fence. */
   partition(command: GPUCommandContext, domain: number, unitWidth: number,
-    maxRequestsPerUnit: number, countSource?: GPUBuffer, countWord=0): GiInlineShadowAlphaPartition {
+    maxRequestsPerUnit: number, countSource?: GPUBuffer, countWord=0, singleChunk=false): GiInlineShadowAlphaPartition {
     const device=this.device;
     const stride=Math.max(32,device.limits.minUniformBufferOffsetAlignment);
-    const cap=Math.floor(this.capacity/maxRequestsPerUnit/unitWidth)*unitWidth;
+    const cap=singleChunk
+      ? Math.ceil(domain/unitWidth)*unitWidth
+      : Math.floor(this.capacity/maxRequestsPerUnit/unitWidth)*unitWidth;
     if(!Number.isSafeInteger(domain)||domain<1||!Number.isSafeInteger(cap)||cap<unitWidth||unitWidth<1||
       maxRequestsPerUnit<1||(countSource!==undefined&&(countWord<0||countWord*4+4>countSource.size)))
       throw new RangeError("Inline exact alpha partition exceeds admitted domain");
