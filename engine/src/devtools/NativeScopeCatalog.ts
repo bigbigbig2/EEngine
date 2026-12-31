@@ -774,4 +774,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 403, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ClusteredLocalExt", domain: "gpu", role: "production" },
   { id: 404, owner: "DiaphragmDofPass", name: "Post/DiaphragmDoF", domain: "gpu", role: "production" },
   { id: 405, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment (Ext)", domain: "gpu", role: "production" },
+  { id: 406, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/LocalPunctualFast", domain: "gpu", role: "production" },
 ];

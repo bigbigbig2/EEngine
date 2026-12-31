@@ -7195,10 +7195,15 @@ export class Renderer {
       if (!bootstrapShading && (hasLit || scene.volumetrics.enabled)) {
         const publication = localLightPublication(environment.lights);
         const lightCount = publication.ids.length;
-        // Linear list (mode = 1, 0 GPU cluster dispatches) for <= 16 lights; 3D clustered frustum binning
-        // (mode = 2) for > 16 lights so dense multi-light scenes cull out-of-range lights per 32x32x24 cluster.
+        const fogNeedsLocalLights =
+          scene.volumetrics.volumes.length > 0 ||
+          (scene.volumetrics.heightFog.enabled &&
+            scene.volumetrics.heightFog.froxelEnabled &&
+            scene.volumetrics.heightFog.localLighting);
+        // Linear list (mode = 1, 0 GPU cluster dispatches) for <= 16 lights unless froxel media needs clusters;
+        // 3D clustered frustum binning (mode = 2) for > 16 lights or active froxel local lighting.
         const localLightMode: 0 | 1 | 2 =
-          lightCount === 0 ? 0 : lightCount <= 16 && !scene.volumetrics.enabled ? 1 : 2;
+          lightCount === 0 ? 0 : lightCount <= 16 && !fogNeedsLocalLights ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = 1;
@@ -7251,7 +7256,7 @@ export class Renderer {
           frameIndex,
           deviceEpoch: this.deviceEpoch,
           mode: localLightMode,
-          media: scene.volumetrics.enabled
+          media: fogNeedsLocalLights
         });
       }
       const weatherSnap = scene.weather.snapshot();

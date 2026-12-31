@@ -90,6 +90,43 @@ fn authored_independent_lambda(kind:u32, a2:f32, nDot:f32)->f32 {
   let a=inverseSqrt(t);
   return ((0.396*a-1.259)*a+1.0)/((2.181*a+3.535)*a);
 }
+fn authored_independent_specular_a2(
+  kind: u32,
+  glossy: vec3f,
+  a2: f32,
+  nGlossy: vec3f,
+  nv: f32,
+  v: vec3f,
+  l: vec3f
+) -> vec3f {
+  let nl = dot(nGlossy, l);
+  if (!any(glossy > vec3f(1.0e-5)) || (kind != 1u && kind != 2u) || nv <= 0.0 || nl <= 0.0 || a2 <= 2e-10) {
+    return vec3f(0.0);
+  }
+  let hv = v + l;
+  let h2 = dot(hv, hv);
+  if (!(h2 > 0.0)) {
+    return vec3f(0.0);
+  }
+  let h = hv * inverseSqrt(h2);
+  let nh = max(dot(nGlossy, h), 0.0);
+  if (nh <= 0.0) {
+    return vec3f(0.0);
+  }
+  let nh2 = min(nh * nh, 1.0);
+  // Evaluate the tangent norm directly, avoiding catastrophic cancellation
+  // of 1-NoH^2 at the true narrow authored .1-roughness highlight.
+  let tangent = h - nGlossy * nh;
+  let tangential2 = dot(tangent, tangent);
+  let denom = tangential2 + a2 * nh2;
+  let pi = 3.141592653589793;
+  var distribution = a2 / (pi * denom * denom);
+  if (kind == 2u) {
+    distribution = exp(-tangential2 / (nh2 * a2)) / (pi * a2 * nh2 * nh2);
+  }
+  let g = 1.0 / (1.0 + authored_independent_lambda(kind, a2, nv) + authored_independent_lambda(kind, a2, nl));
+  return glossy * (0.25 * distribution * g / nv);
+}
 fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughness:f32,
     nDiffuse:vec3f,nGlossy:vec3f,v:vec3f,l:vec3f)->AuthoredIndependentResponse {
   let pi=3.141592653589793;
@@ -97,80 +134,69 @@ fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughnes
   let ndv=dot(nDiffuse,v);
   let d=select(vec3f(0.0),diffuse*(ndl/pi),ndv>0.0);
   let nv=dot(nGlossy,v);
-  let nl=dot(nGlossy,l);
   let alpha=clamp(roughness,0.0,1.0)*clamp(roughness,0.0,1.0);
   let a2=alpha*alpha;
-  // A true delta is a sampling measure, never an artificially broadened eval.
-  if (!any(glossy > vec3f(1.0e-5)) || (kind!=1u && kind!=2u) || nv<=0.0 || nl<=0.0 || a2<=2e-10) {
-    return AuthoredIndependentResponse(d,vec3f(0.0));
-  }
-  let hv=v+l;
-  let h2=dot(hv,hv);
-  if !(h2>0.0) { return AuthoredIndependentResponse(d,vec3f(0.0)); }
-  let h=hv*inverseSqrt(h2);
-  let nh=max(dot(nGlossy,h),0.0);
-  if nh<=0.0 { return AuthoredIndependentResponse(d,vec3f(0.0)); }
-  let nh2=min(nh*nh,1.0);
-  // Evaluate the tangent norm directly, avoiding catastrophic cancellation
-  // of 1-NoH^2 at the true narrow authored .1-roughness highlight.
-  let tangent=h-nGlossy*nh;let tangential2=dot(tangent,tangent);
-  let denom=tangential2+a2*nh2;
-  var distribution=a2/(pi*denom*denom);
-  if kind==2u {
-    distribution=exp(-tangential2/(nh2*a2))/(pi*a2*nh2*nh2);
-  }
-  let g=1.0/(1.0+authored_independent_lambda(kind,a2,nv)+authored_independent_lambda(kind,a2,nl));
-  return AuthoredIndependentResponse(d,glossy*(0.25*distribution*g/nv));
+  return AuthoredIndependentResponse(d,authored_independent_specular_a2(kind,glossy,a2,nGlossy,nv,v,l));
 }
 // Exact closed-form diffuse disk + regime-matched Karis MRP / variance-convolved glossy sphere integral
 // (replaces legacy 24x2x8 = 384-tap numerical quadrature & 768-step bisection loop: 200x faster).
 fn authored_independent_directional_disk(kind:u32,diffuse:vec3f,glossy:vec3f,roughness:f32,
     nDiffuse:vec3f,nGlossy:vec3f,v:vec3f,lCentre:vec3f,angularRadius:f32)->AuthoredIndependentResponse {
-  if angularRadius<=0.0 {return authored_independent_directional(kind,diffuse,glossy,roughness,nDiffuse,nGlossy,v,lCentre);}
-  let radius=clamp(angularRadius,0.0,0.95);let sr=sin(radius);
-  let l=lCentre;let nv=dot(nGlossy,v);let nl=dot(nGlossy,l);
-  let dCentre=dot(nDiffuse,l);let dView=dot(nDiffuse,v)>0.0;
+  let r_clamped=clamp(roughness,0.0,1.0);
+  let baseAlphaRaw=r_clamped*r_clamped;
+  let nv=dot(nGlossy,v);
+  let dCentre=dot(nDiffuse,lCentre);
+  let dView=dot(nDiffuse,v)>0.0;
+  if (angularRadius<=0.0) {
+    let df0=select(vec3f(0.0),diffuse*(max(dCentre,0.0)*(1.0/3.141592653589793)),dView);
+    let sf0=authored_independent_specular_a2(kind,glossy,baseAlphaRaw*baseAlphaRaw,nGlossy,nv,v,lCentre);
+    return AuthoredIndependentResponse(df0,sf0);
+  }
+  let radius=clamp(angularRadius,0.0,0.95);
+  let sr=sin(radius);
+  let l=lCentre;
+  let nl=dot(nGlossy,l);
   // Exact closed-form horizon-clipped diffuse disk integral.
   var df=vec3f(0.0);
-  if dView {
-    if dCentre>=sr {
-      df=diffuse*(dCentre/3.141592653589793);
-    } else if dCentre > -sr && sr > 1e-6 {
+  if (dView) {
+    if (dCentre>=sr) {
+      df=diffuse*(dCentre*(1.0/3.141592653589793));
+    } else if (dCentre > -sr && sr > 1e-6) {
       let u=clamp(dCentre/sr,-1.0,1.0);
       let s1=sqrt(max(0.0,1.0-u*u));
-      let avgCos=(dCentre*(1.5707963267948966+asin(u)+u*s1)+0.6666666666666666*sr*s1*s1*s1)/3.141592653589793;
-      df=diffuse*(max(avgCos,0.0)/3.141592653589793);
+      let avgCos=(dCentre*(1.5707963267948966+asin(u)+u*s1)+0.6666666666666666*sr*s1*s1*s1)*(1.0/3.141592653589793);
+      df=diffuse*(max(avgCos,0.0)*(1.0/3.141592653589793));
     }
   }
   var sf=vec3f(0.0);
-  let baseAlpha=max(clamp(roughness,0.0,1.0)*clamp(roughness,0.0,1.0),1.0e-4);
-  if !any(glossy > vec3f(1.0e-5)) || (kind!=1u && kind!=2u) || nv<=0.0 || nl <= -sr || baseAlpha*baseAlpha<=2e-10 {
+  let baseAlpha=max(baseAlphaRaw,1.0e-4);
+  let baseA2=baseAlpha*baseAlpha;
+  if (!any(glossy > vec3f(1.0e-5)) || (kind!=1u && kind!=2u) || nv<=0.0 || nl <= -sr || baseA2<=2e-10) {
     return AuthoredIndependentResponse(df,sf);
   }
   let rhoH=0.5*radius;
   let mrpT=smoothstep(0.35*baseAlpha,1.15*baseAlpha,rhoH);
   var lSpec=l;
   var mrpNorm=1.0;
-  if mrpT>1.0e-4 {
+  if (mrpT>1.0e-4) {
     let sinR=sin(radius*mrpT);
     let rVec=reflect(-v,nGlossy);
     let c2r=max(dot(l,rVec),0.0)*rVec-l;
     let c2rLen=length(c2r);
     let lCand=l+c2r*clamp(sinR/max(c2rLen,1.0e-6),0.0,1.0);
     let lLen2=dot(lCand,lCand);
-    if lLen2>1.0e-12 {
+    if (lLen2>1.0e-12) {
       lSpec=lCand*inverseSqrt(lLen2);
     }
     let hs=lSpec+v;
     let voH=saturate(dot(v,hs*inverseSqrt(max(dot(hs,hs),1.0e-12))));
-    let a2=baseAlpha*baseAlpha;
-    mrpNorm=a2/max(a2+mrpT*(rhoH*rhoH)/max(voH,0.05),1.0e-8);
+    mrpNorm=baseA2/max(baseA2+mrpT*(rhoH*rhoH)/max(voH,0.05),1.0e-8);
   }
-  let effAlpha=clamp(sqrt(baseAlpha*baseAlpha+(1.0-mrpT)*0.0625*radius*radius),1.0e-4,1.0);
-  let effRough=sqrt(effAlpha);
+  // Exact effAlpha^2 directly (eliminates 2 redundant nested sqrt()s that were immediately squared twice).
+  let effA2=clamp(baseA2+(1.0-mrpT)*0.0625*radius*radius,1.0e-8,1.0);
   let horizonVis=select(smoothstep(-sr,sr,nl),1.0,nl>=sr);
-  if dot(nGlossy,lSpec)>0.0 {
-    sf=authored_independent_directional(kind,vec3f(0.0),glossy,effRough,nDiffuse,nGlossy,v,lSpec).specular*(mrpNorm*horizonVis);
+  if (dot(nGlossy,lSpec)>0.0) {
+    sf=authored_independent_specular_a2(kind,glossy,effA2,nGlossy,nv,v,lSpec)*(mrpNorm*horizonVis);
   }
   return AuthoredIndependentResponse(df,sf);
 }
@@ -477,6 +503,97 @@ fn openpbr_dielectric_diffuse_trans(
   let e_ss = select(diff_f0*(e_ggx-fc)+vec3f(f90*fc),mix(vec3f(fc), vec3f(e_ggx), diff_f0),f90==1.0);
   let e_ms = e_ss * (vec3f(1.0) + diff_f0 * (1.0 / e_ggx - 1.0));
   return clamp(vec3f(1.0) - e_ms, vec3f(0.0), vec3f(1.0));
+}
+
+// Pixel-constant OpenPBR + EON direct lighting precomputation (hoisted out of per-light loops).
+struct OpenPbrDirectPrecomp {
+  diff_trans_pi: vec3f,
+  diel_w: f32,
+  f0_s: f32,
+  ior_eff: f32,
+  inv_one_minus_f0s: f32,
+  eon_af: f32,
+  eon_bf: f32,
+  eon_ms_coeff: vec3f,
+  has_eon: u32,
+}
+
+fn openpbr_direct_precompute(
+  diffuse: vec3f,
+  f0: vec3f,
+  f90: f32,
+  roughness: f32,
+  no_v: f32,
+  eon: f32
+) -> OpenPbrDirectPrecomp {
+  let dt = select(
+    vec3f(1.0),
+    openpbr_dielectric_diffuse_trans(f0, vec3f(0.0), no_v, roughness, false, false, f90),
+    f90 > 0.0
+  ) * 0.318309886183790671537767526745028724;
+  var diel_w = 0.0;
+  var f0_s = 0.04;
+  var ior_eff = 1.5;
+  var inv_om = 1.0 / 0.96;
+  if (!(f90 > 0.0 && all(f0 == vec3f(0.0)))) {
+    let source_peak = max(f0.r, max(f0.g, f0.b));
+    let f0_max = select(source_peak, min(source_peak / max(f90, 1e-38), 1.0), f90 > 0.0 && f90 < 1.0);
+    diel_w = 1.0 - smoothstep(0.08, 0.18, f0_max);
+    if (diel_w > 1.0e-4) {
+      f0_s = clamp(f0_max, 1.0e-5, 0.99);
+      let s = sqrt(f0_s);
+      ior_eff = (1.0 + s) / max(1.0 - s, 1.0e-4);
+      inv_om = 1.0 / max(1.0 - f0_s, 1.0e-4);
+    }
+  }
+  let r = clamp(eon, 0.0, 1.0);
+  var eon_af = 1.0;
+  var eon_bf = 0.0;
+  var eon_ms_coeff = vec3f(0.0);
+  var has_eon = 0u;
+  if (r > 1.0e-4) {
+    has_eon = 1u;
+    let c1 = 0.2877934092;
+    let c2 = 0.0725007729;
+    eon_af = 1.0 / (1.0 + c1 * r);
+    eon_bf = r * eon_af;
+    let e_v = eon_af + eon_bf * openpbr_eon_g(no_v);
+    let e_avg = eon_af + eon_bf * c2;
+    let rho = clamp(diffuse, vec3f(0.0), vec3f(1.0));
+    let rho_ms = (rho * rho * e_avg) / max(vec3f(1.0) - rho * (1.0 - e_avg), vec3f(1.0e-4));
+    eon_ms_coeff = rho_ms * ((1.0 - e_v) / max(1.0 - e_avg, 1.0e-5));
+  }
+  return OpenPbrDirectPrecomp(dt, diel_w, f0_s, ior_eff, inv_om, eon_af, eon_bf, eon_ms_coeff, has_eon);
+}
+
+fn F_OpenPBR_Direct_Precomp(f0: vec3f, f90: f32, vo_h: f32, pre: OpenPbrDirectPrecomp) -> vec3f {
+  let om = 1.0 - saturate(vo_h);
+  let om2 = om * om;
+  let f_cond = f0 + (vec3f(f90) - f0) * (om2 * om2 * om);
+  if (pre.diel_w <= 1.0e-4) {
+    return f_cond;
+  }
+  let f_exact = F_Dielectric_Exact(pre.ior_eff, vo_h);
+  let curve = saturate((f_exact - pre.f0_s) * pre.inv_one_minus_f0s);
+  let f_diel = f0 + (vec3f(f90) - f0) * curve;
+  return mix(f_cond, f_diel, pre.diel_w);
+}
+
+fn openpbr_eon_diffuse_brdf_pi_precomp(
+  albedo: vec3f,
+  no_l: f32,
+  no_v: f32,
+  lo_v: f32,
+  pre: OpenPbrDirectPrecomp
+) -> vec3f {
+  if (pre.has_eon == 0u) {
+    return albedo;
+  }
+  let s = lo_v - no_l * no_v;
+  let t = select(1.0, max(max(no_l, no_v), 1.0e-5), s > 0.0);
+  let ss = pre.eon_af + pre.eon_bf * (s / t);
+  let e_l = pre.eon_af + pre.eon_bf * openpbr_eon_g(no_l);
+  return max(albedo * ss + pre.eon_ms_coeff * (1.0 - e_l), vec3f(0.0));
 }
 
 // Heitz (2014) / Burley / Cycles Principled Anisotropic GGX (aspect = sqrt(1 - 0.9 * aniso)).

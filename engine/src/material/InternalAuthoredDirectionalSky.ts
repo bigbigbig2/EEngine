@@ -163,24 +163,20 @@ fn ee_authored_sky_lut_unpack_rgb9e5(w: u32) -> vec3f {
   return vec3f(f32(w & 511u), f32((w >> 9u) & 511u), f32((w >> 18u) & 511u)) * s;
 }
 
-fn ee_authored_sky_lut_le(
+fn ee_authored_sky_lut_le_cached(
   data: ptr<storage, array<u32>, read>,
   lut_base: u32,
+  sun: vec3f,
   wo: vec3f,
   n: vec3f,
   front: f32
 ) -> vec3f {
-  if (front != 0.0) {
+  if (front != 0.0 || lut_base == 0xffffffffu) {
     return vec3f(0.0);
   }
   let d = reflect(-wo, n);
   let b_raw = vec3f(d.x, -d.z, d.y);
   let b = b_raw * inverseSqrt(max(dot(b_raw, b_raw), 1.0e-12));
-  let sun = vec3f(
-    bitcast<f32>((*data)[lut_base]),
-    bitcast<f32>((*data)[lut_base + 1u]),
-    bitcast<f32>((*data)[lut_base + 2u])
-  );
   let ct = max(b.z, 0.00099999983);
   let cg = clamp(dot(sun, b), -1.0, 1.0);
   let fu = clamp(sqrt(ct) * 63.0, 0.0, 63.0);
@@ -196,6 +192,24 @@ fn ee_authored_sky_lut_le(
   let c01 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row1]);
   let c11 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row1 + 1u]);
   return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+fn ee_authored_sky_lut_le(
+  data: ptr<storage, array<u32>, read>,
+  lut_base: u32,
+  wo: vec3f,
+  n: vec3f,
+  front: f32
+) -> vec3f {
+  if (front != 0.0) {
+    return vec3f(0.0);
+  }
+  let sun = vec3f(
+    bitcast<f32>((*data)[lut_base]),
+    bitcast<f32>((*data)[lut_base + 1u]),
+    bitcast<f32>((*data)[lut_base + 2u])
+  );
+  return ee_authored_sky_lut_le_cached(data, lut_base, sun, wo, n, front);
 }
 `;
 }

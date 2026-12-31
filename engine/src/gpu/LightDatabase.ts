@@ -274,20 +274,28 @@ fn authored_rect_le(database:ptr<storage,array<u32>,read>,slot:u32,light:${RECT_
     return ee_authored_sky_le(database,base,wo,-light.direction,select(1.0,0.0,dot(wo,light.direction)>0.0));
 }
 
+fn authored_rect_lut_base(database: ptr<storage, array<u32>, read>, slot: u32) -> u32 {
+    let lookup = ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_lookup_address}u + slot / ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u;
+    if (lookup >= arrayLength(database)) {
+        return 0xffffffffu;
+    }
+    let page = (*database)[lookup];
+    if (page == 0xffffffffu) {
+        return 0xffffffffu;
+    }
+    let base = page + ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_header_words}u + (slot % ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u) * ${AUTHORED_SKY_LUT_WORDS}u;
+    if (base + ${AUTHORED_SKY_LUT_WORDS}u > arrayLength(database)) {
+        return 0xffffffffu;
+    }
+    return base;
+}
+
 fn authored_rect_le_fast(database: ptr<storage, array<u32>, read>, slot: u32, light: ${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref}, wo: vec3f) -> vec3f {
     if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u) == 0u) {
         return light.color;
     }
-    let lookup = ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_lookup_address}u + slot / ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u;
-    if (lookup >= arrayLength(database)) {
-        return vec3f(0.0);
-    }
-    let page = (*database)[lookup];
-    if (page == 0xffffffffu) {
-        return vec3f(0.0);
-    }
-    let base = page + ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_header_words}u + (slot % ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u) * ${AUTHORED_SKY_LUT_WORDS}u;
-    if (base + ${AUTHORED_SKY_LUT_WORDS}u > arrayLength(database)) {
+    let base = authored_rect_lut_base(database, slot);
+    if (base == 0xffffffffu) {
         return vec3f(0.0);
     }
     return ee_authored_sky_lut_le(database, base, wo, -light.direction, select(1.0, 0.0, dot(wo, light.direction) > 0.0));

@@ -431,6 +431,45 @@ fn ltc_build_view_tangent(normal: vec3f, view_dir: vec3f) -> vec3f {
   return normalize(cross(fallback, normal));
 }
 
+// 4-VGPR base-only LTC context (drops dead coat_m_xy/zw & base_atten=1.0 for lean Rect fast path).
+struct LtcBaseCtx {
+  inv_m_xy: u32,
+  inv_m_zw: u32,
+  spec_rg: u32,
+  spec_b_flags: u32, // low 16 = spec_b f16, bit 16 = ready, bit 17 = need_spec_full
+}
+
+fn ltc_base_ready(ctx: LtcBaseCtx) -> bool {
+  return (ctx.spec_b_flags & 0x10000u) != 0u;
+}
+fn ltc_base_need_spec_full(ctx: LtcBaseCtx) -> bool {
+  return (ctx.spec_b_flags & 0x20000u) != 0u;
+}
+fn ltc_base_inv_m(ctx: LtcBaseCtx) -> vec4f {
+  return vec4f(unpack2x16float(ctx.inv_m_xy), unpack2x16float(ctx.inv_m_zw));
+}
+fn ltc_base_spec_fresnel(ctx: LtcBaseCtx, f90: f32) -> vec3f {
+  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_flags & 0xffffu).x) * ltc_f90_scale(f90);
+}
+
+fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32) -> LtcBaseCtx {
+  let no_v = clamp(dot(n, v), 0.001, 1.0);
+  let ltc = ltc_sample_ggx(roughness, no_v);
+  let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
+  let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
+  let spec_f = (f0 * ltc.norm.x + vec3f(f90 * ltc.norm.y)) * ltc_ms;
+  let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
+  let inv_s = 1.0 / ltc_f90_scale(f90);
+  let b_lo = pack2x16float(vec2f(spec_f.b * inv_s, 0.0)) & 0xffffu;
+  let bits = 0x10000u | select(0u, 0x20000u, roughness < 0.78 || spec_f_max > 0.06);
+  return LtcBaseCtx(
+    pack2x16float(ltc.inv_m.xy),
+    pack2x16float(ltc.inv_m.zw),
+    pack2x16float(spec_f.rg * inv_s),
+    b_lo | bits
+  );
+}
+
 // Identical packed LTC context for the proven base/EON direct closure.
 // Do not decode the complete material merely to recover these two fields.
 fn ltc_prepare_base_pixel(n:vec3f, v:vec3f, roughness:f32, f0:vec3f,f90:f32) -> LtcPixelContext {
@@ -553,29 +592,78 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
 }
 
 // Exact 4-edge Stokes/Arvo vector irradiance sum V(P) for a rectangle in world space.
-// Independent of surface normal N; when all 4 corners lie above the pixel horizon,
-// diffuse irradiance is exactly dot(V(P), N) (zero branches in the 4-edge loop).
+// Factored cm/cp unrolled form eliminates 12 vector ops & the 3-way branch ladder per quad.
 fn ltc_eval_quad_vsum_world(
   d_center: vec3f,
   right_half: vec3f,
   up_half: vec3f
 ) -> vec3f {
-  let u_first = ltc_unit(d_center - right_half - up_half);
-  var u_prev = u_first;
-  var vsum = vec3f(0.0);
-  for (var e = 0u; e < 4u; e++) {
-    var u_next = u_first;
-    if (e == 0u) {
-      u_next = ltc_unit(d_center + right_half - up_half);
-    } else if (e == 1u) {
-      u_next = ltc_unit(d_center + right_half + up_half);
-    } else if (e == 2u) {
-      u_next = ltc_unit(d_center - right_half + up_half);
-    }
-    vsum += ltc_integrate_edge_vec(u_prev, u_next);
-    u_prev = u_next;
+  let cm = d_center - up_half;
+  let cp = d_center + up_half;
+  let u0 = ltc_unit(cm - right_half);
+  let u1 = ltc_unit(cm + right_half);
+  let u2 = ltc_unit(cp + right_half);
+  let u3 = ltc_unit(cp - right_half);
+  return
+    ltc_integrate_edge_vec(u0, u1) +
+    ltc_integrate_edge_vec(u1, u2) +
+    ltc_integrate_edge_vec(u2, u3) +
+    ltc_integrate_edge_vec(u3, u0);
+}
+
+// Hoisted diffuse LTC evaluator (reuses precomputed cz and n_span from culling test).
+fn ltc_eval_rect_diff_z(
+  d_center: vec3f,
+  right_half: vec3f,
+  up_half: vec3f,
+  normal: vec3f,
+  cz: f32,
+  n_span: f32,
+  behind: bool
+) -> f32 {
+  if (cz + n_span <= 0.0) {
+    return 0.0;
   }
-  return vsum;
+  let vsum = ltc_eval_quad_vsum_world(d_center, right_half, up_half);
+  let vz = dot(vsum, normal);
+  if (cz >= n_span) {
+    return clamp(select(vz, -vz, behind), 0.0, 1.0);
+  }
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
+}
+
+// Hoisted specular LTC evaluator (reuses pixel-constant (t1, t2) view tangent and precomputed cz/rz/uz).
+fn ltc_eval_rect_spec_basis(
+  d_center: vec3f,
+  right_half: vec3f,
+  up_half: vec3f,
+  cz: f32,
+  rz: f32,
+  uz: f32,
+  t1: vec3f,
+  t2: vec3f,
+  inv_m: vec4f,
+  behind: bool
+) -> f32 {
+  let cx = dot(d_center, t1);
+  let rx = dot(right_half, t1);
+  let ux = dot(up_half, t1);
+  let qcz = inv_m.z * cx + inv_m.w * cz;
+  let qrz = inv_m.z * rx + inv_m.w * rz;
+  let quz = inv_m.z * ux + inv_m.w * uz;
+  let z_span = abs(qrz) + abs(quz);
+  if (qcz + z_span <= 0.0) {
+    return 0.0;
+  }
+  let qc = vec3f(inv_m.x * cx + inv_m.y * cz, dot(d_center, t2), qcz);
+  let qr = vec3f(inv_m.x * rx + inv_m.y * rz, dot(right_half, t2), qrz);
+  let qu = vec3f(inv_m.x * ux + inv_m.y * uz, dot(up_half, t2), quz);
+  let vsum = ltc_eval_quad_vsum_world(qc, qr, qu);
+  let vz = vsum.z;
+  if (qcz >= z_span) {
+    return clamp(select(vz, -vz, behind), 0.0, 1.0);
+  }
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
 }
 
 // Linear-algebra 3-basis LTC evaluator: skips tangent basis construction completely for diffuse
