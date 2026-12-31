@@ -2515,26 +2515,28 @@ fn main(
         }
       } else if (kind == 0u) {
         let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+        let pr = max(s.radius, 0.0);
         if (!(s.distance > 0.0 && s.distance < 1.0e18)) {
           hits_tile = true;
         } else {
-          let mr = s.distance + max(s.radius, 0.0);
+          let mr = s.distance + pr;
           hits_tile = ml_aabb_dist2(s.position, bmin, bmax) < mr * mr;
         }
         if (hits_tile && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < local_shadow_cnt) {
           sh_bit = 1u << s.shadow_id;
           sh_id_t = s.shadow_id;
           sh_pos_t = s.position;
-          sh_rad_t = max(s.radius, 0.0);
+          sh_rad_t = pr;
         }
       } else {
         let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+        let sr = max(s.radius, 0.0);
         hits_tile = ml_spot_hits_aabb(s.position, s.direction, s.distance, s.radius, s.coneCos, bmin, bmax, bc, br);
         if (hits_tile && (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < local_shadow_cnt) {
           sh_bit = 1u << s.shadow_id;
           sh_id_t = s.shadow_id;
           sh_pos_t = s.position;
-          sh_rad_t = max(s.radius, 0.0);
+          sh_rad_t = sr;
         }
       }
       if (hits_tile) {
@@ -2631,7 +2633,10 @@ fn main(
       let tail_sh = select(0u, all_sh_mask, tile_total > 32u);
       let rect_sh_m = atomicLoad(&wg_vsm_rect_sh_mask) | tail_sh;
       let punc_sh_m = atomicLoad(&wg_vsm_punc_sh_mask) | tail_sh;
-      let common_hi = 0x80000000u | select(0u, 0x40000000u, tile_total > 32u) | ((min_slice & 63u) << 16u);
+      let common_hi =
+        0x80000000u |
+        select(0u, 0x40000000u, tile_total > 32u) |
+        ((min_slice & 63u) << 16u);
       det_vsm_vis[tm_off] = atomicLoad(&wg_vsm_rect_mask);
       det_vsm_vis[tm_off + 1u] = atomicLoad(&wg_vsm_punc_mask);
       det_vsm_vis[tm_off + 2u] = (rect_sh_m & 0xfffu) | common_hi;
@@ -2980,12 +2985,12 @@ fn main(
   let dims = settings.dimensions.xy;
   let np = dims.x * dims.y;
   let job_idx = (group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x) * 64u + lid;
-  let ref_count = min(det_exact_jobs[3u], np);
+  let ref_count = min(det_exact_jobs[${additive && puncOnly ? "11u" : "3u"}], np);
   if (job_idx >= ref_count) {
     return;
   }
   let exact_words = (np + 31u) >> 5u;
-  let list_idx = 8u + exact_words + job_idx;
+  let list_idx = 12u + exact_words + ${additive && puncOnly ? "np + " : ""}job_idx;
   if (list_idx >= arrayLength(&det_exact_jobs)) {
     return;
   }
@@ -3028,9 +3033,10 @@ fn main(
   }
   let tm_uniform = (tm1 & 0x80000000u) != 0u;
   let tm_has_tail = (tm1 & 0x40000000u) != 0u;
+  let tm_direct_all = (tm1 & 0x20000000u) != 0u;
   let eff_sh_mask = tm1 & 0xfffu;
   var wg_tile_range = LocalLightLookup(0u, 0u);
-  if (tm_uniform && mode == 2u) {
+  if (tm_uniform && !tm_direct_all && mode == 2u) {
     let c_tile_u = min(pixel >> vec2u(5u), local_parameters.grid.zw - vec2u(1u));
     let slice_u = (tm1 >> 16u) & 63u;
     let cluster_u = c_tile_u.x + (c_tile_u.y + slice_u * local_parameters.grid.w) * local_parameters.grid.z;
@@ -3167,9 +3173,10 @@ fn main(
     wg_fast_tm1 = tm1_init;
     let tm_unif_u = (tm1_init & 0x80000000u) != 0u;
     let tm_tail_u = (tm1_init & 0x40000000u) != 0u;
+    let tm_direct_u = (tm1_init & 0x20000000u) != 0u;
     var r_off_init = 0u;
     var r_cnt_init = 0u;
-    if (tm_unif_u && mode_u == 2u) {
+    if (tm_unif_u && !tm_direct_u && mode_u == 2u) {
       let c_tile_u = min(tile_xy >> vec2u(2u), local_parameters.grid.zw - vec2u(1u));
       let slice_u = (tm1_init >> 16u) & 63u;
       let cluster_u = c_tile_u.x + (c_tile_u.y + slice_u * local_parameters.grid.w) * local_parameters.grid.z;
@@ -3194,6 +3201,7 @@ fn main(
   let wg_tile_range = LocalLightLookup(workgroupUniformLoad(&wg_fast_range_off), workgroupUniformLoad(&wg_fast_range_cnt));
   let tm_uniform = (tm1 & 0x80000000u) != 0u;
   let tm_has_tail = (tm1 & 0x40000000u) != 0u;
+  let tm_direct_all = (tm1 & 0x20000000u) != 0u;
   let eff_sh_mask = tm1 & 0xfffu;`
       : ""
   }
@@ -3353,7 +3361,7 @@ fn main(
       }
       if (has_local_work) {
         var range = LocalLightLookup(0u, 0u);
-        if (mode == 2u) {
+        if (mode == 2u${localShadows ? " && !tm_direct_all" : ""}) {
           ${
             localShadows
               ? `if (tm_uniform) {
@@ -3372,7 +3380,7 @@ fn main(
           range = ml_local_lookup(cluster_idx);`
           }
         }
-        let total_local = local_light_receiver_count(range.count);
+        let total_local = ${localShadows ? "select(local_light_receiver_count(range.count), local_data.admitted, tm_direct_all)" : "local_light_receiver_count(range.count)"};
         ${
           localShadows
             ? `let eff_f_mask = select(0xffffffffu, tm0, tm_uniform);
@@ -3399,7 +3407,7 @@ fn main(
           }`
             : `for (var i = 0u; i < total_local; i++) {`
         }
-          let t = local_light_receiver_tuple(i, range.offset, range.count);
+          let t = ${localShadows ? "select(local_light_receiver_tuple(i, range.offset, range.count), local_light_all_tuple(i), tm_direct_all)" : "local_light_receiver_tuple(i, range.offset, range.count)"};
           let kind = t >> 24u;
           let slot = t & 0xffffffu;
           ml_geometric_vis = vec3f(1.0);
@@ -3857,9 +3865,11 @@ ${
   additive
     ? ""
     : `var<workgroup> wg_half_any_light: u32;
+var<workgroup> wg_half_has_punc: u32;
 var<workgroup> wg_ref_cnt: atomic<u32>;
 var<workgroup> wg_ext_cnt: atomic<u32>;
 var<workgroup> wg_ref_base: u32;
+var<workgroup> wg_ref_punc_base: u32;
 var<workgroup> wg_ext_base: u32;
 var<workgroup> wg_ref_px: array<u32, 256>;
 var<workgroup> wg_ext_px: array<u32, 256>;`
@@ -3925,9 +3935,10 @@ fn main(
     wg_half_tm1 = tm1_init;
     let tm_unif_u = (tm1_init & 0x80000000u) != 0u;
     let tm_tail_u = (tm1_init & 0x40000000u) != 0u;
+    let tm_direct_u = (tm1_init & 0x20000000u) != 0u;
     var r_off_init = 0u;
     var r_cnt_init = 0u;
-    if (tm_unif_u && mode_u == 2u) {
+    if (tm_unif_u && !tm_direct_u && mode_u == 2u) {
       let c_tile_u = min(group.xy >> vec2u(1u), local_parameters.grid.zw - vec2u(1u));
       let slice_u = (tm1_init >> 16u) & 63u;
       let cluster_u = c_tile_u.x + (c_tile_u.y + slice_u * local_parameters.grid.w) * local_parameters.grid.z;
@@ -3942,10 +3953,13 @@ fn main(
       additive
         ? ""
         : `let tm_any_tail = ((tm_rm | tm_pm) & 0x40000000u) != 0u;
-    wg_half_any_light = select(0u, 1u, dir_mask_init != 0u || (!all_st_u && abi_u && mode_u != 0u && (!tm_unif_u || (tm_r0 | tm_p0) != 0u || tm_any_tail)));`
+    wg_half_any_light = select(0u, 1u, dir_mask_init != 0u || (!all_st_u && abi_u && mode_u != 0u && (!tm_unif_u || (tm_r0 | tm_p0) != 0u || tm_any_tail)));
+    let tm_pm_unif = (tm_pm & 0x80000000u) != 0u;
+    let tm_pm_tail = (tm_pm & 0x40000000u) != 0u;
+    wg_half_has_punc = select(0u, 1u, dir_mask_init != 0u || (!all_st_u && abi_u && mode_u != 0u && (!tm_pm_unif || tm_p0 != 0u || tm_pm_tail)));`
     }`
         : `wg_half_has_work = select(0u, 1u, !all_st_u && abi_u && mode_u != 0u);
-    ${additive ? "" : "wg_half_any_light = select(0u, 1u, dir_mask_init != 0u || (!all_st_u && abi_u && mode_u != 0u));"}`
+    ${additive ? "" : "wg_half_any_light = select(0u, 1u, dir_mask_init != 0u || (!all_st_u && abi_u && mode_u != 0u));\n    wg_half_has_punc = wg_half_any_light;"}`
     }
   }
   workgroupBarrier();
@@ -3970,7 +3984,7 @@ fn main(
   let tile_s1_active = workgroupUniformLoad(&wg_half_s1_u) != 0u;
   let tile_eon_active = workgroupUniformLoad(&wg_half_eon_active) != 0u;
   let has_local_work = workgroupUniformLoad(&wg_half_has_work) != 0u;
-  ${additive ? "" : "let tile_any_light = workgroupUniformLoad(&wg_half_any_light) != 0u;"}
+  ${additive ? "" : "let tile_any_light = workgroupUniformLoad(&wg_half_any_light) != 0u;\n  let tile_has_punc = workgroupUniformLoad(&wg_half_has_punc) != 0u;"}
   ${hasDirectionalLights ? "let dir_mask_wg = workgroupUniformLoad(&wg_half_dir_mask);" : "let dir_mask_wg = 0u;"}
   ${
     localShadows
@@ -3979,6 +3993,7 @@ fn main(
   let wg_tile_range = LocalLightLookup(workgroupUniformLoad(&wg_half_range_off), workgroupUniformLoad(&wg_half_range_cnt));
   let tm_uniform = (tm1 & 0x80000000u) != 0u;
   let tm_has_tail = (tm1 & 0x40000000u) != 0u;
+  let tm_direct_all = (tm1 & 0x20000000u) != 0u;
   let eff_sh_mask = tm1 & 0xfffu;`
       : ""
   }
@@ -4045,6 +4060,9 @@ fn main(
     var rep_rough = 1.0;
     var rep_f0_sqrt = 0.0;
     var rep_sh_f90 = 0u;
+    var rep_pos_ready = false;
+    var rep_world_pos = vec3f(0.0);
+    var rep_cam_dist = 1.0;
     var exact_bits = 0u;
     for (var k = 0u; k < 4u; k++) {
       let cand = base_px + vec2u(k & 1u, k >> 1u);
@@ -4143,13 +4161,23 @@ fn main(
       } else {
         let rel_z = abs(zc - rz) * rep_inv_rz;
         let gn_dot = dot(gn_c, rep_gn);
+        var z_ok = rel_z < 0.030;
+        if (!z_ok && rel_z < 0.14 && gn_dot > 0.985) {
+          if (!rep_pos_ready) {
+            rep_world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
+            rep_cam_dist = length(rep_world_pos - settings.camera_position_exposure.xyz);
+            rep_pos_ready = true;
+          }
+          let cand_pos = deferred_reconstruct_position(cand, dims, zc, settings.inverse_view_projection);
+          z_ok = abs(dot(cand_pos - rep_world_pos, rep_gn)) <= max(0.012 * rep_cam_dist, 0.015);
+        }
         let glossy_bump_mismatch =
           ((rough_c < 0.16 && f0_lum_c > 0.03) || (rough_c < 0.24 && f0_lum_c > 0.25)) &&
           dot(sn_c, rep_sn) < 0.94;
         let rough_tol = max(0.08, 0.28 * rep_rough);
         let rough_ok = (f0_lum_c <= 0.02 && rep_f0_sqrt <= 0.14) || abs(rough_c - rep_rough) <= rough_tol;
         let match_rep =
-          rel_z < 0.030 &&
+          z_ok &&
           gn_dot > 0.84 &&
           sh_f90_c == rep_sh_f90 &&
           rough_ok &&
@@ -4169,34 +4197,46 @@ fn main(
         let e0 = exact_bits & 3u;
         if (e0 != 0u) {
           let pi0 = base_px.y * dims.x + base_px.x;
-          atomicOr(&det_exact_jobs[8u + (pi0 >> 5u)], e0 << (pi0 & 31u));
+          atomicOr(&det_exact_jobs[12u + (pi0 >> 5u)], e0 << (pi0 & 31u));
         }
         let e1 = (exact_bits >> 2u) & 3u;
         if (e1 != 0u && base_px.y + 1u < dims.y) {
           let pi1 = (base_px.y + 1u) * dims.x + base_px.x;
-          atomicOr(&det_exact_jobs[8u + (pi1 >> 5u)], e1 << (pi1 & 31u));
+          atomicOr(&det_exact_jobs[12u + (pi1 >> 5u)], e1 << (pi1 & 31u));
         }
       } else {
         for (var k = 0u; k < 4u; k++) {
           if ((exact_bits & (1u << k)) != 0u) {
             let cand = base_px + vec2u(k & 1u, k >> 1u);
             let pi_c = cand.y * dims.x + cand.x;
-            atomicOr(&det_exact_jobs[8u + (pi_c >> 5u)], 1u << (pi_c & 31u));
+            atomicOr(&det_exact_jobs[12u + (pi_c >> 5u)], 1u << (pi_c & 31u));
           }
         }
       }
     }
   }
   workgroupBarrier();
+  let emit_ref_rect = ${rectOnly ? "has_local_work" : "true"};
+  let emit_ref_punc = ${rectOnly ? "tile_has_punc" : "false"};
   if (lid == 0u) {
     let n_ref = atomicLoad(&wg_ref_cnt);
     if (n_ref > 0u) {
-      let b_ref = atomicAdd(&det_exact_jobs[3u], n_ref);
-      wg_ref_base = b_ref;
-      let tot_ref = min(b_ref + n_ref, np);
-      let grp_ref = (tot_ref + 63u) >> 6u;
-      atomicMax(&det_exact_jobs[0u], min(grp_ref, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-      atomicMax(&det_exact_jobs[1u], (grp_ref + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u);
+      if (emit_ref_rect) {
+        let b_ref = atomicAdd(&det_exact_jobs[3u], n_ref);
+        wg_ref_base = b_ref;
+        let tot_ref = min(b_ref + n_ref, np);
+        let grp_ref = (tot_ref + 63u) >> 6u;
+        atomicMax(&det_exact_jobs[0u], min(grp_ref, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
+        atomicMax(&det_exact_jobs[1u], (grp_ref + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u);
+      }
+      if (emit_ref_punc) {
+        let b_rp = atomicAdd(&det_exact_jobs[11u], n_ref);
+        wg_ref_punc_base = b_rp;
+        let tot_rp = min(b_rp + n_ref, np);
+        let grp_rp = (tot_rp + 63u) >> 6u;
+        atomicMax(&det_exact_jobs[8u], min(grp_rp, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
+        atomicMax(&det_exact_jobs[9u], (grp_rp + ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u);
+      }
     }
     let n_ext = atomicLoad(&wg_ext_cnt);
     if (n_ext > 0u) {
@@ -4212,21 +4252,44 @@ fn main(
   let exact_words = (np + 31u) >> 5u;
   let flush_ref = atomicLoad(&wg_ref_cnt);
   if (flush_ref > 0u) {
-    let ref_off = 8u + exact_words + wg_ref_base;
-    let max_idx = 8u + exact_words + np;
-    for (var j = lid; j < flush_ref; j += 64u) {
-      if (ref_off + j < max_idx) {
-        atomicStore(&det_exact_jobs[ref_off + j], wg_ref_px[j]);
+    if (emit_ref_rect) {
+      let ref_off = 12u + exact_words + wg_ref_base;
+      let max_idx = 12u + exact_words + np;
+      for (var j = lid; j < flush_ref; j += 64u) {
+        if (ref_off + j < max_idx) {
+          atomicStore(&det_exact_jobs[ref_off + j], wg_ref_px[j]);
+        }
+      }
+    } else {
+      // Zero ml_det_out slots for refine pixels whenever DetDirectRefine does not run (punctual-only or unlit exact tiles).
+      for (var j = lid; j < flush_ref; j += 64u) {
+        let pk_z = wg_ref_px[j];
+        let pi_z = (pk_z >> 16u) * dims.x + (pk_z & 0xffffu);
+        atomicStore(&ml_det_out[2u * pi_z], 0u);
+        atomicStore(&ml_det_out[2u * pi_z + 1u], 0u);
+        let sh_z = (pi_z & 1u) * 16u;
+        atomicAnd(&ml_det_out[2u * np + (pi_z >> 1u)], ~(65535u << sh_z));
+        atomicAnd(&ml_det_out[ml_partition_index(pi_z, np)], ~(65535u << sh_z));
+      }
+    }
+    if (emit_ref_punc) {
+      let rp_off = 12u + exact_words + np + wg_ref_punc_base;
+      let max_rp = arrayLength(&det_exact_jobs);
+      for (var j = lid; j < flush_ref; j += 64u) {
+        if (rp_off + j < max_rp) {
+          atomicStore(&det_exact_jobs[rp_off + j], wg_ref_px[j]);
+        }
       }
     }
   }
   let flush_ext = atomicLoad(&wg_ext_cnt);
   if (flush_ext > 0u) {
-    let ext_off = 8u + exact_words + np + wg_ext_base;
-    let max_idx = arrayLength(&det_exact_jobs);
+    let ext_top = 12u + exact_words + np - 1u;
+    let min_ext = 12u + exact_words;
     for (var j = lid; j < flush_ext; j += 64u) {
-      if (ext_off + j < max_idx) {
-        atomicStore(&det_exact_jobs[ext_off + j], wg_ext_px[j]);
+      let rel_e = wg_ext_base + j;
+      if (rel_e < np && ext_top >= rel_e + min_ext - min_ext) {
+        atomicStore(&det_exact_jobs[ext_top - rel_e], wg_ext_px[j]);
       }
     }
   }
@@ -4350,7 +4413,7 @@ fn main(
     }
     if (has_local_work) {
       var range = LocalLightLookup(0u, 0u);
-      if (mode == 2u) {
+      if (mode == 2u${localShadows ? " && !tm_direct_all" : ""}) {
         ${
           localShadows
             ? `if (tm_uniform) {
@@ -4369,7 +4432,7 @@ fn main(
         range = ml_local_lookup(cluster_idx);`
         }
       }
-      let total_local = local_light_receiver_count(range.count);
+      let total_local = ${localShadows ? "select(local_light_receiver_count(range.count), local_data.admitted, tm_direct_all)" : "local_light_receiver_count(range.count)"};
       ${
         localShadows
           ? `let eff_f_mask = select(0xffffffffu, tm0, tm_uniform);
@@ -4396,7 +4459,7 @@ fn main(
         }`
           : `for (var i = 0u; i < total_local; i++) {`
       }
-        let t = local_light_receiver_tuple(i, range.offset, range.count);
+        let t = ${localShadows ? "select(local_light_receiver_tuple(i, range.offset, range.count), local_light_all_tuple(i), tm_direct_all)" : "local_light_receiver_tuple(i, range.offset, range.count)"};
         let kind = t >> 24u;
         let slot = t & 0xffffffu;
         ml_geometric_vis = vec3f(1.0);
@@ -4924,8 +4987,8 @@ fn main(
     return;
   }
   let exact_words = (np + 31u) >> 5u;
-  let list_idx = 8u + exact_words + np + job_idx;
-  if (list_idx >= arrayLength(&det_exact_jobs)) {
+  let list_idx = 12u + exact_words + np - 1u - job_idx;
+  if (list_idx < 12u + exact_words || list_idx >= arrayLength(&det_exact_jobs)) {
     return;
   }
   let packed_px = det_exact_jobs[list_idx];
@@ -4949,9 +5012,10 @@ fn main(
   let tm1_e = ((tm_rm_init | tm_pm_init) & 0xfffu) | (tm_rm_init & 0xffff0000u);
   let tm_uniform_e = (tm1_e & 0x80000000u) != 0u;
   let tm_has_tail_e = (tm1_e & 0x40000000u) != 0u;
+  let tm_direct_all_e = (tm1_e & 0x20000000u) != 0u;
   let eff_sh_mask_e = tm1_e & 0xfffu;
   var wg_tile_range_e = LocalLightLookup(0u, 0u);
-  if (tm_uniform_e && local_data.mode == 2u) {
+  if (tm_uniform_e && !tm_direct_all_e && local_data.mode == 2u) {
     let c_tile_u = min(pixel >> vec2u(5u), local_parameters.grid.zw - vec2u(1u));
     let slice_u = (tm1_e >> 16u) & 63u;
     let cluster_u = c_tile_u.x + (c_tile_u.y + slice_u * local_parameters.grid.w) * local_parameters.grid.z;
@@ -5021,7 +5085,7 @@ fn main(
     wg_ext_tm1 = tm1_init;
     var r_off_init = 0u;
     var r_cnt_init = 0u;
-    if ((tm1_init & 0x80000000u) != 0u && local_data.mode == 2u) {
+    if ((tm1_init & 0x80000000u) != 0u && (tm1_init & 0x20000000u) == 0u && local_data.mode == 2u) {
       let c_tile_u = min(tile_xy >> vec2u(2u), local_parameters.grid.zw - vec2u(1u));
       let slice_u = (tm1_init >> 16u) & 63u;
       let cluster_u = c_tile_u.x + (c_tile_u.y + slice_u * local_parameters.grid.w) * local_parameters.grid.z;
@@ -5037,6 +5101,7 @@ fn main(
   let wg_tile_range_e = LocalLightLookup(workgroupUniformLoad(&wg_ext_range_off), workgroupUniformLoad(&wg_ext_range_cnt));
   let tm_uniform_e = (tm1_e & 0x80000000u) != 0u;
   let tm_has_tail_e = (tm1_e & 0x40000000u) != 0u;
+  let tm_direct_all_e = (tm1_e & 0x20000000u) != 0u;
   let eff_sh_mask_e = tm1_e & 0xfffu;
   if (eff_sh_mask_e != 0u && all(tile_xy * 8u < dims)) {
     ml_preload_half_vsm_lds(lid, tile_xy, dims, lighting_ranges.local_shadow_meta.y, eff_sh_mask_e);
@@ -5181,7 +5246,7 @@ fn main(
     }
     if (!all_stoch && abi_ok && mode != 0u${precomputedVsm && localShadows ? " && (!tm_uniform_e || tm0_e != 0u || tm_has_tail_e)" : ""}) {
       var range = LocalLightLookup(0u, 0u);
-      if (mode == 2u) {
+      if (mode == 2u${precomputedVsm && localShadows ? " && !tm_direct_all_e" : ""}) {
         ${
           precomputedVsm && localShadows
             ? `if (tm_uniform_e) {
@@ -5201,7 +5266,7 @@ fn main(
         }
       }
       ${precomputedVsm ? "" : "ml_px_receives_shadow = receives_shadow;"}
-      let total_local = local_light_receiver_count(range.count);
+      let total_local = ${precomputedVsm && localShadows ? "select(local_light_receiver_count(range.count), local_data.admitted, tm_direct_all_e)" : "local_light_receiver_count(range.count)"};
       ${
         precomputedVsm && localShadows
           ? `let eff_e_mask = select(0xffffffffu, tm0_e, tm_uniform_e);
@@ -5228,7 +5293,7 @@ fn main(
         }`
           : `for (var i = 0u; i < total_local; i++) {`
       }
-        let t = local_light_receiver_tuple(i, range.offset, range.count);
+        let t = ${precomputedVsm && localShadows ? "select(local_light_receiver_tuple(i, range.offset, range.count), local_light_all_tuple(i), tm_direct_all_e)" : "local_light_receiver_tuple(i, range.offset, range.count)"};
         ${
           precomputedVsm
             ? `let kind = t >> 24u;
@@ -5618,10 +5683,154 @@ fn main(
  *     and direction — eliminates global `BinScatter` completely!).
  *   - ABBA baseline (`compactSort = false`, `revert.m2-megalights-roofline`): legacy dense `W/2 x H`.
  */
+/**
+ * Kernel 1B-Scan (`MegaLights/StochTileScan`, WG 64, ~0.006 ms):
+ * Scans `ml_det_demand` (259 KiB) across 16x16 tiles, tracks 2-bit ping-pong dirty state per tile,
+ * and compacts sparse indirect lists for `StochRayGen` (`curr_stoch_tiles`) and `TemporalAccum`
+ * (`temp_stoch_tiles = curr | dirty_prev`). Eliminates 8,160 dead WGs in StochRayGen and 32,400 dead
+ * WGs (24.88 MB strided history scan) in TemporalAccum on deterministic scenes like Atrium.
+ */
+export function megaLightsV2StochTileScanWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var<storage, read> ml_det_in: array<u32>;
+@group(0) @binding(2) var<storage, read_write> stoch_tiles: array<atomic<u32>>;
+
+var<workgroup> wg_st_state: array<atomic<u32>, 4>;
+var<workgroup> wg_st_mask: array<atomic<u32>, 2>;
+var<workgroup> wg_st_curr_cnt: atomic<u32>;
+var<workgroup> wg_st_temp_cnt: atomic<u32>;
+var<workgroup> wg_st_curr_base: u32;
+var<workgroup> wg_st_temp_base: u32;
+var<workgroup> wg_st_curr: array<u32, 64>;
+var<workgroup> wg_st_temp: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (lid < 4u) {
+    atomicStore(&wg_st_state[lid], 0u);
+  }
+  if (lid < 2u) {
+    atomicStore(&wg_st_mask[lid], 0u);
+  }
+  if (lid == 0u) {
+    atomicStore(&wg_st_curr_cnt, 0u);
+    atomicStore(&wg_st_temp_cnt, 0u);
+  }
+  workgroupBarrier();
+
+  let dims = settings.dimensions.xy;
+  let np = dims.x * dims.y;
+  let tiles_x = (dims.x + 15u) >> 4u;
+  let tiles_y = (dims.y + 15u) >> 4u;
+  let total_tiles = tiles_x * tiles_y;
+  let state_words = (total_tiles + 15u) >> 4u;
+  let mask_words = (total_tiles + 31u) >> 5u;
+  let state_off = 8u;
+  let mask_off = state_off + state_words;
+  let curr_off = mask_off + mask_words;
+  let temp_off = curr_off + total_tiles;
+
+  let ti = wg_id.x * 64u + lid;
+  if (ti < total_tiles) {
+    let tx = ti % tiles_x;
+    let ty = ti / tiles_x;
+    let x0 = tx * 16u;
+    let y0 = ty * 16u;
+    let y_end = min(y0 + 16u, dims.y);
+    let w_px = min(16u, dims.x - x0);
+    let row_mask = select((1u << w_px) - 1u, 0xffffu, w_px >= 16u);
+    let dem_base = 2u * np + 2u * ((np + 1u) >> 1u);
+    let dem_len = arrayLength(&ml_det_in);
+    var any_dem = 0u;
+    let aligned16 = (dims.x & 15u) == 0u;
+    for (var y = y0; y < y_end; y++) {
+      let pi_row = y * dims.x + x0;
+      let w0_idx = dem_base + (pi_row >> 5u);
+      let sh = pi_row & 31u;
+      if (w0_idx < dem_len) {
+        var bits = ml_det_in[w0_idx] >> sh;
+        if (!aligned16 && sh > 16u && w0_idx + 1u < dem_len) {
+          bits |= ml_det_in[w0_idx + 1u] << (32u - sh);
+        }
+        any_dem |= bits & row_mask;
+      }
+      if (any_dem != 0u) {
+        break;
+      }
+    }
+    let has_curr = any_dem != 0u;
+    let old_word = atomicLoad(&stoch_tiles[state_off + (ti >> 4u)]);
+    let old_s = (old_word >> ((ti & 15u) * 2u)) & 3u;
+    let new_s = select(select(0u, old_s - 1u, old_s > 0u), 2u, has_curr);
+    if (new_s != 0u) {
+      atomicOr(&wg_st_state[lid >> 4u], new_s << ((lid & 15u) * 2u));
+    }
+    if (has_curr) {
+      atomicOr(&wg_st_mask[lid >> 5u], 1u << (lid & 31u));
+    }
+    let packed_t = (tx & 0xffffu) | ((ty & 0xffffu) << 16u);
+    if (has_curr) {
+      let c_slot = atomicAdd(&wg_st_curr_cnt, 1u);
+      wg_st_curr[c_slot] = packed_t;
+    }
+    if (has_curr || old_s > 0u) {
+      let t_slot = atomicAdd(&wg_st_temp_cnt, 1u);
+      wg_st_temp[t_slot] = packed_t;
+    }
+  }
+  workgroupBarrier();
+
+  if (lid < 4u) {
+    let sw_idx = wg_id.x * 4u + lid;
+    if (sw_idx < state_words) {
+      atomicStore(&stoch_tiles[state_off + sw_idx], atomicLoad(&wg_st_state[lid]));
+    }
+  }
+  if (lid < 2u) {
+    let mw_idx = wg_id.x * 2u + lid;
+    if (mw_idx < mask_words) {
+      atomicStore(&stoch_tiles[mask_off + mw_idx], atomicLoad(&wg_st_mask[lid]));
+    }
+  }
+  if (lid == 0u) {
+    let nc = atomicLoad(&wg_st_curr_cnt);
+    if (nc > 0u) {
+      wg_st_curr_base = atomicAdd(&stoch_tiles[3u], nc);
+      atomicAdd(&stoch_tiles[0u], nc);
+    }
+    let nt = atomicLoad(&wg_st_temp_cnt);
+    if (nt > 0u) {
+      wg_st_temp_base = atomicAdd(&stoch_tiles[7u], nt);
+      atomicAdd(&stoch_tiles[4u], nt * 4u);
+    }
+  }
+  workgroupBarrier();
+
+  let nc_f = atomicLoad(&wg_st_curr_cnt);
+  if (lid < nc_f && curr_off + wg_st_curr_base + lid < temp_off) {
+    atomicStore(&stoch_tiles[curr_off + wg_st_curr_base + lid], wg_st_curr[lid]);
+  }
+  let nt_f = atomicLoad(&wg_st_temp_cnt);
+  let max_st = arrayLength(&stoch_tiles);
+  if (lid < nt_f && temp_off + wg_st_temp_base + lid < max_st) {
+    atomicStore(&stoch_tiles[temp_off + wg_st_temp_base + lid], wg_st_temp[lid]);
+  }
+}
+`;
+}
+
 export function megaLightsV2StochRayGenWgsl(
   compactSort = true,
   useHiz = false,
-  useRisk = false
+  useRisk = false,
+  sparseTile = false
 ): string {
   const compactBindings = compactSort
     ? /* wgsl */ `
@@ -5630,7 +5839,7 @@ export function megaLightsV2StochRayGenWgsl(
 @group(0) @binding(9) var<storage, read_write> ml_counts: array<atomic<u32>>;
 `
     : "";
-  const extraBindings = /* wgsl */ `${useHiz ? "@group(0) @binding(10) var ml_depth_pyramid: texture_2d<f32>;\n" : ""}${useRisk ? "@group(0) @binding(12) var<storage, read> ml_risk: array<u32>;\n" : ""}`;
+  const extraBindings = /* wgsl */ `${useHiz ? "@group(0) @binding(10) var ml_depth_pyramid: texture_2d<f32>;\n" : ""}${useRisk ? "@group(0) @binding(12) var<storage, read> ml_risk: array<u32>;\n" : ""}${sparseTile ? "@group(0) @binding(13) var<storage, read> ml_stoch_tiles: array<u32>;\n" : ""}`;
 
   const compactLds = compactSort
     ? /* wgsl */ `
@@ -6117,7 +6326,7 @@ fn ml_ticket_random(pixel: vec2u, visit: u32, total: u32) -> u32 {
 }
 @compute @workgroup_size(8, 8)
 fn main(
-  @builtin(global_invocation_id) id: vec3u,
+  ${sparseTile ? "@builtin(local_invocation_id) local_id: vec3u," : "@builtin(global_invocation_id) id: vec3u,"}
   @builtin(workgroup_id) wg_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
@@ -6136,6 +6345,17 @@ fn main(
   workgroupBarrier();
 
   let dims = settings.dimensions.xy;
+  ${
+    sparseTile
+      ? `let st_tiles_x = (dims.x + 15u) >> 4u;
+  let st_tiles_y = (dims.y + 15u) >> 4u;
+  let st_total = st_tiles_x * st_tiles_y;
+  let st_curr_off = 8u + ((st_total + 15u) >> 4u) + ((st_total + 31u) >> 5u);
+  let st_packed = ml_stoch_tiles[st_curr_off + wg_id.x];
+  let tile_wg = vec2u(st_packed & 0xffffu, st_packed >> 16u);
+  let id = vec3u(tile_wg * 8u + local_id.xy, 0u);`
+      : `let tile_wg = wg_id.xy;`
+  }
   let half_w = (dims.x + 1u) >> 1u;
   let ml_flags = ml_params.flags_frame.y;
   ${
@@ -6270,7 +6490,7 @@ fn main(
       if mode == 1u || n_admitted <= 128u {
         for (var i = lid; i < n_admitted; i += 64u) { ml_mark_ordinal(i); }
       } else {
-        let tile_px = min(vec2u(wg_id.x * 16u + 8u, wg_id.y * ${compactSort ? "16u + 8u" : "8u + 4u"}), dims - vec2u(1u));
+        let tile_px = min(vec2u(tile_wg.x * 16u + 8u, tile_wg.y * ${compactSort ? "16u + 8u" : "8u + 4u"}), dims - vec2u(1u));
         let c_tile = min(tile_px / 32u, local_parameters.grid.zw - vec2u(1u));
         var smask = atomicLoad(&wg_slice_mask);
         while smask != 0u {
@@ -7900,7 +8120,7 @@ ${shadeBody}
  *   - `inPlaceStatic = false` (moving camera / moving instances / moving lights / auto-exposure / reset):
  *     full-res ping-pong `prev_hist_in -> curr_hist_out` with analytic `seed_view` reprojection + `exp_scale`.
  */
-export function megaLightsV2TemporalAccumWgsl(inPlaceStatic = false): string {
+export function megaLightsV2TemporalAccumWgsl(inPlaceStatic = false, sparseTile = false): string {
   if (inPlaceStatic) {
     return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
@@ -7936,10 +8156,25 @@ fn ml_hist_invalidate_partition(pi: u32, _np: u32) {
 @group(0) @binding(7) var<storage, read> ml_ray_req_in: array<vec4u>;
 @group(0) @binding(8) var<uniform> shading_view: NativeShadingView;
 @group(0) @binding(9) var<storage,read> ml_det_demand:array<u32>;
+${sparseTile ? "@group(0) @binding(12) var<storage, read> ml_stoch_tiles: array<u32>;" : ""}
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(
+  ${sparseTile ? "@builtin(workgroup_id) wg_id: vec3u, @builtin(local_invocation_id) local_id: vec3u" : "@builtin(global_invocation_id) id: vec3u"}
+) {
   let dims = settings.dimensions.xy;
+  ${
+    sparseTile
+      ? `let st_tiles_x = (dims.x + 15u) >> 4u;
+  let st_tiles_y = (dims.y + 15u) >> 4u;
+  let st_total = st_tiles_x * st_tiles_y;
+  let st_temp_off = 8u + ((st_total + 15u) >> 4u) + ((st_total + 31u) >> 5u) + st_total;
+  let st_packed = ml_stoch_tiles[st_temp_off + (wg_id.x >> 2u)];
+  let st_sub = wg_id.x & 3u;
+  let st_xy = vec2u(st_packed & 0xffffu, st_packed >> 16u);
+  let id = vec3u(st_xy * 16u + vec2u((st_sub & 1u) * 8u, (st_sub >> 1u) * 8u) + local_id.xy, 0u);`
+      : ""
+  }
   let lighting_mode = shading_view.lighting_mode;
   if (any(id.xy >= dims) || (lighting_mode != 0u && lighting_mode != 4u)) {
     return;
@@ -8135,12 +8370,25 @@ fn ml_hist_invalidate_partition(pi: u32, _np: u32) {
 @group(0) @binding(9) var<storage, read> ml_ray_req_in: array<vec4u>;
 @group(0) @binding(10) var<uniform> shading_view: NativeShadingView;
 @group(0) @binding(11) var<storage,read> ml_det_demand:array<u32>;
+${sparseTile ? "@group(0) @binding(12) var<storage, read> ml_stoch_tiles: array<u32>;" : ""}
 
 @compute @workgroup_size(8, 8)
 fn main(
-  @builtin(global_invocation_id) id: vec3u
+  ${sparseTile ? "@builtin(workgroup_id) wg_id: vec3u, @builtin(local_invocation_id) local_id: vec3u" : "@builtin(global_invocation_id) id: vec3u"}
 ) {
   let dims = settings.dimensions.xy;
+  ${
+    sparseTile
+      ? `let st_tiles_x = (dims.x + 15u) >> 4u;
+  let st_tiles_y = (dims.y + 15u) >> 4u;
+  let st_total = st_tiles_x * st_tiles_y;
+  let st_temp_off = 8u + ((st_total + 15u) >> 4u) + ((st_total + 31u) >> 5u) + st_total;
+  let st_packed = ml_stoch_tiles[st_temp_off + (wg_id.x >> 2u)];
+  let st_sub = wg_id.x & 3u;
+  let st_xy = vec2u(st_packed & 0xffffu, st_packed >> 16u);
+  let id = vec3u(st_xy * 16u + vec2u((st_sub & 1u) * 8u, (st_sub >> 1u) * 8u) + local_id.xy, 0u);`
+      : ""
+  }
   let lighting_mode = shading_view.lighting_mode;
   if (any(id.xy >= dims) || (lighting_mode != 0u && lighting_mode != 4u)) {
     return;
@@ -8814,7 +9062,11 @@ fn main(
  *   - Coalesced 64-bit `array<vec2u>` history loads + 5-tap cardinal steady cross (expanding to 9-tap
  *     3x3 ONLY on disocclusion holes) + conditional `ml_det_in` load (`0 B` when `!has_det`).
  */
-export function megaLightsV2ReblurLiteWgsl(lightingTerms = false, hasDetHalf = false): string {
+export function megaLightsV2ReblurLiteWgsl(
+  lightingTerms = false,
+  hasDetHalf = false,
+  sparseStochOnly = false
+): string {
   const T = (wgsl: string): string => (lightingTerms ? wgsl : "");
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
@@ -8835,7 +9087,7 @@ ${ML_EXTENDED_RADIANCE_WGSL}
     hasDetHalf
       ? `\n@group(0) @binding(11) var<storage, read> half_det_in: array<u32>;\n@group(0) @binding(12) var<storage, read> det_exact_jobs: array<u32>;`
       : ""
-  }
+  }${sparseStochOnly ? "\n@group(0) @binding(13) var<storage, read> ml_stoch_tiles: array<u32>;" : ""}
 
 // 20x20 halo for 16x16 WG (+-2 px halo -> lean 16-tap variance-guided edge-preserving filter):
 // LDS = 10,752 B (+ 2,000 B for 10x10 half-res det cache = 12,752 B -> 4 resident 256-t WGs/SM = 100% Turing occupancy!).
@@ -8888,7 +9140,7 @@ fn ml_resolve_det_pixel(
 ) -> MlDetResolved {
   let pi = id.y * dims.x + id.x;
   let np = dims.x * dims.y;
-  let exact_bit = (det_exact_jobs[8u + (pi >> 5u)] & (1u << (pi & 31u))) != 0u;
+  let exact_bit = (det_exact_jobs[12u + (pi >> 5u)] & (1u << (pi & 31u))) != 0u;
   if (exact_bit) {
     let pk = vec2u(ml_det_in[2u * pi], ml_det_in[2u * pi + 1u]);
     if (pk.x == 0u && pk.y == 0u) {
@@ -9065,13 +9317,30 @@ fn ml_store_det_only(id:vec2u,${hasDetHalf ? "local_id:vec2u," : ""}dims:vec2u){
 }
 @compute @workgroup_size(16, 16)
 fn main(
-  @builtin(global_invocation_id) id: vec3u,
+  ${
+    sparseStochOnly
+      ? `@builtin(workgroup_id) raw_wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32`
+      : `@builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32,
-  @builtin(workgroup_id) group_id: vec3u
+  @builtin(workgroup_id) group_id: vec3u`
+  }
 ) {
   let lighting_mode = shading_view.lighting_mode;
   let dims = settings.dimensions.xy;
+  ${
+    sparseStochOnly
+      ? `let st_tiles_x = (dims.x + 15u) >> 4u;
+  let st_tiles_y = (dims.y + 15u) >> 4u;
+  let st_total = st_tiles_x * st_tiles_y;
+  let st_curr_off = 8u + ((st_total + 15u) >> 4u) + ((st_total + 31u) >> 5u);
+  let st_packed = ml_stoch_tiles[st_curr_off + raw_wg_id.x];
+  let group_id = vec3u(st_packed & 0xffffu, st_packed >> 16u, 0u);
+  let id = vec3u(group_id.xy * 16u + local_id.xy, 0u);`
+      : ""
+  }
   if (lighting_mode != 0u && lighting_mode != 4u) {${T("\n    if (all(id.xy < dims)) {\n      textureStore(local_terms_out, vec2i(id.xy), vec4u(0u));\n    }")}
     return;
   }
@@ -9381,6 +9650,223 @@ ${
     pack2x16float(final_spec.gb),
     select(1u,0u,visibility_pending)
   ));`)}
+}
+`;
+}
+
+/**
+ * Kernel 3C (`MegaLights/DetUpsample`, Scope 374, 16x16 WG = 2.0 KiB LDS, ~18 VGPRs, 1 barrier):
+ * Dedicated deterministic bilateral upsample + exact pixel resolve for all tiles with
+ * `stoch_tile_mask == 0`, paired with sparse indirect `ReBlurLite` on active stochastic tiles.
+ * Eliminates ReBlurLite's 12.75 KiB stochastic LDS, 3 barriers, and ~60 VGPRs on deterministic tiles
+ * without adding a single VGPR to `EnvGi` (`[345]`).
+ */
+export function megaLightsV2DetUpsampleWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_CODEC_WGSL}
+${MEGALIGHTS_V2_SHARED_PARAMS_WGSL}
+${ML_EXTENDED_RADIANCE_WGSL}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(5) var<storage, read> ml_det_in: array<u32>;
+@group(0) @binding(6) var<uniform> shading_view: NativeShadingView;
+@group(0) @binding(7) var<storage, read> half_det_in: array<u32>;
+@group(0) @binding(8) var<storage, read> det_exact_jobs: array<u32>;
+@group(0) @binding(9) var<storage, read> ml_stoch_tiles: array<u32>;
+
+var<workgroup> wg_hd_d: array<u32, 100>;
+var<workgroup> wg_hd_s: array<u32, 100>;
+var<workgroup> wg_hd_sp: array<u32, 100>;
+var<workgroup> wg_hd_meta: array<u32, 100>;
+var<workgroup> wg_hd_ld: array<u32, 100>;
+
+fn du_corner_w(slot: u32, bw: f32, rz: f32, inv_rz: f32, det_gn: vec3f, own_part: u32) -> f32 {
+  let mword = wg_hd_meta[slot];
+  if ((mword & 0x3fffu) == 0u || (wg_hd_sp[slot] >> 16u) != own_part) {
+    return 0.0;
+  }
+  let rz_c = unpack2x16float(mword & 0x3fffu).x;
+  let rel_z = abs(rz_c - rz) * inv_rz;
+  if (rel_z >= 0.030) {
+    return 0.0;
+  }
+  let nd = dot(deferred_unpack_oct8(mword >> 16u), det_gn);
+  if (nd < 0.84) {
+    return 0.0;
+  }
+  return max(bw, 0.01) * (1.0 - rel_z * 20.0) * nd;
+}
+
+@compute @workgroup_size(16, 16)
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32,
+  @builtin(workgroup_id) group_id: vec3u
+) {
+  let lighting_mode = shading_view.lighting_mode;
+  if (lighting_mode != 0u && lighting_mode != 4u) {
+    return;
+  }
+  let dims = settings.dimensions.xy;
+  let st_tx = (dims.x + 15u) >> 4u;
+  let st_ty = (dims.y + 15u) >> 4u;
+  let st_tot = st_tx * st_ty;
+  let st_mask_off = 8u + ((st_tot + 15u) >> 4u);
+  let ti = group_id.y * st_tx + group_id.x;
+  if ((ml_stoch_tiles[st_mask_off + (ti >> 5u)] & (1u << (ti & 31u))) != 0u) {
+    return;
+  }
+
+  if (lid < 100u) {
+    let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
+    let hnp = half_dims.x * half_dims.y;
+    let hmax = vec2i(half_dims) - vec2i(1);
+    let tile_h_orig = vec2i(group_id.xy * 8u) - vec2i(1);
+    let ly = i32(lid / 10u);
+    let lx = i32(lid) - ly * 10;
+    let hc = clamp(tile_h_orig + vec2i(lx, ly), vec2i(0), hmax);
+    let hi_l = u32(hc.y) * half_dims.x + u32(hc.x);
+    let m_l = half_det_in[3u * hnp + hi_l];
+    wg_hd_meta[lid] = m_l;
+    if ((m_l & 0x3fffu) != 0u) {
+      wg_hd_d[lid] = half_det_in[hi_l];
+      wg_hd_s[lid] = half_det_in[hnp + hi_l];
+      wg_hd_sp[lid] = half_det_in[2u * hnp + hi_l];
+      wg_hd_ld[lid] = half_det_in[4u * hnp + hi_l];
+    } else {
+      wg_hd_d[lid] = 0u;
+      wg_hd_s[lid] = 0u;
+      wg_hd_sp[lid] = 0u;
+      wg_hd_ld[lid] = 0u;
+    }
+  }
+  workgroupBarrier();
+
+  if (any(id.xy >= dims)) {
+    return;
+  }
+  let pixel = vec2i(id.xy);
+  let pi = id.y * dims.x + id.x;
+  let np = dims.x * dims.y;
+  let exact_bit = (det_exact_jobs[12u + (pi >> 5u)] & (1u << (pi & 31u))) != 0u;
+  if (exact_bit) {
+    let pk = vec2u(ml_det_in[2u * pi], ml_det_in[2u * pi + 1u]);
+    if (pk.x == 0u && pk.y == 0u) {
+      textureStore(local_direct_out, pixel, vec4f(0.0));
+      return;
+    }
+    let scale = (ml_det_in[2u * np + (pi >> 1u)] >> ((pi & 1u) * 16u)) & 65535u;
+    let pending = !ml_history_has_radiance(pk.x) || !ml_history_has_radiance(pk.y);
+    let d = clamp(ml_unpack_radiance(pk.x, scale), vec3f(0.0), vec3f(65504.0));
+    let s = clamp(ml_unpack_radiance(pk.y, scale >> 8u), vec3f(0.0), vec3f(65504.0));
+    textureStore(local_direct_out, pixel, vec4f(clamp(d + s, vec3f(0.0), vec3f(65504.0)), select(0.0, -1.0, pending)));
+    return;
+  }
+
+  let lx0 = (local_id.x + 1u) >> 1u;
+  let ly0 = (local_id.y + 1u) >> 1u;
+  let s0 = ly0 * 10u + lx0;
+  let s1 = s0 + 1u;
+  let s2 = s0 + 10u;
+  let s3 = s2 + 1u;
+  let any_d = (wg_hd_d[s0] | wg_hd_d[s1] | wg_hd_d[s2] | wg_hd_d[s3]) != 0u;
+  let any_s = (wg_hd_s[s0] | wg_hd_s[s1] | wg_hd_s[s2] | wg_hd_s[s3]) != 0u;
+  if (!any_d && !any_s) {
+    textureStore(local_direct_out, pixel, vec4f(0.0));
+    return;
+  }
+
+  let rz = textureLoad(scene_depth, pixel, 0);
+  if (!(rz > 0.0 && rz <= 1.0)) {
+    textureStore(local_direct_out, pixel, vec4f(0.0));
+    return;
+  }
+  let rt2_px = textureLoad(deferred_rt2, pixel, 0).xy;
+  if (!deferred_is_valid_pixel(rt2_px.y, shading_view.frame_index)) {
+    textureStore(local_direct_out, pixel, vec4f(0.0));
+    return;
+  }
+
+  let own_s = ((local_id.y >> 1u) + 1u) * 10u + ((local_id.x >> 1u) + 1u);
+  let own_part = wg_hd_sp[own_s] >> 16u;
+  let det_gn = deferred_unpack_oct8((rt2_px.y >> 8u) & 0xffffu);
+  let inv_rz = 1.0 / max(rz, 1.0e-5);
+  let fx = select(0.75, 0.25, (local_id.x & 1u) != 0u);
+  let fy = select(0.75, 0.25, (local_id.y & 1u) != 0u);
+  let w0 = du_corner_w(s0, (1.0 - fx) * (1.0 - fy), rz, inv_rz, det_gn, own_part);
+  let w1 = du_corner_w(s1, fx * (1.0 - fy), rz, inv_rz, det_gn, own_part);
+  let w2 = du_corner_w(s2, (1.0 - fx) * fy, rz, inv_rz, det_gn, own_part);
+  let w3 = du_corner_w(s3, fx * fy, rz, inv_rz, det_gn, own_part);
+  var w_sum = w0 + w1 + w2 + w3;
+  var acc_d = vec3f(0.0);
+  var acc_s = vec3f(0.0);
+  var l_dom_sum = vec3f(0.0);
+  var n_half_sum = vec3f(0.0);
+  if (w_sum <= 0.0) {
+    let sp = wg_hd_sp[own_s];
+    if (wg_hd_d[own_s] != 0u) { acc_d = ml_unpack_radiance(wg_hd_d[own_s], sp); }
+    if (wg_hd_s[own_s] != 0u) { acc_s = ml_unpack_radiance(wg_hd_s[own_s], sp >> 8u); }
+    if (any_d) {
+      let ld_w = wg_hd_ld[own_s];
+      l_dom_sum = deferred_unpack_oct8(ld_w & 0xffffu);
+      n_half_sum = deferred_unpack_oct8(ld_w >> 16u);
+    }
+    w_sum = 1.0;
+  } else {
+    if (w0 > 0.0) {
+      let sp = wg_hd_sp[s0];
+      if (wg_hd_d[s0] != 0u) { acc_d += ml_unpack_radiance(wg_hd_d[s0], sp) * w0; }
+      if (wg_hd_s[s0] != 0u) { acc_s += ml_unpack_radiance(wg_hd_s[s0], sp >> 8u) * w0; }
+      if (any_d) { let ld_w = wg_hd_ld[s0]; l_dom_sum += deferred_unpack_oct8(ld_w & 0xffffu) * w0; n_half_sum += deferred_unpack_oct8(ld_w >> 16u) * w0; }
+    }
+    if (w1 > 0.0) {
+      let sp = wg_hd_sp[s1];
+      if (wg_hd_d[s1] != 0u) { acc_d += ml_unpack_radiance(wg_hd_d[s1], sp) * w1; }
+      if (wg_hd_s[s1] != 0u) { acc_s += ml_unpack_radiance(wg_hd_s[s1], sp >> 8u) * w1; }
+      if (any_d) { let ld_w = wg_hd_ld[s1]; l_dom_sum += deferred_unpack_oct8(ld_w & 0xffffu) * w1; n_half_sum += deferred_unpack_oct8(ld_w >> 16u) * w1; }
+    }
+    if (w2 > 0.0) {
+      let sp = wg_hd_sp[s2];
+      if (wg_hd_d[s2] != 0u) { acc_d += ml_unpack_radiance(wg_hd_d[s2], sp) * w2; }
+      if (wg_hd_s[s2] != 0u) { acc_s += ml_unpack_radiance(wg_hd_s[s2], sp >> 8u) * w2; }
+      if (any_d) { let ld_w = wg_hd_ld[s2]; l_dom_sum += deferred_unpack_oct8(ld_w & 0xffffu) * w2; n_half_sum += deferred_unpack_oct8(ld_w >> 16u) * w2; }
+    }
+    if (w3 > 0.0) {
+      let sp = wg_hd_sp[s3];
+      if (wg_hd_d[s3] != 0u) { acc_d += ml_unpack_radiance(wg_hd_d[s3], sp) * w3; }
+      if (wg_hd_s[s3] != 0u) { acc_s += ml_unpack_radiance(wg_hd_s[s3], sp >> 8u) * w3; }
+      if (any_d) { let ld_w = wg_hd_ld[s3]; l_dom_sum += deferred_unpack_oct8(ld_w & 0xffffu) * w3; n_half_sum += deferred_unpack_oct8(ld_w >> 16u) * w3; }
+    }
+  }
+
+  let inv_w = 1.0 / max(w_sum, 1.0e-6);
+  var det_d = vec3f(0.0);
+  if (any(acc_d > vec3f(0.0))) {
+    let rt0_c = textureLoad(deferred_rt0, pixel, 0).rgb;
+    let albedo = rt0_c * rt0_c;
+    var n_ratio = 1.0;
+    let l_len2 = dot(l_dom_sum, l_dom_sum);
+    let n_len2 = dot(n_half_sum, n_half_sum);
+    if (l_len2 > 1.0e-6 && n_len2 > 1.0e-6) {
+      let n_half = n_half_sum * inverseSqrt(n_len2);
+      let n_full = deferred_oct_decode(unpack2x16snorm(rt2_px.x));
+      if (dot(n_full, n_half) < 0.999) {
+        let l_dom = l_dom_sum * inverseSqrt(l_len2);
+        let nol_h = max(dot(n_half, l_dom), 0.12);
+        let nol_f = max(dot(n_full, l_dom), 0.02);
+        n_ratio = clamp(nol_f / nol_h, 0.30, 1.85);
+      }
+    }
+    det_d = clamp(acc_d * (inv_w * n_ratio) * albedo, vec3f(0.0), vec3f(65504.0));
+  }
+  let det_s = clamp(acc_s * inv_w, vec3f(0.0), vec3f(65504.0));
+  textureStore(local_direct_out, pixel, vec4f(clamp(det_d + det_s, vec3f(0.0), vec3f(65504.0)), 0.0));
 }
 `;
 }
