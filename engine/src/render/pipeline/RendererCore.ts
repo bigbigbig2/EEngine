@@ -7189,6 +7189,10 @@ export class Renderer {
           maxX = allTransMaxX; maxY = allTransMaxY; maxZ = allTransMaxZ;
           foundTransCaster = true;
         }
+        const refractiveBoxes: Array<{
+          readonly min: readonly [number, number, number];
+          readonly max: readonly [number, number, number];
+        }> = [];
         if (visRefrScreenBoxes.length > 1) {
           // Pairwise 2D screen-space overlap (8x4 tile bitmask) for multi-slab routing, plus exact
           // pairwise 3D AABB overlap so overlap_probe only runs when distinct refractive volumes penetrate.
@@ -7226,7 +7230,79 @@ export class Renderer {
               }
             }
           }
+          // Pass a complete conservative set of <= 16 visible refractive 3D AABBs (padded 4 mm) so
+          // FrontSetup and RefractCompact can exactly prove zero other refractive boxes intersect a
+          // ray segment. When > 16 boxes exist (e.g. 300 scattered lotus flowers), keep the top 8
+          // largest screen-area boxes individually and pack the rest into up to 8 tight 4x2 XZ clusters.
+          const pad = 0.004;
+          if (visRefrScreenBoxes.length <= 16) {
+            for (let k = 0; k < visRefrScreenBoxes.length; k++) {
+              const a = visRefrScreenBoxes[k]!;
+              refractiveBoxes.push({
+                min: [a.x0 - pad, a.y0 - pad, a.z0 - pad] as const,
+                max: [a.x1 + pad, a.y1 + pad, a.z1 + pad] as const
+              });
+            }
+          } else {
+            const areaOrder = visRefrScreenBoxes
+              .map((box, idx) => ({ idx, area: Math.max(0, box.u1 - box.u0) * Math.max(0, box.v1 - box.v0) }))
+              .sort((p, q) => q.area - p.area);
+            for (let k = 0; k < 8; k++) {
+              const a = visRefrScreenBoxes[areaOrder[k]!.idx]!;
+              refractiveBoxes.push({
+                min: [a.x0 - pad, a.y0 - pad, a.z0 - pad] as const,
+                max: [a.x1 + pad, a.y1 + pad, a.z1 + pad] as const
+              });
+            }
+            let cMinX = Infinity, cMaxX = -Infinity, cMinZ = Infinity, cMaxZ = -Infinity;
+            for (let k = 8; k < areaOrder.length; k++) {
+              const b = visRefrScreenBoxes[areaOrder[k]!.idx]!;
+              const cx = 0.5 * (b.x0 + b.x1);
+              const cz = 0.5 * (b.z0 + b.z1);
+              if (cx < cMinX) cMinX = cx;
+              if (cx > cMaxX) cMaxX = cx;
+              if (cz < cMinZ) cMinZ = cz;
+              if (cz > cMaxZ) cMaxZ = cz;
+            }
+            const spanX = Math.max(cMaxX - cMinX, 1e-4);
+            const spanZ = Math.max(cMaxZ - cMinZ, 1e-4);
+            const clusters: Array<[number, number, number, number, number, number] | null> = [
+              null, null, null, null, null, null, null, null
+            ];
+            for (let k = 8; k < areaOrder.length; k++) {
+              const b = visRefrScreenBoxes[areaOrder[k]!.idx]!;
+              const bx = Math.min(3, Math.max(0, Math.floor(((0.5 * (b.x0 + b.x1) - cMinX) / spanX) * 4)));
+              const bz = Math.min(1, Math.max(0, Math.floor(((0.5 * (b.z0 + b.z1) - cMinZ) / spanZ) * 2)));
+              const ci = (bz << 2) | bx;
+              const cur = clusters[ci];
+              if (cur == null) {
+                clusters[ci] = [b.x0, b.y0, b.z0, b.x1, b.y1, b.z1];
+              } else {
+                if (b.x0 < cur[0]) cur[0] = b.x0;
+                if (b.y0 < cur[1]) cur[1] = b.y0;
+                if (b.z0 < cur[2]) cur[2] = b.z0;
+                if (b.x1 > cur[3]) cur[3] = b.x1;
+                if (b.y1 > cur[4]) cur[4] = b.y1;
+                if (b.z1 > cur[5]) cur[5] = b.z1;
+              }
+            }
+            for (let ci = 0; ci < 8; ci++) {
+              const cur = clusters[ci];
+              if (cur != null) {
+                refractiveBoxes.push({
+                  min: [cur[0] - pad, cur[1] - pad, cur[2] - pad] as const,
+                  max: [cur[3] + pad, cur[4] + pad, cur[5] + pad] as const
+                });
+              }
+            }
+          }
         }
+        const refractiveBoxesComplete =
+          visitedRefractiveMeshes > 0 ||
+          (secondaryMediumBounds.boundary?.complete === true &&
+            (secondaryMediumBounds.source?.pending ?? 0) === 0 &&
+            (secondaryMediumBounds.source?.uncertified ?? 0) === 0);
+        const totalVisibleRefractiveBoxes = refractiveBoxesComplete ? refractiveBoxes.length : 0;
         refractiveItems.sort((a, b) => a.distSq - b.distSq);
         const isCasterSunClear = (cMin: readonly [number, number, number], cMax: readonly [number, number, number]): boolean => {
           if (!sunActive || sy <= 0.05) return false;
@@ -7258,6 +7334,10 @@ export class Renderer {
           hasMultipleRefractives: visRefrScreenBoxes.length > 1,
           has3dRefractiveOverlap,
           overlap3dRefractiveMask16: overlap3dMask16,
+          refractiveSceneBoundsMin: visMinX <= visMaxX ? ([visMinX, visMinY, visMinZ] as const) : null,
+          refractiveSceneBoundsMax: visMinX <= visMaxX ? ([visMaxX, visMaxY, visMaxZ] as const) : null,
+          refractiveBoxes,
+          totalVisibleRefractiveBoxes,
           refractiveCasterBounds: foundRefractiveBounds
             ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
             : null,
@@ -7830,6 +7910,10 @@ export class Renderer {
         hasMultipleRefractives: viewVisibility.hasMultipleRefractives,
         has3dRefractiveOverlap: viewVisibility.has3dRefractiveOverlap,
         overlap3dRefractiveMask16: viewVisibility.overlap3dRefractiveMask16,
+        refractiveSceneBoundsMin: viewVisibility.refractiveSceneBoundsMin,
+        refractiveSceneBoundsMax: viewVisibility.refractiveSceneBoundsMax,
+        refractiveBoxes: viewVisibility.refractiveBoxes,
+        totalVisibleRefractiveBoxes: viewVisibility.totalVisibleRefractiveBoxes,
         refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
         refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
         preCulledCausticCasterCount: viewVisibility.preCulledCausticCasterCount,

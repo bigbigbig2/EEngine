@@ -6062,12 +6062,14 @@ export function giCwbvh8RefractTraceCore8InlineWgsl(
   canonicalOrdinary = false,
   coneClusterLodMinT = 0,
   coneAlphaClusterLod = false,
-  dynamicConeLod = false
+  dynamicConeLod = false,
+  coneAlphaClusterLodMinT = 6.0
 ): string {
   if(canonicalOrdinary&&(!withAlphaCandidateHit||withWpo||alphaFrontier))throw new Error("Canonical raw ordinary requires complete zero-Alpha static geometry");
   const effectiveStackDepth = Math.max(1, Math.min(64, Math.floor(stackDepth)));
   const ldsReplay = effectiveStackDepth >= 8;
   const coneMinTExpr = dynamicConeLod ? "rfr_cone_lod_min_t" : coneClusterLodMinT.toFixed(3);
+  const coneAlphaMinTExpr = coneAlphaClusterLodMinT.toFixed(3);
   const coneInstRatioExpr = dynamicConeLod
     ? (coneAlphaClusterLod ? "select(rfr_cone_lod_inst_ratio, 0.24, isAlpha)" : "rfr_cone_lod_inst_ratio")
     : (coneAlphaClusterLod ? "select(0.42, 0.24, isAlpha)" : "0.42");
@@ -6750,7 +6752,7 @@ fn rfr_trace_with_alpha_candidate(
                     unresT = min(unresT, worldBox.x);
                   } else if (rootNode < 0xfffffffeu) {
                     ${coneClusterLodMinT > 0 && !alphaFrontier && !canonicalOrdinary ? /* wgsl */ `
-                    if (!anyHit && !isTransparent && ${coneAlphaClusterLod ? "(!isAlpha || worldBox.x >= 6.0)" : "!isAlpha"} && worldBox.x >= ${coneMinTExpr}) {
+                    if (!anyHit && !isTransparent && ${coneAlphaClusterLod ? `(!isAlpha || worldBox.x >= ${coneAlphaMinTExpr})` : "!isAlpha"} && worldBox.x >= ${coneMinTExpr}) {
                       let instExt = topN.high - topN.low;
                       if (max(instExt.x, max(instExt.y, instExt.z)) <= worldBox.x * ${coneInstRatioExpr}) {
                         let lodInstT = max(tMin, worldBox.x);

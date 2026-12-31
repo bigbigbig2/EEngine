@@ -9,6 +9,7 @@ export const GLASS_TRACE_RECORD_WGSL = /* wgsl */ `
 ${GI_COMPACT_HIT_WGSL}
 const GLASS_RECORD_VEC4S: u32 = ${GLASS_TRACE_RECORD_VEC4S}u;
 const GLASS_WORLD: u32 = 0u;
+const GLASS_HISTORY_REUSE: u32 = 1u;
 const GLASS_SCREEN_BIT: u32 = 0x80000000u;
 const GLASS_DEFERRED: u32 = 0xfffffffbu;
 const GLASS_UNRESOLVED: u32 = 0xfffffffcu;

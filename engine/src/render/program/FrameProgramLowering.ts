@@ -3410,6 +3410,10 @@ function compileSceneGraph(
     });
     for (const id of [
       sceneDepth,
+      ...(builtHzb !== undefined ? [builtHzb] : []),
+      ...(vsmAtlasDepth !== null ? [vsmAtlasDepth] : []),
+      ...(vsmSamplingConstants !== null ? [vsmSamplingConstants] : []),
+      ...(finalLighting !== undefined ? [finalLighting] : []),
       cameraBuffer,
       gpuPreviousExposure,
       result.frame.meshletWork.records,
@@ -3549,6 +3553,23 @@ function compileSceneGraph(
             hasMultipleRefractives: f.hasMultipleRefractives,
             has3dRefractiveOverlap: f.has3dRefractiveOverlap,
             overlap3dMask16: f.overlap3dRefractiveMask16,
+            sceneBoundsMin: f.refractiveSceneBoundsMin ?? null,
+            sceneBoundsMax: f.refractiveSceneBoundsMax ?? null,
+            refractiveBoxes: f.refractiveBoxes,
+            totalVisibleRefractiveBoxes: f.totalVisibleRefractiveBoxes,
+            nearestDepth: builtHzb !== undefined ? texture(builtHzb) : null,
+            sunVsm:
+              vsmAtlasDepth !== null && vsmSamplingConstants !== null && finalLighting !== undefined && f.finalPixelLighting
+                ? {
+                    constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                    descriptors: {
+                      buffer: resources.get(finalLighting) as GPUBuffer,
+                      offset: f.finalPixelLighting.plan.descriptorOffset,
+                      size: f.finalPixelLighting.plan.descriptorBytes
+                    },
+                    atlas: resolveTextureView(resources.get(vsmAtlasDepth))
+                  }
+                : null,
             revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
             prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
@@ -3600,6 +3621,10 @@ function compileSceneGraph(
       ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
       ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),
       sceneDepth,
+      ...(builtHzb !== undefined ? [builtHzb] : []),
+      ...(vsmAtlasDepth !== null ? [vsmAtlasDepth] : []),
+      ...(vsmSamplingConstants !== null ? [vsmSamplingConstants] : []),
+      ...(finalLighting !== undefined ? [finalLighting] : []),
       cameraBuffer,
       gpuPreviousExposure,
       physicalEnvironmentSun,
