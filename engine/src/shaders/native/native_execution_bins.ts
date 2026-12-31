@@ -295,8 +295,8 @@ struct FinalizeSettings {
   chunk_cap: u32,
   chunk_count: u32,
   chunk_table_offset: u32,
-  reserved0: u32,
-  reserved1: u32,
+  micro_mask_lo: u32,
+  micro_mask_hi: u32,
 }
 @group(0) @binding(0) var<uniform> settings: FinalizeSettings;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;
@@ -304,78 +304,116 @@ struct FinalizeSettings {
 @group(0) @binding(3) var<storage, read_write> queue: array<u32>;
 var<workgroup> scan: array<u32, 64>;
 var<workgroup> running_total: u32;
+var<workgroup> micro_total: u32;
+
+fn is_micro_bin(bin: u32) -> bool {
+  if ((settings.micro_mask_lo | settings.micro_mask_hi) == 0u || bin >= 64u) {
+    return true;
+  }
+  if (bin < 32u) {
+    return (settings.micro_mask_lo & (1u << bin)) != 0u;
+  }
+  return (settings.micro_mask_hi & (1u << (bin - 32u))) != 0u;
+}
 
 @compute @workgroup_size(64)
 fn finalize(@builtin(local_invocation_index) lane: u32) {
   if (lane == 0u) {
     running_total = 0u;
+    micro_total = 0u;
   }
   workgroupBarrier();
   let chunks = (settings.bins + 63u) / 64u;
-  for (var chunk = 0u; chunk < chunks; chunk++) {
-    let bin = chunk * 64u + lane;
-    let uniform_pixels = select(0u, scratch[4u + bin] * 64u, bin < settings.bins);
-    let mixed_pixels = select(0u, scratch[4u + settings.bins + bin], bin < settings.bins);
-    let count = min(uniform_pixels + mixed_pixels, settings.pixels);
-    scan[lane] = count;
-    workgroupBarrier();
-    for (var stride = 1u; stride < 64u; stride *= 2u) {
-      var prev = 0u;
-      if (lane >= stride) {
-        prev = scan[lane - stride];
+  // Pass 0 compacts microVisAttr bins into [0, micro_total) so MicroVisAttrInterpolate
+  // chunks only cover pixels that actually consume micro_attrs; Pass 1 appends non-micro bins.
+  for (var pass_idx = 0u; pass_idx < 2u; pass_idx++) {
+    for (var chunk = 0u; chunk < chunks; chunk++) {
+      let bin = chunk * 64u + lane;
+      let in_range = bin < settings.bins;
+      let take = in_range && ((pass_idx == 0u) == is_micro_bin(bin));
+      let uniform_pixels = select(0u, scratch[4u + bin] * 64u, take);
+      let mixed_pixels = select(0u, scratch[4u + settings.bins + bin], take);
+      let count = min(uniform_pixels + mixed_pixels, settings.pixels);
+      scan[lane] = count;
+      workgroupBarrier();
+      for (var stride = 1u; stride < 64u; stride *= 2u) {
+        var prev = 0u;
+        if (lane >= stride) {
+          prev = scan[lane - stride];
+        }
+        workgroupBarrier();
+        scan[lane] += prev;
+        workgroupBarrier();
       }
-      workgroupBarrier();
-      scan[lane] += prev;
-      workgroupBarrier();
-    }
-    let exclusive = running_total + scan[lane] - count;
-    if (bin < settings.bins) {
-      let groups = (count + 63u) / 64u;
-      let x = min(groups, settings.max_groups);
-      let y = select(0u, (groups + max(x, 1u) - 1u) / max(x, 1u), groups != 0u);
-      let base = bin * ${NATIVE_EXECUTION_BIN_WORDS}u;
-      queue[base] = settings.metadata_words + exclusive;
-      queue[base + 1u] = count;
-      queue[base + 2u] = x;
-      queue[base + 3u] = y;
-      queue[base + 4u] = select(0u, 1u, groups != 0u);
-      queue[base + 5u] = known_bins[bin].x;
-      queue[base + 6u] = known_bins[bin].y;
-      queue[base + 7u] = scratch[0u] | (scratch[1u] << 16u);
+      let exclusive = running_total + scan[lane] - count;
+      if (take) {
+        let groups = (count + 63u) / 64u;
+        let x = min(groups, settings.max_groups);
+        let y = select(0u, (groups + max(x, 1u) - 1u) / max(x, 1u), groups != 0u);
+        let base = bin * ${NATIVE_EXECUTION_BIN_WORDS}u;
+        queue[base] = settings.metadata_words + exclusive;
+        queue[base + 1u] = count;
+        queue[base + 2u] = x;
+        queue[base + 3u] = y;
+        queue[base + 4u] = select(0u, 1u, groups != 0u);
+        queue[base + 5u] = known_bins[bin].x;
+        queue[base + 6u] = known_bins[bin].y;
+        queue[base + 7u] = scratch[0u] | (scratch[1u] << 16u);
 
-      // Card G.2: emit per-(chunk, bin) indirect dispatch & slice offsets when chunked MicroVisAttr is enabled.
-      if (settings.chunk_cap != 0u && settings.chunk_count != 0u) {
-        let bin_end = exclusive + count;
-        let table_base = settings.chunk_table_offset + settings.chunk_count * 4u;
-        for (var c = 0u; c < settings.chunk_count; c++) {
-          let c_start = c * settings.chunk_cap;
-          let c_end = c_start + settings.chunk_cap;
-          let ov_start = max(exclusive, c_start);
-          let ov_end = min(bin_end, c_end);
-          let ov_count = select(0u, ov_end - ov_start, ov_end > ov_start);
-          let ov_groups = (ov_count + 63u) / 64u;
-          let ox = min(ov_groups, settings.max_groups);
-          let oy = select(0u, (ov_groups + max(ox, 1u) - 1u) / max(ox, 1u), ov_groups != 0u);
-          let rec = table_base + (c * settings.bins + bin) * 8u;
-          queue[rec] = ox;
-          queue[rec + 1u] = oy;
-          queue[rec + 2u] = select(0u, 1u, ov_groups != 0u);
-          queue[rec + 3u] = ov_count;
-          queue[rec + 4u] = settings.metadata_words + ov_start;
-          queue[rec + 5u] = ov_start - c_start;
-          queue[rec + 6u] = exclusive;
-          queue[rec + 7u] = 0u;
+        // Card G.2: emit per-(chunk, bin) indirect dispatch & slice offsets only for microVisAttr bins.
+        if (settings.chunk_cap != 0u && settings.chunk_count != 0u) {
+          let table_base = settings.chunk_table_offset + settings.chunk_count * 4u;
+          if (pass_idx == 0u) {
+            let bin_end = exclusive + count;
+            for (var c = 0u; c < settings.chunk_count; c++) {
+              let c_start = c * settings.chunk_cap;
+              let c_end = c_start + settings.chunk_cap;
+              let ov_start = max(exclusive, c_start);
+              let ov_end = min(bin_end, c_end);
+              let ov_count = select(0u, ov_end - ov_start, ov_end > ov_start);
+              let ov_groups = (ov_count + 63u) / 64u;
+              let ox = min(ov_groups, settings.max_groups);
+              let oy = select(0u, (ov_groups + max(ox, 1u) - 1u) / max(ox, 1u), ov_groups != 0u);
+              let rec = table_base + (c * settings.bins + bin) * 8u;
+              queue[rec] = ox;
+              queue[rec + 1u] = oy;
+              queue[rec + 2u] = select(0u, 1u, ov_groups != 0u);
+              queue[rec + 3u] = ov_count;
+              queue[rec + 4u] = settings.metadata_words + ov_start;
+              queue[rec + 5u] = ov_start - c_start;
+              queue[rec + 6u] = exclusive;
+              queue[rec + 7u] = 0u;
+            }
+          } else {
+            for (var c = 0u; c < settings.chunk_count; c++) {
+              let rec = table_base + (c * settings.bins + bin) * 8u;
+              queue[rec] = 0u;
+              queue[rec + 1u] = 0u;
+              queue[rec + 2u] = 0u;
+              queue[rec + 3u] = 0u;
+              queue[rec + 4u] = settings.metadata_words;
+              queue[rec + 5u] = 0u;
+              queue[rec + 6u] = exclusive;
+              queue[rec + 7u] = 0u;
+            }
+          }
         }
       }
+      workgroupBarrier();
+      if (lane == 0u) {
+        running_total += scan[63];
+      }
+      workgroupBarrier();
     }
-    workgroupBarrier();
-    if (lane == 0u) {
-      running_total += scan[63];
+    if (pass_idx == 0u) {
+      if (lane == 0u) {
+        micro_total = running_total;
+      }
+      workgroupBarrier();
     }
-    workgroupBarrier();
   }
   if (settings.chunk_cap != 0u && settings.chunk_count != 0u) {
-    let total_px = min(running_total, settings.pixels);
+    let total_px = min(micro_total, settings.pixels);
     for (var c = lane; c < settings.chunk_count; c += 64u) {
       let c_start = c * settings.chunk_cap;
       let c_count = select(0u, min(total_px - c_start, settings.chunk_cap), total_px > c_start);

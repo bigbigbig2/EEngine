@@ -74,6 +74,9 @@ export interface NativeExecutionBinsOptions {
   readonly forceCompact?: boolean;
   /** Card G.2: bounded transient MicroVisAttr capacity (in pixels) for chunked indirect dispatch. */
   readonly microAttrChunkCapacity?: number;
+  /** Bitmask (bins 0..63) of bins that consume MicroVisAttrInterpolate; 0,0 defaults to all bins. */
+  readonly microBinMaskLo?: number;
+  readonly microBinMaskHi?: number;
 }
 
 export interface NativeExecutionBinsInputs {
@@ -336,6 +339,8 @@ export class NativeExecutionBins {
       const scatterLayout = device.createBindGroupLayout(scatterDescriptor);
       const metadataWords = this.bins.length * NATIVE_EXECUTION_BIN_WORDS;
       const binMapOffset = metadataWords + this.plan.pixels;
+      const microMaskLo = this.bins.length > 64 ? 0xffffffff : (options.microBinMaskLo ?? 0) >>> 0;
+      const microMaskHi = this.bins.length > 64 ? 0xffffffff : (options.microBinMaskHi ?? 0) >>> 0;
       const settings = this.buffer(
         "finalize settings",
         48,
@@ -351,8 +356,8 @@ export class NativeExecutionBins {
           this.plan.microChunkCapacity,
           this.plan.microChunkCount,
           this.plan.microChunkTableOffset,
-          0,
-          0,
+          microMaskLo,
+          microMaskHi,
         ]),
       );
       this.finalizeGroup = this.bindGroups.create(device, {

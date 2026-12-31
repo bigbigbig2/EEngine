@@ -112,7 +112,10 @@ fn histogram_main(@builtin(global_invocation_id) id: vec3u,
   workgroupBarrier();
   for (var part = 0u; part < 4u; part++) {
     let bin = lane + part * 256u;
-    atomicAdd(&histogram.bins[bin], atomicLoad(&local_bins[bin]));
+    let bin_count = atomicLoad(&local_bins[bin]);
+    if (bin_count != 0u) {
+      atomicAdd(&histogram.bins[bin], bin_count);
+    }
   }
 }
 
@@ -186,13 +189,17 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
       var weighted = 0.0;
       var found_highlight = false;
       for (var bin = 1u; bin < BIN_COUNT; bin++) {
-        let end = cumulative + f32(counts[bin]);
+        let bin_count = counts[bin];
+        if (bin_count == 0u) {
+          continue;
+        }
+        let end = cumulative + f32(bin_count);
         let amount = max(0.0, min(end, high) - max(cumulative, low));
         let log_value = reduce_settings.min_log + (f32(bin) - 0.5) / 1023.0 *
           (reduce_settings.max_log - reduce_settings.min_log);
         weighted += amount * log_value;
         selected += amount;
-        if (!found_highlight && counts[bin] > 0u && end >= highlight_rank) {
+        if (!found_highlight && end >= highlight_rank) {
           highlight_log = log_value;
           found_highlight = true;
         }
@@ -236,7 +243,10 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
   }
   workgroupBarrier();
   for (var part = 0u; part < 4u; part++) {
-    atomicStore(&reduce_histogram.bins[lane + part * 256u], 0u);
+    let bin = lane + part * 256u;
+    if (counts[bin] != 0u) {
+      atomicStore(&reduce_histogram.bins[bin], 0u);
+    }
   }
 }
 `;

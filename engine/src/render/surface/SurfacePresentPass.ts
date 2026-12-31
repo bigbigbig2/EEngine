@@ -97,13 +97,15 @@ const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
 
 const DISPLAY_LUT_LOGC_BLACK: f32 = 0.064037658;
 const DISPLAY_LUT_LOGC_INV_SPAN: f32 = 1.0 / (1.0 - DISPLAY_LUT_LOGC_BLACK);
+const DISPLAY_LUT_LOG2_SCALE: f32 = (0.244161 / 3.321928094887362) * DISPLAY_LUT_LOGC_INV_SPAN;
+const DISPLAY_LUT_LOG2_BIAS: f32 = (0.386036 - DISPLAY_LUT_LOGC_BLACK) * DISPLAY_LUT_LOGC_INV_SPAN;
 
-fn linear_to_logc(x: f32) -> f32 {
-  return 0.244161 * log2(5.555556 * max(0.0, x) + 0.047996) / log2(10.0) + 0.386036;
-}
-
-fn linear_to_lut_coord(x: f32) -> f32 {
-  return clamp((linear_to_logc(x) - DISPLAY_LUT_LOGC_BLACK) * DISPLAY_LUT_LOGC_INV_SPAN, 0.0, 1.0);
+fn linear_to_lut_coord3(rgb: vec3f) -> vec3f {
+  return clamp(
+    log2(max(rgb, vec3f(0.0)) * 5.555556 + vec3f(0.047996)) * DISPLAY_LUT_LOG2_SCALE + vec3f(DISPLAY_LUT_LOG2_BIAS),
+    vec3f(0.0),
+    vec3f(1.0)
+  );
 }
 
 fn rcas_luma2(rgb: vec3f) -> f32 {
@@ -151,8 +153,12 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
   let extent = textureDimensions(surface_radiance);
   let safe_out = max(params.output_size, vec2u(1u));
   let uv = position_xy / vec2f(safe_out);
-  let pixel = vec2i(min(vec2u(position_xy) * extent / safe_out, extent - vec2u(1u)));
   let max_coord = vec2i(extent) - vec2i(1);
+  let pixel = select(
+    vec2i(min(vec2u(position_xy) * extent / safe_out, extent - vec2u(1u))),
+    min(vec2i(position_xy), max_coord),
+    all(extent == safe_out)
+  );
   let exposure_scale = (adapted_exposure[0] / max(pre_exposure[0], 1e-6)) * display_exposure;
   var hdr = load_exposed_radiance(pixel, max_coord, exposure_scale);
 
@@ -245,30 +251,30 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
 
 fn apply_display_finish(display_rgb: vec3f, position_xy: vec2f, clamp_sdr: bool) -> vec3f {
   var out = display_rgb;
-  let bn_dim = textureDimensions(blue_noise);
-  let bn_mask = bn_dim - vec2u(1u);
+  if (params.grain_intensity > 1e-4 || params.dither_scale > 0.0) {
+    let bn_mask = textureDimensions(blue_noise) - vec2u(1u);
+    // Step 7: Photographic Silver-Halide Film Grain (animated temporally only when grain_intensity > 0).
+    if (params.grain_intensity > 1e-4) {
+      let frame_shift = vec2u(
+        (params.frame_index * 17u) & bn_mask.x,
+        (params.frame_index * 31u) & bn_mask.y
+      );
+      let grain_coord = (vec2u(position_xy) + frame_shift) & bn_mask;
+      let grain_bn = textureLoad(blue_noise, vec2i(grain_coord), 0);
+      let luma = clamp(dot(out, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+      let midtone_bell = 1.0 - pow(luma, mix(3.5, 1.25, params.grain_response));
+      let grain_noise = grain_bn.b - grain_bn.a;
+      out += vec3f(grain_noise * params.grain_intensity * 0.16 * midtone_bell);
+    }
 
-  // Step 7: Photographic Silver-Halide Film Grain (animated temporally only when grain_intensity > 0).
-  if (params.grain_intensity > 1e-4) {
-    let frame_shift = vec2u(
-      (params.frame_index * 17u) & bn_mask.x,
-      (params.frame_index * 31u) & bn_mask.y
-    );
-    let grain_coord = (vec2u(position_xy) + frame_shift) & bn_mask;
-    let grain_bn = textureLoad(blue_noise, vec2i(grain_coord), 0);
-    let luma = clamp(dot(out, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let midtone_bell = 1.0 - pow(luma, mix(3.5, 1.25, params.grain_response));
-    let grain_noise = grain_bn.b - grain_bn.a;
-    out += vec3f(grain_noise * params.grain_intensity * 0.16 * midtone_bell);
-  }
-
-  // Step 8: Spatially-anchored Blue-Noise Triangular-PDF Dithering (0 static buzz, 0 DC bias, deterministic).
-  // Preserve exact zero black channels so deep shadows/unlit regions never receive +1/255 salt noise.
-  if (params.dither_scale > 0.0) {
-    let dither_coord = vec2u(position_xy) & bn_mask;
-    let dither_bn = textureLoad(blue_noise, vec2i(dither_coord), 0);
-    let tpdf = dither_bn.r - dither_bn.g;
-    out = select(vec3f(0.0), out + vec3f(tpdf * params.dither_scale), out > vec3f(0.0));
+    // Step 8: Spatially-anchored Blue-Noise Triangular-PDF Dithering (0 static buzz, 0 DC bias, deterministic).
+    // Preserve exact zero black channels so deep shadows/unlit regions never receive +1/255 salt noise.
+    if (params.dither_scale > 0.0) {
+      let dither_coord = vec2u(position_xy) & bn_mask;
+      let dither_bn = textureLoad(blue_noise, vec2i(dither_coord), 0);
+      let tpdf = dither_bn.r - dither_bn.g;
+      out = select(vec3f(0.0), out + vec3f(tpdf * params.dither_scale), out > vec3f(0.0));
+    }
   }
 
   if (clamp_sdr) {
@@ -294,7 +300,7 @@ ${PRESENT_COMMON_WGSL}
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let hdr = resolve_terminal_scene(position.xy);
-  let encoded = vec3f(linear_to_lut_coord(hdr.r), linear_to_lut_coord(hdr.g), linear_to_lut_coord(hdr.b));
+  let encoded = linear_to_lut_coord3(hdr);
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
@@ -310,7 +316,7 @@ ${PRESENT_COMMON_WGSL}
 @fragment
 fn fs_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let scene = resolve_terminal_scene(position.xy);
-  let encoded = vec3f(linear_to_lut_coord(scene.r), linear_to_lut_coord(scene.g), linear_to_lut_coord(scene.b));
+  let encoded = linear_to_lut_coord3(scene);
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;

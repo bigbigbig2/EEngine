@@ -40,6 +40,25 @@ interface TileSnapshot {
   readonly frame: NativeExecutionTileFrame;
 }
 
+function computeMicroBinMask(publication: GpuNativeMaterialPublication): readonly [number, number] {
+  if (publication.bins.length > 64) {
+    return [0xffffffff, 0xffffffff];
+  }
+  let lo = 0;
+  let hi = 0;
+  for (let i = 0; i < publication.bins.length; i++) {
+    const bin = publication.bins[i]!;
+    if (publication.descriptor(bin.programIndex).microVisAttr === true) {
+      if (i < 32) {
+        lo = (lo | (1 << i)) >>> 0;
+      } else {
+        hi = (hi | (1 << (i - 32))) >>> 0;
+      }
+    }
+  }
+  return [lo, hi];
+}
+
 export class NativeExecutionTiles {
   private active: TileSnapshot | null = null;
   private pending: TileSnapshot | null = null;
@@ -103,6 +122,7 @@ export class NativeExecutionTiles {
     let bins: NativeExecutionBins | undefined;
     try {
       if (!this.reusable(frame)) {
+        const [microBinMaskLo, microBinMaskHi] = computeMicroBinMask(frame.publication);
         bins = new NativeExecutionBins(this.device, {
           graphics: this.graphics,
           width: frame.width,
@@ -110,7 +130,9 @@ export class NativeExecutionTiles {
           bins: frame.publication.bins,
           finalPixel: this.finalPixel,
           forceCompact: frame.forceCompact,
-          microAttrChunkCapacity: frame.microAttrChunkCapacity
+          microAttrChunkCapacity: frame.microAttrChunkCapacity,
+          microBinMaskLo,
+          microBinMaskHi
         });
         await bins.ready;
       }
@@ -128,6 +150,7 @@ export class NativeExecutionTiles {
     let allocation = this.reusable(frame);
     const created = allocation === null;
     if (!allocation) {
+      const [microBinMaskLo, microBinMaskHi] = computeMicroBinMask(frame.publication);
       const bins =
         preparedBins ??
         new NativeExecutionBins(this.device, {
@@ -137,7 +160,9 @@ export class NativeExecutionTiles {
           bins: frame.publication.bins,
           finalPixel: this.finalPixel,
           forceCompact: frame.forceCompact,
-          microAttrChunkCapacity: frame.microAttrChunkCapacity
+          microAttrChunkCapacity: frame.microAttrChunkCapacity,
+          microBinMaskLo,
+          microBinMaskHi
         });
       allocation = {
         bins,

@@ -1346,9 +1346,17 @@ function compileSceneGraph(
         )
       : undefined;
 
-  // M6 §2.3: pre-GBuffer lightweight (< 0.08 ms) de-occlusion MIP safety factor `d_safe` (0 Pass / 0 B in bypass).
+  // M6 §2.3: pre-GBuffer de-occlusion MIP safety factor `d_safe` is only needed when upscaling
+  // (`internalWidth < outputWidth`) applies aggressive negative MIP bias `log2(s)`; at 1:1 native
+  // `baseBias == 0`, NativeSurface binds the neutral 1x1 safety view with zero extra pass/VRAM.
   let mipSafetyId: ResourceId | undefined;
-  if (usesDeferred && temporalPolicy !== "bypass" && previousDepthId !== undefined && previousIdentity !== undefined) {
+  if (
+    usesDeferred &&
+    temporalPolicy !== "bypass" &&
+    request.internalWidth < request.outputWidth &&
+    previousDepthId !== undefined &&
+    previousIdentity !== undefined
+  ) {
     mipSafetyId = graph.withStage("surface-gbuffer", "NativeTemporalSeed", () =>
       owners.temporalSeed.addMipDisocclusionToGraph(
         graph,

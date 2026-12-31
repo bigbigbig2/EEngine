@@ -3642,8 +3642,18 @@ export class ViewGeometryExecution {
             const fastPass = beginNativeRenderPass(encoder, 364, {
               label: "Geometry/Scheme 2B Fast HW MRT",
               colorAttachments: [
-                { view: scheme2b.mrt.rt0View, loadOp: "load", storeOp: "store" },
-                { view: scheme2b.mrt.rt1View, loadOp: "load", storeOp: "store" },
+                {
+                  view: scheme2b.mrt.rt0View,
+                  loadOp: !recovery ? "clear" : "load",
+                  storeOp: "store",
+                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
+                },
+                {
+                  view: scheme2b.mrt.rt1View,
+                  loadOp: !recovery ? "clear" : "load",
+                  storeOp: "store",
+                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
+                },
                 {
                   view: scheme2b.mrt.rt2View,
                   loadOp: clearRt2Now ? "clear" : "load",

@@ -46,6 +46,7 @@ const FLAG_REVERT_OPTICAL_VMOTION = 1 << 3;
 const FLAG_HAS_RESURRECTION = 1 << 4;
 const FLAG_RESURRECT_LINEAR = 1 << 5;
 const FLAG_HAS_SCENE_LUMA_STATS = 1 << 6;
+const FLAG_CAMERA_STATIC = 1 << 7;
 
 const TAA_EXT_DISPATCH_X_STRIDE = 256;
 const TAA_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
@@ -241,6 +242,7 @@ const FLAG_REVERT_OPTICAL_VMOTION: u32 = ${FLAG_REVERT_OPTICAL_VMOTION}u;
 const FLAG_HAS_RESURRECTION: u32 = ${FLAG_HAS_RESURRECTION}u;
 const FLAG_RESURRECT_LINEAR: u32 = ${FLAG_RESURRECT_LINEAR}u;
 const FLAG_HAS_SCENE_LUMA_STATS: u32 = ${FLAG_HAS_SCENE_LUMA_STATS}u;
+const FLAG_CAMERA_STATIC: u32 = ${FLAG_CAMERA_STATIC}u;
 
 const FP16_MAX_SAFE: f32 = 65504.0;
 const LUMA_LOG_MIN: f32 = -10.0;
@@ -3034,19 +3036,22 @@ fn main(
     var motion_px = 0.0;
     if (fast_ok) {
       let curr_id = textureLoad(current_identity, pixel, 0).x;
+      let cam_static = (params.flags & FLAG_CAMERA_STATIC) != 0u;
       let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
       if (is_sky) {
         if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat) {
-          let point = seed_view.current_inverse_projection * vec4f(ndc, 1.0, 1.0);
-          let sky_dir = normalize(point.xyz / max(abs(point.w), 1e-6));
-          let sky_world = seed_view.current_inverse_view * vec4f(sky_dir, 0.0);
-          let sky_clip = seed_view.previous_projection * (seed_view.previous_view * sky_world);
-          if (all(abs(sky_clip) < vec4f(3.402823466e38)) && sky_clip.w > 1e-6) {
-            id_prev_uv = sky_clip.xy / sky_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
-            unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
-            motion_px = length(unjittered_motion * vec2f(params.output_resolution));
-          } else {
-            fast_ok = false;
+          if (!cam_static) {
+            let point = seed_view.current_inverse_projection * vec4f(ndc, 1.0, 1.0);
+            let sky_dir = normalize(point.xyz / max(abs(point.w), 1e-6));
+            let sky_world = seed_view.current_inverse_view * vec4f(sky_dir, 0.0);
+            let sky_clip = seed_view.previous_projection * (seed_view.previous_view * sky_world);
+            if (all(abs(sky_clip) < vec4f(3.402823466e38)) && sky_clip.w > 1e-6) {
+              id_prev_uv = sky_clip.xy / sky_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+              unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
+              motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+            } else {
+              fast_ok = false;
+            }
           }
           if (fast_ok && inside_unit_uv(id_prev_uv) && inside_unit_uv(uv - unjittered_motion)) {
             let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
@@ -3087,21 +3092,27 @@ fn main(
             prev_rev.x == curr_rev.x &&
             (prev_rev.z != curr_rev.z || prev_rev.y == curr_rev.y);
           if (rev_ok) {
-            let ndc4 = vec4f(ndc, center_depth, 1.0);
-            let w_cv = dot(seed_view.curr_inv_proj_row3, ndc4);
-            let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
-            let prev_clip = (seed_view.prev_clip_from_curr_ndc * ndc4) * inv_w;
-            let expected_view_z = max(dot(seed_view.prev_neg_z_from_curr_ndc, ndc4) * inv_w, 0.0);
-            if (
-              all(abs(prev_clip) < vec4f(3.402823466e38)) &&
-              prev_clip.w > 1e-6 &&
-              prev_clip.z >= 0.0 &&
-              prev_clip.z <= prev_clip.w &&
-              expected_view_z > 0.0
-            ) {
-              id_prev_uv = prev_clip.xy / prev_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
-              unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
-              motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+            var expected_view_z = 1.0;
+            var reproj_ok = true;
+            if (!cam_static) {
+              let ndc4 = vec4f(ndc, center_depth, 1.0);
+              let w_cv = dot(seed_view.curr_inv_proj_row3, ndc4);
+              let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
+              let prev_clip = (seed_view.prev_clip_from_curr_ndc * ndc4) * inv_w;
+              expected_view_z = max(dot(seed_view.prev_neg_z_from_curr_ndc, ndc4) * inv_w, 0.0);
+              reproj_ok =
+                all(abs(prev_clip) < vec4f(3.402823466e38)) &&
+                prev_clip.w > 1e-6 &&
+                prev_clip.z >= 0.0 &&
+                prev_clip.z <= prev_clip.w &&
+                expected_view_z > 0.0;
+              if (reproj_ok) {
+                id_prev_uv = prev_clip.xy / prev_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+                unjittered_motion = (uv - id_prev_uv) - params.jitter_delta_uv;
+                motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+              }
+            }
+            if (reproj_ok) {
               if (inside_unit_uv(id_prev_uv) && inside_unit_uv(uv - unjittered_motion)) {
                 let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
                 let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
@@ -3211,7 +3222,13 @@ fn main(
 
       let delta_pre_exposure = wg_sf_delta_exp;
       let history_uv = uv - unjittered_motion;
-      let hist_sample = sample_history_catmull_rom_5tap(history_uv, delta_pre_exposure);
+      var hist_sample: vec4f;
+      if (motion_px < 0.015) {
+        let raw_h = textureLoad(previous_history, pixel, 0);
+        hist_sample = vec4f(sanitize_hdr(raw_h.rgb * delta_pre_exposure), clamp(raw_h.a, 0.0, 2.0));
+      } else {
+        hist_sample = sample_history_catmull_rom_5tap(history_uv, delta_pre_exposure);
+      }
       let history_ycocg = rgb_to_ycocg(hist_sample.rgb);
       var lock = hist_sample.a;
       let conv_rg = select(
@@ -4627,6 +4644,22 @@ export class NativeTaaRuntime {
       }
     }
 
+    let cameraStatic = false;
+    let currViewProj: Float32Array | null = null;
+    const camVpSrc = frame.cameraUnjitteredViewProj;
+    if (camVpSrc !== undefined && camVpSrc !== null && camVpSrc.length >= 16) {
+      currViewProj = Float32Array.from(camVpSrc.slice(0, 16));
+      if (this.lastCommittedViewProj !== null) {
+        cameraStatic = true;
+        for (let m = 0; m < 16; m++) {
+          if (Math.abs(currViewProj[m]! - this.lastCommittedViewProj[m]!) > 1e-7) {
+            cameraStatic = false;
+            break;
+          }
+        }
+      }
+    }
+
     let flags = FLAG_HAS_SCENE_LUMA_STATS;
     if (t2Passthrough) flags |= FLAG_T2_PASSTHROUGH;
     if (revertUnified) flags |= FLAG_REVERT_UNIFIED;
@@ -4634,6 +4667,7 @@ export class NativeTaaRuntime {
     if (revertOpticalVmotion) flags |= FLAG_REVERT_OPTICAL_VMOTION;
     if (hasAnySnapshot && !revertResurrection && !t2Passthrough) flags |= FLAG_HAS_RESURRECTION;
     if (!hasMatrices) flags |= FLAG_RESURRECT_LINEAR;
+    if (cameraStatic) flags |= FLAG_CAMERA_STATIC;
 
     this.uniformU32[0] = frame.width >>> 0;
     this.uniformU32[1] = frame.height >>> 0;
@@ -4692,21 +4726,6 @@ export class NativeTaaRuntime {
     }
 
     command.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, NATIVE_TAA_UNIFORM_BYTES);
-    let cameraStatic = false;
-    let currViewProj: Float32Array | null = null;
-    const camVpSrc = frame.cameraUnjitteredViewProj;
-    if (camVpSrc !== undefined && camVpSrc !== null && camVpSrc.length >= 16) {
-      currViewProj = Float32Array.from(camVpSrc.slice(0, 16));
-      if (this.lastCommittedViewProj !== null) {
-        cameraStatic = true;
-        for (let m = 0; m < 16; m++) {
-          if (Math.abs(currViewProj[m]! - this.lastCommittedViewProj[m]!) > 1e-7) {
-            cameraStatic = false;
-            break;
-          }
-        }
-      }
-    }
     const useStaticFast1x =
       !upscale &&
       historyValid &&
