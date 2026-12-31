@@ -615,8 +615,8 @@ export class HybridReflectionsRuntime {
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
     const radiance: readonly [GPUTexture, GPUTexture] = [
-      makeTex("radiance0", capacity.workWidth, capacity.workHeight, "r32uint"),
-      makeTex("radiance1", capacity.workWidth, capacity.workHeight, "r32uint")
+      makeTex("radiance0", capacity.workWidth, capacity.workHeight, "rgba32uint"),
+      makeTex("radiance1", capacity.workWidth, capacity.workHeight, "rgba32uint")
     ];
     const rawRad = makeTex("rawRad", capacity.workWidth, capacity.workHeight, "r32uint");
     const rawAux = makeTex("rawAux", capacity.workWidth, capacity.workHeight, "r32uint");

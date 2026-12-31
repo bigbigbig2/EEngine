@@ -40,8 +40,9 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(0) @binding(8) var identity_tex: texture_2d<u32>;
 @group(0) @binding(9) var prev_identity_tex: texture_2d<u32>;
 
-// Group 1: Outputs & exposure
-@group(1) @binding(0) var out_rad: texture_storage_2d<r32uint, write>;
+// Group 1: Outputs & exposure (out_rad packs rgb9e5 + oct16 normal + reverseZ + packed alpha/sub/lobe/valid
+// so Pass 2B preloads 36 coalesced rgba32uint taps instead of 252 scattered loads across 6 textures!).
+@group(1) @binding(0) var out_rad: texture_storage_2d<rgba32uint, write>;
 @group(1) @binding(1) var out_vmotion: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<storage, read_write> out_stats: array<u32>;
 @group(1) @binding(3) var<storage, read> curr_exposure: array<f32>;
@@ -305,11 +306,13 @@ fn refl_temporal_spatial(
         }
       }
 
-      // 4. Re-apply current preExposure once on output & pack RGB9E5 with stochastic dithering.
+      // 4. Re-apply current preExposure once on output & pack (rgb9e5, oct16_n, reverse_z, packed(alpha,sub,lobe,valid)).
       let exposed_out = max(resolved * exp_cur, vec3f(0.0));
       let dither = refl_hash_u01(work_xy, frame.state.x);
       let packed_out = refl_pack_rad_u32_dither(exposed_out, true, dither);
-      textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, 0u, 0u, 0u));
+      let alpha_hi = pack2x16float(vec2f(0.0, c_rough * c_rough)) & 0xffff0000u;
+      let guide_flags = alpha_hi | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u;
+      textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, wg_n[c_slot], bitcast<u32>(c_z), guide_flags));
 
       let meta_w = refl_primary_history_meta_word(work_xy, work_dims, arrayLength(&out_stats));
       if (meta_w < arrayLength(&out_stats)) {

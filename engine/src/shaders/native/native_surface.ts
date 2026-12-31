@@ -401,6 +401,33 @@ fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
     f32(native_gi_eval_sh_l1_channel(probe.sh_b, dn))
   );
 }
+
+// Single-pass dual-normal Geomerics SH-L1 evaluation: computes l1_rel, r2, inv_r, r, p, a, peak ONCE
+// per channel for both smooth_n and geo_n (cuts divisions and inverseSqrt in half!).
+fn native_gi_eval_sh_l1_pair_channel(sh: ${H4}, dir_a: ${H3}, dir_b: ${H3}) -> vec2<${H}> {
+  let l0 = sh.x;
+  if l0 <= ${H}(${l0Eps}) {
+    return vec2<${H}>(${H}(0.0));
+  }
+  let l1_rel = sh.yzw / l0;
+  let r2 = dot(l1_rel, l1_rel);
+  if r2 <= ${H}(${len2Eps}) {
+    return vec2<${H}>(l0);
+  }
+  let inv_r = inverseSqrt(r2);
+  let r = min(r2 * inv_r, ${H}(1.0));
+  if r <= ${H}(${rEps}) {
+    return vec2<${H}>(l0);
+  }
+  let p = ${H}(1.0) + ${H}(2.0) * r;
+  let a = (${H}(1.0) - r) / (${H}(1.0) + r);
+  let peak = ${H}(1.0) + r + ${H}(2.0) * r * r;
+  let qa = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_a) * inv_r), ${H}(0.0));
+  let qb = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_b) * inv_r), ${H}(0.0));
+  let la = select(${H}(0.0), exp2(p * log2(qa)), qa > ${H}(${qEps}));
+  let lb = select(${H}(0.0), exp2(p * log2(qb)), qb > ${H}(${qEps}));
+  return vec2<${H}>(l0 * (a + (peak - a) * la), l0 * (a + (peak - a) * lb));
+}
 ${includeSample ? /* wgsl */ `
 fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: vec3f, has_normal: bool, coplanar_max_rel: f32) -> f32 {
   if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {

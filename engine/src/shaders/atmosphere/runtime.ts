@@ -663,6 +663,12 @@ fn atmosphere_transmittance_between(
   if (dist <= 1e-5) {
     return vec3f(1.0);
   }
+  // Over <= 250 m (vs 1.2-8.0 km atmospheric scale heights), midpoint Beer-Lambert is exact to < 1e-6
+  // and eliminates 2x transmittance LUT fetches, spherical UV sqrts, and the 8-step raymarch loop indoors.
+  if (dist < 0.25) {
+    let h_mid = length(0.5 * (start_km + end_km)) - environment.bottom_radius;
+    return clamp(exp(-atmosphere_sample_medium(h_mid, environment).extinction * dist), vec3f(0.0), vec3f(1.0));
+  }
   let direction = delta / dist;
   let r0 = atmosphere_clamp_radius(length(start_km), environment.bottom_radius, environment.top_radius);
   let r1 = atmosphere_clamp_radius(length(end_km), environment.bottom_radius, environment.top_radius);

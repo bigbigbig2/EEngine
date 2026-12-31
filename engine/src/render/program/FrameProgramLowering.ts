@@ -2742,7 +2742,6 @@ function compileSceneGraph(
           transparency: -1
         }
       : undefined;
-  const preFogGlassHdrInput = hasRefractiveTransmission && !aoTemporalPreview ? reflectedHdr : -1;
   let finalHdr = !plan.stages.includes("environment-resolve")
     ? reflectedHdr
     : graph.withStage("environment-resolve", "environment", () => {
@@ -2757,12 +2756,11 @@ function compileSceneGraph(
                 )
               )
             : undefined;
+        // SolidGlassRefraction consumes post-sky+fog finalHdr (never pre-sky HDR), so refractive
+        // scenes without OIT/clouds/fog/aerial can run Sky-Only Early-Z directly in-place on NativeSurface/HDR.
         const envSkyOnlyInPlace =
           usesDeferred &&
           !hasOit &&
-          // Glass also reads the frozen pre-composite HDR version. An in-place
-          // sky write would alias that older input with the final sky product.
-          !hasRefractiveTransmission &&
           !finalTemporal &&
           !cloudProducts &&
           !request.fog &&
@@ -2949,7 +2947,6 @@ function compileSceneGraph(
         }
         const opticalVmotionOutTex =
           opticalVirtualMotionId !== null ? texture(opticalVirtualMotionId) : null;
-        const preFogOpaqueHdr = preFogGlassHdrInput >= 0 ? texture(preFogGlassHdrInput) : opaqueHdr;
         const glassGbuf = texture(glassGbufId);
         const glassDepth = texture(glassDepthId);
         const opaqueDepth = texture(sceneDepth);
@@ -3063,7 +3060,6 @@ function compileSceneGraph(
       ...(currentDirectToken!==undefined?[currentDirectToken,result.frame.visibilityKey,deferredGbufToken!]:[]),
       glassOpaqueHdrInput,
       ...(giField !== undefined ? [giField] : []),
-      ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
       ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),
       sceneDepth,
       ...(builtHzb !== undefined ? [builtHzb] : []),
