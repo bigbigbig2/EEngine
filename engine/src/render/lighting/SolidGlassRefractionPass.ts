@@ -151,6 +151,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly hasMultipleRefractives?: boolean;
   /** True when >=2 refractive AABBs overlap in 3D world space (gates secondary overlap_probe inside solid slabs). */
   readonly has3dRefractiveOverlap?: boolean;
+  /** 16-bit 4x4 screen-tile mask covering 3D-overlapping refractive pairs. */
+  readonly overlap3dMask16?: number;
   readonly revertGlassImprovements?: boolean;
   /** Capture-only transmission delta buffer (`width * height * 8 B`); null/undefined in production. */
   readonly transmissionTermsBuffer?: GPUBuffer | null;
@@ -177,7 +179,7 @@ export class SolidGlassRefractionPass {
   private readonly classifyPipelines = new Map<boolean, ClassifyPipelineEntry>();
   private envProbePipelineEntry: ClassifyPipelineEntry | null = null;
   private readonly tracePipelineEntries = new Map<string, TracePipelineEntry>();
-  private readonly frontSetupEntries = new Map<boolean, TracePipelineEntry>();
+  private readonly frontSetupEntries = new Map<string, TracePipelineEntry>();
   private readonly refractCompactTraceEntries = new Map<string, TracePipelineEntry>();
   private readonly reflCompactTraceEntries = new Map<string, TracePipelineEntry>();
   private reflSortEntry: ReflSortPipelinesEntry | null = null;
@@ -671,9 +673,11 @@ export class SolidGlassRefractionPass {
 
   private ensureFrontSetupPipeline(
     priority = PipelineCompilationPriority.Normal,
-    withWpo = false
+    withWpo = false,
+    withAuthoredSky = true
   ): TracePipelineEntry {
-    const existing = this.frontSetupEntries.get(withWpo);
+    const key = `${withWpo}/${withAuthoredSky}`;
+    const existing = this.frontSetupEntries.get(key);
     if (existing !== undefined) {
       return existing;
     }
@@ -708,7 +712,7 @@ export class SolidGlassRefractionPass {
       ]
     });
     const entry: TracePipelineEntry = { g0Layout, g1Layout, ready: Promise.resolve() };
-    const code = solidGlassFrontSetupWgsl(withWpo);
+    const code = solidGlassFrontSetupWgsl(withWpo, withAuthoredSky);
     const ready = PipelineCompilationQueue.forDevice(this.device)
       .run(
         async () => {
@@ -729,22 +733,23 @@ export class SolidGlassRefractionPass {
         entry.pipeline = pipeline;
       })
       .catch((error) => {
-        if (this.frontSetupEntries.get(withWpo) === entry) {
-          this.frontSetupEntries.delete(withWpo);
+        if (this.frontSetupEntries.get(key) === entry) {
+          this.frontSetupEntries.delete(key);
         }
         throw error;
       });
     Object.assign(entry, { ready });
-    this.frontSetupEntries.set(withWpo, entry);
+    this.frontSetupEntries.set(key, entry);
     return entry;
   }
 
   private ensureRefractCompactTracePipeline(
     priority = PipelineCompilationPriority.Normal,
     withWpo = false,
-    partial = false
+    partial = false,
+    withAuthoredSky = true
   ): TracePipelineEntry {
-    const key = `${withWpo}/${partial}`;
+    const key = `${withWpo}/${partial}/${withAuthoredSky}`;
     const existing = this.refractCompactTraceEntries.get(key);
     if (existing !== undefined) {
       return existing;
@@ -780,7 +785,7 @@ export class SolidGlassRefractionPass {
       ]
     });
     const entry: TracePipelineEntry = { g0Layout, g1Layout, ready: Promise.resolve() };
-    const code = solidGlassRefractTraceCompactWgsl(withWpo, partial);
+    const code = solidGlassRefractTraceCompactWgsl(withWpo, partial, withAuthoredSky);
     const ready = PipelineCompilationQueue.forDevice(this.device)
       .run(
         async () => {
@@ -1140,10 +1145,11 @@ export class SolidGlassRefractionPass {
     withWpo = false,
     rgbExtinction = false,
     directionalIncident = false,
-    analyticFog = false
+    analyticFog = false,
+    withAuthoredSky = true
   ): string {
     const useAnalyticFog = withFog && analyticFog && !rgbExtinction && !directionalIncident;
-    return `${Number(withCwbvh)}/${Number(withFog)}/${Number(lightingTerms)}/${Number(withSharc)}/${Number(withCwbvh && withWpo)}/${Number(withFog && rgbExtinction)}/${Number(withFog && directionalIncident)}/${Number(useAnalyticFog)}`;
+    return `${Number(withCwbvh)}/${Number(withFog)}/${Number(lightingTerms)}/${Number(withSharc)}/${Number(withCwbvh && withWpo)}/${Number(withFog && rgbExtinction)}/${Number(withFog && directionalIncident)}/${Number(useAnalyticFog)}/${Number(withAuthoredSky)}`;
   }
 
   prepare(
@@ -1157,6 +1163,7 @@ export class SolidGlassRefractionPass {
       readonly directionalIncident?: boolean;
       readonly lightingTerms?: boolean;
       readonly withSharc?: boolean;
+      readonly withAuthoredSky?: boolean;
     },
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
@@ -1172,6 +1179,7 @@ export class SolidGlassRefractionPass {
       options.analyticFog === true &&
       !options.rgbExtinction &&
       !options.directionalIncident;
+    const withAuthoredSky = options.withAuthoredSky !== false;
     const key = this.pipelineKey(
       options.withCwbvh,
       options.withFog,
@@ -1180,7 +1188,8 @@ export class SolidGlassRefractionPass {
       options.withWpo,
       options.rgbExtinction,
       options.directionalIncident,
-      useAnalyticFog
+      useAnalyticFog,
+      withAuthoredSky
     );
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, priority);
     const envProbeEntry = this.ensureEnvProbePipeline(priority);
@@ -1188,8 +1197,8 @@ export class SolidGlassRefractionPass {
     const traceWait = options.withCwbvh
       ? compactRefl
         ? Promise.all([
-            this.ensureFrontSetupPipeline(priority, options.withWpo === true).ready,
-            this.ensureRefractCompactTracePipeline(priority, options.withWpo === true, options.partial === true).ready,
+            this.ensureFrontSetupPipeline(priority, options.withWpo === true, withAuthoredSky).ready,
+            this.ensureRefractCompactTracePipeline(priority, options.withWpo === true, options.partial === true, withAuthoredSky).ready,
             this.ensureReflSortPipelines(priority).ready,
             this.ensureReflCompactTracePipeline(priority, options.withWpo === true, options.partial === true).ready
           ])
@@ -1296,7 +1305,8 @@ export class SolidGlassRefractionPass {
       options.rgbExtinction,
       options.directionalIncident,
       1,
-      useAnalyticFog
+      useAnalyticFog,
+      withAuthoredSky
     );
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = PipelineCompilationQueue.forDevice(this.device)
@@ -1339,6 +1349,8 @@ export class SolidGlassRefractionPass {
     const maxStorage = this.device.limits.maxStorageBuffersPerShaderStage;
     const lightingTerms = input.transmissionTermsBuffer != null;
     const hasAuthoredRayMaterial=authoredMaterialProfileForOptics(input.shadowOpticsBuffer)!==null;
+    const glassSourceDir = this.glassSources(input);
+    const withAuthoredSky = hasAuthoredRayMaterial || glassSourceDir.relativeProfileWords.length > 0;
     const deltaDirection=hasAuthoredDeltaGlassForOptics(input.shadowOpticsBuffer);
     const withCwbvh =
       input.shadowQuery != null &&
@@ -1359,15 +1371,15 @@ export class SolidGlassRefractionPass {
     const compactRefl = withCwbvh && maxStorage >= 7;
     const classifyEntry = this.ensureClassifyPipeline(lightingTerms, PipelineCompilationPriority.Material);
     const traceEntry = withCwbvh && !compactRefl ? this.ensureTracePipeline(PipelineCompilationPriority.Material, withWpo, partial, false) : null;
-    const frontSetupEntry = compactRefl ? this.ensureFrontSetupPipeline(PipelineCompilationPriority.Material, withWpo) : null;
-    const refractCompactEntry = compactRefl ? this.ensureRefractCompactTracePipeline(PipelineCompilationPriority.Material, withWpo, partial) : null;
+    const frontSetupEntry = compactRefl ? this.ensureFrontSetupPipeline(PipelineCompilationPriority.Material, withWpo, withAuthoredSky) : null;
+    const refractCompactEntry = compactRefl ? this.ensureRefractCompactTracePipeline(PipelineCompilationPriority.Material, withWpo, partial, withAuthoredSky) : null;
     const reflSortEntry = compactRefl ? this.ensureReflSortPipelines(PipelineCompilationPriority.Material) : null;
     const reflCompactEntry = compactRefl ? this.ensureReflCompactTracePipeline(PipelineCompilationPriority.Material, withWpo, partial) : null;
     // R1.02: When GI is warming up (input.sharc === null), reuse an already-prepared or in-flight
     // `withSharc = true` pipeline (`1/1/0/1`) with neutral dummy SHaRC bindings and uniform `hasSharc = false`
     // instead of compiling a throwaway `1/1/0/0` (~6.2 s) pipeline that dies the moment GI activates.
     const sharcKey = withCwbvh && maxStorage >= minSharcStorage
-      ? this.pipelineKey(true, withFog, lightingTerms, true, withWpo, rgbExtinction, directionalIncident, analyticFog)
+      ? this.pipelineKey(true, withFog, lightingTerms, true, withWpo, rgbExtinction, directionalIncident, analyticFog, withAuthoredSky)
       : null;
     const sharcEntry = sharcKey !== null ? this.pipelines.get(sharcKey) : undefined;
     let useSharcPipeline = hasSharcData;
@@ -1383,7 +1395,7 @@ export class SolidGlassRefractionPass {
         return false;
       }
     } else {
-      entry = this.pipelines.get(this.pipelineKey(withCwbvh, withFog, lightingTerms, false, withWpo, rgbExtinction, directionalIncident, analyticFog));
+      entry = this.pipelines.get(this.pipelineKey(withCwbvh, withFog, lightingTerms, false, withWpo, rgbExtinction, directionalIncident, analyticFog, withAuthoredSky));
     }
     if (
       entry === undefined ||
@@ -1407,7 +1419,8 @@ export class SolidGlassRefractionPass {
           withWpo,
           partial,
           rgbExtinction,
-          directionalIncident
+          directionalIncident,
+          withAuthoredSky
         },
         PipelineCompilationPriority.Material
       ).catch(() => undefined);
@@ -1417,7 +1430,7 @@ export class SolidGlassRefractionPass {
     const res = this.ensureResources();
     if(this.opticalPendingBuffer===null){this.opticalPendingBuffer=this.device.createBuffer({label:"SolidGlass/actual optical pending pixels",size:4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});this.track(this.opticalPendingBuffer,"buffer",4,"actual optical pending pixels");}
     input.command.gpu_encoder.clearBuffer(this.opticalPendingBuffer);
-    const traceRec = this.ensureTraceRecordsBuffer(input.command,input.width,input.height,this.glassSources(input),deltaDirection,withCwbvh?input.maxActiveTilesHint:64);
+    const traceRec = this.ensureTraceRecordsBuffer(input.command,input.width,input.height,glassSourceDir,deltaDirection,withCwbvh?input.maxActiveTilesHint:64);
     const revert = input.revertGlassImprovements === true;
     const paramsInput = {
         inverseViewProjection: input.inverseViewProjection,
@@ -1438,6 +1451,7 @@ export class SolidGlassRefractionPass {
         nestedColsMask: input.nestedColsMask,
         hasMultipleRefractives: input.hasMultipleRefractives,
         has3dRefractiveOverlap: input.has3dRefractiveOverlap,
+        overlap3dMask16: input.overlap3dMask16,
         punctualLights: input.punctualLights,
         revertDoubleFog: revert,
         revertOffscreenSky: revert,

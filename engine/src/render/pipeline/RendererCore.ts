@@ -6789,6 +6789,19 @@ export class Renderer {
         }> = [];
         let multiSlabColsMask = 0;
         let has3dRefractiveOverlap = false;
+        let overlap3dMask16 = 0;
+        const markOverlap3d4x4 = (uLo: number, vLo: number, uHi: number, vHi: number): void => {
+          const cx0 = Math.max(0, Math.min(3, Math.floor(Math.max(0, uLo) * 4)));
+          const cx1 = Math.max(0, Math.min(3, Math.floor(Math.min(0.999999, uHi) * 4)));
+          const cy0 = Math.max(0, Math.min(3, Math.floor(Math.max(0, vLo) * 4)));
+          const cy1 = Math.max(0, Math.min(3, Math.floor(Math.min(0.999999, vHi) * 4)));
+          for (let cy = cy0; cy <= cy1; cy++) {
+            const rowShift = cy * 4;
+            for (let cx = cx0; cx <= cx1; cx++) {
+              overlap3dMask16 = (overlap3dMask16 | (1 << (rowShift + cx))) & 0xffff;
+            }
+          }
+        };
         const markTiles2d = (uLo: number, vLo: number, uHi: number, vHi: number): void => {
           const cx0 = Math.max(0, Math.min(7, Math.floor(Math.max(0, uLo) * 8)));
           const cx1 = Math.max(0, Math.min(7, Math.floor(Math.min(0.999999, uHi) * 8)));
@@ -6829,6 +6842,7 @@ export class Renderer {
             visibleRefractiveTileBudget = fullTiles;
             multiSlabColsMask = 0xffffffff;
             has3dRefractiveOverlap = true;
+            overlap3dMask16 = 0xffff;
             return;
           }
           let sxMin = Infinity;
@@ -7101,6 +7115,7 @@ export class Renderer {
             visibleRefractiveTileBudget = fullTiles;
             multiSlabColsMask = 0xffffffff;
             has3dRefractiveOverlap = true;
+            overlap3dMask16 = 0xffff;
           }
         }
 
@@ -7191,7 +7206,6 @@ export class Renderer {
                 }
               }
               if (
-                !has3dRefractiveOverlap &&
                 a.x0 < b.x1 - 0.002 &&
                 a.x1 > b.x0 + 0.002 &&
                 a.y0 < b.y1 - 0.002 &&
@@ -7200,6 +7214,15 @@ export class Renderer {
                 a.z1 > b.z0 + 0.002
               ) {
                 has3dRefractiveOverlap = true;
+                if (overlap3dMask16 !== 0xffff) {
+                  const ox0 = Math.max(a.u0, b.u0);
+                  const ox1 = Math.min(a.u1, b.u1);
+                  const oy0 = Math.max(a.v0, b.v0);
+                  const oy1 = Math.min(a.v1, b.v1);
+                  if (ox0 <= ox1 + 0.02 && oy0 <= oy1 + 0.02) {
+                    markOverlap3d4x4(ox0 - 0.02, oy0 - 0.02, ox1 + 0.02, oy1 + 0.02);
+                  }
+                }
               }
             }
           }
@@ -7234,6 +7257,7 @@ export class Renderer {
           multiSlabRefractiveColsMask: multiSlabColsMask >>> 0,
           hasMultipleRefractives: visRefrScreenBoxes.length > 1,
           has3dRefractiveOverlap,
+          overlap3dRefractiveMask16: overlap3dMask16,
           refractiveCasterBounds: foundRefractiveBounds
             ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
             : null,
@@ -7805,6 +7829,7 @@ export class Renderer {
         multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,
         hasMultipleRefractives: viewVisibility.hasMultipleRefractives,
         has3dRefractiveOverlap: viewVisibility.has3dRefractiveOverlap,
+        overlap3dRefractiveMask16: viewVisibility.overlap3dRefractiveMask16,
         refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
         refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
         preCulledCausticCasterCount: viewVisibility.preCulledCausticCasterCount,

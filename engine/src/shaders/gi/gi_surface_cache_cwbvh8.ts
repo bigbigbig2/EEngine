@@ -915,7 +915,7 @@ fn gi_dyn_eval_local_irradiance(pos: vec3f, normal: vec3f, seed: u32) -> GiDynLo
  * Stage 2 module: `gi_sc_split_cwbvh8_trace`.
  * Pure Merged-CWBVH-8 traversal over 64-bin sorted cache rays (2 bind groups, 15 SBs <= 16, 3.5 KiB LDS, ~44 VGPRs).
  */
-export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,atlasRaw=false,cardRoute=false): string {
+export function giSurfaceCacheSplitCwbvh8TraceWgsl(replay:boolean|null=null,withWpo=false,canonicalFirst=false,atlasRaw=false,cardRoute=false,core8Direct=false): string {
   if(atlasRaw){if(!canonicalFirst||replay!==null)throw Error("atlas raw requires canonical source");return /* wgsl */`
 ${SPLIT_COMMON_STRUCTS_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -1006,8 +1006,8 @@ ${canonicalFirst?`${GI_SCENE_RAY_WGSL}
 @group(0) @binding(6) var<storage,read_write> gi_primary_facts:array<u32>;
 @group(0) @binding(8) var<storage,read_write> gi_primary_rays:array<GiSceneRay>;
 ${giCompactFactArenaWgsl("gi_primary_facts",true)}`:""}
-${replay===null&&!canonicalFirst?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 14, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,undefined,canonicalFirst,withWpo,false,false,1,canonicalFirst)}
-${replay===null?"":giInlineShadowAlphaReplayWgsl(replay,3)+authoredDirectionalSkyWgsl("unused",true)+/* wgsl */`
+${replay===null&&!canonicalFirst&&!core8Direct?giCwbvh8RefractTraceInlineWgsl(64, 1, true, 14, { leanOpaque: true, needGeoAttrs: false, allowAnyHit: true, withWpo }):giCwbvh8RefractTraceCore8InlineWgsl(64,1,canonicalFirst?undefined:16,canonicalFirst,withWpo,false,false,1,canonicalFirst,canonicalFirst?0:2.5,!canonicalFirst)}
+${replay===null&&!core8Direct?"":(replay===null?"":giInlineShadowAlphaReplayWgsl(replay,3))+authoredDirectionalSkyWgsl("unused",true)+/* wgsl */`
 fn gi_sc_authored_base(slot:u32)->u32{
  for(var i=0u;i<shi_core_cfg.offsets2.w;i++){
   let at=shi_core_cfg.offsets2.z+i*${AUTHORED_MATERIAL_PROFILE_WORDS}u;
@@ -1065,7 +1065,7 @@ fn gi_sc_split_cwbvh8_trace(
     // Only the direct sun shadow query restricts the scene to authored shadow casters.
     let requireShadowCaster = isAnyHit && !stepIsWallCheck;
     let curMask=rayMask|select(0u,${GI_CWBVH8_MASK_TRANSPARENT_TINT}u,!isAnyHit);
-    ${replay===null?(canonicalFirst?`let q=rfr_trace_with_alpha_candidate(curRo,curRd,curTMin,curTMax,curMask,0xffffffffu,false,isAnyHit,requireShadowCaster,lid,vec3u(0));
+    ${replay===null&&!core8Direct?(canonicalFirst?`let q=rfr_trace_with_alpha_candidate(curRo,curRd,curTMin,curTMax,curMask,0xffffffffu,false,isAnyHit,requireShadowCaster,lid,vec3u(0));
       var hit=gi_rfr_canonical_hit(q,curRd,isAnyHit);
       var fact:GiSceneHitFact;
       if step==0u&&rayKind==0u{
@@ -1086,17 +1086,17 @@ fn gi_sc_split_cwbvh8_trace(
       hit = rfr_decode_compact_hit(packed_b, curRd);`}
     // An unresolved follow-up cannot qualify the original bounce, wall guard, or direct visibility.
     if !hit.hit && !hit.escaped { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
-    if (stepIsWallCheck || dynPhase != 0u) && !isAnyHit && hit.hit && (${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
+    if (stepIsWallCheck || dynPhase != 0u) && !isAnyHit && hit.hit && (${replay===null&&!canonicalFirst&&!core8Direct?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"}&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u { out.info=vec4u(0u); out.surf=vec4u(0u); break; }
     if !stepIsWallCheck && dynPhase == 0u {
       if rayKind == 0u {
         if hit.hit {
           // Reject single-sided backface hits (!hit.frontFacing): prevents inside-out SurfaceCache cells
           // inside closed walls/spheres while preserving double-sided foliage/cloth via hit.frontFacing.
-          let sourceFlags=${replay===null&&!canonicalFirst?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"};
+          let sourceFlags=${replay===null&&!canonicalFirst&&!core8Direct?"shi_instances[hit.ordinal].flags":"shi_inst_flags(hit.ordinal)"};
           let isTransparent=(sourceFlags&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
           if !hit.frontFacing&&!isTransparent {break;}
           let totalHitT = length((curRo + curRd * hit.hitT) - ray.origin);
-          ${replay===null?"":/* wgsl */`
+          ${replay===null&&!core8Direct?"":/* wgsl */`
           let profileBase=gi_sc_authored_base(hit.matSlot);
           if(profileBase!=0xffffffffu){
             // A pure authored transparent-front / emissive-back closure. Its
@@ -1126,8 +1126,8 @@ fn gi_sc_split_cwbvh8_trace(
             out.info=vec4u(0u);
             break;
           }
-          if ((bitcast<u32>(gi_sc_world_sun.sunDirection.w)&608u)!=0u${atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"}{
-            let sourceTag=${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
+          if ((bitcast<u32>(gi_sc_world_sun.sunDirection.w)&608u)!=0u${atlasRaw?"||true":""})&&hit.matSlot<${replay===null&&!canonicalFirst&&!core8Direct?"arrayLength(&shi_optics)":"shi_optics_count()"}{
+            let sourceTag=${replay===null&&!canonicalFirst&&!core8Direct?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.optMeta.y;
             ${""}
             if gi_source_requires_exact_tag(sourceTag){
               out.info=vec4u(0u,hit.matSlot,bitcast<u32>(totalHitT),hit.origTriIdx);
@@ -1152,8 +1152,8 @@ fn gi_sc_split_cwbvh8_trace(
             0u
           );
           if isDynamic {
-            if hit.matSlot < ${replay===null&&!canonicalFirst?"arrayLength(&shi_optics)":"shi_optics_count()"} {
-              out.surf = ${replay===null&&!canonicalFirst?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
+            if hit.matSlot < ${replay===null&&!canonicalFirst&&!core8Direct?"arrayLength(&shi_optics)":"shi_optics_count()"} {
+              out.surf = ${replay===null&&!canonicalFirst&&!core8Direct?"shi_optics[hit.matSlot]":"shi_load_optics(hit.matSlot)"}.surfaceMeta;
             }
             let sourceIndependent=out.surf.w>>24u;
             out.surf.w=select(0u,sourceIndependent<<3u,sourceIndependent>=1u&&sourceIndependent<=3u)|select(0u,32u,sourceIndependent==255u&&out.surf.z==0u);
@@ -1191,7 +1191,7 @@ fn gi_sc_split_cwbvh8_trace(
             let toCenter = cellCenter - hitP;
             let tanToCenter = toCenter - dot(toCenter, hitN) * hitN;
             let tanLen = length(tanToCenter);
-            if lod == 0u && tanLen > max(0.05, s * 0.35) {
+            if lod == 0u && tanLen > max(0.058, s * 0.46) {
               stepIsWallCheck = true;
               savedHitP = hitP;
               savedHitN = hitN;
@@ -1247,7 +1247,7 @@ fn gi_sc_split_cwbvh8_trace(
       continue;
     } else {
       if hit.hit && hit.frontFacing {
-        ${replay===null?"":/* wgsl */`if(gi_sc_authored_base(hit.matSlot)!=0xffffffffu){out.surf.w|=2u<<1u;break;}`}
+        ${replay===null&&!core8Direct?"":/* wgsl */`if(gi_sc_authored_base(hit.matSlot)!=0xffffffffu){out.surf.w|=2u<<1u;break;}`}
         let indDynW = hit.ordinal >> 5u;
         let indIsDyn = indDynW < arrayLength(&gi_dynamic_mask) &&
           (gi_dynamic_mask[indDynW] & (1u << (hit.ordinal & 31u))) != 0u;

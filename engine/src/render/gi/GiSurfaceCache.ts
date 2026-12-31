@@ -5,6 +5,7 @@ import type {GiBroadUncertainBounds} from "./GiBroadUncertainBounds.js";
 import type {GiBroadUncertainRiskResources} from "./GiBroadUncertainRisk.js";
 import {giPrimaryResidualDummy} from "./GiSourcePrimary.js";
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
+import { core8WindLayout } from "../lighting/Core8GeometryProfile.js";
 import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
 import {compileGiInlineAlphaReplay,prepareGiInlineAlphaReplay,type GiInlineAlphaReplayPipelines} from "./GiInlineAlphaReplay.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -77,6 +78,7 @@ interface SplitCwbvh8Pipelines {
 const splitPipelinesCache = new WeakMap<GPUDevice, Map<string, Promise<SplitCwbvh8Pipelines>>>();
 const splitTraceSharedCache = new WeakMap<GPUDevice, Map<string,Promise<readonly [GPUComputePipeline,GPUComputePipeline,GPUComputePipeline,GPUBindGroupLayout]>>>();
 const splitAlphaReplayCache=new WeakMap<GPUDevice,Map<string,Promise<GiInlineAlphaReplayPipelines>>>();
+const splitCore8TraceCache = new WeakMap<GPUDevice, Map<string, Promise<readonly [GPUComputePipeline, GPUBindGroupLayout]>>>();
 
 /** World-trace compilation mode selected from real scene/query capability (R1.02). */
 export type GiWorldTraceMode = "auto" | "cwbvh8" | "sdf" | "deferred";
@@ -751,6 +753,8 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly splitG0Trace: GPUBindGroup;
   private readonly splitAlphaReplay=new Map<string,GiInlineAlphaReplayPipelines>();
   private readonly splitAlphaPending=new Set<string>();
+  private readonly splitCore8Trace = new Map<string, readonly [GPUComputePipeline, GPUBindGroupLayout]>();
+  private readonly splitCore8Pending = new Set<string>();
   private readonly splitG0Shade: GPUBindGroup;
   private readonly splitG3Shade: GPUBindGroup;
   private readonly bindGroups = new GpuBindGroupCache(64);
@@ -1040,6 +1044,86 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (useSplit && canSplit) {
       this.ensureSplitVariant(physical, this.preferredSunVsm, PipelineCompilationPriority.Normal);
     }
+  }
+
+  private ensureSplitCore8Trace(withWpo = false, partial = false): void {
+    const key = `${withWpo}/${partial}`;
+    if (this.stopped || this.splitCore8Trace.has(key) || this.splitCore8Pending.has(key)) {
+      return;
+    }
+    this.splitCore8Pending.add(key);
+    let cache = splitCore8TraceCache.get(this.device);
+    if (cache === undefined) {
+      cache = new Map();
+      splitCore8TraceCache.set(this.device, cache);
+    }
+    let task = cache.get(key);
+    if (task === undefined) {
+      const C = GPUShaderStage.COMPUTE;
+      const ro = (binding: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: C,
+        buffer: { type: "read-only-storage" },
+      });
+      const coreLayout = this.device.createBindGroupLayout({
+        label: "GI/World Core8 direct trace g1",
+        entries: [
+          ro(0),
+          partial ? { binding: 1, visibility: C, buffer: { type: "storage" } } : ro(1),
+          ro(2),
+          ro(3),
+          { binding: 4, visibility: C, buffer: { type: "uniform" } },
+          ...core8WindLayout(withWpo),
+        ],
+      });
+      const layout = this.device.createPipelineLayout({
+        label: "GI/World Core8 direct trace layout",
+        bindGroupLayouts: [sharedBufferLayouts(this.device).splitGroup0Trace, coreLayout],
+      });
+      const code = giMissingLeafFeedbackWgsl(
+        giSurfaceCacheSplitCwbvh8TraceWgsl(
+          null,
+          withWpo,
+          false,
+          false,
+          this.device.limits.maxStorageBuffersPerShaderStage >= 16,
+          true
+        ),
+        partial
+      );
+      const module = lazyPipelineShaderModule(this.device, () => ({
+        label: `GI/World Core8 direct trace (${key})`,
+        code,
+      }));
+      task = PipelineCompilationQueue.forDevice(this.device)
+        .run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: `GI/World Core8 direct trace (${key})`,
+              layout,
+              compute: { module: module(), entryPoint: "gi_sc_split_cwbvh8_trace" },
+            }),
+          `GI/World Core8 direct trace (${key})`,
+          PipelineCompilationPriority.Normal
+        )
+        .then((pipeline) => [pipeline, coreLayout] as const);
+      cache.set(key, task);
+      void task.catch(() => cache!.delete(key));
+    }
+    this.trackJob(
+      task
+        .then(
+          (entry) => {
+            if (!this.stopped) {
+              this.splitCore8Trace.set(key, entry);
+            }
+          },
+          (error) => this.reportCompileFailure("Core8 direct trace", error)
+        )
+        .finally(() => {
+          this.splitCore8Pending.delete(key);
+        })
+    );
   }
 
   private ensureSplitAlphaReplay(withWpo=false,partial=false):void {
@@ -1544,8 +1628,8 @@ export class GiSurfaceCache extends GiGpuOwner {
 
       }
     }
-    if(wantsSplit&&input.query.shadowInlineReady&&input.query.hasAlphaTestedGeometry&&!this.splitAlphaReplay.has(queryProfile)){
-      this.ensureSplitAlphaReplay(withWpo,partial);
+    if (wantsSplit && input.query.shadowInlineReady && !this.splitCore8Trace.has(queryProfile)) {
+      this.ensureSplitCore8Trace(withWpo, partial);
     }
     this.observe(command);
     const wf = this.worldUniformF32;
@@ -1597,7 +1681,7 @@ export class GiSurfaceCache extends GiGpuOwner {
           packed.uploadBytes
         );
         if (input.hasActiveSceneMotion !== false) {
-          this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 16);
+          this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, input.hasActiveSceneMotion === true ? 4 : 2);
         }
       }
       this.pendingDirtyBoxes = [];
@@ -1619,9 +1703,9 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     if (input.hasActiveSceneMotion === true) {
       // Moving Plane-2 occluders (sliding doors/shutters) and orbiting lights change sun/local shadows on
-      // static walls far outside their own AABB; keep bounded 4,096-cell burst + 8-ray window active so
-      // static SHaRC shadow receivers track moving occluders without falling into 2,048-cell sharcSteady lag.
-      this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 12);
+      // static walls far outside their own AABB; keep a bounded 4-frame windowCap=4 burst active so static
+      // SHaRC receivers track moving occluders promptly without pinning wasted frames after motion stops.
+      this.dirtyBurstSteps = Math.max(this.dirtyBurstSteps, 4);
     }
     const respCode = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
     const stillSteps = captureAmortizationOff("revert.gi-cache-still") ? this.stationarySteps : this.cameraStillSteps;
@@ -1845,6 +1929,16 @@ export class GiSurfaceCache extends GiGpuOwner {
     let birthBudget: number;
     if (captureAmortizationOff("gi.surface-cache-birth") || fullLegacyRate) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
+    } else if (
+      this.stepsSinceClear >= 28 &&
+      cameraStill &&
+      dirtyCount === 0 &&
+      respCode === 0 &&
+      this.teleportBurstSteps === 0 &&
+      !activeStepBurst &&
+      !revertRooflineSplit
+    ) {
+      birthBudget = (this.steps & 3) === 0 ? 256 : 0;
     } else if (this.stepsSinceClear < 28 || (queueFix && stationaryFull && !sharcSteady)) {
       birthBudget = 1024;
     } else if (sharcSteady && dirtyCount === 0 && !revertRooflineSplit && ((this.staticIdleFrames || input.frameIndex) & 3) !== 0) {
@@ -2036,15 +2130,21 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     {
       const splitRayCap = Math.min(GI_SC_SPLIT_MAX_RAYS, Math.max(512, updateBudget * (raysPerUpdate + 2)));
-      const alphaSource=input.query.hasAlphaTestedGeometry
-        ?input.query.resolveInlineShadowAlpha(command,splitRayCap):null;
-      if(input.query.hasAlphaTestedGeometry)this.ensureSplitAlphaReplay(withWpo,partial);
-      const replay=this.splitAlphaReplay.get(queryProfile);
-      const alphaPlan=alphaSource!==null&&replay!==undefined
-        ?prepareGiInlineAlphaReplay(this.device,command,input.query,alphaSource,replay,
-          {capacity:splitRayCap,counts:this.splitCounters,word:0}):null;
-      if(input.query.hasAlphaTestedGeometry&&alphaPlan===null){finishWithoutTail();return;}
-      if(alphaPlan!==null)alphaSource!.coverage.materials.resetGatedDispatchArgs(command);
+      let core8DirectPipe: GPUComputePipeline | null = null;
+      let core8DirectG1: GPUBindGroup | null = null;
+      const core8Entry = this.splitCore8Trace.get(queryProfile);
+      if (core8Entry !== undefined) {
+        core8DirectG1 = input.query.encodeInlineCore8ShadowGroup(command, core8Entry[1], { smoothNormals: false });
+        if (core8DirectG1 !== null) {
+          core8DirectPipe = core8Entry[0];
+        }
+      } else {
+        this.ensureSplitCore8Trace(withWpo, partial);
+      }
+      if (input.query.hasAlphaTestedGeometry && core8DirectPipe === null) {
+        finishWithoutTail();
+        return;
+      }
       const g3SplitRaygen = this.bindGroups.create(this.device, {
         layout: splitUsesVsm ? layouts.splitGroup3RaygenVsm : layouts.splitGroup3Raygen,
         entries: [
@@ -2107,12 +2207,16 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.setBindGroup(2, envGroup);pass.setBindGroup(3, g3SplitRaygen);
       pass.setPipeline(splitPipes!.sortScatter);pass.dispatchWorkgroupsIndirect(this.splitIndirect,0);
 
-      if(alphaPlan!==null)alphaPlan.encode(pass,actualTraceGroup);
-      else {
+      if (core8DirectPipe !== null && core8DirectG1 !== null) {
+        pass.setPipeline(core8DirectPipe);
+        pass.setBindGroup(0, actualTraceGroup);
+        pass.setBindGroup(1, core8DirectG1);
+        pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
+      } else {
         pass.setPipeline(splitPipes!.cwbvh8Trace);
         pass.setBindGroup(0, actualTraceGroup);
         pass.setBindGroup(1, splitCwbvhG1);
-        pass.dispatchWorkgroupsIndirect(this.splitIndirect,0);
+        pass.dispatchWorkgroupsIndirect(this.splitIndirect, 0);
       }
 
       dynamicLocalPlan?.encode(pass);

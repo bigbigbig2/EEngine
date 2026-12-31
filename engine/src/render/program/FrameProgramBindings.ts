@@ -111,6 +111,7 @@ export type SceneFrameBindings = Readonly<{
   multiSlabRefractiveColsMask?: number;
   hasMultipleRefractives?: boolean;
   has3dRefractiveOverlap?: boolean;
+  overlap3dRefractiveMask16?: number;
   refractivePunctualLights?: readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[];
   refractiveRectLights?:readonly import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[];
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;

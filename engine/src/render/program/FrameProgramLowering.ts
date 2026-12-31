@@ -3548,6 +3548,7 @@ function compileSceneGraph(
             nestedColsMask: f.multiSlabRefractiveColsMask,
             hasMultipleRefractives: f.hasMultipleRefractives,
             has3dRefractiveOverlap: f.has3dRefractiveOverlap,
+            overlap3dMask16: f.overlap3dRefractiveMask16,
             revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
             prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
