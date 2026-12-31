@@ -7075,7 +7075,7 @@ export class Renderer {
             const x0 = box.min[0], y0 = box.min[1], z0 = box.min[2];
             const x1 = box.max[0], y1 = box.max[1], z1 = box.max[2];
             if (boxInFrustum(x0, y0, z0, x1, y1, z1)) {
-              projectVisibleRefractiveBox(x0, y0, z0, x1, y1, z1, false);
+              projectVisibleRefractiveBox(x0, y0, z0, x1, y1, z1, box.isThin === true);
             }
             if (visitedTransparentCasters === 0) {
               const dropH = Math.max(0.5, y1 - groundY);
@@ -7234,13 +7234,15 @@ export class Renderer {
           // FrontSetup and RefractCompact can exactly prove zero other refractive boxes intersect a
           // ray segment. When > 16 boxes exist (e.g. 300 scattered lotus flowers), keep the top 8
           // largest screen-area boxes individually and pack the rest into up to 8 tight 4x2 XZ clusters.
-          const pad = 0.004;
+          const padSolid = 0.004;
+          const padThin = 0.0005;
           if (visRefrScreenBoxes.length <= 16) {
             for (let k = 0; k < visRefrScreenBoxes.length; k++) {
               const a = visRefrScreenBoxes[k]!;
+              const p = a.convex ? padThin : padSolid;
               refractiveBoxes.push({
-                min: [a.x0 - pad, a.y0 - pad, a.z0 - pad] as const,
-                max: [a.x1 + pad, a.y1 + pad, a.z1 + pad] as const
+                min: [a.x0 - p, a.y0 - p, a.z0 - p] as const,
+                max: [a.x1 + p, a.y1 + p, a.z1 + p] as const
               });
             }
           } else {
@@ -7249,9 +7251,10 @@ export class Renderer {
               .sort((p, q) => q.area - p.area);
             for (let k = 0; k < 8; k++) {
               const a = visRefrScreenBoxes[areaOrder[k]!.idx]!;
+              const p = a.convex ? padThin : padSolid;
               refractiveBoxes.push({
-                min: [a.x0 - pad, a.y0 - pad, a.z0 - pad] as const,
-                max: [a.x1 + pad, a.y1 + pad, a.z1 + pad] as const
+                min: [a.x0 - p, a.y0 - p, a.z0 - p] as const,
+                max: [a.x1 + p, a.y1 + p, a.z1 + p] as const
               });
             }
             let cMinX = Infinity, cMaxX = -Infinity, cMinZ = Infinity, cMaxZ = -Infinity;
@@ -7266,7 +7269,7 @@ export class Renderer {
             }
             const spanX = Math.max(cMaxX - cMinX, 1e-4);
             const spanZ = Math.max(cMaxZ - cMinZ, 1e-4);
-            const clusters: Array<[number, number, number, number, number, number] | null> = [
+            const clusters: Array<[number, number, number, number, number, number, boolean] | null> = [
               null, null, null, null, null, null, null, null
             ];
             for (let k = 8; k < areaOrder.length; k++) {
@@ -7276,7 +7279,7 @@ export class Renderer {
               const ci = (bz << 2) | bx;
               const cur = clusters[ci];
               if (cur == null) {
-                clusters[ci] = [b.x0, b.y0, b.z0, b.x1, b.y1, b.z1];
+                clusters[ci] = [b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, b.convex];
               } else {
                 if (b.x0 < cur[0]) cur[0] = b.x0;
                 if (b.y0 < cur[1]) cur[1] = b.y0;
@@ -7284,14 +7287,16 @@ export class Renderer {
                 if (b.x1 > cur[3]) cur[3] = b.x1;
                 if (b.y1 > cur[4]) cur[4] = b.y1;
                 if (b.z1 > cur[5]) cur[5] = b.z1;
+                cur[6] = cur[6] && b.convex;
               }
             }
             for (let ci = 0; ci < 8; ci++) {
               const cur = clusters[ci];
               if (cur != null) {
+                const p = cur[6] ? padThin : padSolid;
                 refractiveBoxes.push({
-                  min: [cur[0] - pad, cur[1] - pad, cur[2] - pad] as const,
-                  max: [cur[3] + pad, cur[4] + pad, cur[5] + pad] as const
+                  min: [cur[0] - p, cur[1] - p, cur[2] - p] as const,
+                  max: [cur[3] + p, cur[4] + p, cur[5] + p] as const
                 });
               }
             }

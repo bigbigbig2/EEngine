@@ -11,7 +11,7 @@ export function classifySecondaryOpticalSource(optics:Readonly<{transmission?:nu
   return !Number.isFinite(t)||t<0||t>1||!Number.isFinite(d)||d<0?"unknown":t===0?"boundary":authoredDelta||d>0?"solid":"thin";
 }
 type Vec=readonly[number,number,number];
-export interface SecondaryOpticalBox {readonly min:Vec;readonly max:Vec}
+export interface SecondaryOpticalBox {readonly min:Vec;readonly max:Vec;readonly isThin?:boolean}
 /** Authenticated current RGB, roughness, T, thickness, and real vertex-color mode. */
 export type SecondaryUniformInterface=readonly[number,number,number,number,number,number,number]; // actual RGB, perceptual roughness, transmission, thickness, requires-white-color
 export interface SecondaryUniformSolid {
@@ -78,7 +78,7 @@ export function collectSecondaryMediumBounds(records:DataView,count:number,slots
       if(object){world=secondaryOpticalWorldBox(object,affine);if(world)solidAffine=Object.freeze(affine);}
     }
     if(!world){uncertified++;boundaryComplete=false;if(kind==="solid")complete=false;continue;}
-    boundary.push(world);if(kind==="solid"){
+    boundary.push(kind==="thin"?Object.freeze({min:world.min,max:world.max,isThin:true}):world);if(kind==="solid"){
       const boxIndex=boxes.length;boxes.push(world);
       solidSources.push(Object.freeze({boxIndex,ordinal:i,material:slot,product:records.getUint32(o+O.product_table_slot,true),
         generation:records.getUint32(o+O.geometry_generation,true),castsShadow:(flags&F.CastsShadow)!==0}));
