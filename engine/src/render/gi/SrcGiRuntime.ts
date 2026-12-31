@@ -76,6 +76,7 @@ export interface SrcGiEncodeInput {
   readonly preExposure?: number;
   readonly preExposureBuffer?: GPUBuffer;
   readonly prevPreExposureBuffer?: GPUBuffer;
+  readonly hasActiveSceneMotion?: boolean;
 }
 
 interface SrcGiCorePipelines {
@@ -164,6 +165,8 @@ interface SrcGiViewResources {
   ping: 0 | 1;
   hasHistory: boolean;
   staticFrames: number;
+  c2Phase: number;
+  c3Phase: number;
   byteLength: number;
 }
 
@@ -773,20 +776,46 @@ export class SrcGiRuntime {
         }
       }
     }
+    const hasSceneMotion = input.hasActiveSceneMotion === true;
     const isStaticCamera = !cameraMoved && !resetHist && input.lightingResponse === 0;
     const fullCascadeWarmup = resetHist || input.lightingResponse !== 0 || input.frameIndex < 4;
-    if (fullCascadeWarmup || cameraMoved) {
+    if (fullCascadeWarmup || cameraMoved || hasSceneMotion) {
       res.staticFrames = 0;
     } else {
       res.staticFrames = Math.min(res.staticFrames + 1, 1024);
     }
-    const cascadeDirGroups = fullCascadeWarmup
+    if (resetHist) {
+      res.c2Phase = 0;
+      res.c3Phase = 0;
+    }
+    const c1DirGroups = fullCascadeWarmup
       ? 64
-      : cameraMoved
+      : cameraMoved || hasSceneMotion
         ? 8
         : res.staticFrames < 2
           ? 4
-          : 2;
+          : 1;
+    let c2DirGroups: number;
+    let c3DirGroups: number;
+    if (fullCascadeWarmup) {
+      c2DirGroups = 64;
+      c3DirGroups = 64;
+    } else if (cameraMoved || hasSceneMotion) {
+      c2DirGroups = 4;
+      c3DirGroups = 2;
+    } else if (res.staticFrames < 2) {
+      c2DirGroups = 2;
+      c3DirGroups = 1;
+    } else if (useCore8) {
+      // Settled static camera & scene: alternate C2 (even) and C3 (odd) 1-dir incremental updates.
+      const runC2 = (res.staticFrames & 1) === 0;
+      c2DirGroups = runC2 ? 1 : 0;
+      c3DirGroups = runC2 ? 0 : 1;
+    } else {
+      c2DirGroups = 1;
+      c3DirGroups = 1;
+    }
+    const packedWorldPhase = ((res.c2Phase & 0xffff) | ((res.c3Phase & 0xffff) << 16)) >>> 0;
 
     this.paramsF32.fill(0);
     this.paramsF32.set(res.prevViewProj, 0);
@@ -812,7 +841,8 @@ export class SrcGiRuntime {
     this.paramsF32[35] = useCore8 ? 1.0 : 0.0;
     this.paramsU32[36] = res.paddedRowVec4s >>> 0;
     this.paramsU32[37] = isStaticCamera ? 1 : 0;
-    this.paramsU32[38] = cascadeDirGroups >>> 0;
+    this.paramsU32[38] = c1DirGroups >>> 0;
+    this.paramsU32[39] = packedWorldPhase;
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SRC_GI_PARAMS_BYTES);
     if (input.preExposureBuffer !== undefined) {
       const prevExpBuf = resetHist
@@ -1152,30 +1182,34 @@ export class SrcGiRuntime {
     const c2GroupsX = Math.ceil(res.dims.c2W / 8);
     const c2GroupsY = Math.ceil(res.dims.c2H / 8);
 
-    computePass.setPipeline(useCore8 ? core8Entry!.traceC3 : core.traceC3);
-    computePass.setBindGroup(0, c3G0);
-    if (useCore8) {
-      computePass.setBindGroup(1, core8C3G1!);
-    }
-    computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, cascadeDirGroups);
-    if (useCore8) {
-      computePass.setPipeline(core.shadeC3);
-      computePass.setBindGroup(0, shadeC3G0!);
-      computePass.setBindGroup(1, shadeC3G1!);
-      computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, cascadeDirGroups);
+    if (c3DirGroups > 0) {
+      computePass.setPipeline(useCore8 ? core8Entry!.traceC3 : core.traceC3);
+      computePass.setBindGroup(0, c3G0);
+      if (useCore8) {
+        computePass.setBindGroup(1, core8C3G1!);
+      }
+      computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, c3DirGroups);
+      if (useCore8) {
+        computePass.setPipeline(core.shadeC3);
+        computePass.setBindGroup(0, shadeC3G0!);
+        computePass.setBindGroup(1, shadeC3G1!);
+        computePass.dispatchWorkgroups(c3GroupsX, c3GroupsY, c3DirGroups);
+      }
     }
 
-    computePass.setPipeline(useCore8 ? core8Entry!.traceC2 : core.traceC2);
-    computePass.setBindGroup(0, c2G0);
-    if (useCore8) {
-      computePass.setBindGroup(1, core8C2G1!);
-    }
-    computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, cascadeDirGroups);
-    if (useCore8) {
-      computePass.setPipeline(core.shadeC2);
-      computePass.setBindGroup(0, shadeC2G0!);
-      computePass.setBindGroup(1, shadeC2G1!);
-      computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, cascadeDirGroups);
+    if (c2DirGroups > 0) {
+      computePass.setPipeline(useCore8 ? core8Entry!.traceC2 : core.traceC2);
+      computePass.setBindGroup(0, c2G0);
+      if (useCore8) {
+        computePass.setBindGroup(1, core8C2G1!);
+      }
+      computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, c2DirGroups);
+      if (useCore8) {
+        computePass.setPipeline(core.shadeC2);
+        computePass.setBindGroup(0, shadeC2G0!);
+        computePass.setBindGroup(1, shadeC2G1!);
+        computePass.dispatchWorkgroups(c2GroupsX, c2GroupsY, c2DirGroups);
+      }
     }
     computePass.end();
 
@@ -1194,7 +1228,7 @@ export class SrcGiRuntime {
     if (useCore8) {
       c1Pass.setPipeline(core.binC1);
       c1Pass.setBindGroup(0, binC1G0!);
-      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, c1DirGroups);
       c1Pass.setPipeline(core.prefixC1);
       c1Pass.setBindGroup(0, prefixC1G0!);
       c1Pass.dispatchWorkgroups(1, 1, 1);
@@ -1208,7 +1242,7 @@ export class SrcGiRuntime {
       c1Pass.setPipeline(core.shadeC1);
       c1Pass.setBindGroup(0, shadeC1G0!);
       c1Pass.setBindGroup(1, shadeC1G1);
-      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, cascadeDirGroups);
+      c1Pass.dispatchWorkgroups(probeGroupsX, probeGroupsY, c1DirGroups);
     } else {
       c1Pass.setPipeline(core.traceC1);
       c1Pass.setBindGroup(0, c1G0);
@@ -1255,6 +1289,12 @@ export class SrcGiRuntime {
 
     res.prevViewProj.set(input.viewProjectionMatrix.subarray(0, 16));
     res.prevPreExposure = input.preExposure ?? 1.0;
+    if (c2DirGroups > 0) {
+      res.c2Phase = (res.c2Phase + 1) & 0xffff;
+    }
+    if (c3DirGroups > 0) {
+      res.c3Phase = (res.c3Phase + 1) & 0xffff;
+    }
     res.hasHistory = true;
     res.ping = prevSlot;
     return true;
@@ -1264,6 +1304,8 @@ export class SrcGiRuntime {
     for (const res of this.views.values()) {
       res.hasHistory = false;
       res.staticFrames = 0;
+      res.c2Phase = 0;
+      res.c3Phase = 0;
     }
   }
 
@@ -1504,6 +1546,8 @@ export class SrcGiRuntime {
       ping: 0,
       hasHistory: false,
       staticFrames: 0,
+      c2Phase: 0,
+      c3Phase: 0,
       byteLength,
     };
   }

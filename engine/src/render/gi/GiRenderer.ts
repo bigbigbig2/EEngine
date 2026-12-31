@@ -695,6 +695,7 @@ export class GiRenderer {
     }
 
     let flushStepProbeHistoryForScreen = false;
+    let srcGiHasActiveSceneMotion = false;
     if (frame.primary && this.encodedSerial !== frame.serial) {
       this.surfaceCache?.beginTransportFrame();
       this.encodedSerial = frame.serial;
@@ -797,6 +798,7 @@ export class GiRenderer {
           classifier.recentTransformCount > 0 ||
           g3aStep.dirtyBoxes.length > 0 ||
           g3aStep.needsInPlaceRefresh;
+        srcGiHasActiveSceneMotion = g3aStep.hasMacroScaleMotion || lightSync.changed;
         const worldSdfComposeOptions = {
           localGeometryOnly: !events.clear && !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
           coarseAndFarOnly: false,
@@ -997,6 +999,7 @@ export class GiRenderer {
         authoredEnvironment: input.authoredEnvironment,
         preExposureBuffer: resources.preExposureBuffer,
         prevPreExposureBuffer: resources.prevPreExposureBuffer,
+        hasActiveSceneMotion: srcGiHasActiveSceneMotion,
       });
     }
     return false;

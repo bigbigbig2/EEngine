@@ -3698,9 +3698,13 @@ fn deferred_sample_reflection(
   let rate_u = max(deferred_refl.layout_info.y, 1u);
   if (rate_u == 1u) {
     // M4 full-rate 1-tap exact read (zero upsample blur -> ~100% MTF50, zero LDS overhead!).
-    let packed = textureLoad(refl_resolved, vec2i(min(pixel, work_dims - vec2u(1u))), 0).x;
-    let pm=deferred_reflection_meta(min(pixel,work_dims-vec2u(1u)));
-    if (packed == 0u || !refl_primary_meta_valid(pm) || refl_primary_meta_lobe(pm)!=target_lobe) {
+    let r_coord = min(pixel, work_dims - vec2u(1u));
+    let packed = textureLoad(refl_resolved, vec2i(r_coord), 0).x;
+    if (packed == 0u) {
+      return vec4f(0.0);
+    }
+    let pm = deferred_reflection_meta(r_coord);
+    if (!refl_primary_meta_valid(pm) || refl_primary_meta_lobe(pm) != target_lobe) {
       return vec4f(0.0);
     }
     return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
@@ -3788,8 +3792,11 @@ ${
   let rate_f = f32(rate_u);
   let coord = clamp(vec2i((vec2f(pixel) + vec2f(0.5)) / rate_f), vec2i(0), vec2i(work_dims) - vec2i(1));
   let packed = textureLoad(refl_resolved, coord, 0).x;
-  let pm=deferred_reflection_meta(vec2u(coord));
-  if (packed == 0u || !refl_primary_meta_valid(pm) || refl_primary_meta_lobe(pm)!=target_lobe) {
+  if (packed == 0u) {
+    return vec4f(0.0);
+  }
+  let pm = deferred_reflection_meta(vec2u(coord));
+  if (!refl_primary_meta_valid(pm) || refl_primary_meta_lobe(pm) != target_lobe) {
     return vec4f(0.0);
   }
   return vec4f(deferred_unpack_rgb9e5(packed), 1.0);
@@ -3827,10 +3834,11 @@ const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 @group(1) @binding(${OPAQUE_DEFERRED_GI_GAP_STATS_BINDING}) var<storage, read_write> gi_gap_stats: array<atomic<u32>>;${T(`
 @group(1) @binding(${OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING}) var<storage, read> half_gi_env: array<vec4u>;`)}
 
-// 6x6 half-res GI tile LDS (36 x (8 + 8 + 8) = 864 B in half-precision): cuts 8x8 workgroup global reads by 7.1x!
+// 6x6 half-res GI tile LDS (36 x (8+8+8+8) = 1152 B in f16): cuts 8x8 WG global reads 7.1x and pre-decodes normals once!
 var<workgroup> wg_gi_diff: array<${H4}, 36>;
 var<workgroup> wg_gi_spec: array<${H4}, 36>;
 var<workgroup> wg_gi_meta: array<vec2u, 36>;
+var<workgroup> wg_gi_nrm: array<${H4}, 36>;
 var<workgroup> wg_d_ray_dx: vec3f;
 var<workgroup> wg_d_ray_dy: vec3f;
 var<workgroup> wg_cam_b: vec3f;${T(`
@@ -3963,6 +3971,7 @@ fn deferred_upsample_half_gi(
   var best_cr = vec2f(0.0);
   var best_near_vis = 1.0;
   let inv_z = 1.0 / max(view_depth, 0.05);
+  let single_spec_gi = (settings.source_payload.x & 64u) == 0u;
   for (var t = 0u; t < 4u; t++) {
     let tx = t & 1u;
     let ty = t >> 1u;
@@ -3973,15 +3982,15 @@ fn deferred_upsample_half_gi(
     }
     let h_zv = unpack2x16float(h_meta.y);
     let hz = h_zv.x;
-    let h_near_vis = saturate(h_zv.y);
     let rel_z = abs(hz - view_depth) * inv_z;
     if (plane_up_on && rel_z > 0.30) {
       continue;
     }
-    let m4 = unpack4x8unorm(h_meta.x);
-    let hn = deferred_oct_decode(m4.xy * 2.0 - vec2f(1.0));
+    let hn_nv = wg_gi_nrm[slot];
+    let hn = vec3f(hn_nv.xyz);
+    let h_near_vis = f32(hn_nv.w);
+    let m4_zw = unpack4x8unorm(h_meta.x).zw;
     let nd = saturate(dot(shading_normal, hn));
-    let single_spec_gi = (settings.source_payload.x & 64u) == 0u;
     let nd2 = nd * nd;
     let nw = nd2 * nd2;
     let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
@@ -4028,14 +4037,14 @@ fn deferred_upsample_half_gi(
       best_tier = tier;
       best_rel = metric;
       best_slot = slot;
-      best_cr = m4.zw;
+      best_cr = m4_zw;
       best_near_vis = h_near_vis;
     }
     let w = bw * dw * nw;
     if (w > 1.0e-4) {
       acc_diff += vec4f(wg_gi_diff[slot]) * w;
       acc_spec += vec4f(wg_gi_spec[slot]) * w;
-      acc_cr += m4.zw * w;
+      acc_cr += m4_zw * w;
       acc_near_vis += h_near_vis * w;${
         hasAo
           ? `
@@ -4150,11 +4159,10 @@ fn deferred_upsample_half_gi(
         if (sm.y == 0u || f32(wg_gi_diff[s].a) <= 0.0) {
           continue;
         }
-        let s_zv = unpack2x16float(sm.y);
-        let s_hz = s_zv.x;
+        let s_hz = unpack2x16float(sm.y).x;
         let s_rel = abs(s_hz - view_depth) * inv_z;
-        let sm4 = unpack4x8unorm(sm.x);
-        let s_hn = deferred_oct_decode(sm4.xy * 2.0 - vec2f(1.0));
+        let s_hn_nv = wg_gi_nrm[s];
+        let s_hn = vec3f(s_hn_nv.xyz);
         let s_nd = saturate(dot(shading_normal, s_hn));
         var score: f32;
         if (plane_up_on) {
@@ -4188,8 +4196,8 @@ fn deferred_upsample_half_gi(
         if (score < lds_best_score) {
           lds_best_score = score;
           lds_slot = s;
-          lds_cr = sm4.zw;
-          lds_near_vis = saturate(s_zv.y);
+          lds_cr = unpack4x8unorm(sm.x).zw;
+          lds_near_vis = f32(s_hn_nv.w);
           lds_found = true;
         }
       }
@@ -4260,6 +4268,7 @@ fn deferred_upsample_half_gi(
 var<workgroup> wg_env_spill_lo: u32;
 var<workgroup> wg_env_spill_hi: u32;
 var<workgroup> wg_env_tile_flags: u32;
+${profile.physicalSun ? "var<workgroup> wg_sun_dir: vec3f;\nvar<workgroup> wg_sun_base_irr: vec3f;" : ""}
 ${fastSplit ? "var<workgroup> wg_env_ext_lo: atomic<u32>;\nvar<workgroup> wg_env_ext_hi: atomic<u32>;\nvar<workgroup> wg_env_fast_any: atomic<u32>;\nvar<workgroup> wg_env_fast_any_u: u32;" : ""}
 ${extSplit ? "var<workgroup> wg_env_ext_valid: u32;\nvar<workgroup> wg_env_ext_tile: u32;\nvar<workgroup> wg_env_ext_lo_r: u32;\nvar<workgroup> wg_env_ext_hi_r: u32;" : ""}
 
@@ -4313,6 +4322,7 @@ fn main(
     }
   } else {
     if (lid == 0u) {
+      ${profile.physicalSun ? "wg_sun_dir = normalize(native_physical_sun.sun_direction_world);\n      wg_sun_base_irr = atmosphere_sun_irradiance_uniform(settings.camera_position_exposure.xyz, native_physical_sun);" : ""}
       var s_lo = 0u;
       var s_hi = 0u;
       let tiles_x = deferred_closure_pool[0u].x;
@@ -4353,6 +4363,7 @@ fn main(
   ${
     extSplit
       ? `if (lid == 0u) {
+    ${profile.physicalSun ? "wg_sun_dir = normalize(native_physical_sun.sun_direction_world);\n    wg_sun_base_irr = atmosphere_sun_irradiance_uniform(settings.camera_position_exposure.xyz, native_physical_sun);" : ""}
     let tx_e = deferred_closure_pool[0u].x;
     let s1_e = deferred_closure_pool[1u].x;
     var s1_on = 0u;
@@ -4368,6 +4379,7 @@ fn main(
   let tile_flags_u = workgroupUniformLoad(&wg_env_tile_flags);`
       : `if (CLOSURE_WAVE_SPILL) {
     if (lid == 0u) {
+      ${profile.physicalSun ? "wg_sun_dir = normalize(native_physical_sun.sun_direction_world);\n      wg_sun_base_irr = atmosphere_sun_irradiance_uniform(settings.camera_position_exposure.xyz, native_physical_sun);" : ""}
       let tx_e = deferred_closure_pool[0u].x;
       let s1_e = deferred_closure_pool[1u].x;
       var s1_on = 0u;
@@ -4499,8 +4511,11 @@ fn main(
       let gm = textureLoad(half_gi_meta, gcoord, 0).xy;
       wg_gi_meta[lid] = gm;
       if (gm.y != 0u) {
-        wg_gi_diff[lid] = ${H4}(clamp(textureLoad(half_gi_diff, gcoord, 0), vec4f(0.0), vec4f(65000.0)));
-        wg_gi_spec[lid] = ${H4}(clamp(textureLoad(half_gi_spec, gcoord, 0), vec4f(0.0), vec4f(65000.0)));${T(`
+        let gm4_xy = unpack4x8unorm(gm.x).xy;
+        let gm_nv = saturate(unpack2x16float(gm.y).y);
+        wg_gi_nrm[lid] = ${H4}(vec4f(deferred_oct_decode(gm4_xy * 2.0 - vec2f(1.0)), gm_nv));
+        wg_gi_diff[lid] = ${H4}(textureLoad(half_gi_diff, gcoord, 0));
+        wg_gi_spec[lid] = ${H4}(textureLoad(half_gi_spec, gcoord, 0));${T(`
         let half_w_u = (dims.x + 1u) >> 1u;
         let he_idx = u32(gcoord.y) * half_w_u + u32(gcoord.x);
         let he_w = select(vec4u(0u), half_gi_env[he_idx], he_idx < arrayLength(&half_gi_env));
@@ -4511,6 +4526,7 @@ fn main(
         wg_gi_env_diff[lid] = ${H4}(clamp(vec4f(he_rg, he_bs.x, he_v), vec4f(0.0), vec4f(65000.0)));
         wg_gi_env_spec[lid] = ${H4}(clamp(vec4f(he_bs.y, he_gb, he_v), vec4f(0.0), vec4f(65000.0)));`)}
       } else {
+        wg_gi_nrm[lid] = ${H4}(${H}(0.0), ${H}(1.0), ${H}(0.0), ${H}(1.0));
         wg_gi_diff[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
         wg_gi_spec[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));${T(`
         wg_gi_env_diff[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
@@ -4626,6 +4642,7 @@ fn main(
   let has_translucent = HAS_TRANSLUCENCY && (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u && has_ext;`
   }
   let lighting_mode = shading_view.lighting_mode;
+  let cached_eon_rough = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && !revert_m1_openpbr);
   ${
     hasAo
       ? `var vbao_packed0 = 0x00ffffffu;
@@ -4765,7 +4782,7 @@ fn main(
       }
       ${gi ? "sunlit_vis = max(vd.r,max(vd.g,vd.b));" : ""}${hasDebugView ? " dbg_sun_vis = max(vd.r, max(vd.g, vd.b));" : ""}
     } else` : ""} if (run_sun) {
-      let sun_dir = normalize(native_physical_sun.sun_direction_world);
+      let sun_dir = wg_sun_dir;
       let no_l_raw = dot(normal, sun_dir);
       let receives_shadow_early = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
       let sun_fully_shadowed = ${sunShadows ? "receives_shadow_early && !has_translucent && all(sun_shadow_rgb <= vec3f(1.0e-5))" : "false"};
@@ -4776,7 +4793,7 @@ fn main(
       let h = normalize(sun_dir + direction);
       let vo_h = saturate(dot(direction, h));
       let no_h = saturate(dot(normal, h));
-      let eon_rough_sun = select(0.0, closure_pool_eon_roughness(pixel), tile_eon_active && !revert_m1_openpbr);
+      let eon_rough_sun = cached_eon_rough;
       ${
         fastSplit
           ? `let base_atten_sun = vec3f(1.0);
@@ -4920,7 +4937,10 @@ fn main(
         let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));${gi ? "\n        if (no_l > 0.01) { sunlit_vis = vis; }" : ""}${hasDebugView ? "\n        dbg_sun_vis = vis;" : ""}
         let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
         if (!(${sunShadows ? "receives_shadow && vis == 0.0" : "false"})) {
-          var incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
+          var incident = wg_sun_base_irr;
+          if (view_depth >= 500.0) {
+            incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
+          }
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
           incident *= select(vec3f(1.0), vis_rgb / max(vis, 1.0e-4), vis > 1.0e-4);
           let base_a_raw = mat_roughness * mat_roughness;
@@ -5034,7 +5054,7 @@ fn main(
     let mat_f0 = f0_p2 * f0_p2;
     var diffuse = vec3f(0.0);${T("\n    var diffuse_env = vec3f(0.0);")}
     let n_dot_v = saturate(dot(normal, direction));
-    var reflection = reflect(-direction, ${independentSource ? "independent_glossy_n" : "normal"});
+    ${fastSplit ? "" : `var reflection = reflect(-direction, ${independentSource ? "independent_glossy_n" : "normal"});`}
     ${
       fastSplit
         ? ""
@@ -5218,13 +5238,13 @@ fn main(
         }`
         }
         if (gi_fade < 0.9999) {
-          let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+          let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, ${fastSplit ? "reflect(-direction, normal)" : "reflection"}, mat_roughness);
           radiance = mix(env_rad*base_screen_spec, radiance, gi_fade);${T("\n          t_rad_env = mix(env_rad*base_screen_spec, t_rad_env, gi_fade);")}
         }
       } else {
         ${
           fastSplit
-            ? `let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+            ? `let env_rad = sample_native_environment_atlas(environment_specular, environment_sampler, reflect(-direction, normal), mat_roughness);
         radiance = env_rad * select(base_screen_spec, max(gi_spec_vis-(1.0-base_screen_spec)*(1.0-gi_fade),0.0), gi_active);`
             : `if (aniso_s_p3 > 1.0e-3) {
           let aa_aniso = openpbr_aniso_alphas(mat_roughness * mat_roughness, aniso_s_p3);
@@ -5255,7 +5275,7 @@ fn main(
       );
       var environment_radiance = vec3f(0.0);
       if (gi_fade < 0.9999 || gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
-        environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+        environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, ${fastSplit ? "reflect(-direction, normal)" : "reflection"}, mat_roughness);
       }
       radiance = environment_radiance * gi_far_sky;${T("\n      t_rad_env = radiance;")}
       if (gi_far_fade < 0.9999) {
@@ -5302,7 +5322,7 @@ fn main(
       }
       radiance = aniso_acc / max(aniso_w, 1.0e-4);
     } else {
-      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
+      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, ${fastSplit ? "reflect(-direction, normal)" : "reflection"}, mat_roughness);
     }
     radiance*=base_screen_spec;${T(`
     diffuse_env = diffuse;
@@ -5336,11 +5356,8 @@ fn main(
     }`
     }
     var diff_energy_p2 = environment_ibl_diffuse_energy(diff_spec_e_p2);
-    if (!revert_m1_openpbr${fastSplit ? " && tile_eon_active" : ""}) {
-      let eon_r_p2 = closure_pool_eon_roughness(pixel);
-      if (eon_r_p2 > 1.0e-4) {
-        diff_energy_p2 *= environment_eon_diffuse_ratio(mat_diffuse, n_dot_v, eon_r_p2);
-      }
+    if (cached_eon_rough > 1.0e-4) {
+      diff_energy_p2 *= environment_eon_diffuse_ratio(mat_diffuse, n_dot_v, cached_eon_rough);
     }
     ${independentSource ? "if (independent_kind!=0u) {diff_energy_p2=vec3f(1.0);}" : ""}
     diffuse *= diff_energy_p2;${T("\n    diffuse_env *= diff_energy_p2;")}

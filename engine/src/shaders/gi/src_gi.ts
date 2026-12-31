@@ -1,3 +1,4 @@
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import {
   DEFERRED_OCT_CODEC_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
@@ -93,7 +94,7 @@ struct SrcGiParams {
   flags: vec4u,        // x=frameIndex, y=maxHzbMip, z=lightingResponse, w=resetHistory
   exposureCtrl: vec4f, // x=preExposure, y=prevPreExposure, z=f32(gbufFrameIndex), w=f32(hasGbufRt2)
   cameraWorld: vec4f,  // xyz=cameraPos, w=sdfReady (1.0 when WorldSdf has composed pages)
-  envRowStride: vec4u, // x=paddedRowVec4s (256B aligned), y=isStaticCamera, z=cascadeDirGroups, w=0
+  envRowStride: vec4u, // x=paddedRowVec4s (256B aligned), y=isStaticCamera, z=c1DirGroups, w=c2Phase|(c3Phase<<16)
 }
 
 struct SrcGiProbeGeometry {
@@ -182,6 +183,10 @@ fn src_pack_sh1(shB: vec4f, skyVis: f32, confidence: f32, reactivity: f32, histo
 }
 
 fn src_dir_major_oct_cell(gidZ: u32, numWgsZ: u32, frameIdx: u32) -> vec2u {
+  if (numWgsZ <= 1u) {
+    let phase64 = frameIdx & 63u;
+    return vec2u(phase64 & 7u, phase64 >> 3u);
+  }
   let phase = frameIdx & 7u;
   if (numWgsZ <= 2u) {
     let phase32 = frameIdx & 31u;
@@ -911,7 +916,7 @@ fn src_gi_place_probes(
 
 function srcCore8HelperWgsl(withWpo: boolean, coneLodMinT = 0, groupIndex = 2, coneAlphaClusterLod = false): string {
   return /* wgsl */ `
-${giCwbvh8RefractTraceCore8InlineWgsl(64, groupIndex, 14, false, withWpo, false, false, 1, false, coneLodMinT, coneAlphaClusterLod)}
+${giCwbvh8RefractTraceCore8InlineWgsl(64, groupIndex, 16, false, withWpo, false, false, 1, false, coneLodMinT, coneAlphaClusterLod)}
 
 struct SrcCore8Hit {
   hit: bool,
@@ -923,16 +928,104 @@ struct SrcCore8Hit {
 fn src_core8_trace(origin: vec3f, dir: vec3f, tMin: f32, tMax: f32, lid: u32) -> SrcCore8Hit {
   var out: SrcCore8Hit;
   let q = rfr_trace_with_alpha_candidate(origin, dir, tMin, tMax, 3u, 0xffffffffu, false, false, false, lid, vec3u(0u));
-  if (q.status == RFR_QUERY_HIT || q.status == RFR_QUERY_ALPHA) {
-    let h = rfr_decode_hit_with_bary(vec4u(q.key, 0u), dir, q.barycentric);
-    if (h.hit) {
-      out.hit = true;
-      out.hitT = h.hitT;
-      let isConeLod = ${coneLodMinT > 0 ? `h.hitT >= ${coneLodMinT.toFixed(3)}` : "false"};
-      out.frontFacing = h.frontFacing || isConeLod;
-      out.normal = select(h.worldGeomNormal, -h.worldGeomNormal, out.frontFacing && dot(h.worldGeomNormal, dir) > 0.0);
-    }
+  if (q.status != RFR_QUERY_HIT && q.status != RFR_QUERY_ALPHA) {
+    return out;
   }
+  let ord = q.key.y;
+  if (ord >= 0xfffffffeu) {
+    return out;
+  }
+  let hitT = bitcast<f32>(q.key.x);
+  let triIdx = q.key.z;
+  ${coneLodMinT > 0 ? /* wgsl */ `
+  if ((triIdx & 0x80000000u) != 0u) {
+    let proxyAxis = (triIdx >> 1u) & 3u;
+    let proxySign = select(1.0, -1.0, (triIdx & 1u) != 0u);
+    var proxyN = vec3f(0.0, 1.0, 0.0);
+    if ((triIdx & 8u) == 0u) {
+      proxyN = select(
+        select(vec3f(0.0, 0.0, proxySign), vec3f(0.0, proxySign, 0.0), proxyAxis == 1u),
+        vec3f(proxySign, 0.0, 0.0),
+        proxyAxis == 0u
+      );
+    } else {
+      let baseElem = min(proxyAxis, 2u);
+      let col = vec3f(
+        shi_w2o_elem(ord, baseElem),
+        shi_w2o_elem(ord, 4u + baseElem),
+        shi_w2o_elem(ord, 8u + baseElem)
+      ) * proxySign;
+      let colLen2 = dot(col, col);
+      proxyN = select(-dir, col * inverseSqrt(colLen2), colLen2 > 1.0e-18);
+    }
+    if (dot(proxyN, dir) > 0.0) {
+      proxyN = -proxyN;
+    }
+    out.hit = true;
+    out.frontFacing = true;
+    out.hitT = hitT;
+    out.normal = proxyN;
+    return out;
+  }
+  ` : ""}
+  let bestClusterIdx = triIdx >> 7u;
+  let bestOrigLane = triIdx & 127u;
+  let hitTri = shi_core_load_cluster_tri(bestClusterIdx, bestOrigLane);
+  if (!hitTri.valid) {
+    return out;
+  }
+  let ordFlags = shi_inst_flags(ord);
+  var worldGeomN = vec3f(0.0, 1.0, 0.0);
+  ${withWpo ? /* wgsl */ `
+  if ((ordFlags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let firstTri = shi_core_cluster_first_tri(bestClusterIdx);
+    if (firstTri == 0xffffffffu) {
+      return out;
+    }
+    let attrs = world_wpo_aux_triangle_from_index(firstTri + bestOrigLane, bestOrigLane);
+    if (!attrs.valid) {
+      return out;
+    }
+    let instance = shi_wpo_instance(ord);
+    let w0 = world_wpo_vertex(hitTri.v0, attrs.normal.x, attrs.color.x, attrs.hasColor, instance);
+    let w1 = world_wpo_vertex(hitTri.v1, attrs.normal.y, attrs.color.y, attrs.hasColor, instance);
+    let w2 = world_wpo_vertex(hitTri.v2, attrs.normal.z, attrs.color.z, attrs.hasColor, instance);
+    let geom = cross(w1 - w0, w2 - w0);
+    let geomLen2 = dot(geom, geom);
+    if (!(geomLen2 > 1.0e-18)) {
+      return out;
+    }
+    worldGeomN = geom * inverseSqrt(geomLen2);
+  } else {
+    let bestLocalN = cross(hitTri.v1 - hitTri.v0, hitTri.v2 - hitTri.v0);
+    let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
+    let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
+    let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
+    var wgn = vec3f(dot(m0, bestLocalN), dot(m1, bestLocalN), dot(m2, bestLocalN));
+    if ((ordFlags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
+      wgn = -wgn;
+    }
+    let wgLen2 = dot(wgn, wgn);
+    worldGeomN = select(vec3f(0.0, 1.0, 0.0), wgn * inverseSqrt(wgLen2), wgLen2 > 1.0e-18);
+  }
+  ` : /* wgsl */ `
+  let bestLocalN = cross(hitTri.v1 - hitTri.v0, hitTri.v2 - hitTri.v0);
+  let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
+  let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
+  let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
+  var wgn = vec3f(dot(m0, bestLocalN), dot(m1, bestLocalN), dot(m2, bestLocalN));
+  if ((ordFlags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
+    wgn = -wgn;
+  }
+  let wgLen2 = dot(wgn, wgn);
+  worldGeomN = select(vec3f(0.0, 1.0, 0.0), wgn * inverseSqrt(wgLen2), wgLen2 > 1.0e-18);
+  `}
+  let isDoubleSided = (ordFlags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
+  let isConeLod = ${coneLodMinT > 0 ? `hitT >= ${coneLodMinT.toFixed(3)}` : "false"};
+  out.hit = true;
+  out.hitT = hitT;
+  out.frontFacing = isDoubleSided || isConeLod || dot(worldGeomN, dir) <= 0.0;
+  out.normal = select(worldGeomN, -worldGeomN, out.frontFacing && dot(worldGeomN, dir) > 0.0);
   return out;
 }
 `;
@@ -965,7 +1058,8 @@ fn src_gi_trace_only_c3(
     out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
     return;
   }
-  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let c3Phase = src_params.envRowStride.w >> 16u;
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, c3Phase);
   let nAnchor = anchor.normalValid.xyz;
   let dir = src_world_oct_decode_uv((vec2f(octCell) + vec2f(0.5)) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0));
   if (dot(dir, nAnchor) < -0.35) {
@@ -1010,7 +1104,8 @@ fn src_gi_shade_c3(
   if (any(c3Coord >= c3Dims)) {
     return;
   }
-  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let c3Phase = src_params.envRowStride.w >> 16u;
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, c3Phase);
   let outPx = vec2i(c3Coord * ${SRC_GI_WORLD_OCT_SIZE}u + octCell);
   let rayIdx = gid.z * (c3Dims.x * c3Dims.y) + c3Coord.y * c3Dims.x + c3Coord.x;
   let h = in_hits[rayIdx];
@@ -1069,10 +1164,11 @@ fn src_gi_trace_only_c2(
     out_hits[rayIdx] = vec4u(0u, 0u, 4u, 0u);
     return;
   }
-  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let c2Phase = src_params.envRowStride.w & 0xffffu;
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, c2Phase);
   let p2 = anchor.positionDepth.xyz;
   let n2 = anchor.normalValid.xyz;
-  let r2Idx2 = (src_params.flags.x + octCell.x * 7u + octCell.y * 13u) & 15u;
+  let r2Idx2 = (c2Phase + octCell.x * 7u + octCell.y * 13u) & 15u;
   let jitter2 = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx2) + vec2f(0.5)) - vec2f(0.5)) * 0.85;
   let octUv2 = clamp((vec2f(octCell) + vec2f(0.5) + jitter2) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0), vec2f(0.005), vec2f(0.995));
   let dir = src_world_oct_decode_uv(octUv2);
@@ -1148,7 +1244,8 @@ fn src_gi_shade_c2(
   if (any(c2Coord >= c2Dims)) {
     return;
   }
-  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, src_params.flags.x);
+  let c2Phase = src_params.envRowStride.w & 0xffffu;
+  let octCell = src_dir_major_oct_cell(gid.z, numWgs.z, c2Phase);
   let outPx = vec2i(c2Coord * ${SRC_GI_WORLD_OCT_SIZE}u + octCell);
   let rayIdx = gid.z * (c2Dims.x * c2Dims.y) + c2Coord.y * c2Dims.x + c2Coord.x;
   let h = in_hits[rayIdx];
@@ -1160,7 +1257,7 @@ fn src_gi_shade_c2(
   if ((h.z & 1u) != 0u) {
     var lo = vec3f(0.0);
     if ((h.z & 2u) != 0u) {
-      let r2Idx2 = (src_params.flags.x + octCell.x * 7u + octCell.y * 13u) & 15u;
+      let r2Idx2 = (c2Phase + octCell.x * 7u + octCell.y * 13u) & 15u;
       let jitter2 = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx2) + vec2f(0.5)) - vec2f(0.5)) * 0.85;
       let octUv2 = clamp((vec2f(octCell) + vec2f(0.5) + jitter2) * (1.0 / ${SRC_GI_WORLD_OCT_SIZE}.0), vec2f(0.005), vec2f(0.995));
       let dir = src_world_oct_decode_uv(octUv2);
@@ -1222,7 +1319,8 @@ fn src_gi_trace_only_c1(
   let dir = normalize(src_probe_basis(n0) * localDir);
   let lid = localId.y * 8u + localId.x;
   let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
-  let hit = src_core8_trace(coreOrigin, dir, 0.008, 2.35, lid);
+  let tStart = clamp(bitcast<f32>(out_hits[rayIdx].x), 0.008, 2.35);
+  let hit = src_core8_trace(coreOrigin, dir, tStart, 2.35, lid);
   if (hit.hit) {
     out_hits[rayIdx] = vec4u(
       bitcast<u32>(hit.hitT),
@@ -1302,7 +1400,7 @@ fn src_gi_bin_c1(
     src_camera.projection_matrix_inverse,
     src_depth,
     src_nearest,
-    true
+    false
   );
   if (scrHit.hit) {
     let hitUv = (vec2f(scrHit.hitPixel) + vec2f(0.5)) / vec2f(src_params.dims.xy);
@@ -1340,9 +1438,11 @@ fn src_gi_bin_c1(
     }
   }
 
+  let tStart = clamp(max(0.008, length(scrHit.safeWorldOrigin - coreOrigin) * 0.80), 0.008, 2.35);
   let bin = src_spatial_dir_bin64(dir, c1Coord, c1Dims);
   let slot = atomicAdd(&c1_sort_state[192u], 1u);
   if (slot < arrayLength(&c1_unsorted)) {
+    out_hits[rayIdx] = vec4u(bitcast<u32>(tStart), 0u, 0u, 0u);
     c1_unsorted[slot] = (bin << 24u) | (rayIdx & 0x00ffffffu);
     atomicAdd(&c1_sort_state[bin], 1u);
   } else {
@@ -1462,7 +1562,8 @@ fn src_gi_trace_sorted_c1(
   let localDir = src_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
   let dir = normalize(src_probe_basis(n0) * localDir);
   let coreOrigin = p0 + n0 * max(0.008, viewDepth * 0.002);
-  let hit = src_core8_trace(coreOrigin, dir, 0.008, 2.35, lid);
+  let tStart = clamp(bitcast<f32>(out_hits[rayIdx].x), 0.008, 2.35);
+  let hit = src_core8_trace(coreOrigin, dir, tStart, 2.35, lid);
   if (hit.hit) {
     out_hits[rayIdx] = vec4u(
       bitcast<u32>(hit.hitT),
