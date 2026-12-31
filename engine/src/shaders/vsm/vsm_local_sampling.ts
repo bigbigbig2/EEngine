@@ -287,7 +287,7 @@ struct CachedFaceProj {
   c1: vec4f,
   c2: vec4f,
   c3: vec4f,
-  light_pos_range: vec4f,
+  light_pos_tan: vec4f, // xyz = light pos, w = precomputed tan_half_fov
   atlas_rect: vec4f,
 }
 
@@ -296,18 +296,25 @@ var<workgroup> wg_hdr: array<LocalVsmLightHeader, 16>;
 var<workgroup> wg_faces: array<CachedFaceProj, 48>;
 var<workgroup> wg_light_count: u32;
 var<workgroup> wg_face_count: u32;
-var<workgroup> wg_aabb_min: array<vec3f, 64>;
-var<workgroup> wg_aabb_max: array<vec3f, 64>;
-var<workgroup> wg_tile_any_valid: atomic<u32>;
+var<workgroup> wg_rz: array<f32, 64>;
+var<workgroup> wg_rz_min: array<f32, 8>;
+var<workgroup> wg_rz_max: array<f32, 8>;
+var<workgroup> wg_corner: array<vec3f, 8>;
+var<workgroup> wg_tile_light_mask: atomic<u32>;
 
 fn load_face_from_dir(fi: u32) -> CachedFaceProj {
   let base = lighting_ranges.local_shadow_meta.z + fi * LOCAL_VSM_FACE_PROJ_WORDS;
+  let c0 = vec4f(bitcast<f32>(lighting_directory[base + 0u]), bitcast<f32>(lighting_directory[base + 1u]), bitcast<f32>(lighting_directory[base + 2u]), bitcast<f32>(lighting_directory[base + 3u]));
+  let c1 = vec4f(bitcast<f32>(lighting_directory[base + 4u]), bitcast<f32>(lighting_directory[base + 5u]), bitcast<f32>(lighting_directory[base + 6u]), bitcast<f32>(lighting_directory[base + 7u]));
+  let c2 = vec4f(bitcast<f32>(lighting_directory[base + 8u]), bitcast<f32>(lighting_directory[base + 9u]), bitcast<f32>(lighting_directory[base + 10u]), bitcast<f32>(lighting_directory[base + 11u]));
+  let c3 = vec4f(bitcast<f32>(lighting_directory[base + 12u]), bitcast<f32>(lighting_directory[base + 13u]), bitcast<f32>(lighting_directory[base + 14u]), bitcast<f32>(lighting_directory[base + 15u]));
+  let tan_half_fov = 1.0 / max(length(vec3f(c0.x, c1.x, c2.x)), 0.05);
   return CachedFaceProj(
-    vec4f(bitcast<f32>(lighting_directory[base + 0u]), bitcast<f32>(lighting_directory[base + 1u]), bitcast<f32>(lighting_directory[base + 2u]), bitcast<f32>(lighting_directory[base + 3u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 4u]), bitcast<f32>(lighting_directory[base + 5u]), bitcast<f32>(lighting_directory[base + 6u]), bitcast<f32>(lighting_directory[base + 7u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 8u]), bitcast<f32>(lighting_directory[base + 9u]), bitcast<f32>(lighting_directory[base + 10u]), bitcast<f32>(lighting_directory[base + 11u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 12u]), bitcast<f32>(lighting_directory[base + 13u]), bitcast<f32>(lighting_directory[base + 14u]), bitcast<f32>(lighting_directory[base + 15u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 16u]), bitcast<f32>(lighting_directory[base + 17u]), bitcast<f32>(lighting_directory[base + 18u]), bitcast<f32>(lighting_directory[base + 19u])),
+    c0,
+    c1,
+    c2,
+    c3,
+    vec4f(bitcast<f32>(lighting_directory[base + 16u]), bitcast<f32>(lighting_directory[base + 17u]), bitcast<f32>(lighting_directory[base + 18u]), tan_half_fov),
     vec4f(bitcast<f32>(lighting_directory[base + 20u]), bitcast<f32>(lighting_directory[base + 21u]), bitcast<f32>(lighting_directory[base + 22u]), bitcast<f32>(lighting_directory[base + 23u]))
   );
 }
@@ -317,6 +324,27 @@ fn get_face(fi: u32, lds_count: u32) -> CachedFaceProj {
     return wg_faces[fi];
   }
   return load_face_from_dir(fi);
+}
+
+fn tile_intersects_face_frustum(fp: CachedFaceProj) -> bool {
+  var all_behind = true;
+  var all_left = true;
+  var all_right = true;
+  var all_bottom = true;
+  var all_top = true;
+  var all_far = true;
+  for (var k = 0u; k < 8u; k++) {
+    let p = wg_corner[k];
+    let clip = fp.c0 * p.x + fp.c1 * p.y + fp.c2 * p.z + fp.c3;
+    let mw = clip.w * 1.10;
+    if (clip.w > 1e-4) { all_behind = false; }
+    if (clip.x >= -mw) { all_left = false; }
+    if (clip.x <= mw) { all_right = false; }
+    if (clip.y >= -mw) { all_bottom = false; }
+    if (clip.y <= mw) { all_top = false; }
+    if (clip.z >= -0.05 * clip.w) { all_far = false; }
+  }
+  return !(all_behind || all_left || all_right || all_bottom || all_top || all_far);
 }
 
 fn sample_cached_face(
@@ -349,8 +377,7 @@ fn sample_cached_face(
     return 1.0;
   }
   let tile_px = max(rect.z * atlas_dims.x, 1.0);
-  let tan_half_fov = 1.0 / max(length(vec3f(fp.c0.x, fp.c1.x, fp.c2.x)), 0.05);
-  let world_texel = (2.0 * clip0.w * tan_half_fov) / tile_px;
+  let world_texel = (2.0 * clip0.w * fp.light_pos_tan.w) / tile_px;
   let ndl = clamp(raw_ndl, 0.0, 1.0);
   let radius_tx = clamp((light_radius / max(world_texel, 1e-4)) * 0.72, 1.15, 5.25);
   let slope_comp = (1.0 - ndl) / max(ndl, 0.22);
@@ -392,23 +419,13 @@ fn sample_cached_face(
 @compute @workgroup_size(8, 8, 1)
 fn main(
   @builtin(global_invocation_id) gid: vec3u,
+  @builtin(workgroup_id) group_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
   if (lid == 0u) {
     wg_light_count = min(lighting_ranges.local_shadow_meta.y, 16u);
     wg_face_count = min(lighting_ranges.local_shadow_meta.w, MAX_LDS_FACES);
-    atomicStore(&wg_tile_any_valid, 0u);
   }
-  workgroupBarrier();
-  let light_count = wg_light_count;
-  let face_count_lds = wg_face_count;
-  if (lid < light_count) {
-    wg_hdr[lid] = local_shadow_read_header(lid);
-  }
-  if (lid < face_count_lds) {
-    wg_faces[lid] = load_face_from_dir(lid);
-  }
-
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
   let in_bounds = gid.x < half_dims.x && gid.y < half_dims.y;
@@ -416,43 +433,110 @@ fn main(
   let pixel = min(gid.xy * 2u, dims - vec2u(1u));
   let pixel_i = vec2i(pixel);
 
-  var valid_receiver = false;
-  var world_pos = vec3f(0.0);
+  var rz = 0.0;
   var rt2 = vec2u(0u);
-  if (in_bounds && light_count > 0u) {
-    let rz = textureLoad(depth_tex, pixel_i, 0);
+  var valid_receiver = false;
+  if (in_bounds) {
+    rz = textureLoad(depth_tex, pixel_i, 0);
     if (rz > 0.0 && rz <= 1.0) {
       rt2 = textureLoad(rt2_tex, pixel_i, 0).xy;
-      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-        world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
-        valid_receiver = true;
-        atomicStore(&wg_tile_any_valid, 1u);
+      valid_receiver = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
+    }
+  }
+  wg_rz[lid] = select(-1.0, rz, valid_receiver);
+
+  // Barrier #1: broadcast light/face counts + complete depth tile writes.
+  let light_count = workgroupUniformLoad(&wg_light_count);
+  let face_count_lds = wg_face_count;
+  if (light_count == 0u) {
+    if (in_bounds) {
+      textureStore(out_mask, half_px, vec4u(0xffffffffu));
+    }
+    return;
+  }
+  if (lid < light_count) {
+    wg_hdr[lid] = local_shadow_read_header(lid);
+  }
+  if (lid < face_count_lds) {
+    wg_faces[lid] = load_face_from_dir(lid);
+  }
+  if (lid < 8u) {
+    let rbase = lid * 8u;
+    var rmin = 2.0;
+    var rmax = -1.0;
+    for (var k = 0u; k < 8u; k++) {
+      let z = wg_rz[rbase + k];
+      if (z > 0.0) {
+        rmin = min(rmin, z);
+        rmax = max(rmax, z);
+      }
+    }
+    wg_rz_min[lid] = rmin;
+    wg_rz_max[lid] = rmax;
+  }
+  workgroupBarrier();
+
+  // Stage 2C: 8 threads unproject the 8 half-res tile frustum corners (8 inv_vp instead of 64!).
+  if (lid < 8u) {
+    var zmin = 2.0;
+    var zmax = -1.0;
+    for (var k = 0u; k < 8u; k++) {
+      zmin = min(zmin, wg_rz_min[k]);
+      zmax = max(zmax, wg_rz_max[k]);
+    }
+    if (zmax > 0.0) {
+      let cx = select(min(group_id.x * 16u, dims.x - 1u), min(group_id.x * 16u + 15u, dims.x - 1u), (lid & 1u) != 0u);
+      let cy = select(min(group_id.y * 16u, dims.y - 1u), min(group_id.y * 16u + 15u, dims.y - 1u), (lid & 2u) != 0u);
+      let cz = select(zmin, zmax, (lid & 4u) != 0u);
+      wg_corner[lid] = deferred_reconstruct_position(vec2u(cx, cy), dims, cz, settings.inverse_view_projection);
+    } else {
+      wg_corner[lid] = vec3f(1.0e30);
+    }
+  }
+  workgroupBarrier();
+
+  // Stage 3: Per-tile sphere + shadow-frustum culling across all lights in parallel.
+  if (lid < light_count) {
+    let c0 = wg_corner[0];
+    let hdr = wg_hdr[lid];
+    if (c0.x < 1.0e29 && hdr.info.y > 0u) {
+      var tmin = c0;
+      var tmax = c0;
+      for (var k = 1u; k < 8u; k++) {
+        let ck = wg_corner[k];
+        tmin = min(tmin, ck);
+        tmax = max(tmax, ck);
+      }
+      let first_face = hdr.info.x;
+      let face_count = hdr.info.y;
+      let light_type = (hdr.info.w >> 8u) & 0xffu;
+      let far_d = max(hdr.params.y, 0.1);
+      let light_radius = max(hdr.params.z, 0.02);
+      let fp_cull = get_face(first_face, face_count_lds);
+      let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
+      let cl_p = clamp(fp_cull.light_pos_tan.xyz, tmin, tmax);
+      let td = cl_p - fp_cull.light_pos_tan.xyz;
+      var alive = dot(td, td) < cull_r * cull_r;
+      if (alive && face_count == 1u) {
+        alive = tile_intersects_face_frustum(fp_cull);
+      }
+      if (alive) {
+        atomicOr(&wg_tile_light_mask, 1u << lid);
       }
     }
   }
-
-  // Parallel 8x8 tile 3D world AABB reduction in LDS for uniform per-tile light sphere culling.
-  wg_aabb_min[lid] = select(vec3f(1.0e30), world_pos, valid_receiver);
-  wg_aabb_max[lid] = select(vec3f(-1.0e30), world_pos, valid_receiver);
   workgroupBarrier();
-  for (var stride = 32u; stride > 0u; stride >>= 1u) {
-    if (lid < stride) {
-      wg_aabb_min[lid] = min(wg_aabb_min[lid], wg_aabb_min[lid + stride]);
-      wg_aabb_max[lid] = max(wg_aabb_max[lid], wg_aabb_max[lid + stride]);
-    }
-    workgroupBarrier();
-  }
 
   if (!in_bounds) {
     return;
   }
-  if (light_count == 0u || !valid_receiver) {
+  let tile_mask = atomicLoad(&wg_tile_light_mask);
+  if (!valid_receiver || tile_mask == 0u) {
     textureStore(out_mask, half_px, vec4u(0xffffffffu));
     return;
   }
 
-  let tile_min = wg_aabb_min[0];
-  let tile_max = wg_aabb_max[0];
+  let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
   let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
   let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
@@ -467,92 +551,93 @@ fn main(
   let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
   let max_back = min(0.12, sin_gs * 0.55);
 
-  var packed = vec4u(0xffffffffu);
-  for (var li = 0u; li < light_count; li++) {
+  var p0 = 0xffffffffu;
+  var p1 = 0xffffffffu;
+  var p2 = 0xffffffffu;
+  var p3 = 0xffffffffu;
+  var smask = tile_mask;
+  while (smask != 0u) {
+    let li = countTrailingZeros(smask);
+    smask &= ~(1u << li);
     let hdr = wg_hdr[li];
     let first_face = hdr.info.x;
     let face_count = hdr.info.y;
+    let light_type = (hdr.info.w >> 8u) & 0xffu;
+    let far_d = max(hdr.params.y, 0.1);
+    let light_radius = max(hdr.params.z, 0.02);
+    let bias_scale = max(hdr.params.w, 1.0);
+    let fp_cull = get_face(first_face, face_count_lds);
     var vis = 1.0;
 
-    if (face_count > 0u) {
-      let light_type = (hdr.info.w >> 8u) & 0xffu;
-      let far_d = max(hdr.params.y, 0.1);
-      let light_radius = max(hdr.params.z, 0.02);
-      let bias_scale = max(hdr.params.w, 1.0);
-
-      // Uniform tile-level sphere vs AABB reject (skips out-of-range lights across all 64 lanes!).
-      let fp_cull = get_face(first_face, face_count_lds);
-      let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
-      let cl_p = clamp(fp_cull.light_pos_range.xyz, tile_min, tile_max);
-      let td = cl_p - fp_cull.light_pos_range.xyz;
-      if (dot(td, td) >= cull_r * cull_r) {
-        continue;
-      }
-
-      if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
-        if (face_count > 1u) {
-          var vis_sum = 0.0;
-          var w_sum = 0.0;
-          for (var k = 0u; k < face_count; k++) {
-            let fi = first_face + k;
-            let fp = get_face(fi, face_count_lds);
-            let to_l = fp.light_pos_range.xyz - world_pos;
-            let d2 = dot(to_l, to_l);
-            if (d2 >= far_d * far_d) {
-              continue;
-            }
-            let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-            if (dot(geom_n, l_dir) <= -0.06) {
-              continue;
-            }
-            let v = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
-            let w = max(dot(shade_n, l_dir), 0.05) / max(d2, 0.25);
-            vis_sum += v * w;
-            w_sum += w;
-          }
-          if (w_sum > 0.0) {
-            vis = vis_sum / w_sum;
-          }
-        } else {
-          let fp = fp_cull;
-          let to_l = fp.light_pos_range.xyz - world_pos;
+    if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
+      if (face_count > 1u) {
+        var vis_sum = 0.0;
+        var w_sum = 0.0;
+        for (var k = 0u; k < face_count; k++) {
+          let fi = first_face + k;
+          let fp = get_face(fi, face_count_lds);
+          let to_l = fp.light_pos_tan.xyz - world_pos;
           let d2 = dot(to_l, to_l);
-          if (d2 < far_d * far_d) {
-            let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-            vis = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
+          if (d2 >= far_d * far_d) {
+            continue;
           }
+          let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
+          if (dot(geom_n, l_dir) <= -0.06) {
+            continue;
+          }
+          let v = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
+          let w = max(dot(shade_n, l_dir), 0.05) / max(d2, 0.25);
+          vis_sum += v * w;
+          w_sum += w;
+        }
+        if (w_sum > 0.0) {
+          vis = vis_sum / w_sum;
         }
       } else {
-        let fp0 = fp_cull;
-        let to_l = fp0.light_pos_range.xyz - world_pos;
+        let to_l = fp_cull.light_pos_tan.xyz - world_pos;
         let d2 = dot(to_l, to_l);
         if (d2 < far_d * far_d) {
-          let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
-          let ndl_g = dot(geom_n, l_dir);
-          if (ndl_g <= -max_back) {
-            vis = 0.0;
-          } else {
-            var face_index = first_face;
-            if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
-              face_index = first_face + local_shadow_cube_face(-to_l);
-            }
-            let fp = get_face(face_index, face_count_lds);
-            let sampled = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, false);
-            let horizon = smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g);
-            vis = sampled * horizon;
+          let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
+          vis = sample_cached_face(fp_cull, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
+        }
+      }
+    } else {
+      let to_l = fp_cull.light_pos_tan.xyz - world_pos;
+      let d2 = dot(to_l, to_l);
+      if (d2 < far_d * far_d) {
+        let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
+        let ndl_g = dot(geom_n, l_dir);
+        if (ndl_g <= -max_back) {
+          vis = 0.0;
+        } else {
+          var face_index = first_face;
+          if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
+            face_index = first_face + local_shadow_cube_face(-to_l);
           }
+          let fp = get_face(face_index, face_count_lds);
+          let sampled = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, false);
+          let horizon = smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g);
+          vis = sampled * horizon;
         }
       }
     }
 
     let q = u32(round(clamp(vis, 0.0, 1.0) * 255.0));
-    let word_i = li >> 2u;
     let shift = (li & 3u) * 8u;
     let clear_mask = ~(0xffu << shift);
-    packed[word_i] = (packed[word_i] & clear_mask) | (q << shift);
+    let word_i = li >> 2u;
+    if (word_i == 0u) {
+      p0 = (p0 & clear_mask) | (q << shift);
+    } else if (word_i == 1u) {
+      p1 = (p1 & clear_mask) | (q << shift);
+    } else if (word_i == 2u) {
+      p2 = (p2 & clear_mask) | (q << shift);
+    } else {
+      p3 = (p3 & clear_mask) | (q << shift);
+    }
   }
 
-  textureStore(out_mask, half_px, packed);
+  textureStore(out_mask, half_px, vec4u(p0, p1, p2, p3));
 }
 `;
 }

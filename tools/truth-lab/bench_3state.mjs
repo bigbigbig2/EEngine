@@ -28,9 +28,12 @@ function parseArgs(argv) {
 
 const CAMS = { classroom: "renderCam", barcelona: "Camera", "lone-monk": "cam.001" };
 
-async function waitReady(page, timeoutMs = 240000) {
+async function waitReady(page, fatalErrors, timeoutMs = 240000) {
   const t0 = Date.now();
   for (;;) {
+    if (fatalErrors.length > 0) {
+      throw new Error("Fatal browser/WebGPU error: " + fatalErrors.slice(0, 4).join(" | "));
+    }
     const st = await page.evaluate(() => {
       const b = globalThis.__EENGINE_ECP__;
       const r = b?.renderer;
@@ -120,8 +123,15 @@ try {
 
     const session = await openSession({ viewport: size });
     try {
+      const fatalErrors = [];
+      session.page.on("console", (m) => {
+        if (m.type() === "error" || m.text().includes("GPUPipelineError") || m.text().includes("Error while parsing WGSL") || m.text().includes("WebGPU error")) {
+          fatalErrors.push(m.text());
+        }
+      });
+      session.page.on("pageerror", (e) => fatalErrors.push(e.message));
       await session.page.goto(`${session.origin}${route}?${q}`, { waitUntil: "domcontentloaded", timeout: 240000 });
-      const ready = await waitReady(session.page);
+      const ready = await waitReady(session.page, fatalErrors);
 
       // Record original camera pose for exact restoration and smooth yaw motion.
       const basePose = await session.page.evaluate(() => {

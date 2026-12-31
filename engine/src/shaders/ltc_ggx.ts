@@ -448,8 +448,8 @@ fn ltc_base_need_spec_full(ctx: LtcBaseCtx) -> bool {
 fn ltc_base_inv_m(ctx: LtcBaseCtx) -> vec4f {
   return vec4f(unpack2x16float(ctx.inv_m_xy), unpack2x16float(ctx.inv_m_zw));
 }
-fn ltc_base_spec_fresnel(ctx: LtcBaseCtx, f90: f32) -> vec3f {
-  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_flags & 0xffffu).x) * ltc_f90_scale(f90);
+fn ltc_base_spec_fresnel(ctx: LtcBaseCtx) -> vec3f {
+  return vec3f(unpack2x16float(ctx.spec_rg), unpack2x16float(ctx.spec_b_flags & 0xffffu).x);
 }
 
 fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32) -> LtcBaseCtx {
@@ -459,13 +459,12 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
   let spec_f = (f0 * ltc.norm.x + vec3f(f90 * ltc.norm.y)) * ltc_ms;
   let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
-  let inv_s = 1.0 / ltc_f90_scale(f90);
-  let b_lo = pack2x16float(vec2f(spec_f.b * inv_s, 0.0)) & 0xffffu;
+  let b_lo = pack2x16float(vec2f(spec_f.b, 0.0)) & 0xffffu;
   let bits = 0x10000u | select(0u, 0x20000u, roughness < 0.78 || spec_f_max > 0.06);
   return LtcBaseCtx(
     pack2x16float(ltc.inv_m.xy),
     pack2x16float(ltc.inv_m.zw),
-    pack2x16float(spec_f.rg * inv_s),
+    pack2x16float(spec_f.rg),
     b_lo | bits
   );
 }
@@ -534,14 +533,13 @@ fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> L
   );
 }
 
-// Heitz & Hill (SIGGRAPH 2016) edge integral factor theta / (2 * PI * sin(theta)),
-// scaled so full hemisphere = 1.0. Guarding x < 0 skips SFU inverseSqrt on 99%+ of edges.
+// Degree-4 Chebyshev minimax fit to theta / (2 * PI * sin(theta)) on y = |x| in [0, 1]
+// (max abs error 2.5e-5, zero floating-point divisions across all 8 LTC edges per light).
+// Guarding x < 0 skips SFU inverseSqrt on 99%+ of edges.
 fn ltc_edge_factor(v1: vec3f, v2: vec3f) -> f32 {
   let x = clamp(dot(v1, v2), -1.0, 1.0);
   let y = abs(x);
-  let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
-  let b = 3.4175940 + (4.1616724 + y) * y;
-  var theta_over_sintheta = a / b;
+  var theta_over_sintheta = 0.2499750 + y * (-0.1577989 + y * (0.1126613 + y * (-0.0629360 + y * 0.0172718)));
   if (x < 0.0) {
     theta_over_sintheta = 0.5 * inverseSqrt(max(1.0 - x * x, 1.0e-7)) - theta_over_sintheta;
   }

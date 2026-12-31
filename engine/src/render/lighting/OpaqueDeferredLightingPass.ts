@@ -40,9 +40,12 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
+  opaqueDeferredLocalLightTileCullWgsl,
+  opaqueDeferredLocalIndirectFinalizeWgsl,
   opaqueDeferredLocalRectOnlyFastWgsl,
   opaqueDeferredLocalPunctualFastWgsl,
   opaqueDeferredLocalLightExtWgsl,
+  type LocalLightTileCullOptions,
   type LocalRectOnlyFastOptions,
   type LocalPunctualFastOptions,
   type LocalLightExtOptions
@@ -166,7 +169,7 @@ interface EnvPipelineEntry {
 }
 
 const COMPUTE = GPUShaderStage.COMPUTE;
-const LOCAL_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+const ENV_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
@@ -214,11 +217,14 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
  */
 export class OpaqueDeferredLightingPass {
   private readonly localPipelines = new Map<string, LocalPipelineEntry>();
+  private readonly localTileCullPipelines = new Map<string, LocalPipelineEntry>();
+  private localIndirectFinalizePipeline: LocalPipelineEntry | null = null;
   private readonly localRectFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localPunctualFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localExtPipelines = new Map<string, LocalPipelineEntry>();
   private localExtTilesBuffer: GPUBuffer | null = null;
   private localExtIndirectBuffer: GPUBuffer | null = null;
+  private localExtOnlyIndirectBuffer: GPUBuffer | null = null;
   private localExtSize: [number, number] = [0, 0];
   private dummyClosureCtrlBuffer: GPUBuffer | null = null;
   private dummyDepthPyramidTexture: GPUTexture | null = null;
@@ -568,6 +574,15 @@ export class OpaqueDeferredLightingPass {
       };
       jobs.push(
         this.prepareLocal(directProfile, PipelineCompilationPriority.Material),
+        this.prepareLocalTileCull(
+          {
+            hasRectLights: hasRect,
+            hasPunctualOrDir,
+            hasInd
+          },
+          PipelineCompilationPriority.Material
+        ),
+        this.prepareLocalIndirectFinalize(PipelineCompilationPriority.Material),
         ...(hasRect
           ? [
               this.prepareLocalRectFast(
@@ -576,7 +591,7 @@ export class OpaqueDeferredLightingPass {
                   localContactShadows: false,
                   hasInd,
                   hasAuthoredRect,
-                  writeToHdrTemp: runSplitBoth
+                  hasScratchHdr: runSplitBoth
                 },
                 PipelineCompilationPriority.Material
               )
@@ -625,7 +640,7 @@ export class OpaqueDeferredLightingPass {
                     localContactShadows: true,
                     hasInd,
                     hasAuthoredRect,
-                    writeToHdrTemp: runSplitBoth
+                    hasScratchHdr: runSplitBoth
                   },
                   PipelineCompilationPriority.Material
                 )
@@ -663,51 +678,81 @@ export class OpaqueDeferredLightingPass {
   private ensureLocalExtResources(width: number, height: number): {
     readonly tilesBuffer: GPUBuffer;
     readonly indirectBuffer: GPUBuffer;
+    readonly extIndirectBuffer: GPUBuffer;
   } {
     if (
       this.localExtTilesBuffer !== null &&
       this.localExtIndirectBuffer !== null &&
+      this.localExtOnlyIndirectBuffer !== null &&
       this.localExtSize[0] === width &&
       this.localExtSize[1] === height
     ) {
-      return { tilesBuffer: this.localExtTilesBuffer, indirectBuffer: this.localExtIndirectBuffer };
+      return {
+        tilesBuffer: this.localExtTilesBuffer,
+        indirectBuffer: this.localExtIndirectBuffer,
+        extIndirectBuffer: this.localExtOnlyIndirectBuffer
+      };
     }
     this.destroyLocalExtResources();
-    // Packed (tile, ext_lo, ext_hi, tile_light_mask) 4-word job, one bounded job per 8x8 tile.
-    const tilesBytes = Math.max(16, Math.ceil(width / 8) * Math.ceil(height / 8) * 16);
+    const tileCount = Math.max(1, Math.ceil(width / 8) * Math.ceil(height / 8));
+    // 3 compact indirect tile job queues (rect, punctual, ext), 16 B per tile per queue.
+    const tilesBytes = Math.max(48, tileCount * 16 * 3);
     this.localExtTilesBuffer = this.trackBuffer(
       this.device.createBuffer({
-        label: "Opaque deferred/local ext closure tiles",
+        label: "Opaque deferred/local sparse tile jobs",
         size: tilesBytes,
         usage: GPUBufferUsage.STORAGE
       }),
       tilesBytes,
-      "Opaque deferred/local ext closure tiles",
+      "Opaque deferred/local sparse tile jobs",
       "LocalLights",
       "work-cache"
     );
+    // 2 x 64 B cache-line-isolated indirect dispatch headers (offset 0 = rect, 64 = punctual).
     this.localExtIndirectBuffer = this.trackBuffer(
       this.device.createBuffer({
-        label: "Opaque deferred/local ext closure indirect",
+        label: "Opaque deferred/local sparse tile indirect",
+        size: 128,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      }),
+      128,
+      "Opaque deferred/local sparse tile indirect",
+      "LocalLights",
+      "work-cache"
+    );
+    // Separate 16 B Ext indirect header (disjoint from Rect/Punctual INDIRECT buffer per WebGPU sync rules).
+    this.localExtOnlyIndirectBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/local ext sparse indirect",
         size: 16,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       }),
       16,
-      "Opaque deferred/local ext closure indirect",
+      "Opaque deferred/local ext sparse indirect",
       "LocalLights",
       "work-cache"
     );
     this.localExtSize = [width, height];
     this.bindGroups.clear();
-    return { tilesBuffer: this.localExtTilesBuffer, indirectBuffer: this.localExtIndirectBuffer };
+    return {
+      tilesBuffer: this.localExtTilesBuffer,
+      indirectBuffer: this.localExtIndirectBuffer,
+      extIndirectBuffer: this.localExtOnlyIndirectBuffer
+    };
   }
 
   private destroyLocalExtResources(immediate = false): void {
-    if (this.localExtTilesBuffer !== null || this.localExtIndirectBuffer !== null) {
+    if (
+      this.localExtTilesBuffer !== null ||
+      this.localExtIndirectBuffer !== null ||
+      this.localExtOnlyIndirectBuffer !== null
+    ) {
       this.releaseTracked(this.localExtTilesBuffer, immediate);
       this.releaseTracked(this.localExtIndirectBuffer, immediate);
+      this.releaseTracked(this.localExtOnlyIndirectBuffer, immediate);
       this.localExtTilesBuffer = null;
       this.localExtIndirectBuffer = null;
+      this.localExtOnlyIndirectBuffer = null;
       this.localExtSize = [0, 0];
       this.bindGroups.clear();
     }
@@ -794,8 +839,109 @@ export class OpaqueDeferredLightingPass {
     }
   }
 
+  private localTileCullKey(opts: LocalLightTileCullOptions): string {
+    return `${Number(opts.hasRectLights)}/${Number(opts.hasPunctualOrDir)}/${Number(opts.hasInd)}`;
+  }
+
+  private prepareLocalTileCull(
+    opts: LocalLightTileCullOptions,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    const key = this.localTileCullKey(opts);
+    const existing = this.localTileCullPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
+    const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const g0Layout = this.device.createBindGroupLayout({
+      entries: [
+        uniform(0),
+        texture(2, "unfilterable-float"),
+        rw(9),
+        rw(10),
+        read(11)
+      ]
+    });
+    const g1Layout = this.device.createBindGroupLayout({
+      entries: [read(0), uniform(1), read(3), uniform(4)]
+    });
+    const layouts = [g0Layout, g1Layout];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      `Opaque deferred local-tile-cull/${key}`,
+      layouts,
+      opaqueDeferredLocalLightTileCullWgsl(opts),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.localTileCullPipelines.get(key) === entry) {
+          this.localTileCullPipelines.delete(key);
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.localTileCullPipelines.set(key, entry);
+    return ready;
+  }
+
+  private getReadyLocalTileCullOrKickAsync(opts: LocalLightTileCullOptions): LocalPipelineEntry | null {
+    const key = this.localTileCullKey(opts);
+    const existing = this.localTileCullPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
+      return existing;
+    }
+    void this.prepareLocalTileCull(opts, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
+  private prepareLocalIndirectFinalize(
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    if (this.localIndirectFinalizePipeline !== null) {
+      return this.localIndirectFinalizePipeline.ready;
+    }
+    const g0Layout = this.device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: COMPUTE, buffer: { type: "storage" } }]
+    });
+    const layouts = [g0Layout];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      "Opaque deferred/local-indirect-finalize",
+      layouts,
+      opaqueDeferredLocalIndirectFinalizeWgsl(),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.localIndirectFinalizePipeline === entry) {
+          this.localIndirectFinalizePipeline = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.localIndirectFinalizePipeline = entry;
+    return ready;
+  }
+
+  private getReadyLocalIndirectFinalizeOrKickAsync(): LocalPipelineEntry | null {
+    const existing = this.localIndirectFinalizePipeline;
+    if (existing !== undefined && existing !== null && existing.pipeline !== undefined) {
+      return existing;
+    }
+    void this.prepareLocalIndirectFinalize(PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
   private localRectFastKey(opts: LocalRectOnlyFastOptions): string {
-    return `${Number(opts.hasShadowedRect)}/${Number(opts.localContactShadows)}/${Number(opts.hasInd)}/${Number(opts.hasAuthoredRect)}/${Number(opts.writeToHdrTemp)}`;
+    return `${Number(opts.hasShadowedRect)}/${Number(opts.localContactShadows)}/${Number(opts.hasInd)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasScratchHdr)}`;
   }
 
   private prepareLocalRectFast(
@@ -811,6 +957,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const needRanges = opts.hasShadowedRect || opts.localContactShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -820,18 +967,21 @@ export class OpaqueDeferredLightingPass {
         texture(4, "unfilterable-float"),
         texture(5, "uint"),
         read(6),
-        ...(!opts.writeToHdrTemp ? [rw(9), rw(10)] : []),
-        read(11)
+        ...(opts.hasScratchHdr
+          ? [{ binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba16float" as const, access: "write-only" as const } }]
+          : []),
+        rw(9),
+        read(10),
+        read(11),
+        rw(12)
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
       entries: [
         read(0),
-        uniform(1),
-        read(2),
         read(3),
         uniform(4),
-        uniform(9),
+        ...(needRanges ? [uniform(9)] : []),
         ...(opts.hasShadowedRect ? [texture(10, "uint")] : []),
         { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
         { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" } },
@@ -889,6 +1039,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const needRanges = opts.localShadows || opts.localContactShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -900,18 +1051,17 @@ export class OpaqueDeferredLightingPass {
         read(6),
         ...(opts.hasPrevRectHdr ? [texture(8, "unfilterable-float")] : []),
         rw(9),
-        rw(10),
-        read(11)
+        read(10),
+        read(11),
+        rw(12)
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
       entries: [
         read(0),
-        uniform(1),
-        read(2),
         read(3),
         uniform(4),
-        uniform(9),
+        ...(needRanges ? [uniform(9)] : []),
         ...(opts.localShadows ? [texture(10, "uint")] : []),
         ...(opts.localContactShadows
           ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
@@ -966,6 +1116,7 @@ export class OpaqueDeferredLightingPass {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const needRanges = opts.localShadows || opts.localContactShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -983,11 +1134,9 @@ export class OpaqueDeferredLightingPass {
     const g1Layout = this.device.createBindGroupLayout({
       entries: [
         read(0),
-        uniform(1),
-        read(2),
         read(3),
         uniform(4),
-        uniform(9),
+        ...(needRanges ? [uniform(9)] : []),
         ...(opts.localShadows ? [texture(10, "uint")] : []),
         ...(opts.hasRectAreaLights ? [
           { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const } },
@@ -2082,7 +2231,15 @@ export class OpaqueDeferredLightingPass {
               lightingTerms: localTerms
             };
 
-      const useFastDirect = !localTerms && admittedCount <= 24;
+      const useFastDirect = !localTerms && admittedCount <= 24 && frame.depthPyramid !== undefined;
+      const compiledTileCull = useFastDirect
+        ? this.getReadyLocalTileCullOrKickAsync({
+            hasRectLights,
+            hasPunctualOrDir,
+            hasInd: hasIndLocal
+          })
+        : null;
+      const compiledFinalize = useFastDirect ? this.getReadyLocalIndirectFinalizeOrKickAsync() : null;
       const compiledRectFast =
         useFastDirect && hasRectLights
           ? this.getReadyLocalRectFastOrKickAsync({
@@ -2090,7 +2247,7 @@ export class OpaqueDeferredLightingPass {
               localContactShadows: localProfile.localContactShadows,
               hasInd: hasIndLocal,
               hasAuthoredRect,
-              writeToHdrTemp: runSplitBoth
+              hasScratchHdr: runSplitBoth
             })
           : null;
       const compiledPuncFast =
@@ -2114,6 +2271,8 @@ export class OpaqueDeferredLightingPass {
       const needsLocalWave = frame.consumeLocalClosureWaves !== undefined;
       const fastReady =
         useFastDirect &&
+        compiledTileCull !== null &&
+        compiledFinalize !== null &&
         (!hasRectLights || compiledRectFast !== null) &&
         (!hasPunctualOrDir || compiledPuncFast !== null) &&
         compiledLocalExt !== null;
@@ -2171,44 +2330,92 @@ export class OpaqueDeferredLightingPass {
       } else {
         const extRes = canRunFast ? this.ensureLocalExtResources(frame.width, frame.height) : null;
         if (extRes !== null) {
-          this.device.queue.writeBuffer(extRes.indirectBuffer, 0, LOCAL_EXT_INDIRECT_RESET);
+          encoder.clearBuffer(extRes.indirectBuffer, 0, 128);
+          this.device.queue.writeBuffer(extRes.extIndirectBuffer, 0, ENV_EXT_INDIRECT_RESET);
         }
         const localShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
         if (localProfile.localContactShadows) {
           localShadeG1Wanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
         }
-        const buildG1Entries = (includeRectLut: boolean, includeShadowMask: boolean): GPUBindGroupEntry[] => [
-          ...frame.lightingEntries.filter((entry) => localShadeG1Wanted.has(entry.binding)),
+        const buildG1Entries = (
+          includeRectLut: boolean,
+          includeShadowMask: boolean,
+          wantedSet: ReadonlySet<number> = localShadeG1Wanted
+        ): GPUBindGroupEntry[] => [
+          ...frame.lightingEntries.filter((entry) => wantedSet.has(entry.binding)),
           ...(includeShadowMask && localShadowMaskView !== null ? [{ binding: 10, resource: localShadowMaskView }] : []),
           ...(includeRectLut ? this.ensureLtcLutEntries() : [])
         ];
 
-        if (canRunFast && extRes !== null) {
+        if (canRunFast && extRes !== null && compiledTileCull !== null) {
           const localDirectOutView = createNativeTextureView(frame.deferredLocalDirect);
-          const tempHdrView = runSplitBoth ? createNativeTextureView(frame.hdr) : null;
+          const scratchHdrView = runSplitBoth ? createNativeTextureView(frame.hdr) : null;
+          const cullWanted = new Set<number>([0, 1, 3, 4]);
+          const fastShadeNoRangesWanted = new Set<number>([0, 3, 4]);
+          const fastShadeWithRangesWanted = new Set<number>([0, 3, 4, 9]);
+          if (localProfile.localContactShadows) {
+            fastShadeWithRangesWanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
+          }
+
+          // Pass 2A-0: HZB-mip2 tile culler (1 thread per 8x8 tile -> ~510 WGs at 1080p!).
+          const depthPyrView = createNativeTextureView(frame.depthPyramid!);
+          const cullG0 = this.bindGroups.create(this.device, {
+            layout: compiledTileCull.layouts[0]!,
+            entries: [
+              { binding: 0, resource: { buffer: frame.settings } },
+              { binding: 2, resource: depthPyrView },
+              { binding: 9, resource: { buffer: extRes.tilesBuffer } },
+              { binding: 10, resource: { buffer: extRes.indirectBuffer } },
+              { binding: 11, resource: { buffer: closureCtrlBuffer } }
+            ]
+          });
+          const cullG1 = this.bindGroups.create(this.device, {
+            layout: compiledTileCull.layouts[1]!,
+            entries: buildG1Entries(false, false, cullWanted)
+          });
+          const cullPass = beginNativeComputePass(encoder, 407, {
+            label: "Opaque deferred/LocalLightTileCull"
+          });
+          cullPass.setPipeline(compiledTileCull.pipeline!);
+          cullPass.setBindGroup(0, cullG0);
+          cullPass.setBindGroup(1, cullG1);
+          cullPass.dispatchWorkgroups(Math.ceil(groupsX / 8), Math.ceil(groupsY / 8));
+          const finG0 = this.bindGroups.create(this.device, {
+            layout: compiledFinalize!.layouts[0]!,
+            entries: [{ binding: 0, resource: { buffer: extRes.indirectBuffer } }]
+          });
+          cullPass.setPipeline(compiledFinalize!.pipeline!);
+          cullPass.setBindGroup(0, finG0);
+          cullPass.dispatchWorkgroups(1, 1, 1);
+          cullPass.end();
+
+          // Pass 2A-1: Indirect ultra-lean RectAreaLight fast kernel (writes deferredLocalDirect on rect-only tiles, frame.hdr on mixed tiles).
           if (hasRectLights && compiledRectFast !== null) {
+            const rectNeedRanges = hasShadowedRect || localProfile.localContactShadows;
             const rectG0 = this.bindGroups.create(this.device, {
               layout: compiledRectFast.layouts[0]!,
               entries: [
                 { binding: 0, resource: { buffer: frame.settings } },
                 { binding: 1, resource: frame.deferredGbuf.rt0View },
                 { binding: 2, resource: depthView },
-                { binding: 3, resource: runSplitBoth ? tempHdrView! : localDirectOutView },
+                { binding: 3, resource: localDirectOutView },
                 { binding: 4, resource: frame.deferredGbuf.rt1View },
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-                ...(!runSplitBoth
-                  ? [
-                      { binding: 9, resource: { buffer: extRes.tilesBuffer } },
-                      { binding: 10, resource: { buffer: extRes.indirectBuffer } }
-                    ]
-                  : []),
-                { binding: 11, resource: { buffer: closureCtrlBuffer } }
+                ...(scratchHdrView !== null ? [{ binding: 8, resource: scratchHdrView }] : []),
+                { binding: 9, resource: { buffer: extRes.tilesBuffer } },
+                { binding: 10, resource: { buffer: extRes.indirectBuffer } },
+                { binding: 11, resource: { buffer: closureCtrlBuffer } },
+                { binding: 12, resource: { buffer: extRes.extIndirectBuffer } }
               ]
             });
             const rectG1 = this.bindGroups.create(this.device, {
               layout: compiledRectFast.layouts[1]!,
-              entries: buildG1Entries(true, hasShadowedRect)
+              entries: buildG1Entries(
+                true,
+                hasShadowedRect,
+                rectNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
+              )
             });
             const rectPass = beginNativeComputePass(encoder, 344, {
               label: "Opaque deferred/LocalRectOnlyFast"
@@ -2216,11 +2423,13 @@ export class OpaqueDeferredLightingPass {
             rectPass.setPipeline(compiledRectFast.pipeline!);
             rectPass.setBindGroup(0, rectG0);
             rectPass.setBindGroup(1, rectG1);
-            rectPass.dispatchWorkgroups(groupsX, groupsY);
+            rectPass.dispatchWorkgroupsIndirect(extRes.indirectBuffer, 0);
             rectPass.end();
           }
 
+          // Pass 2A-2: Indirect LDS-cached Punctual fast kernel (active punctual tiles only; 0 work on empty tiles).
           if (hasPunctualOrDir && compiledPuncFast !== null) {
+            const puncNeedRanges = localProfile.localShadows || localProfile.localContactShadows;
             const puncG0 = this.bindGroups.create(this.device, {
               layout: compiledPuncFast.layouts[0]!,
               entries: [
@@ -2231,26 +2440,33 @@ export class OpaqueDeferredLightingPass {
                 { binding: 4, resource: frame.deferredGbuf.rt1View },
                 { binding: 5, resource: frame.deferredGbuf.rt2View },
                 { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-                ...(runSplitBoth ? [{ binding: 8, resource: tempHdrView! }] : []),
+                ...(scratchHdrView !== null ? [{ binding: 8, resource: scratchHdrView }] : []),
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } },
                 { binding: 10, resource: { buffer: extRes.indirectBuffer } },
-                { binding: 11, resource: { buffer: closureCtrlBuffer } }
+                { binding: 11, resource: { buffer: closureCtrlBuffer } },
+                { binding: 12, resource: { buffer: extRes.extIndirectBuffer } }
               ]
             });
             const puncG1 = this.bindGroups.create(this.device, {
               layout: compiledPuncFast.layouts[1]!,
-              entries: buildG1Entries(false, localProfile.localShadows)
+              entries: buildG1Entries(
+                false,
+                localProfile.localShadows,
+                puncNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
+              )
             });
-            const puncPass = beginNativeComputePass(encoder, runSplitBoth ? 406 : 344, {
+            const puncPass = beginNativeComputePass(encoder, 406, {
               label: "Opaque deferred/LocalPunctualFast"
             });
             puncPass.setPipeline(compiledPuncFast.pipeline!);
             puncPass.setBindGroup(0, puncG0);
             puncPass.setBindGroup(1, puncG1);
-            puncPass.dispatchWorkgroups(groupsX, groupsY);
+            puncPass.dispatchWorkgroupsIndirect(extRes.indirectBuffer, 64);
             puncPass.end();
           }
 
+          // Pass 2A-3: Indirect active-light-filtered extended-closure kernel.
+          const extNeedRanges = localProfile.localShadows || localProfile.localContactShadows;
           const extG0 = this.bindGroups.create(this.device, {
             layout: compiledLocalExt!.layouts[0]!,
             entries: [
@@ -2261,14 +2477,18 @@ export class OpaqueDeferredLightingPass {
               { binding: 4, resource: frame.deferredGbuf.rt1View },
               { binding: 5, resource: frame.deferredGbuf.rt2View },
               { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
-              ...(runSplitBoth ? [{ binding: 8, resource: tempHdrView! }] : []),
+              ...(scratchHdrView !== null ? [{ binding: 8, resource: scratchHdrView }] : []),
               { binding: 9, resource: { buffer: extRes.tilesBuffer } },
-              { binding: 10, resource: { buffer: extRes.indirectBuffer } }
+              { binding: 10, resource: { buffer: extRes.extIndirectBuffer } }
             ]
           });
           const extG1 = this.bindGroups.create(this.device, {
             layout: compiledLocalExt!.layouts[1]!,
-            entries: buildG1Entries(hasRectLights, localProfile.localShadows)
+            entries: buildG1Entries(
+              hasRectLights,
+              localProfile.localShadows,
+              extNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
+            )
           });
           const extPass = beginNativeComputePass(encoder, 403, {
             label: "Opaque deferred/ClusteredLocalExt"
@@ -2276,7 +2496,7 @@ export class OpaqueDeferredLightingPass {
           extPass.setPipeline(compiledLocalExt!.pipeline!);
           extPass.setBindGroup(0, extG0);
           extPass.setBindGroup(1, extG1);
-          extPass.dispatchWorkgroupsIndirect(extRes.indirectBuffer, 0);
+          extPass.dispatchWorkgroupsIndirect(extRes.extIndirectBuffer, 0);
           extPass.end();
         } else {
           const pass = beginNativeComputePass(encoder, 344, {
@@ -2775,7 +2995,7 @@ export class OpaqueDeferredLightingPass {
       compiledEnv.extLayouts !== undefined;
     if (canSplitEnv) {
       const envExtBuf = this.ensureEnvExtJobsBuffer(groupsX, groupsY);
-      this.device.queue.writeBuffer(envExtBuf, 0, LOCAL_EXT_INDIRECT_RESET);
+      this.device.queue.writeBuffer(envExtBuf, 0, ENV_EXT_INDIRECT_RESET);
       const envFastG0 = this.bindGroups.create(this.device, {
         layout: compiledEnv.fastLayouts![0]!,
         entries: [...envG0Entries, { binding: OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING, resource: { buffer: envExtBuf } }]
@@ -2904,6 +3124,8 @@ export class OpaqueDeferredLightingPass {
   destroy(): void {
     this.destroyed = true;
     this.localPipelines.clear();
+    this.localTileCullPipelines.clear();
+    this.localIndirectFinalizePipeline = null;
     this.localRectFastPipelines.clear();
     this.localPunctualFastPipelines.clear();
     this.localExtPipelines.clear();
