@@ -233,6 +233,7 @@ export class OpaqueDeferredLightingPass {
   private dummyDepthPyramidTexture: GPUTexture | null = null;
   private dummyDepthPyramidView: GPUTextureView | null = null;
   private halfResGiPipeline: LocalPipelineEntry | null = null;
+  private halfResGiReflPipeline: LocalPipelineEntry | null = null;
   private halfResGiTermsPipeline: LocalPipelineEntry | null = null;
   private halfGiDiffTexture: GPUTexture | null = null;
   private halfGiDiffView: GPUTextureView | null = null;
@@ -532,7 +533,7 @@ export class OpaqueDeferredLightingPass {
       jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material, vbaoSlices, vbaoSteps, revertVbao));
     }
     if (profile.globalIllumination) {
-      jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material));
+      jobs.push(this.prepareHalfResGi(PipelineCompilationPriority.Material, false, profile.reflections !== "off"));
       // Prewarm the steady-state GI env variant with ambientOcclusion: "off" (when VBAO is unconsumed)
       // so steady GI frames drop wg_vbao_half[36] LDS + 14 VGPRs with zero async compile wait.
       if (profile.ambientOcclusion !== "off") {
@@ -1330,7 +1331,7 @@ export class OpaqueDeferredLightingPass {
     return this.dummyClosureCtrlBuffer;
   }
 
-  private buildHalfResGiResources(lightingTerms = false): {
+  private buildHalfResGiResources(lightingTerms = false, skipSmoothOct = false): {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
   } {
@@ -1376,24 +1377,32 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16, false), this.useF16, lightingTerms,false)
+      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16, false), this.useF16, lightingTerms, false, skipSmoothOct)
     };
   }
 
   private prepareHalfResGi(
     priority = PipelineCompilationPriority.Normal,
-    lightingTerms = false
+    lightingTerms = false,
+    skipSmoothOct = false
   ): Promise<void> {
-    const existing = lightingTerms ? this.halfResGiTermsPipeline : this.halfResGiPipeline;
+    const useSkip = !lightingTerms && skipSmoothOct;
+    const existing = lightingTerms
+      ? this.halfResGiTermsPipeline
+      : useSkip
+        ? this.halfResGiReflPipeline
+        : this.halfResGiPipeline;
     if (existing !== null) {
       return existing.ready;
     }
-    const { layouts, source } = this.buildHalfResGiResources(lightingTerms);
+    const { layouts, source } = this.buildHalfResGiResources(lightingTerms, useSkip);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
     const precision = this.useF16 ? "f16" : "f32";
     const baseLabel = lightingTerms
       ? `Opaque deferred/GI half-res resolve/${precision}/terms`
-      : `Opaque deferred/GI half-res resolve/${precision}`;
+      : useSkip
+        ? `Opaque deferred/GI half-res resolve/${precision}/refl`
+        : `Opaque deferred/GI half-res resolve/${precision}`;
     const ready = this.compileComputePipeline(baseLabel, layouts, source, priority)
       .then((pipeline) => {
         entry.pipeline = pipeline;
@@ -1401,6 +1410,8 @@ export class OpaqueDeferredLightingPass {
       .catch((error) => {
         if (lightingTerms) {
           if (this.halfResGiTermsPipeline === entry) this.halfResGiTermsPipeline = null;
+        } else if (useSkip) {
+          if (this.halfResGiReflPipeline === entry) this.halfResGiReflPipeline = null;
         } else if (this.halfResGiPipeline === entry) {
           this.halfResGiPipeline = null;
         }
@@ -1409,18 +1420,25 @@ export class OpaqueDeferredLightingPass {
     Object.assign(entry, { ready });
     if (lightingTerms) {
       this.halfResGiTermsPipeline = entry;
+    } else if (useSkip) {
+      this.halfResGiReflPipeline = entry;
     } else {
       this.halfResGiPipeline = entry;
     }
     return ready;
   }
 
-  private getReadyHalfResGiOrKickAsync(lightingTerms = false): LocalPipelineEntry | null {
-    const existing = lightingTerms ? this.halfResGiTermsPipeline : this.halfResGiPipeline;
+  private getReadyHalfResGiOrKickAsync(lightingTerms = false, skipSmoothOct = false): LocalPipelineEntry | null {
+    const useSkip = !lightingTerms && skipSmoothOct;
+    const existing = lightingTerms
+      ? this.halfResGiTermsPipeline
+      : useSkip
+        ? this.halfResGiReflPipeline
+        : this.halfResGiPipeline;
     if (existing !== null && existing.pipeline !== undefined) {
       return existing;
     }
-    void this.prepareHalfResGi(PipelineCompilationPriority.Material, lightingTerms).catch(() => undefined);
+    void this.prepareHalfResGi(PipelineCompilationPriority.Material, lightingTerms, useSkip).catch(() => undefined);
     return null;
   }
 
@@ -2713,7 +2731,7 @@ export class OpaqueDeferredLightingPass {
     const wantGi =
       frame.profile.globalIllumination && (frame.hasActiveGlobalIllumination ?? true);
     const compiledHalfGi = wantGi
-      ? this.getReadyHalfResGiOrKickAsync(lightingTerms)
+      ? this.getReadyHalfResGiOrKickAsync(lightingTerms, frame.profile.reflections !== "off")
       : null;
     const effectiveGi = wantGi && compiledHalfGi !== null;
     const effectiveSunShadows = sunShadows && sunShadowMaskView !== null;
@@ -3232,6 +3250,7 @@ export class OpaqueDeferredLightingPass {
     this.dummyTileActiveBuffer = null;
     this.destroyLocalShadowMask(true);
     this.halfResGiPipeline = null;
+    this.halfResGiReflPipeline = null;
     this.halfResGiTermsPipeline = null;
     this.envPipelines.clear();
     this.shaderModules.clear();

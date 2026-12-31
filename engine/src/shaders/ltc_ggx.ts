@@ -533,7 +533,7 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   let spec_f = (f0 * ltc.norm.x + vec3f(f90 * ltc.norm.y)) * ltc_ms;
   let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
   let b_lo = pack2x16float(vec2f(spec_f.b, 0.0)) & 0xffffu;
-  let bits = 0x10000u | select(0u, 0x20000u, roughness < 0.78 || spec_f_max > 0.06);
+  let bits = 0x10000u | select(0u, 0x20000u, roughness < 0.52 || spec_f_max > 0.06);
   return LtcBaseCtx(
     pack2x16float(ltc.inv_m.xy),
     pack2x16float(ltc.inv_m.zw),

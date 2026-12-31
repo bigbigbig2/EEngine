@@ -1659,11 +1659,233 @@ fn main(
 `;
 }
 
+/**
+ * Single-RenderPass Hardware-Blend In-Place Opaque Aerial Perspective + Height Fog
+ * (`depthCompare: "less"`, `z = 0.0`, `depthReadOnly: true`, targeting `NativeSurface/HDR` directly).
+ * Eliminates the 16.6 MiB `Environment/FinalHDR` allocation and 33.2 MiB compute copy by blending
+ * `src_add + dst * trans` in hardware ROPs right before `Sky-Only Early-Z` in the same RenderPass.
+ */
+export function environmentOpaqueAerialInPlaceWgsl(
+  fog = false,
+  analyticFastFog = false,
+  dualSource = false
+): string {
+  const useAnalyticOnly = fog && analyticFastFog;
+  return /* wgsl */ `${dualSource ? "enable dual_source_blending;\n" : ""}
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${OPTICAL_TRANSPORT_WGSL}
+${ATMOSPHERE_RUNTIME_WGSL}
+${fog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
+${useAnalyticOnly ? ENV_FOG_FRAME_STRUCT_WGSL : ""}
+
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var<uniform> camera: CommandEncoder;
+@group(0) @binding(2) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(3) var<uniform> environment: PhysicalEnvironmentParameters;
+@group(0) @binding(4) var transmittance: texture_2d<f32>;
+@group(0) @binding(5) var aerial_perspective: texture_3d<f32>;
+@group(0) @binding(6) var lut_sampler: sampler;
+${
+  useAnalyticOnly
+    ? `
+@group(0) @binding(7) var<uniform> fog_params: FogParameters;
+@group(0) @binding(8) var<storage, read> fog_frame: EnvFogFrameData;
+@group(0) @binding(9) var fog_inscatter_tex: texture_2d<f32>;
+@group(0) @binding(10) var fog_horizon_tex: texture_2d<f32>;
+`
+    : fog
+      ? `
+@group(0) @binding(7) var<uniform> fog_params: FogParameters;
+@group(0) @binding(8) var sky_view: texture_2d<f32>;
+@group(0) @binding(9) var fog_integrated: texture_3d<f32>;
+@group(0) @binding(10) var fog_sky_irradiance: texture_2d<f32>;
+`
+      : ""
+}
+
+struct AerialInPlaceVsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) ndc: vec2f,
+}
+
+@vertex
+fn vs_aerial(@builtin(vertex_index) vid: u32) -> AerialInPlaceVsOut {
+  let x = f32((vid & 1u) << 2u) - 1.0;
+  let y = f32((vid & 2u) << 1u) - 1.0;
+  return AerialInPlaceVsOut(vec4f(x, y, 0.0, 1.0), vec2f(x, y));
+}
+
+${
+  dualSource
+    ? `struct AerialBlendOut {
+  @location(0) @blend_src(0) add_rad: vec4f,
+  @location(0) @blend_src(1) mul_trans: vec4f,
+}
+@fragment
+fn fs_aerial(in: AerialInPlaceVsOut) -> AerialBlendOut {`
+    : `@fragment
+fn fs_aerial(in: AerialInPlaceVsOut) -> @location(0) vec4f {`
+}
+  if (environment.diagnostic_mode != 0u && environment.diagnostic_mode != 5u) {
+    discard;
+  }
+  let pixel = vec2i(in.pos.xy);
+  let z = textureLoad(depth, pixel, 0);
+  if (z <= 0.0) {
+    discard;
+  }
+  let size = textureDimensions(depth);
+  let uv = (vec2f(pixel) + 0.5) / vec2f(max(size, vec2u(1u)));
+  let origin = camera.transform[3].xyz;
+  let point = camera.view_projection_matrix_inverse * vec4f(in.ndc, z, 1.0);
+  let end_world = point.xyz / point.w;
+  let delta_world = end_world - origin;
+  let opaque_ray_dist = length(delta_world);
+  var seg_inscatter = vec3f(0.0);
+  var seg_trans = vec3f(1.0);
+  ${
+    useAnalyticOnly
+      ? `if (fog_frame.flags_and_h1.x > 0.5) {
+    let eff_start = fog_frame.flags_and_h1.y;
+    let t_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
+    let sigma_t = fog_params.primary_extinction_falloff.rgb;
+    if (t_end > eff_start + 1e-4 && any(sigma_t > vec3f(1e-8))) {
+      let dir_y = delta_world.y / max(opaque_ray_dist, 1e-6);
+      var total_path = 0.0;
+      if (fog_frame.flags_and_h1.w > 0.5 && end_world.y >= fog_params.height_range_and_flags.x) {
+        let k1 = fog_params.primary_extinction_falloff.w * dir_y;
+        let x1 = k1 * t_end;
+        let base_exp1 = fog_frame.flags_and_h1.z;
+        if (abs(x1) < 1e-3) {
+          total_path = base_exp1 * t_end * (1.0 - 0.5 * x1 + (x1 * x1) * 0.16666667);
+        } else {
+          total_path = base_exp1 * (1.0 - exp(-clamp(x1, -80.0, 80.0))) / k1;
+        }
+        total_path = max(total_path, 0.0);
+      } else {
+        total_path = fog_exponential_layer_integral(
+          origin.y, dir_y, eff_start, t_end,
+          fog_params.height_range_and_flags.x, fog_params.primary_extinction_falloff.w
+        );
+      }
+      let density2 = fog_params.second_layer_and_noise.x;
+      if (density2 > 1e-6) {
+        total_path += density2 * fog_exponential_layer_integral(
+          origin.y, dir_y, eff_start, t_end,
+          fog_params.height_range_and_flags.z, fog_params.height_range_and_flags.w
+        );
+      }
+      if (total_path > 1e-6) {
+        let tau = min(sigma_t * total_path, vec3f(60.0));
+        let trans_raw = exp(-tau);
+        let base_s = textureSampleLevel(fog_inscatter_tex, lut_sampler, uv, 0.0);
+        var in_rad = base_s.rgb;
+        let sky_weight = fog_frame.extra.x;
+        if (base_s.a > 0.5 && sky_weight > 0.0 && (t_end > eff_start + 32.0 || dot(trans_raw, vec3f(0.33333334)) < 0.85)) {
+          let far_opacity = clamp(1.0 - dot(trans_raw, vec3f(0.33333334)), 0.0, 1.0);
+          let dist_ramp = smoothstep(eff_start, eff_start + 1600.0, t_end);
+          let optical_ramp = smoothstep(0.15, 0.78, far_opacity) * smoothstep(eff_start, eff_start + 450.0, t_end);
+          let horizon_blend = max(dist_ramp, optical_ramp) * clamp(sky_weight, 0.0, 1.0);
+          if (horizon_blend > 1e-4) {
+            let horiz_rad = textureSampleLevel(fog_horizon_tex, lut_sampler, uv, 0.0).rgb;
+            in_rad = mix(in_rad, horiz_rad, horizon_blend);
+          }
+        }
+        let insc_raw = max(in_rad * (vec3f(1.0) - trans_raw), vec3f(0.0));
+        let fog_opt = fog_apply_max_opacity(FogOpticalResult(insc_raw, clamp(trans_raw, vec3f(0.0), vec3f(1.0))), fog_params);
+        seg_inscatter = fog_opt.inscattering;
+        seg_trans = fog_opt.transmittance;
+      }
+    }
+  }`
+      : fog
+        ? `if (fog_is_enabled(fog_params)) {
+    let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+    let direction = delta_world / max(opaque_ray_dist, 1e-6);
+    let op_raw_max = fog_params.height_range_and_flags.y;
+    let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+    let op_far_end = select(min(opaque_ray_dist, op_raw_max), opaque_ray_dist, op_raw_max <= 0.0);
+    var op_h_rad = vec3f(-1.0);
+    if (op_far_end > op_far_start + 1e-3) {
+      let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+      op_h_rad = atmosphere_sky_radiance_lut(
+        op_cam_pos,
+        op_h_dir,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      ) * environment.sky_luminance_scale;
+    }
+    let fog_opt = fog_evaluate_unified_horizon_lit(
+      uv,
+      origin,
+      direction,
+      linear_depth,
+      opaque_ray_dist,
+      false,
+      1.0,
+      op_h_rad,
+      fog_params,
+      environment,
+      fog_integrated,
+      transmittance,
+      fog_sky_irradiance,
+      lut_sampler
+    );
+    seg_inscatter = fog_opt.inscattering;
+    seg_trans = fog_opt.transmittance;
+  }`
+        : ""
+  }
+  if (environment.aerial_disabled == 0u && opaque_ray_dist * environment.world_to_unit > environment.aerial_start_distance_km) {
+    let linear_depth_ap = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+    let cos_view_ap = max(linear_depth_ap / max(opaque_ray_dist, 1e-4), 0.1);
+    let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
+    if (opaque_ray_dist * environment.world_to_unit > aerial_start_km) {
+      let transport = atmosphere_aerial_lookup_offset(
+        uv,
+        atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
+        atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
+        aerial_start_km,
+        environment,
+        transmittance,
+        aerial_perspective,
+        lut_sampler
+      );
+      seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
+      seg_trans *= transport.transmittance;
+    }
+  }
+  if (all(seg_trans >= vec3f(0.99999)) && all(seg_inscatter <= vec3f(1.0e-7))) {
+    discard;
+  }
+  let exposure = max(pre_exposure[0], 1e-6);
+  let add_raw = eengine_linear_rec709_to_rec2020_fp16_safe(max(seg_inscatter, vec3f(0.0)) * exposure);
+  let add_safe = select(vec3f(0.0), clamp(add_raw, vec3f(0.0), vec3f(65000.0)), all(abs(add_raw) <= vec3f(3.402823e38)));
+  ${
+    dualSource
+      ? `let t_2020 = clamp(vec3f(
+    dot(vec3f(1.041798, -0.041012, -0.000786), seg_trans),
+    dot(vec3f(-0.040602, 1.041747, -0.001145), seg_trans),
+    dot(vec3f(-0.000786, -0.000948, 1.001734), seg_trans)
+  ), vec3f(0.0), vec3f(1.0));
+  return AerialBlendOut(vec4f(add_safe, 1.0), vec4f(t_2020, 1.0));`
+      : `let t_scalar = clamp(dot(seg_trans, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+  return vec4f(add_safe, t_scalar);`
+  }
+}
+`;
+}
+
 export class EnvironmentResolvePass {
   private readonly groups = new GpuBindGroupCache();
   private readonly pipelines = new Map<string, PreparedComputePipeline>();
   private readonly skyOnlyPipelines = new Map<string, PreparedRenderPipeline>();
   private readonly opaqueAerialPipes = new Map<string, PreparedComputePipeline>();
+  private readonly opaqueAerialInPlacePipes = new Map<string, PreparedRenderPipeline>();
+  private readonly supportsDualSource: boolean;
   private fogFramePrecomputePipe: PreparedComputePipeline | null = null;
   private fogFrameBuffer: GPUBuffer | null = null;
   private fogInscatterTex: GPUTexture | null = null;
@@ -1745,6 +1967,7 @@ export class EnvironmentResolvePass {
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting
   ) {
+    this.supportsDualSource = device.features?.has("dual-source-blending" as GPUFeatureName) ?? false;
     this.black = device.createTexture({
       label: "Environment/unused authored source",
       size: [1, 1],
@@ -2085,6 +2308,81 @@ export class EnvironmentResolvePass {
     return pipeline;
   }
 
+  private opaqueAerialInPlacePipeline(
+    fog = false,
+    analyticFastFog = false
+  ): PreparedRenderPipeline {
+    const useAnalyticOnly = fog && analyticFastFog;
+    const dualSource = this.supportsDualSource;
+    const key = `${fog}/${useAnalyticOnly}/${dualSource}`;
+    let pipeline = this.opaqueAerialInPlacePipes.get(key);
+    if (pipeline) {
+      return pipeline;
+    }
+    const FRAG = GPUShaderStage.FRAGMENT;
+    const entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: FRAG, texture: { sampleType: "depth" } },
+      { binding: 1, visibility: FRAG, buffer: { type: "uniform" } },
+      { binding: 2, visibility: FRAG, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: FRAG, buffer: { type: "uniform" } },
+      { binding: 4, visibility: FRAG, texture: { sampleType: "float" } },
+      { binding: 5, visibility: FRAG, texture: { sampleType: "float", viewDimension: "3d" } },
+      { binding: 6, visibility: FRAG, sampler: { type: "filtering" } }
+    ];
+    if (useAnalyticOnly) {
+      entries.push(
+        { binding: 7, visibility: FRAG, buffer: { type: "uniform" } },
+        { binding: 8, visibility: FRAG, buffer: { type: "read-only-storage" } },
+        { binding: 9, visibility: FRAG, texture: { sampleType: "float" } },
+        { binding: 10, visibility: FRAG, texture: { sampleType: "float" } }
+      );
+    } else if (fog) {
+      entries.push(
+        { binding: 7, visibility: FRAG, buffer: { type: "uniform" } },
+        { binding: 8, visibility: FRAG, texture: { sampleType: "float" } },
+        { binding: 9, visibility: FRAG, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 10, visibility: FRAG, texture: { sampleType: "float" } }
+      );
+    }
+    const layout = this.device.createBindGroupLayout({
+      label: `Environment/Opaque Aerial In-Place g0 ${key}`,
+      entries
+    });
+    const module = this.device.createShaderModule({
+      label: `Environment/Opaque Aerial In-Place ${key}`,
+      code: environmentOpaqueAerialInPlaceWgsl(fog, useAnalyticOnly, dualSource)
+    });
+    const target: GPUColorTargetState = {
+      format: "rgba16float",
+      blend: {
+        color: {
+          srcFactor: "one",
+          dstFactor: (dualSource ? "src1" : "src-alpha") as GPUBlendFactor,
+          operation: "add"
+        },
+        alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" }
+      }
+    };
+    pipeline = new PreparedRenderPipeline(this.device, {
+      label: `Environment/Opaque Aerial In-Place ${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module, entryPoint: "vs_aerial" },
+      fragment: {
+        module,
+        entryPoint: "fs_aerial",
+        targets: [target]
+      },
+      primitive: { topology: "triangle-list" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: false,
+        depthCompare: "less"
+      }
+    });
+    this.opaqueAerialInPlacePipes.set(key, pipeline);
+    return pipeline;
+  }
+
   async preparePipelines(profile?: {
     physical: boolean;
     oit: boolean;
@@ -2114,6 +2412,13 @@ export class EnvironmentResolvePass {
         if (physical) {
           const useAnalytic = fog && analyticFog && !rgbExtinction;
           jobs.push(this.opaqueAerialPipeline(oit, masks, fog, rgbExtinction, useAnalytic).prepare());
+          if (!oit && !masks && !rgbExtinction) {
+            jobs.push(this.opaqueAerialInPlacePipeline(fog, false).prepare());
+            if (fog) {
+              jobs.push(this.opaqueAerialInPlacePipeline(true, true).prepare());
+              jobs.push(this.fogFramePrecomputePipeline().prepare());
+            }
+          }
           if (useAnalytic) {
             jobs.push(this.fogFramePrecomputePipeline().prepare());
           }
@@ -2128,7 +2433,8 @@ export class EnvironmentResolvePass {
     const jobs: Promise<unknown>[] = [
       this.skyOnlyPipeline(false).prepare(),
       this.skyOnlyPipeline(true).prepare(),
-      this.opaqueAerialPipeline().prepare()
+      this.opaqueAerialPipeline().prepare(),
+      this.opaqueAerialInPlacePipeline(false, false).prepare()
     ];
     for (const physical of [false, true]) {
       for (const oit of [false, true]) {
@@ -2173,11 +2479,180 @@ export class EnvironmentResolvePass {
       analyticFastFog?: { readonly enabled: boolean };
       /** V2-W2 (W2-C): When true and no opaque post-composite work is active, run Sky-Only Early-Z in-place on `scene`. */
       skyOnlyInPlace?: boolean;
+      /** Wave 4.8E: Single-RenderPass hardware-blend Opaque Aerial + Sky-Only Early-Z in-place on `scene` (0 FinalHDR VRAM). */
+      inPlaceAerial?: boolean;
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
     const hasFog = physical && input.fog !== undefined;
     const hasRgbFog=hasFog&&input.fog?.integratedTransmittance!==undefined;
+    if (
+      input.inPlaceAerial === true &&
+      physical &&
+      !input.oit &&
+      !input.temporal &&
+      !input.clouds &&
+      !hasRgbFog
+    ) {
+      const skyPipe = this.skyOnlyPipeline(true, false, hasFog, false);
+      const aerialFullPipe = this.opaqueAerialInPlacePipeline(hasFog, false);
+      const aerialAnalyticPipe = hasFog ? this.opaqueAerialInPlacePipeline(true, true) : null;
+      const fogPrePipe = hasFog ? this.fogFramePrecomputePipeline() : null;
+      const node = graph.add("Environment/In-Place Aerial & Sky", input, (data, resources, context) => {
+        const command = context.encoder as GPUCommandContext;
+        const settings = data.settings;
+        const values = new Float32Array([
+          settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
+          settings.exposure,
+          settings.blur,
+          settings.timeSeconds ?? 0
+        ]);
+        const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
+        const useAnalyticFog =
+          hasFog &&
+          data.fog !== undefined &&
+          data.analyticFastFog?.enabled === true &&
+          aerialAnalyticPipe !== null &&
+          fogPrePipe !== null &&
+          aerialAnalyticPipe.isPrepared &&
+          fogPrePipe.isPrepared;
+        let fogFrameRes: ReturnType<EnvironmentResolvePass["ensureFogFrameResources"]> | null = null;
+        if (useAnalyticFog && data.fog && fogPrePipe !== null) {
+          fogFrameRes = this.ensureFogFrameResources();
+          const fogPreGpu = fogPrePipe.requirePrepared();
+          const fogPreGroup = this.groups.create(this.device, {
+            label: "Environment/FogFramePrecompute",
+            layout: fogPreGpu.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+              { binding: 1, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+              { binding: 2, resource: resolveTextureView(resources.get(data.transmittance!)) },
+              { binding: 3, resource: resolveTextureView(resources.get(data.skyView!)) },
+              { binding: 4, resource: this.sampler },
+              { binding: 5, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+              { binding: 6, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) },
+              { binding: 7, resource: { buffer: fogFrameRes.buffer } },
+              { binding: 8, resource: fogFrameRes.inscatterView },
+              { binding: 9, resource: fogFrameRes.horizonView }
+            ]
+          });
+          const prePass = beginNativeComputePass(command, 164, { label: "Environment/FogFramePrecompute" });
+          prePass.setPipeline(fogPreGpu);
+          prePass.setBindGroup(0, fogPreGroup);
+          prePass.dispatchWorkgroups(1, 1, 1);
+          prePass.end();
+        } else if (hasFog && data.analyticFastFog?.enabled === true) {
+          if (aerialAnalyticPipe !== null && !aerialAnalyticPipe.isPrepared) {
+            void aerialAnalyticPipe.prepare().catch(() => undefined);
+          }
+          if (fogPrePipe !== null && !fogPrePipe.isPrepared) {
+            void fogPrePipe.prepare().catch(() => undefined);
+          }
+        }
+        const activeAerialPipe = useAnalyticFog ? aerialAnalyticPipe! : aerialFullPipe;
+        const aerialGpu = activeAerialPipe.requirePrepared();
+        const aerialEntries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: resolveTextureView(resources.get(data.depth)) },
+          { binding: 1, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+          { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+          { binding: 3, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+          { binding: 4, resource: resolveTextureView(resources.get(data.transmittance!)) },
+          { binding: 5, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
+          { binding: 6, resource: this.sampler }
+        ];
+        if (useAnalyticFog && data.fog && fogFrameRes !== null) {
+          aerialEntries.push(
+            { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+            { binding: 8, resource: { buffer: fogFrameRes.buffer } },
+            { binding: 9, resource: fogFrameRes.inscatterView },
+            { binding: 10, resource: fogFrameRes.horizonView }
+          );
+        } else if (hasFog && data.fog) {
+          aerialEntries.push(
+            { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+            { binding: 8, resource: resolveTextureView(resources.get(data.skyView!)) },
+            { binding: 9, resource: resolveTextureView(resources.get(data.fog.integrated)) },
+            { binding: 10, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
+          );
+        }
+        const aerialGroup = this.groups.create(this.device, {
+          label: "Environment/Opaque Aerial In-Place",
+          layout: aerialGpu.getBindGroupLayout(0),
+          entries: aerialEntries
+        });
+        const skyGpu = skyPipe.requirePrepared();
+        const skyEntries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+          { binding: 1, resource: { buffer: parameters } },
+          { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+          {
+            binding: 3,
+            resource:
+              data.source === undefined ? this.blackView : resolveTextureView(resources.get(data.source))
+          },
+          { binding: 4, resource: this.sampler },
+          { binding: 5, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+          { binding: 6, resource: resolveTextureView(resources.get(data.transmittance!)) },
+          { binding: 7, resource: resolveTextureView(resources.get(data.skyView!)) }
+        ];
+        if (hasFog && data.fog) {
+          skyEntries.push(
+            { binding: 8, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+            { binding: 9, resource: resolveTextureView(resources.get(data.fog.integrated)) },
+            { binding: 10, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
+          );
+        }
+        const skyGroup = this.groups.create(this.device, {
+          label: "Environment/Sky-Only Early-Z",
+          layout: skyGpu.getBindGroupLayout(0),
+          entries: skyEntries
+        });
+        const pass = beginNativeRenderPass(command, 373, {
+          label: "Environment/In-Place Aerial & Sky",
+          colorAttachments: [
+            {
+              view: resolveTextureView(resources.get(data.scene)),
+              loadOp: "load",
+              storeOp: "store"
+            }
+          ],
+          depthStencilAttachment: {
+            view: resolveDepthAttachmentView(resources.get(data.depth)),
+            depthReadOnly: true
+          }
+        });
+        pass.setPipeline(aerialGpu);
+        pass.setBindGroup(0, aerialGroup);
+        pass.draw(3);
+        pass.setPipeline(skyGpu);
+        pass.setBindGroup(0, skyGroup);
+        pass.draw(3);
+        pass.end();
+        const termsBuffers = this.ensureMultiDomainTermsBuffers(data.width, data.height);
+        if (termsBuffers !== null) {
+          command.gpu_encoder.clearBuffer(termsBuffers.media, 0, termsBuffers.media.size);
+          command.gpu_encoder.clearBuffer(termsBuffers.transmission, 0, termsBuffers.transmission.size);
+        }
+      });
+      for (const resource of [
+        input.depth,
+        input.camera,
+        input.preExposure,
+        input.source,
+        input.environment,
+        input.transmittance,
+        input.skyView,
+        input.aerialPerspective,
+        input.fog?.parameters,
+        input.fog?.integrated,
+        input.fog?.skyIrradiance
+      ]) {
+        if (resource !== undefined) {
+          node.read(resource);
+        }
+      }
+      return node.write(input.scene);
+    }
     if (
       input.skyOnlyInPlace === true &&
       !input.oit &&

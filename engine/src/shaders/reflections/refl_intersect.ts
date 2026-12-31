@@ -392,7 +392,7 @@ fn refl_trace_hiz_wrf(
                         let fov_b = 0.045 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
                         let b_xy = smoothstep(vec2f(0.0), fov_b, prev_ss.xy) *
                           (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
-                        let thick_w = 1.0 - smoothstep(eff_thick * 0.55, eff_thick, err_d);
+                        let thick_w = 1.0 - smoothstep(eff_thick * 0.68, eff_thick, err_d);
                         let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
                         ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe);
                         ssr_conf = b_xy.x * b_xy.y * thick_w;
@@ -418,7 +418,7 @@ fn refl_trace_hiz_wrf(
       var sky_frac = 0.0;
 
       if (ssr_conf < 0.96) {
-        if (is_mirror_lobe && has_mirror_cwbvh && ssr_conf < 0.35) {
+        if (is_mirror_lobe && has_mirror_cwbvh && ssr_conf < 0.25) {
           // Escalate genuine off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
           push_mirror = true;
           mirror_dir = refl_dir;
@@ -523,7 +523,7 @@ ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${WRF_COMMON_WGSL}
 ${VSM_SAMPLING_TYPES_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
-${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 10.0)}
+${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 6.5)}
 
 // Group 0: Mirror queue, indirect count (uniform), G-Buffer, raw outputs, sky IBL
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -692,7 +692,7 @@ fn refl_mirror_exact(
   let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
 
   // Stripped opaque-only Core8 CWBVH-8 closest-hit traversal.
-  let hit = mrr_trace_opaque_closest(ro, rd, 40.0, lid);
+  let hit = mrr_trace_opaque_closest(ro, rd, 32.0, lid);
   let hit_ok = hit.y < 0xfffffffeu;
 
   var rad_2020 = vec3f(0.0);

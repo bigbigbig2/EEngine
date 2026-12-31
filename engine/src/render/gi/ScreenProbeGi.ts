@@ -125,9 +125,10 @@ function compileSharedPipelines(
       label: "ScreenProbeGi/reprojectCompact",
       code: screenProbeReprojectCompactWgsl(),
     }));
+    const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     const traceMod = lazyPipelineShaderModule(device, () => ({
       label: "ScreenProbeGi/traceActive",
-      code: screenProbeTraceActiveWgsl(),
+      code: screenProbeTraceActiveWgsl(useSubgroups),
     }));
     const atrousMod = lazyPipelineShaderModule(device, () => ({
       label: "ScreenProbeGi/atrous",
@@ -181,9 +182,10 @@ function compileProjectPipeline(
   let pending = byMode.get(physical);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
+    const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     const mod = lazyPipelineShaderModule(device, () => ({
       label: `ScreenProbeGi/project/${physical ? "phys" : "auth"}`,
-      code: screenProbeProjectShWgsl(physical),
+      code: screenProbeProjectShWgsl(physical, useSubgroups),
     }));
     pending = queue
       .run(

@@ -1122,6 +1122,7 @@ export class ViewGeometryExecution {
     readonly canopy: GPUBuffer;
     readonly closurePool: GPUBuffer;
     readonly closureCtrl: GPUBuffer;
+    readonly reflectionLobesView: GPUTextureView;
     readonly bundles: readonly GPURenderBundle[];
   };
   readonly #vtFeedbackRoutes: readonly Route[];
@@ -3480,6 +3481,7 @@ export class ViewGeometryExecution {
         const canopy = opts.canopyVolumeBuffer ?? opts.neutralCanopyVolume;
         const closurePool = opts.mrt.closurePoolBuffer;
         const closureCtrl = opts.mrt.closureCtrlBuffer;
+        const reflectionLobesView = opts.mrt.reflectionLobesView;
         const cached = this.#fastMrtBundleCache;
         let bundles =
           cached &&
@@ -3489,7 +3491,8 @@ export class ViewGeometryExecution {
           cached.occlusion === occlusion &&
           cached.canopy === canopy &&
           cached.closurePool === closurePool &&
-          cached.closureCtrl === closureCtrl
+          cached.closureCtrl === closureCtrl &&
+          cached.reflectionLobesView === reflectionLobesView
             ? cached.bundles
             : undefined;
         if (!bundles) {
@@ -3524,6 +3527,7 @@ export class ViewGeometryExecution {
             canopy,
             closurePool,
             closureCtrl,
+            reflectionLobesView,
             bundles
           };
         }

@@ -8077,9 +8077,16 @@ export class Renderer {
         const baseEnvSnapshot = scene.physical_environment.snapshot();
         const fogFroxelActive =
           scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled;
+        const fogAnalyticActive =
+          scene.volumetrics.enabled &&
+          !fogFroxelActive &&
+          scene.volumetrics.heightFog.maxDistance > 0 &&
+          scene.volumetrics.heightFog.maxDistance <= 500;
         const desiredAerialStartKm = fogFroxelActive
           ? scene.volumetrics.heightFog.froxelMaxDistance * 0.001
-          : 0.0;
+          : fogAnalyticActive
+            ? scene.volumetrics.heightFog.maxDistance * 0.001
+            : 0.0;
         const baseOptical = resolveAtmosphereOpticalProfile(baseEnvSnapshot);
         batch.environmentSnapshots.set(
           scene,

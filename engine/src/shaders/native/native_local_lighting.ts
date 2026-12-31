@@ -193,6 +193,64 @@ fn re_direct_base_eon_precomp(
   }
 }
 
+fn re_direct_base_eon_precomp_rgb(
+  inc_dir: vec3f,
+  inc_col: vec3f,
+  inc_rad: f32,
+  n: vec3f,
+  v: vec3f,
+  diffuse: vec3f,
+  f0: vec3f,
+  f90: f32,
+  base_alpha: f32,
+  ms_comp: vec3f,
+  no_v: f32,
+  pre: OpenPbrDirectPrecomp
+) -> vec3f {
+  let no_l = saturate(dot(n, inc_dir));
+  if (no_l <= 0.0) {
+    return vec3f(0.0);
+  }
+  let h = normalize(inc_dir + v);
+  var h_spec = h;
+  var no_h_spec = saturate(dot(n, h));
+  var vo_h_spec = saturate(dot(v, h));
+  var spec_alpha = base_alpha;
+  var mrp_norm_spec = 1.0;
+  let radius_clamped = clamp(inc_rad, 0.0, 0.95);
+  if (radius_clamped > 1.0e-4) {
+    let rho_h = 0.5 * radius_clamped;
+    let mrp_t = smoothstep(0.35 * base_alpha, 1.15 * base_alpha, rho_h);
+    let a2 = base_alpha * base_alpha;
+    if (mrp_t > 1.0e-4) {
+      let sin_r = sin(radius_clamped * mrp_t);
+      let r_vec = reflect(-v, n);
+      let c2r = max(dot(inc_dir, r_vec), 0.0) * r_vec - inc_dir;
+      let c2r_len = length(c2r);
+      let l_cand = inc_dir + c2r * clamp(sin_r / max(c2r_len, 1.0e-6), 0.0, 1.0);
+      let l_len2 = dot(l_cand, l_cand);
+      if (l_len2 > 1.0e-12) {
+        let hs_raw = l_cand * inverseSqrt(l_len2) + v;
+        let hs_len2 = dot(hs_raw, hs_raw);
+        if (hs_len2 > 1.0e-12) {
+          h_spec = hs_raw * inverseSqrt(hs_len2);
+          no_h_spec = saturate(dot(n, h_spec));
+          vo_h_spec = saturate(dot(v, h_spec));
+        }
+      }
+      mrp_norm_spec = a2 / max(a2 + mrp_t * (rho_h * rho_h) / max(vo_h_spec, 0.05), 1.0e-8);
+    }
+    spec_alpha = clamp(sqrt(a2 + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
+  }
+  let direct_fresnel = F_OpenPBR_Direct_Precomp(f0, f90, vo_h_spec, pre);
+  let dv_spec = V_GGX_SmithCorrelated(spec_alpha, no_l, no_v) * D_GGX_Projected(spec_alpha * spec_alpha, n, h_spec, no_h_spec) * mrp_norm_spec;
+  let spec_radiance = inc_col * (no_l * dv_spec) * direct_fresnel * ms_comp;
+  let eon_diff = openpbr_eon_diffuse_brdf_pi_precomp(diffuse, no_l, no_v, dot(inc_dir, v), pre);
+  let diff_radiance = inc_col * (eon_diff * pre.diff_trans_pi * no_l);
+  let contrib = diff_radiance + spec_radiance;
+  return select(vec3f(0.0), contrib, all(vec3<bool>(finite_f32(contrib.x), finite_f32(contrib.y), finite_f32(contrib.z))));
+}
+
 `;
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */

@@ -2775,6 +2775,16 @@ function compileSceneGraph(
           !request.hasGroundCover &&
           !request.hasImpostors &&
           (!request.physicalEnvironment || request.aerialPerspective === false);
+        const envInPlaceAerial =
+          !envSkyOnlyInPlace &&
+          usesDeferred &&
+          !hasOit &&
+          !finalTemporal &&
+          !cloudProducts &&
+          !request.hasGroundCover &&
+          !request.hasImpostors &&
+          request.physicalEnvironment === true &&
+          fogRgbIntegrated === undefined;
         return owners.environmentResolve.addToGraph(graph, {
           scene: reflectedHdr,
           depth: sceneDepth,
@@ -2814,7 +2824,8 @@ function compileSceneGraph(
                 bindings.fog.snapshot.height.maxDistance <= 500
             )
           })),
-          skyOnlyInPlace: envSkyOnlyInPlace
+          skyOnlyInPlace: envSkyOnlyInPlace,
+          inPlaceAerial: envInPlaceAerial
         });
       });
   let opticalVirtualMotionId: ResourceId | null = null;

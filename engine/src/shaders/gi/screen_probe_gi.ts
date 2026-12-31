@@ -426,8 +426,8 @@ fn screen_probe_reproject_compact(
  * compacted by Pass 2a (zero idle workgroups, exact 4-frame full refresh & F0 100% trace).
  * Storage buffers: 4 (Group 0) + 2 (Group 1) = 6 (<= 8 WebGPU Core limit).
  */
-export function screenProbeTraceActiveWgsl(): string {
-  return /* wgsl */ `
+export function screenProbeTraceActiveWgsl(useSubgroups = false): string {
+  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${GI_SCREEN_TRACE_WGSL}
@@ -451,12 +451,12 @@ ${WRF_COMMON_WGSL}
 ${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
 
 var<workgroup> wg_dda_base: vec4f;
-var<workgroup> wg_rad_sum: array<vec3f, 64>;
+var<workgroup> wg_rad_sum: array<vec3f, ${useSubgroups ? 16 : 64}>;
 
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_trace_active(
   @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u
+  @builtin(local_invocation_id) localId: vec3u${useSubgroups ? ",\n  @builtin(subgroup_invocation_id) sgLane: u32,\n  @builtin(subgroup_size) sgSize: u32" : ""}
 ) {
   let activeIdx = wgId.x;
   if (activeIdx >= arrayLength(&active_probes)) {
@@ -544,15 +544,7 @@ fn screen_probe_trace_active(
           }
         }
         if (dot(nHit, nHit) < 0.5) {
-          nHit = gi_screen_surface_normal(
-            scrHit.hitPixel,
-            scrHit.hitZ,
-            pHit,
-            vec2i(sp_params.dims.xy),
-            sp_camera.view_projection_matrix_inverse,
-            sp_params.cameraWorld.xyz,
-            sp_depth
-          );
+          nHit = normalize(sp_params.cameraWorld.xyz - pHit);
         }
         if (dot(nHit, dir) < -0.05) {
           let lookup = wrf_lookup_surface_radiance(pHit, nHit);
@@ -591,7 +583,21 @@ fn screen_probe_trace_active(
   }
 
   // Workgroup mean firefly suppression (preserves sunlit patches while rejecting isolated spikes).
-  wg_rad_sum[lid] = outRad;
+${
+  useSubgroups
+    ? `  let sgRad = subgroupAdd(outRad);
+  let sgIdx = lid / sgSize;
+  if (sgLane == 0u && sgIdx < 16u) {
+    wg_rad_sum[sgIdx] = sgRad;
+  }
+  workgroupBarrier();
+  let numSg = min((64u + sgSize - 1u) / sgSize, 16u);
+  var totalRad = vec3f(0.0);
+  for (var s = 0u; s < numSg; s++) {
+    totalRad += wg_rad_sum[s];
+  }
+  let probeMeanRad = totalRad * (1.0 / 64.0);`
+    : `  wg_rad_sum[lid] = outRad;
   workgroupBarrier();
   for (var rStride = 32u; rStride > 0u; rStride >>= 1u) {
     if (lid < rStride) {
@@ -599,7 +605,8 @@ fn screen_probe_trace_active(
     }
     workgroupBarrier();
   }
-  let probeMeanRad = wg_rad_sum[0] * (1.0 / 64.0);
+  let probeMeanRad = wg_rad_sum[0] * (1.0 / 64.0);`
+}
   outRad = min(outRad, probeMeanRad * 28.0 + vec3f(4.0));
 
   if (traceThisRay && hasHist) {
@@ -623,9 +630,10 @@ fn screen_probe_trace_active(
 `;
 }
 
-/** Pass 3: 5-tap coplanar probe gather + half-LDS 8x8 reduction to SH-L1 + 0-frame Sky SH-L1. */
-export function screenProbeProjectShWgsl(physical: boolean): string {
-  return /* wgsl */ `
+/** Pass 3: 5-tap coplanar probe gather + subgroup/LDS 8x8 reduction to SH-L1 + 0-frame Sky SH-L1. */
+export function screenProbeProjectShWgsl(physical: boolean, useSubgroups = false): string {
+  const redSlots = useSubgroups ? 16 : 32;
+  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${SCREEN_PROBE_COMMON_WGSL}
 ${giWorldEnvironmentWgsl(physical).replaceAll("@group(2)", "@group(1)")}
 
@@ -639,13 +647,13 @@ ${giWorldEnvironmentWgsl(physical).replaceAll("@group(2)", "@group(1)")}
 @group(0) @binding(7) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
 
-var<workgroup> wg_sh_r: array<vec4f, 32>;
-var<workgroup> wg_sh_g: array<vec4f, 32>;
-var<workgroup> wg_sh_b: array<vec4f, 32>;
-var<workgroup> wg_env_r: array<vec4f, 32>;
-var<workgroup> wg_env_g: array<vec4f, 32>;
-var<workgroup> wg_env_b: array<vec4f, 32>;
-var<workgroup> wg_aux: array<vec4f, 32>;
+var<workgroup> wg_sh_r: array<vec4f, ${redSlots}>;
+var<workgroup> wg_sh_g: array<vec4f, ${redSlots}>;
+var<workgroup> wg_sh_b: array<vec4f, ${redSlots}>;
+var<workgroup> wg_env_r: array<vec4f, ${redSlots}>;
+var<workgroup> wg_env_g: array<vec4f, ${redSlots}>;
+var<workgroup> wg_env_b: array<vec4f, ${redSlots}>;
+var<workgroup> wg_aux: array<vec4f, ${redSlots}>;
 var<workgroup> wg_sp_tile: array<u32, 5>;
 var<workgroup> wg_sp_w: array<f32, 5>;
 var<workgroup> wg_probe_pos: vec3f;
@@ -657,7 +665,7 @@ var<workgroup> wg_probe_valid: u32;
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_project_sh(
   @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u
+  @builtin(local_invocation_id) localId: vec3u${useSubgroups ? ",\n  @builtin(subgroup_invocation_id) sgLane: u32,\n  @builtin(subgroup_size) sgSize: u32" : ""}
 ) {
   let probeDims = sp_params.dims.zw;
   let inBounds = all(wgId.xy < probeDims);
@@ -768,7 +776,48 @@ fn screen_probe_project_sh(
     textureStore(out_oct_filtered, octOutCoord, octOutVal);
   }
 
-  if (lid < 32u) {
+${
+  useSubgroups
+    ? `  let sShR = subgroupAdd(myShR);
+  let sShG = subgroupAdd(myShG);
+  let sShB = subgroupAdd(myShB);
+  let sEnvR = subgroupAdd(myEnvR);
+  let sEnvG = subgroupAdd(myEnvG);
+  let sEnvB = subgroupAdd(myEnvB);
+  let sAux = subgroupAdd(myAux);
+  let sgIdx = lid / sgSize;
+  if (sgLane == 0u && sgIdx < 16u) {
+    wg_sh_r[sgIdx] = sShR;
+    wg_sh_g[sgIdx] = sShG;
+    wg_sh_b[sgIdx] = sShB;
+    wg_env_r[sgIdx] = sEnvR;
+    wg_env_g[sgIdx] = sEnvG;
+    wg_env_b[sgIdx] = sEnvB;
+    wg_aux[sgIdx] = sAux;
+  }
+  workgroupBarrier();
+
+  if (!inBounds || lid != 0u) {
+    return;
+  }
+  let numSg = min((64u + sgSize - 1u) / sgSize, 16u);
+  var sumShR = vec4f(0.0);
+  var sumShG = vec4f(0.0);
+  var sumShB = vec4f(0.0);
+  var sumEnvR = vec4f(0.0);
+  var sumEnvG = vec4f(0.0);
+  var sumEnvB = vec4f(0.0);
+  var localAux = vec4f(0.0);
+  for (var s = 0u; s < numSg; s++) {
+    sumShR += wg_sh_r[s];
+    sumShG += wg_sh_g[s];
+    sumShB += wg_sh_b[s];
+    sumEnvR += wg_env_r[s];
+    sumEnvG += wg_env_g[s];
+    sumEnvB += wg_env_b[s];
+    localAux += wg_aux[s];
+  }`
+    : `  if (lid < 32u) {
     wg_sh_r[lid] = myShR;
     wg_sh_g[lid] = myShG;
     wg_sh_b[lid] = myShB;
@@ -808,17 +857,24 @@ fn screen_probe_project_sh(
   }
 
   let localAux = wg_aux[0];
+  let sumShR = wg_sh_r[0];
+  let sumShG = wg_sh_g[0];
+  let sumShB = wg_sh_b[0];
+  let sumEnvR = wg_env_r[0];
+  let sumEnvG = wg_env_g[0];
+  let sumEnvB = wg_env_b[0];`
+}
   let rowStride = sp_params.layoutCtrl.x;
   let envOutIdx = wgId.y * rowStride + wgId.x;
   if (probeValid && localAux.y > 1.0e-4) {
     let inv4Pi = 0.079577471546;
     let invPreExp = 1.0 / max(sp_params.exposureCtrl.x, 1.0e-5);
-    let shR = wg_sh_r[0] * (inv4Pi * invPreExp);
-    let shG = wg_sh_g[0] * (inv4Pi * invPreExp);
-    let shB = wg_sh_b[0] * (inv4Pi * invPreExp);
-    let envR = wg_env_r[0] * inv4Pi;
-    let envG = wg_env_g[0] * inv4Pi;
-    let envB = wg_env_b[0] * inv4Pi;
+    let shR = sumShR * (inv4Pi * invPreExp);
+    let shG = sumShG * (inv4Pi * invPreExp);
+    let shB = sumShB * (inv4Pi * invPreExp);
+    let envR = sumEnvR * inv4Pi;
+    let envG = sumEnvG * inv4Pi;
+    let envB = sumEnvB * inv4Pi;
     let skyVis = clamp(localAux.x / 6.28318530718, 0.0, 1.0);
     let probeNearVis = select(1.0, clamp(localAux.z / localAux.w, 0.0, 1.0), localAux.w > 1.0e-4);
     let centerNearMeta = unpack4x8unorm(cur_near_buf[wg_sp_tile[0]]);

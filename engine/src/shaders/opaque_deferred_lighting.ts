@@ -1742,7 +1742,7 @@ fn main(
                   OpenPbrDirectPrecomp(vec3f(RECIPROCAL_PI), 0.0, 0.04, 1.5, 1.0, 1.0, 0.0, vec3f(0.0), 0u),
                   0u
                 );
-                var total = ReflectedLight(vec3f(0.0), vec3f(0.0));
+                var total_rgb = vec3f(0.0);
 
                 var d_mask = wg_dir_mask;
                 while (d_mask != 0u) {
@@ -1761,13 +1761,13 @@ fn main(
                     let q = authored_independent_directional_disk(ind_kind, surf.diffuse, surf.f0, surf.roughness, mapped_normal, n_gloss, view_dir, di.direction, di.radius);
                     let c = col * (q.diffuse + q.specular);
                     if (all(vec3<bool>(finite_f32(c.x), finite_f32(c.y), finite_f32(c.z)))) {
-                      total.diffuse += c;
+                      total_rgb += c;
                     }
                     continue;
                   }`
                       : ""
                   }
-                  re_direct_base_eon_precomp(di.direction, col, di.radius, mapped_normal, view_dir, surf.diffuse, surf.f0, surf.f90, surf.alpha, surf.ms, surf.nov, surf.pre, &total);
+                  total_rgb += re_direct_base_eon_precomp_rgb(di.direction, col, di.radius, mapped_normal, view_dir, surf.diffuse, surf.f0, surf.f90, surf.alpha, surf.ms, surf.nov, surf.pre);
                 }
 
                 var pmask = tile_punc_mask;
@@ -1851,17 +1851,17 @@ fn main(
                     let q = authored_independent_directional_disk(ind_kind, surf.diffuse, surf.f0, surf.roughness, mapped_normal, n_gloss, view_dir, l_dir, inc_rad);
                     let c = vis_col * (q.diffuse + q.specular);
                     if (all(vec3<bool>(finite_f32(c.x), finite_f32(c.y), finite_f32(c.z)))) {
-                      total.diffuse += c;
+                      total_rgb += c;
                     }
                     continue;
                   }`
                       : ""
                   }
-                  re_direct_base_eon_precomp(l_dir, vis_col, inc_rad, mapped_normal, view_dir, surf.diffuse, surf.f0, surf.f90, surf.alpha, surf.ms, surf.nov, surf.pre, &total);
+                  total_rgb += re_direct_base_eon_precomp_rgb(l_dir, vis_col, inc_rad, mapped_normal, view_dir, surf.diffuse, surf.f0, surf.f90, surf.alpha, surf.ms, surf.nov, surf.pre);
                 }
 
                 let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
-                var out_rgb = (total.diffuse + total.specular) * pre_exp;${
+                var out_rgb = total_rgb * pre_exp;${
                   hasPrevRectHdr
                     ? `
                 if (has_prev_rect) {
@@ -2392,7 +2392,8 @@ export function opaqueDeferredHalfResGiWgsl(
   giDiffuseWgsl: string,
   useF16 = false,
   lightingTerms = false,
-  visibleMeta = false
+  visibleMeta = false,
+  skipSmoothOct = false
 ): string {
   const H = useF16 ? "f16" : "f32";
   const H3 = useF16 ? "vec3<f16>" : "vec3f";
@@ -2639,8 +2640,8 @@ ${
     ${fusedEnv ? "c0_near = saturate(near_acc * inv_f);\n    c0_env_ok = env_ok_acc * inv_f;\n    priv_half_near_vis = c0_near;\n    priv_half_env_valid = c0_env_ok;" : ""}
     result.valid = 1.0;
   }
-  // Single-accumulator prioritized 3x3 LDS fallback (tier 4=ring > 3=crease > 2=rim > 1=sil):
-  // reuses sh_r/sh_g/sh_b/vis directly to cut ~34 live VGPRs vs triple-accumulator fallback.
+  // Lean 2-tier 3x3 LDS fallback (tier 2 = coplanar ring with rational depth weight, zero exp();
+  // tier 1 = nearest valid DC fallback). Cuts ~16 VGPRs and edge warp stall vs 4-tier exp() ladder.
   sh_r = ${H4}(0.0);
   sh_g = ${H4}(0.0);
   sh_b = ${H4}(0.0);
@@ -2654,16 +2655,6 @@ ${
     if (any(at < vec2i(0)) || any(at >= probe_dims)) {
       continue;
     }
-    let d_grid = abs(vec2f(at) - grid) * (1.0 / 1.56);
-    if (any(d_grid >= vec2f(1.0))) {
-      continue;
-    }
-    let t_grid = vec2f(1.0) - d_grid;
-    let s_grid = t_grid * t_grid * (vec2f(3.0) - 2.0 * t_grid);
-    let ring_w = s_grid.x * s_grid.y;
-    if (ring_w <= 1e-5) {
-      continue;
-    }
     let pm = wg_half_loc_meta[k];
     if (!(pm.a > 0.0 && pm.b > 0.0)) {
       if (pm.b <= 0.0) {
@@ -2671,7 +2662,16 @@ ${
       }
       continue;
     }
+    let d_grid = abs(vec2f(at) - grid) * (1.0 / 1.56);
+    if (any(d_grid >= vec2f(1.0))) {
+      continue;
+    }
+    let t_grid = vec2f(1.0) - d_grid;
+    let ring_w = t_grid.x * t_grid.x * t_grid.y * t_grid.y;
     let rel = abs(pm.b - view_depth) * inv_view_depth;
+    if (rel > 0.65) {
+      continue;
+    }
     let p_nrm_v = wg_half_probe_nrm[k];
     let has_geom = p_nrm_v.w > 0.5;
     let tap_n = select(native_gi_oct_decode(pm.xy), p_nrm_v.xyz, has_geom);
@@ -2681,37 +2681,32 @@ ${
       let dp_w = world_pos - wg_half_probe_pos[k].xyz;
       tap_d_plane = max(abs(dot(dp_w, guide_normal)), abs(dot(dp_w, tap_n)));
     }
-    var weight = 0.0;
     var tier = 0u;
-    if (rel <= rel_prefilter_gi && raw_nd >= 0.70) {
-      let coplanar_g = has_normal && raw_nd >= 0.92;
-      let eff_rel = select(0.14, coplanar_max_rel_gi, coplanar_g);
-      if (rel < eff_rel) {
-        let n_taper = saturate((raw_nd - 0.70) * (1.0 / 0.30));
+    var weight = 0.0;
+    let coplanar_g = has_normal && raw_nd >= 0.92;
+    let eff_rel = select(0.16, coplanar_max_rel_gi, coplanar_g);
+    if (rel < eff_rel && raw_nd >= 0.65) {
+      let ring_plane_gi = select(max_plane_gi, grazing_plane_gi, coplanar_g);
+      if (!plane_guard_on || tap_d_plane < ring_plane_gi) {
         let nd2 = raw_nd * raw_nd;
-        let nw = select(1.0, n_taper * n_taper * nd2 * nd2, has_normal);
-        weight = ring_w * smoothstep(eff_rel, 0.015, rel) * exp(-rel * select(14.0, 5.0, coplanar_g)) * nw;
+        let inv_r = 1.0 / (1.0 + rel * select(14.0, 5.0, coplanar_g));
+        weight = ring_w * inv_r * inv_r * (nd2 * nd2);
         if (plane_guard_on && tap_d_plane > 0.0) {
-          let ring_plane_gi = select(max_plane_gi, grazing_plane_gi, coplanar_g);
-          weight *= 1.0 - smoothstep(ring_plane_gi * 0.5, ring_plane_gi, tap_d_plane);
+          weight *= saturate(1.0 - tap_d_plane / max(ring_plane_gi, 1.0e-4));
         }
-        if (weight > 1e-5) {
-          tier = 4u;
+        if (weight > 1.0e-5) {
+          tier = 2u;
         }
       }
     }
     if (tier == 0u) {
-      if (fb_tier == 4u || rel > 0.65 || (plane_guard_on && raw_nd > 0.80 && tap_d_plane > max_plane_gi * 1.25)) {
+      if (fb_tier == 2u || (plane_guard_on && raw_nd > 0.80 && tap_d_plane > max_plane_gi * 1.25)) {
         continue;
       }
-      if (rel <= 0.24 && raw_nd >= 0.20) {
-        tier = 3u;
-      } else if (!has_c0 && rel <= 0.20 && raw_nd >= -0.35) {
-        tier = 2u;
-      } else if (!has_c0 && raw_nd >= 0.10 && (rel <= 0.28 || sky_empty_cnt >= 2u)) {
+      if ((rel <= 0.28 && raw_nd >= 0.15) || (!has_c0 && rel <= 0.32 && raw_nd >= -0.35)) {
         tier = 1u;
-      }
-      if (tier < fb_tier || tier == 0u) {
+        weight = ring_w * (1.0 / (1.0 + rel * 6.0)) * (0.20 + 0.80 * saturate(raw_nd));
+      } else {
         continue;
       }
     }
@@ -2731,13 +2726,8 @@ ${
     }
     let react_flags = unpack2x16float(raw1.w);`
 }
-    if (tier == 3u) {
-      let t_nd = saturate((raw_nd - 0.20) * (1.0 / 0.80));
-      weight = ring_w * smoothstep(0.24, 0.01, rel) * exp(-rel * 12.0) * (t_nd * t_nd) * max(sky_conf.y, 0.05);
-    } else if (tier == 2u) {
-      weight = ring_w * smoothstep(0.20, 0.0, rel) * max(sky_conf.y, 0.05);
-    } else if (tier == 1u) {
-      weight = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * max(sky_conf.y, 0.05);
+    if (tier == 1u) {
+      weight *= max(sky_conf.y, 0.05);
     }
     if (weight <= 1e-7) {
       continue;
@@ -2751,7 +2741,7 @@ ${
       ${fusedEnv ? "fb_near = 0.0;\n      fb_env_ok = 0.0;" : ""}
       fb_tier = tier;
     }
-    if (tier == 4u) {
+    if (tier == 2u) {
 ${
   fusedEnv
     ? `      let pr = wg_half_tot_sh_r[k];
@@ -2777,16 +2767,14 @@ ${
       sh_r.x += ${H}(dc.r * weight);
       sh_g.x += ${H}(dc.g * weight);
       sh_b.x += ${H}(dc.b * weight);
-      let vis_sky = select(sky_conf.x, sky_conf.x * 0.5, tier == 3u);
-      let vis_conf = select(sky_conf.y, max(sky_conf.y, 0.55), tier == 1u);
-      vis += vec4f(vis_sky, react_flags.x, react_flags.y, vis_conf) * weight;
+      vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, max(sky_conf.y, 0.35)) * weight;
     }
     ${fusedEnv ? "fb_near += nv_k.x * weight;\n    fb_env_ok += nv_k.y * weight;" : ""}
     fb_w += weight;
   }
   if (fb_tier > 0u && fb_w > 1e-7) {
     let inv_fb = 1.0 / fb_w;
-    if (fb_tier == 4u) {
+    if (fb_tier == 2u) {
       sh_r = ${H4}(clamp(vec4f(sh_r) * inv_fb, vec4f(-65000.0), vec4f(65000.0)));
       sh_g = ${H4}(clamp(vec4f(sh_g) * inv_fb, vec4f(-65000.0), vec4f(65000.0)));
       sh_b = ${H4}(clamp(vec4f(sh_b) * inv_fb, vec4f(-65000.0), vec4f(65000.0)));
@@ -2797,7 +2785,7 @@ ${
       sh_r = ${H4}(vec4f(dc.r, dc.r * fb_l1));
       sh_g = ${H4}(vec4f(dc.g, dc.g * fb_l1));
       sh_b = ${H4}(vec4f(dc.b, dc.b * fb_l1));
-      vis = select(vis, vec4f(vis.x * 0.5, vis.y, vis.z, vis.w), fb_tier == 1u && sky_empty_cnt < 2u) * inv_fb;
+      vis *= inv_fb;
     }
     ${fusedEnv ? "let out_near = saturate(fb_near * inv_fb);\n    let out_env_ok = fb_env_ok * inv_fb;" : ""}
     if (has_c0) {
@@ -3455,7 +3443,7 @@ ${visibleMeta?`    let sh=vec4f(gi_probe.sh_r)*0.2126+vec4f(gi_probe.sh_g)*0.715
     let rep_a2 = rep_a * rep_a;
     var oct_w = 0.0;
     var oct_rad_total = vec3f(0.0);
-    if (eff_spec_r < 0.56) {
+    if (${skipSmoothOct ? "eff_spec_r >= 0.24 && eff_spec_r < 0.56" : "eff_spec_r < 0.56"}) {
       let oct_spec = half_gi_sample_oct_cone(rep_pixel, position, view_depth, smooth_normal, spec_dir, eff_spec_r, inv_half_gi_scale, wg_probe_base);
       if (oct_spec.a >= 0.0) {
         let p_dims_oct = max((settings.dimensions.xy + vec2u(15u)) / 16u, vec2u(1u));
@@ -4018,8 +4006,7 @@ var<workgroup> wg_gi_env_spec: array<${H4}, 36>;`)}
 struct HalfGiSample {
   diff_valid: ${H4},
   spec_sky: ${H4},
-  conf_reactive: vec2f,
-  probe_near_vis: f32,${hasAo ? "\n  vbao_packed0: u32,\n  bent_packed: u32," : ""}${T(`
+  conf_reactive: vec2f,${hasAo ? "\n  vbao_packed0: u32,\n  bent_packed: u32," : ""}${T(`
   env_diff: ${H4},
   env_spec: ${H4},`)}
 }
@@ -4037,8 +4024,7 @@ fn deferred_upsample_half_gi(
   if ((settings.source_payload.x & 2u) == 0u) {
     out.diff_valid = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
     out.spec_sky = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(1.0));
-    out.conf_reactive = vec2f(0.0, 0.0);
-    out.probe_near_vis = 1.0;${
+    out.conf_reactive = vec2f(0.0, 0.0);${
       hasAo
         ? `
     let vu_off = vbao_upsample_half(
@@ -4067,8 +4053,7 @@ fn deferred_upsample_half_gi(
   let plane_hard = plane_tol * 2.5;
   var acc_diff = vec4f(0.0);
   var acc_spec = vec4f(0.0);
-  var acc_cr = vec2f(0.0);
-  var acc_near_vis = 0.0;${
+  var acc_cr = vec2f(0.0);${
     hasAo
       ? `
   let vbao_cb = vec2u((settings.source_payload.x >> 11u) & 1u, (settings.source_payload.x >> 12u) & 1u);
@@ -4139,7 +4124,6 @@ fn deferred_upsample_half_gi(
   var best_rel = 1.0e9;
   var best_slot = 0u;
   var best_cr = vec2f(0.0);
-  var best_near_vis = 1.0;
   let inv_z = 1.0 / max(view_depth, 0.05);
   let single_spec_gi = ${prodConstFlags ? "true" : "(settings.source_payload.x & 64u) == 0u"};
   for (var t = 0u; t < 4u; t++) {
@@ -4150,15 +4134,12 @@ fn deferred_upsample_half_gi(
     if (h_meta.y == 0u || f32(wg_gi_diff[slot].a) <= 0.0) {
       continue;
     }
-    let h_zv = unpack2x16float(h_meta.y);
-    let hz = h_zv.x;
+    let hz = unpack2x16float(h_meta.y).x;
     let rel_z = abs(hz - view_depth) * inv_z;
     if (plane_up_on && rel_z > 0.30) {
       continue;
     }
-    let hn_nv = wg_gi_nrm[slot];
-    let hn = vec3f(hn_nv.xyz);
-    let h_near_vis = f32(hn_nv.w);
+    let hn = vec3f(wg_gi_nrm[slot].xyz);
     let m4_zw = unpack4x8unorm(h_meta.x).zw;
     let nd = saturate(dot(shading_normal, hn));
     let nd2 = nd * nd;
@@ -4208,14 +4189,12 @@ fn deferred_upsample_half_gi(
       best_rel = metric;
       best_slot = slot;
       best_cr = m4_zw;
-      best_near_vis = h_near_vis;
     }
     let w = bw * dw * nw;
     if (w > 1.0e-4) {
       acc_diff += vec4f(wg_gi_diff[slot]) * w;
       acc_spec += vec4f(wg_gi_spec[slot]) * w;
-      acc_cr += m4_zw * w;
-      acc_near_vis += h_near_vis * w;${
+      acc_cr += m4_zw * w;${
         hasAo
           ? `
       if (need_vbao && revert_vbao) {
@@ -4237,8 +4216,7 @@ fn deferred_upsample_half_gi(
     let inv_w = 1.0 / wsum;
     out.diff_valid = ${H4}(clamp(acc_diff * inv_w, vec4f(0.0), vec4f(65000.0)));
     out.spec_sky = ${H4}(clamp(acc_spec * inv_w, vec4f(0.0), vec4f(65000.0)));
-    out.conf_reactive = acc_cr * inv_w;
-    out.probe_near_vis = saturate(acc_near_vis * inv_w);${
+    out.conf_reactive = acc_cr * inv_w;${
       hasAo
         ? `
     if (!need_vbao) {
@@ -4271,8 +4249,7 @@ fn deferred_upsample_half_gi(
   if (best_tier > 0u) {
     out.diff_valid = wg_gi_diff[best_slot];
     out.spec_sky = wg_gi_spec[best_slot];
-    out.conf_reactive = best_cr;
-    out.probe_near_vis = best_near_vis;${
+    out.conf_reactive = best_cr;${
       hasAo
         ? `
     if (!need_vbao) {
@@ -4309,7 +4286,6 @@ fn deferred_upsample_half_gi(
     var lds_slot = 0u;
     var lds_found = false;
     var lds_cr = vec2f(0.0);
-    var lds_near_vis = 1.0;
     // Narrow 1-3 px bevels / chamfers (e.g. tile side edges whose normal is orthogonal to front-face probes)
     // share the exact same 3D object depth as their adjacent valid half-res tap; preserve same-object GI
     // (strictly gated by s_rel <= 0.06 & 3D proximity <= 0.18 m so Card F6 foreground pillars never pull
@@ -4367,7 +4343,6 @@ fn deferred_upsample_half_gi(
           lds_best_score = score;
           lds_slot = s;
           lds_cr = unpack4x8unorm(sm.x).zw;
-          lds_near_vis = f32(s_hn_nv.w);
           lds_found = true;
         }
       }
@@ -4377,13 +4352,11 @@ fn deferred_upsample_half_gi(
       lds_slot = lds_bevel_slot;
       let bm = wg_gi_meta[lds_bevel_slot];
       lds_cr = unpack4x8unorm(bm.x).zw;
-      lds_near_vis = saturate(unpack2x16float(bm.y).y);
     }
     if (lds_found) {
       out.diff_valid = wg_gi_diff[lds_slot];
       out.spec_sky = wg_gi_spec[lds_slot];
-      out.conf_reactive = lds_cr;
-      out.probe_near_vis = lds_near_vis;${
+      out.conf_reactive = lds_cr;${
         hasAo
           ? `
       if (!need_vbao) {
@@ -4415,8 +4388,7 @@ fn deferred_upsample_half_gi(
   }
   out.diff_valid = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
   out.spec_sky = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(NATIVE_GI_UNRESOLVED_SKY));
-  out.conf_reactive = vec2f(0.0, 0.0);
-  out.probe_near_vis = 1.0;${
+  out.conf_reactive = vec2f(0.0, 0.0);${
     hasAo
       ? `
   // AO's physical receiver support is independent of whether the GI product was resolved.
@@ -4715,8 +4687,7 @@ fn main(
       wg_gi_meta[lid] = gm;
       if (gm.y != 0u) {
         let gm4_xy = unpack4x8unorm(gm.x).xy;
-        let gm_nv = saturate(unpack2x16float(gm.y).y);
-        wg_gi_nrm[lid] = ${H4}(vec4f(deferred_oct_decode(gm4_xy * 2.0 - vec2f(1.0)), gm_nv));
+        wg_gi_nrm[lid] = ${H4}(vec4f(deferred_oct_decode(gm4_xy * 2.0 - vec2f(1.0)), 1.0));
         wg_gi_diff[lid] = ${H4}(textureLoad(half_gi_diff, gcoord, 0));
         wg_gi_spec[lid] = ${H4}(textureLoad(half_gi_spec, gcoord, 0));${T(`
         let half_w_u = (dims.x + 1u) >> 1u;

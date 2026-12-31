@@ -184,7 +184,7 @@ fn gi_screen_trace(
       let spanPx = max(abs(direction.x) * dims0.x, abs(direction.y) * dims0.y);
       let baseSteps = select(24u, 12u, towardCamera);
       let maxSteps = select(
-        select(baseSteps, select(12u, 8u, towardCamera), maxDistance <= 1.2),
+        select(baseSteps, select(8u, 6u, towardCamera), maxDistance <= 1.2),
         0u,
         spanPx < 2.0
       );
