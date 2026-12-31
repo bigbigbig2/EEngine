@@ -1274,7 +1274,7 @@ fn tsr_accumulate_core(
   let base_offset = unjittered_center - source_position;
   let inv_down = vec2f(1.0) / max(params.downscale_factor, vec2f(0.25));
   let kernel_max = min(1.99, inv_down.x);
-  let kernel_min = max(1.0, (1.0 + kernel_max) * 0.3);
+  let kernel_min = select(max(1.0, (1.0 + kernel_max) * 0.3), max(1.22, kernel_max * 0.82), IS_SUB_NATIVE);
   // Attenuate spatial kernel bias only in the sub-pixel crawl band (0.05..1.5 px/f) to avoid phase aliasing;
   // steady sweeps (>= 1.5 px/f) keep full sharp kernel_bias on converged non-disoccluded surfaces.
   let slow_crawl_band = clamp(motion_speed_px * 4.0, 0.0, 1.0) * (1.0 - smoothstep(0.65, 1.50, motion_speed_px));
@@ -1523,10 +1523,10 @@ fn tsr_accumulate_core(
   let motion_limit = clamp(motion_speed_px * 4.0, 0.0, 1.0);
   let clean_rigid =
     smoothstep(0.04, 0.25, motion_speed_px) *
-    clamp((ct - 0.45) * 2.5, 0.0, 1.0) *
-    clamp((0.14 - shading_change_eff) * 8.333, 0.0, 1.0) *
+    clamp((ct - 0.35) * 2.5, 0.0, 1.0) *
+    clamp((select(0.14, 0.20, IS_SUB_NATIVE) - shading_change_eff) * 6.667, 0.0, 1.0) *
     clamp((0.15 - disocclusion) * 7.692, 0.0, 1.0) *
-    clamp((0.18 - reactive) * 6.667, 0.0, 1.0);
+    clamp((0.20 - reactive) * 6.667, 0.0, 1.0);
   let depth_tighten = select(
     clamp(0.75 - farthest_view_z / 20.0, 0.0, 0.75) *
       smoothstep(0.05, 0.50, motion_speed_px) *
@@ -1539,12 +1539,12 @@ fn tsr_accumulate_core(
     clamp(motion_speed_px * 0.1, 0.0, 1.0),
     max(depth_tighten, max(ct_tighten, max(sqrt(reactive), shading_change_eff)))
   );
-  let move_cap_eff = mix(cycle_w_norm, mix(3.243, select(5.0, 6.5, IS_SUB_NATIVE), clean_rigid), motion_limit);
+  let move_cap_eff = mix(cycle_w_norm, mix(3.243, select(5.0, 8.0, IS_SUB_NATIVE), clean_rigid), motion_limit);
   var box_scale = mix(3.0, 1.0, box_scale_t);
   if (!revert_unified) {
     // Preserve super-resolved 1080p high-frequency detail during clean rigid camera sweeps while
     // retaining 1.0 sigma anti-ghosting on disocclusions, shading changes, and optical/reactive surfaces.
-    box_scale = max(box_scale, mix(1.0, 2.35, clean_rigid));
+    box_scale = max(box_scale, mix(1.0, select(2.35, 2.65, IS_SUB_NATIVE), clean_rigid));
   }
   if (edge_guard > 0.0) {
     box_scale = max(box_scale, mix(box_scale, 3.0, edge_guard * ct));

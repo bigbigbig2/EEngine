@@ -139,12 +139,13 @@ fn refl_depth_extent(mip: i32) -> vec2u {
   return max(vec2u(1u), frame.dimensions.xy >> vec2u(u32(mip)));
 }
 
-fn refl_depth_at_mip(px: vec2i, mip: i32) -> f32 {
+fn refl_depth_minmax_at_mip(px: vec2i, mip: i32) -> vec2f {
   if (mip == 0) {
-    return textureLoad(final_depth, clamp(px, vec2i(0), vec2i(frame.dimensions.xy) - vec2i(1)), 0);
+    let z = textureLoad(final_depth, clamp(px, vec2i(0), vec2i(frame.dimensions.xy) - vec2i(1)), 0);
+    return vec2f(z, z);
   }
   let ext = vec2i(refl_depth_extent(mip)) - vec2i(1);
-  return textureLoad(depth_hierarchy, clamp(px, vec2i(0), ext), mip - 1).y;
+  return textureLoad(depth_hierarchy, clamp(px, vec2i(0), ext), mip - 1).xy;
 }
 
 fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
@@ -170,7 +171,7 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
   let is_mirror = alpha < ${REFL_MIRROR_EXACT_MAX_ALPHA};
   let max_mip = i32(min(frame.dimensions.z, lighting.flags.w));
   var mip = select(min(1, max_mip), min(2, max_mip), is_rough);
-  let max_steps = select(select(20u, 48u, is_mirror), 12u, is_rough);
+  let max_steps = select(select(20u, 56u, is_mirror), 12u, is_rough);
 
   let p22 = frame.projection[2].z;
   let p32 = frame.projection[3].z;
@@ -182,7 +183,8 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
     }
     let dims = vec2f(refl_depth_extent(mip));
     let cell = pos.xy * dims;
-    let surf_z = refl_depth_at_mip(vec2i(cell), mip);
+    let depth_mm = refl_depth_minmax_at_mip(vec2i(cell), mip);
+    let surf_z = depth_mm.y;
     let xy_plane = (floor(cell) + floor_off) / dims + uv_off;
     var isect = vec3f(3.402823466e38);
     if (direction.x != 0.0) {
@@ -219,8 +221,8 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
           let surf_lin = p32 / max(surf_z + p22, 1.0e-6);
           let thick_tol = clamp(max(frame.settings.y, ray_lin * 0.025), 0.03, 0.35);
           if (ray_lin - surf_lin > thick_tol) {
-            // Ray passed behind a thin foreground occluder (e.g. stepping stone / railing / ring):
-            // step past this cell AND bump mip so we do not stall crawling 1 px/step at mip 0!
+            // Ray passed behind a thin foreground occluder (e.g. stepping stone / bridge / railing):
+            // step past this cell AND bump mip so dual-channel minReverseZ skips the whole occluder tile!
             if (cell_step > dist + 1.0e-7) {
               dist = cell_step;
               pos = origin + dist * direction;
@@ -232,15 +234,51 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
         }
         return HizHit(pos, true);
       }
+      // Dual-channel min+max HZB fast foreground-occluder skip:
+      // When moving away from camera (direction.z <= 0) and even the FARTHEST depth in this
+      // 2^mip x 2^mip tile (depth_mm.x = minReverseZ > 0) lies strictly in front of the ray
+      // beyond thick_tol across the entire tile, zero pixels inside can hit -> skip whole tile!
+      if (direction.z <= 0.0 && depth_mm.x > 0.0 && pos.z < depth_mm.x && p32 > 0.0) {
+        let tile_step = min(isect.x, isect.y);
+        if (tile_step > dist + 1.0e-7) {
+          let ray_lin_m = p32 / max(pos.z + p22, 1.0e-6);
+          let far_lin_m = p32 / max(depth_mm.x + p22, 1.0e-6);
+          let exit_z = origin.z + tile_step * direction.z;
+          let exit_lin_m = p32 / max(exit_z + p22, 1.0e-6);
+          let thick_tol_m = clamp(max(frame.settings.y, exit_lin_m * 0.025), 0.03, 0.35);
+          if (ray_lin_m - far_lin_m > thick_tol_m) {
+            dist = tile_step;
+            pos = origin + dist * direction;
+            mip = min(mip + 1, max_mip);
+            continue;
+          }
+        }
+      }
       mip -= 1;
     }
   }
   return HizHit(pos, false);
 }
 
-fn refl_sample_prev_hdr_unexposed(uv: vec2f, inv_prev_exp: f32) -> vec3f {
-  let c = textureSampleLevel(prev_hdr, linear_sampler, uv, 0.0).rgb;
-  return max(c * inv_prev_exp, vec3f(0.0));
+fn refl_sample_prev_hdr_unexposed(uv: vec2f, inv_prev_exp: f32, rough: f32, hit_dist: f32) -> vec3f {
+  if (rough < 0.08) {
+    let c = textureSampleLevel(prev_hdr, linear_sampler, uv, 0.0).rgb;
+    return max(c * inv_prev_exp, vec3f(0.0));
+  }
+  // 4-tap roughness-cone prefiltered gather suppresses MIP-0 emissive-strip point aliasing
+  // on brushed metals / glossy surfaces without needing a separate HDR mip chain.
+  let dims_f = max(vec2f(frame.dimensions.xy), vec2f(1.0));
+  let aspect = dims_f.y / dims_f.x;
+  let r_v = clamp(rough * rough * min(max(hit_dist, 0.25), 14.0) * 0.08, 1.0 / dims_f.y, 0.014);
+  let o1 = vec2f(r_v * aspect, r_v * 0.42);
+  let o2 = vec2f(-r_v * 0.42 * aspect, r_v);
+  let lo = vec2f(0.002);
+  let hi = vec2f(0.998);
+  let c0 = max(textureSampleLevel(prev_hdr, linear_sampler, clamp(uv + o1, lo, hi), 0.0).rgb, vec3f(0.0));
+  let c1 = max(textureSampleLevel(prev_hdr, linear_sampler, clamp(uv - o1, lo, hi), 0.0).rgb, vec3f(0.0));
+  let c2 = max(textureSampleLevel(prev_hdr, linear_sampler, clamp(uv + o2, lo, hi), 0.0).rgb, vec3f(0.0));
+  let c3 = max(textureSampleLevel(prev_hdr, linear_sampler, clamp(uv - o2, lo, hi), 0.0).rgb, vec3f(0.0));
+  return 0.25 * (c0 + c1 + c2 + c3) * inv_prev_exp;
 }
 
 fn refl_trace_wrf_or_sky(
@@ -329,7 +367,9 @@ fn refl_trace_hiz_wrf(
       let xi = refl_blue_xi(work_xy, lighting.flags.y, 0u);
       var refl_dir = reflect(-view_dir, target_n);
       if (target_a >= 0.0004) {
-        refl_dir = sssr_reflection(-view_dir, target_n, target_a, xi);
+        // Trim extreme GGX grazing tail on rough single-ray SSR (r >= 0.08) to curb boiling fireflies.
+        let xi_bias = vec2f(xi.x * select(1.0, 0.72, target_r >= 0.08), xi.y);
+        refl_dir = sssr_reflection(-view_dir, target_n, target_a, xi_bias);
       }
       // Keep sampled reflection ray strictly above the geometric plane to avoid immediate self-hit.
       let r_dot_g = dot(refl_dir, geom_n);
@@ -337,12 +377,14 @@ fn refl_trace_hiz_wrf(
         refl_dir = normalize(refl_dir + geom_n * (0.04 - r_dot_g));
       }
 
-      // Stage A: Fast Hi-Z screen-space raymarch for crisp & glossy lobes (r < 0.25); rougher lobes go straight to smooth WRF DDA.
+      // Stage A: Fast Hi-Z screen-space raymarch for crisp & glossy lobes (r < 0.22), smoothly
+      // crossfading brushed/rough metals (r in [0.14, 0.22]) into prefiltered WRF DDA so wide
+      // 1-spp GGX cones never boil on sunlit edges; rougher lobes go straight to smooth WRF DDA.
       var ssr_rad = vec3f(0.0);
       var ssr_conf = 0.0;
       var ssr_dist = -1.0;
 
-      if (has_prev_hdr && target_r < 0.25) {
+      if (has_prev_hdr && target_r < 0.22) {
         let p_bias = world_pos + geom_n * max(0.012, view_depth * 0.0025);
         // Clip reflection ray end strictly in front of camera near plane in view space so clip.w > 0 always!
         // Use full 64 m world reach for rays moving away from camera so planar pools (e.g. Atrium) resolve
@@ -394,9 +436,10 @@ fn refl_trace_hiz_wrf(
                           (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
                         let thick_w = 1.0 - smoothstep(eff_thick * 0.68, eff_thick, err_d);
                         let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
-                        ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe);
-                        ssr_conf = b_xy.x * b_xy.y * thick_w;
                         ssr_dist = length(hit_world - world_pos);
+                        ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe, target_r, ssr_dist);
+                        let rough_ssr_fade = 1.0 - smoothstep(0.14, 0.22, target_r);
+                        ssr_conf = b_xy.x * b_xy.y * thick_w * rough_ssr_fade;
                       }
                     }
                   }
@@ -411,7 +454,8 @@ fn refl_trace_hiz_wrf(
       // Stage B: Off-screen / occluded miss resolution.
       // Only true mirror base lobes (r < 0.04) escalate to sparse Core8 exact triangle trace;
       // glossy clearcoats and rougher surfaces resolve smoothly via WorldRadianceField DDA.
-      let is_mirror_lobe = (target_a < ${REFL_MIRROR_EXACT_MAX_ALPHA}) && (primary_lobe == 0u);
+      // Include both base and clearcoat mirrors so crisp water/lacquer coats get exact Core8 fallback + virtual motion.
+      let is_mirror_lobe = target_a < ${REFL_MIRROR_EXACT_MAX_ALPHA};
       var final_rad = ssr_rad;
       var final_dist = ssr_dist;
       var is_sky = false;
@@ -523,7 +567,7 @@ ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${WRF_COMMON_WGSL}
 ${VSM_SAMPLING_TYPES_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
-${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 6.5)}
+${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 12.0)}
 
 // Group 0: Mirror queue, indirect count (uniform), G-Buffer, raw outputs, sky IBL
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -590,8 +634,8 @@ fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3
     let info = wrf_cascade_info(c);
     let s = info.w;
     let invS = 1.0 / s;
-    let offsets = array<f32, 3>(-0.05, -0.55, 0.25);
-    for (var k = 0u; k < 3u; k++) {
+    let offsets = array<f32, 4>(-0.05, 0.25, -0.50, 0.65);
+    for (var k = 0u; k < 4u; k++) {
       let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) * invS;
       let vi = vec3i(floor(rel));
       if (vi.x >= 0 && vi.x < i32(WRF_DIM_X) && vi.y >= 0 && vi.y < i32(WRF_DIM_Y) && vi.z >= 0 && vi.z < i32(WRF_DIM_Z)) {
@@ -692,7 +736,7 @@ fn refl_mirror_exact(
   let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
 
   // Stripped opaque-only Core8 CWBVH-8 closest-hit traversal.
-  let hit = mrr_trace_opaque_closest(ro, rd, 32.0, lid);
+  let hit = mrr_trace_opaque_closest(ro, rd, 40.0, lid);
   let hit_ok = hit.y < 0xfffffffeu;
 
   var rad_2020 = vec3f(0.0);
@@ -787,9 +831,13 @@ fn refl_mirror_exact(
       if (bd[0].x >= 0.0) {
         indirect_rad = bd[0];
         // Add local lights when scene has punctual/area lights (wrf_params.ctrl.w > 0), excluding exact sun & emissive.
+        // Only strip leaked voxel sun on shadow boundaries when wrf_direct actually carries sun-scale energy;
+        // never wipe out genuine spotlights/area lights on shadowed sun-facing walls!
         if (wrf_params.ctrl.w > 0u) {
           let non_em_dir = max(bd[1] - emissive, vec3f(0.0));
-          let local_est = max(non_em_dir - sun_max * select(sun_vis, 1.0, sun_vis < 0.1 && ndl > 0.0), vec3f(0.0));
+          let sun_leak = sun_vis < 0.05 && ndl > 0.0 && all(non_em_dir >= sun_max * 0.72);
+          let sun_sub = select(sun_exact, sun_max, sun_leak);
+          let local_est = max(non_em_dir - sun_sub, vec3f(0.0));
           indirect_rad += local_est;
         }
       } else {

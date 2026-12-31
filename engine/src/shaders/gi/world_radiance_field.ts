@@ -510,12 +510,17 @@ fn wrf_stamp_hit(c: u32, pHit: vec3f, nOut: vec3f, albedo: vec3f, roughness: f32
     return;
   }
   let vIdx = wrf_voxel_index(c, u32(vi.x), u32(vi.y), u32(vi.z));
-  let packedAlb = pack4x8unorm(vec4f(clamp(albedo, vec3f(0.0), vec3f(1.0)), clamp(roughness, 0.0, 1.0)));
+  // Alpha 0.25 marks untextured fallback albedo from voxelizer; wrf_inject_gbuf writes alpha 1.0 (255u).
+  // Preserve already-stamped textured albedos across world-aligned cascade shifts!
+  let packedAlb = pack4x8unorm(vec4f(clamp(albedo, vec3f(0.0), vec3f(1.0)), 0.25));
   var faceMask = WRF_SOLID_BIT;
   for (var f = 0u; f < 6u; f++) {
     if (dot(wrf_face_normal(f), nOut) > 0.30) {
       faceMask |= (1u << f);
-      wrf_albedo[vIdx * 6u + f] = packedAlb;
+      let fIdx = vIdx * 6u + f;
+      if ((wrf_albedo[fIdx] >> 24u) < 200u) {
+        wrf_albedo[fIdx] = packedAlb;
+      }
     }
   }
   // Ensure at least the dominant cardinal face is stamped.
@@ -530,7 +535,10 @@ fn wrf_stamp_hit(c: u32, pHit: vec3f, nOut: vec3f, albedo: vec3f, roughness: f32
       df = select(5u, 4u, nOut.z >= 0.0);
     }
     faceMask |= (1u << df);
-    wrf_albedo[vIdx * 6u + df] = packedAlb;
+    let fIdx = vIdx * 6u + df;
+    if ((wrf_albedo[fIdx] >> 24u) < 200u) {
+      wrf_albedo[fIdx] = packedAlb;
+    }
   }
   atomicOr(&wrf_occ[vIdx], faceMask);
   if (any(emissive > vec3f(1.0e-4))) {
@@ -599,9 +607,12 @@ fn wrf_voxelize(
 
   // Voxelize strictly opaque geometry (mask = 1u): skips massive alpha-tested foliage clouds
   // (10x faster voxelization on Barcelona trees) and prevents alpha cutouts from sealing openings solid.
+  // Use up to 16 surface layers so multi-row interiors (Classroom desks/blinds) and deep atriums
+  // (behind kinetic sculptures) never exhaust layers before reaching sunlit walls/window portals.
   let opaqueMask = 1u;
   var tCur = 0.0;
-  for (var layer = 0u; layer < 4u; layer++) {
+  let layerStep = max(0.006, s * 0.02);
+  for (var layer = 0u; layer < 16u; layer++) {
     if (tCur >= tMax) {
       break;
     }
@@ -619,7 +630,7 @@ fn wrf_voxelize(
     let bestOrigLane = triIdx & 127u;
     let hitTri = shi_core_load_cluster_tri(bestClusterIdx, bestOrigLane);
     if (!hitTri.valid) {
-      tCur = hitT + 0.005;
+      tCur = hitT + layerStep;
       continue;
     }
     let ordFlags = shi_inst_flags(ord);
@@ -654,7 +665,66 @@ fn wrf_voxelize(
       let pHit = ro + rd * hitT;
       wrf_stamp_hit(c, pHit, nOut, albedo, roughness, emissive);
     }
-    tCur = hitT + 0.005;
+    tCur = hitT + layerStep;
+  }
+}
+`;
+}
+
+/**
+ * Pass W0-Shift: World-aligned cascade reprojection before revoxelizing a shifted cascade.
+ * Shifts overlapping voxels of BOTH `totalRadiance` and `albedo` by (newOrigin - oldOrigin)
+ * and zeroes newly-entered border slices so camera motion never teleports stale GI radiance
+ * or wipes screen-refined textured albedos.
+ */
+export function wrfShiftCascadeWgsl(): string {
+  return /* wgsl */ `
+${WRF_COMMON_WGSL}
+
+@group(0) @binding(0) var<uniform> wrf_params: WrfParams;
+@group(0) @binding(1) var<storage, read> src_total: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_total: array<u32>;
+@group(0) @binding(3) var<storage, read> src_albedo: array<u32>;
+@group(0) @binding(4) var<storage, read_write> dst_albedo: array<u32>;
+
+@compute @workgroup_size(64)
+fn wrf_shift_cascade(@builtin(global_invocation_id) gid: vec3u) {
+  let localIdx = gid.x;
+  if (localIdx >= WRF_CASCADE_VOXELS) {
+    return;
+  }
+  let c = wrf_params.pad0.x;
+  if (c >= WRF_CASCADES) {
+    return;
+  }
+  let dx = bitcast<i32>(wrf_params.pad0.y);
+  let dy = bitcast<i32>(wrf_params.pad0.z);
+  let dz = bitcast<i32>(wrf_params.pad0.w);
+
+  let vx = i32(localIdx % WRF_DIM_X);
+  let vy = i32((localIdx / WRF_DIM_X) % WRF_DIM_Y);
+  let vz = i32(localIdx / (WRF_DIM_X * WRF_DIM_Y));
+
+  let ox = vx + dx;
+  let oy = vy + dy;
+  let oz = vz + dz;
+  let dstBase = (c * WRF_CASCADE_VOXELS + localIdx) * 6u;
+
+  if (
+    ox >= 0 && ox < i32(WRF_DIM_X) &&
+    oy >= 0 && oy < i32(WRF_DIM_Y) &&
+    oz >= 0 && oz < i32(WRF_DIM_Z)
+  ) {
+    let srcBase = wrf_voxel_index(c, u32(ox), u32(oy), u32(oz)) * 6u;
+    for (var f = 0u; f < 6u; f++) {
+      dst_total[dstBase + f] = src_total[srcBase + f];
+      dst_albedo[dstBase + f] = src_albedo[srcBase + f];
+    }
+  } else {
+    for (var f = 0u; f < 6u; f++) {
+      dst_total[dstBase + f] = 0u;
+      dst_albedo[dstBase + f] = 0u;
+    }
   }
 }
 `;
@@ -827,24 +897,32 @@ fn wrf_inject_gbuf(@builtin(global_invocation_id) gid: vec3u) {
   let linAlb = rt0.rgb * rt0.rgb;
   let worldPos = deferred_reconstruct_position(px, dims, rz, wrf_camera.view_projection_matrix_inverse);
 
-  for (var c = 0u; c < WRF_CASCADES; c++) {
-    let info = wrf_cascade_info(c);
-    let s = info.w;
-    let rel = (worldPos + vec3f(1.0e-4) - info.xyz) / s;
-    let vi = vec3i(floor(rel));
-    if (vi.x < 0 || vi.x >= i32(WRF_DIM_X) || vi.y < 0 || vi.y >= i32(WRF_DIM_Y) || vi.z < 0 || vi.z >= i32(WRF_DIM_Z)) {
-      continue;
-    }
-    let vIdx = wrf_voxel_index(c, u32(vi.x), u32(vi.y), u32(vi.z));
-    let occ = wrf_occ[vIdx];
-    if ((occ & WRF_SOLID_BIT) == 0u) {
-      continue;
-    }
-    let packed = pack4x8unorm(vec4f(clamp(linAlb, vec3f(0.0), vec3f(0.98)), 0.8));
-    for (var f = 0u; f < 6u; f++) {
-      if ((occ & (1u << f)) != 0u && dot(wrf_face_normal(f), geoN) > 0.5) {
-        wrf_albedo[vIdx * 6u + f] = packed;
+  // Refine textured diffuse albedo ONLY in near-field Cascade 0 (0.25 m) with smooth EMA blending.
+  // Coarse cascades C1 (0.75 m) and C2 (2.25 m) aggregate multiple disparate objects per voxel;
+  // overwriting them with single-pixel screen samples causes permanent parallax darkening when
+  // camera strafes/whip-pans reveal dark clutter behind bright walls/columns.
+  let info = wrf_params.cascade0;
+  let s = info.w;
+  let rel = (worldPos + vec3f(1.0e-4) - info.xyz) / s;
+  let vi = vec3i(floor(rel));
+  if (vi.x < 0 || vi.x >= i32(WRF_DIM_X) || vi.y < 0 || vi.y >= i32(WRF_DIM_Y) || vi.z < 0 || vi.z >= i32(WRF_DIM_Z)) {
+    return;
+  }
+  let vIdx = wrf_voxel_index(0u, u32(vi.x), u32(vi.y), u32(vi.z));
+  let occ = wrf_occ[vIdx];
+  if ((occ & WRF_SOLID_BIT) == 0u) {
+    return;
+  }
+  let clampedAlb = clamp(linAlb, vec3f(0.0), vec3f(0.98));
+  for (var f = 0u; f < 6u; f++) {
+    if ((occ & (1u << f)) != 0u && dot(wrf_face_normal(f), geoN) > 0.65) {
+      let fIdx = vIdx * 6u + f;
+      let prevWord = wrf_albedo[fIdx];
+      var outAlb = clampedAlb;
+      if ((prevWord >> 24u) >= 200u) {
+        outAlb = mix(unpack4x8unorm(prevWord).rgb, clampedAlb, 0.20);
       }
+      wrf_albedo[fIdx] = pack4x8unorm(vec4f(outAlb, 1.0));
     }
   }
 }
@@ -1224,8 +1302,10 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let fpos = center + fnrm * (0.55 * s);
   let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
   let loDirect = wrf_unpack_rgb9e5(wrf_direct[faceIdx]);
-  let prevTotal = wrf_unpack_rgb9e5(wrf_total_prev[faceIdx]);
+  let rawPrevTotal = wrf_total_prev[faceIdx];
+  let prevTotal = wrf_unpack_rgb9e5(rawPrevTotal);
   let prevInd = max(prevTotal - loDirect, vec3f(0.0));
+  let effAlpha = select(alpha, 1.0, rawPrevTotal == 0u);
 
   let h0 = wrf_hash32(vIdx * 7u + f * 31u + frameSeed);
   let h1 = wrf_hash32(h0 ^ 0x9e3779b9u);
@@ -1249,7 +1329,7 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   }
   // Cosine-weighted estimator: E = pi * mean(L_in); Lambertian Lo_ind = (albedo / pi) * E = albedo * mean(L_in).
   let indNew = clamp(albedo * (radSum * 0.125), vec3f(0.0), vec3f(65000.0));
-  let indFinal = mix(prevInd, indNew, alpha);
+  let indFinal = mix(prevInd, indNew, effAlpha);
   wrf_total_cur[faceIdx] = wrf_pack_rgb9e5(loDirect + indFinal);
 }
 `;

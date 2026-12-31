@@ -12,6 +12,7 @@ import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js"
 import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
 import {
   WRF_CASCADES,
+  WRF_CASCADE_VOXELS,
   WRF_DIM_X,
   WRF_DIM_Y,
   WRF_DIM_Z,
@@ -27,6 +28,7 @@ import {
   wrfInjectDirectWgsl,
   wrfInjectGbufWgsl,
   wrfPropagateBounceWgsl,
+  wrfShiftCascadeWgsl,
   wrfVoxelizeWgsl,
 } from "../../shaders/gi/world_radiance_field.js";
 import type { GiDirtyBox } from "./GiDynamicClassifier.js";
@@ -71,6 +73,8 @@ export interface WrfReadResources {
 }
 
 interface WrfSharedPipelines {
+  readonly shiftCascade: GPUComputePipeline;
+  readonly shiftCascadeG0: GPUBindGroupLayout;
   readonly voxelize: GPUComputePipeline;
   readonly voxelizeG0: GPUBindGroupLayout;
   readonly voxelizeG1: GPUBindGroupLayout;
@@ -109,6 +113,10 @@ function compileSharedPipelines(
   let pending = sharedPipelinesCache.get(device);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
+    const shiftMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/shift-cascade",
+      code: wrfShiftCascadeWgsl(),
+    }));
     const voxMod = lazyPipelineShaderModule(device, () => ({
       label: "WRF/voxelize",
       code: wrfVoxelizeWgsl(false),
@@ -154,6 +162,7 @@ function compileSharedPipelines(
         priority
       );
     pending = Promise.all([
+      run("WRF/shiftCascade", shiftMod, "wrf_shift_cascade"),
       run("WRF/voxelize", voxMod, "wrf_voxelize"),
       run("WRF/buildMip1", mipMod, "wrf_build_mip1", mipCompactLayout),
       run("WRF/buildMip2", mipMod, "wrf_build_mip2", mipCompactLayout),
@@ -161,7 +170,9 @@ function compileSharedPipelines(
       run("WRF/finalizeArgs", mipMod, "wrf_finalize_active_args", mipCompactLayout),
       run("WRF/injectGbuf", gbufMod, "wrf_inject_gbuf"),
       run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
-    ]).then(([voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
+    ]).then(([shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
+      shiftCascade,
+      shiftCascadeG0: shiftCascade.getBindGroupLayout(0),
       voxelize,
       voxelizeG0: voxelize.getBindGroupLayout(0),
       voxelizeG1: voxelize.getBindGroupLayout(1),
@@ -497,7 +508,8 @@ export class WorldRadianceField {
     bounceAlpha: number,
     bouncePassIdx: number,
     activeCascade: number,
-    fullUpdate: boolean
+    fullUpdate: boolean,
+    shiftInfo?: readonly [number, number, number, number]
   ): void {
     this.paramsF32.fill(0);
     for (let c = 0; c < WRF_CASCADES; c++) {
@@ -535,6 +547,13 @@ export class WorldRadianceField {
     this.paramsU32[30] = (input.gbuf?.frameIndex ?? 0) >>> 0;
     this.paramsU32[31] = fullUpdate ? 1 : 0;
 
+    if (shiftInfo !== undefined) {
+      this.paramsU32[32] = shiftInfo[0] >>> 0;
+      this.paramsU32[33] = (shiftInfo[1] | 0) >>> 0;
+      this.paramsU32[34] = (shiftInfo[2] | 0) >>> 0;
+      this.paramsU32[35] = (shiftInfo[3] | 0) >>> 0;
+    }
+
     command.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, WRF_PARAMS_BYTES);
   }
 
@@ -562,11 +581,19 @@ export class WorldRadianceField {
     const hLen = fwd !== undefined ? Math.hypot(fwd[0], fwd[2]) : 0;
     const fx = hLen > 1e-4 ? fwd![0] / hLen : 0;
     const fz = hLen > 1e-4 ? fwd![2] / hLen : 0;
-    const dirtyCascades: number[] = [];
+    const dirtyCascades: Array<{
+      readonly c: number;
+      readonly canShift: boolean;
+      readonly dx: number;
+      readonly dy: number;
+      readonly dz: number;
+    }> = [];
     for (let c = 0; c < WRF_CASCADES; c++) {
       const s = WRF_VOXEL_SIZES[c]!;
       const snap = c === 1 ? 12 : c === 2 ? 8 : 4;
-      const fwdBias = c === 1 ? 16.0 : 0.0;
+      // Modest +6 m C1 forward bias reaches +30 m (covers Barcelona pavilion) while avoiding
+      // unnecessary C1 revoxelization on 36-deg whip-pans (6*sin(36deg)=3.5m < 7.65m deadband).
+      const fwdBias = c === 1 ? 6.0 : 0.0;
       const cx = input.referenceCamera[0] + fx * fwdBias;
       const cy = input.referenceCamera[1];
       const cz = input.referenceCamera[2] + fz * fwdBias;
@@ -589,8 +616,11 @@ export class WorldRadianceField {
         const nx = Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1);
         const ny = Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1);
         const nz = Math.round(cz / (snap * s)) * snap - (WRF_DIM_Z >> 1);
+        const dx = hasPrev ? nx - prev[0] : 0;
+        const dy = hasPrev ? ny - prev[1] : 0;
+        const dz = hasPrev ? nz - prev[2] : 0;
         this.cascadeOriginVoxel[c] = [nx, ny, nz];
-        dirtyCascades.push(c);
+        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap, dx, dy, dz });
       }
     }
 
@@ -632,10 +662,40 @@ export class WorldRadianceField {
           { binding: 3, resource: { buffer: this.emissiveBuf } },
         ],
       });
-      for (const c of dirtyCascades) {
+      const cFaceBytes = WRF_CASCADE_VOXELS * WRF_FACES * 4;
+      const otherPing: 0 | 1 = this.ping === 0 ? 1 : 0;
+      const shiftG0 = this.bindGroups.create(this.device, {
+        layout: this.shared.shiftCascadeG0,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuf } },
+          { binding: 1, resource: { buffer: this.totalBufs[this.ping] } },
+          { binding: 2, resource: { buffer: this.totalBufs[otherPing] } },
+          { binding: 3, resource: { buffer: this.albedoBuf } },
+          { binding: 4, resource: { buffer: this.directBuf } },
+        ],
+      });
+      for (const dirty of dirtyCascades) {
+        const { c, canShift, dx, dy, dz } = dirty;
         const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
         const occBytes = (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
         const emBytes = occBytes;
+        const cFaceOff = c * cFaceBytes;
+        if (canShift && (dx !== 0 || dy !== 0 || dz !== 0)) {
+          // Shift overlapping world voxels in both totalRadiance & textured albedo before revoxelizing!
+          this.writeParams(command, input, 1.0, 0, c, true, [c, dx, dy, dz]);
+          const shiftPass = beginNativeComputePass(command, 316, { label: `WRF/shift c${c}` });
+          shiftPass.setPipeline(this.shared.shiftCascade);
+          shiftPass.setBindGroup(0, shiftG0);
+          shiftPass.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
+          shiftPass.end();
+          command.copyBufferToBuffer(this.totalBufs[otherPing], cFaceOff, this.totalBufs[this.ping], cFaceOff, cFaceBytes);
+          command.copyBufferToBuffer(this.directBuf, cFaceOff, this.albedoBuf, cFaceOff, cFaceBytes);
+          // Clear directBuf scratch slice so stale packed albedo words never linger in inactive faces.
+          command.clearBuffer(this.directBuf, cFaceOff, cFaceBytes);
+        } else if (!canShift) {
+          command.clearBuffer(this.albedoBuf, cFaceOff, cFaceBytes);
+          command.clearBuffer(this.totalBufs[this.ping], cFaceOff, cFaceBytes);
+        }
         command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
         command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
         this.writeParams(command, input, 1.0, 0, c, true);
@@ -762,7 +822,9 @@ export class WorldRadianceField {
       entries: envEntries,
     });
 
-    const sweeps = doBootstrap ? 3 : 1;
+    // 5 bounces on one-time bootstrap converge high-albedo interiors (Atrium/Classroom) to ~95%
+    // infinite-bounce equilibrium on Frame 0 so GI never drifts brighter over the next 60 frames.
+    const sweeps = doBootstrap ? 5 : needRevoxelize ? 2 : 1;
     for (let sweep = 0; sweep < sweeps; sweep++) {
       const prevSlot: 0 | 1 = this.ping;
       const curSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;

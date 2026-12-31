@@ -574,8 +574,9 @@ export class GiRenderer {
           g3aStep.hasMacroOccluderMotion &&
           (frame.sampleFrameIndex & 15) === 0 &&
           (g3aStep.dirtyBoxes.length === 0 || this.worldField.intersectsCascade0(g3aStep.dirtyBoxes));
+        // Camera cuts, autoExposure switches, and renderScale changes (input.resetHistory) only invalidate
+        // screen-space temporal buffers — NEVER the 3D world-space radiance field or its textured albedos!
         const forceBootstrap =
-          input.resetHistory ||
           forceRevoxelize ||
           events.environment ||
           events.sunDirection ||

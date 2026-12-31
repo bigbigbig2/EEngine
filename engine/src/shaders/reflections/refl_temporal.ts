@@ -183,11 +183,16 @@ fn refl_temporal_spatial(
       var m1 = vec3f(0.0);
       var m2 = vec3f(0.0);
       var m_cnt = 0.0;
-      var filt_sum = c_rgb;
-      var filt_sky_sum = c_sky_frac;
-      var filt_w = 1.0;
       let do_spatial = !c_mirror && c_rough >= 0.08;
-      let rad_lim = select(1, 2, do_spatial && c_rough >= 0.18);
+      let rad_lim = select(1, 2, do_spatial && c_rough >= 0.16);
+      let k_rough_scale = smoothstep(0.06, 0.16, c_rough);
+      let k_decay = select(0.48, 0.22, c_rough >= 0.18);
+      let karis_strength = select(0.0, smoothstep(0.10, 0.20, c_rough) * 0.45, do_spatial);
+      let c_lum = sssr_luma(c_rgb, 1.0);
+      let c_w0 = 1.0 / (1.0 + c_lum * karis_strength);
+      var filt_sum = c_rgb * c_w0;
+      var filt_sky_sum = c_sky_frac * c_w0;
+      var filt_w = c_w0;
 
       for (var oy = -rad_lim; oy <= rad_lim; oy++) {
         for (var ox = -rad_lim; ox <= rad_lim; ox++) {
@@ -216,12 +221,13 @@ fn refl_temporal_spatial(
 
           if (do_spatial && (ox != 0 || oy != 0)) {
             let nr = refl_raw_aux_rough(na);
-            let w_r = 1.0 / (1.0 + abs(nr - c_rough) * 12.0);
+            let w_r = 1.0 / (1.0 + abs(nr - c_rough) * 10.0);
             let w_z = 1.0 / (1.0 + rel_z * 40.0);
             let w_n = nd * nd * nd * nd;
             let d2 = f32(ox * ox + oy * oy);
-            let w_k = exp(-d2 * select(0.55, 0.28, c_rough >= 0.22)) * smoothstep(0.06, 0.16, c_rough);
-            let w = w_k * w_r * w_z * w_n;
+            let w_k = exp(-d2 * k_decay) * k_rough_scale;
+            let w_karis = 1.0 / (1.0 + sssr_luma(nrgb, 1.0) * karis_strength);
+            let w = w_k * w_r * w_z * w_n * w_karis;
             filt_sum += nrgb * w;
             filt_sky_sum += refl_raw_aux_sky_frac(na) * w;
             filt_w += w;
@@ -267,12 +273,14 @@ fn refl_temporal_spatial(
         }
       }
 
-      // 3. Validate temporal history & blend in exposure-invariant Linear Rec.2020.
+      // 3. Validate temporal history via 2x2 depth+normal+lobe-gated bilinear lookup at reproj_uv
+      // (prevents foreground stepping-stone LED bleed on virtual parallax & eliminates half-res stair-stepping).
       var resolved = cur_filtered;
       var out_age = 1.0;
       var out_var = dot(std_dev, vec3f(0.299, 0.587, 0.114));
       var accepted = false;
       var reason = 1u;
+      var mirror_disagree = 0.0;
 
       if (frame.state.z != 0u && sssr_inside(reproj_uv) && prev_surf.z > 0.0) {
         let prev_surf_px = sssr_clamp(vec2i(prev_surf.xy * vec2f(frame.dimensions.xy)));
@@ -284,28 +292,61 @@ fn refl_temporal_spatial(
         let z_ok = (pz > 0.0) && (rel_pz < 0.08);
 
         if (id_ok && z_ok) {
-          let prev_w_coord = vec2u(clamp(
-            vec2i(floor(reproj_uv * vec2f(work_dims))),
-            vec2i(0),
-            work_max
-          ));
-          let prev_packed = textureLoad(prev_rad, vec2i(prev_w_coord), 0).x;
-          let prev_meta = refl_read_prev_meta(prev_w_coord, work_dims);
-          if (
-            prev_packed != REFL_RADIANCE_INVALID &&
-            refl_primary_meta_valid(prev_meta) &&
-            refl_primary_meta_lobe(prev_meta) == c_lobe
-          ) {
-            let prev_rgb_unexp = deferred_unpack_rgb9e5(prev_packed) * inv_exp_prev;
+          let f_w = reproj_uv * vec2f(work_dims) - vec2f(0.5);
+          let p00 = vec2i(floor(f_w));
+          let fr = clamp(f_w - vec2f(p00), vec2f(0.0), vec2f(1.0));
+          let z_tol_tap = select(0.12, 0.30, use_virtual);
+          let n_min_tap = select(0.75, 0.88, use_virtual);
+
+          var prev_acc = vec3f(0.0);
+          var prev_w_sum = 0.0;
+          for (var ty = 0; ty <= 1; ty++) {
+            for (var tx = 0; tx <= 1; tx++) {
+              let tc = clamp(p00 + vec2i(tx, ty), vec2i(0), work_max);
+              let pr = textureLoad(prev_rad, tc, 0);
+              if (pr.x == REFL_RADIANCE_INVALID || (pr.w & 1u) == 0u || ((pr.w >> 2u) & 3u) != c_lobe) {
+                continue;
+              }
+              let pn = deferred_oct_decode(unpack2x16snorm(pr.y));
+              if (dot(pn, c_n) < n_min_tap) {
+                continue;
+              }
+              let tap_z = bitcast<f32>(pr.z);
+              let rel_tz = abs(tap_z - prev_surf.z) / max(max(tap_z, prev_surf.z), 1.0e-5);
+              if (!(tap_z > 0.0) || rel_tz > z_tol_tap) {
+                continue;
+              }
+              let bw = select(1.0 - fr.x, fr.x, tx != 0) * select(1.0 - fr.y, fr.y, ty != 0);
+              prev_acc += deferred_unpack_rgb9e5(pr.x) * bw;
+              prev_w_sum += bw;
+            }
+          }
+
+          if (prev_w_sum > 1.0e-4) {
+            let prev_rgb_unexp = (prev_acc / prev_w_sum) * inv_exp_prev;
+            let prev_w_coord = vec2u(clamp(vec2i(round(f_w)), vec2i(0), work_max));
             let prev_h_coord = select(prev_w_coord, prev_w_coord >> vec2u(1u), rate_u == 1u);
             let prev_st = refl_read_prev_stat16(prev_h_coord, hdims);
             let mv_px = length((uv - reproj_uv) * vec2f(work_dims));
             let is_moving = smoothstep(0.15, 1.5, mv_px);
 
+            // Detect moving reflected objects on static/moving mirror surfaces (e.g. rotating armillary rings)
+            // and flush stale reflection history immediately so mirrors never leave double-image ghost trails!
+            if (c_mirror) {
+              let p_lum = sssr_luma(prev_rgb_unexp, 1.0);
+              let c_lum_f = sssr_luma(cur_filtered, 1.0);
+              let s_lum = sssr_luma(std_dev, 1.0);
+              let d_lum = abs(p_lum - c_lum_f);
+              let rel_jump = d_lum / max(max(p_lum, c_lum_f) + 0.08, 0.08);
+              if (d_lum > s_lum * 1.35 + 0.025) {
+                mirror_disagree = smoothstep(0.28, 0.65, rel_jump);
+              }
+            }
+
             // Tighter variance box for mirrors & during motion -> crisp motion, zero ghosting.
             let gamma = mix(
-              mix(1.15, 2.25, smoothstep(0.02, 0.25, c_rough)),
-              mix(0.85, 1.35, smoothstep(0.02, 0.25, c_rough)),
+              mix(0.95, 2.35, smoothstep(0.02, 0.25, c_rough)),
+              mix(0.75, 1.55, smoothstep(0.02, 0.25, c_rough)),
               is_moving
             );
             let clamp_lo = max(mean - std_dev * gamma, vec3f(0.0));
@@ -313,13 +354,15 @@ fn refl_temporal_spatial(
             let prev_clamped = clamp(prev_rgb_unexp, clamp_lo, clamp_hi);
 
             let max_age = mix(
-              mix(16.0, 28.0, smoothstep(0.02, 0.25, c_rough)),
-              mix(3.0, 6.0, smoothstep(0.02, 0.25, c_rough)),
+              mix(14.0, 32.0, smoothstep(0.02, 0.25, c_rough)),
+              mix(3.0, 8.0, smoothstep(0.02, 0.25, c_rough)),
               is_moving
             );
             out_age = min(prev_st.y + 1.0, max_age);
-            let max_w = mix(0.88 + 0.08 * frame.settings.z, 0.65, is_moving);
-            let hist_w = min(1.0 - 1.0 / max(out_age, 1.0), max_w);
+            let max_w = mix(0.88 + 0.08 * frame.settings.z, mix(0.55, 0.78, smoothstep(0.04, 0.20, c_rough)), is_moving);
+            var hist_w = min(1.0 - 1.0 / max(out_age, 1.0), max_w);
+            hist_w *= (1.0 - mirror_disagree * 0.92);
+            out_age = mix(out_age, 1.0, mirror_disagree);
             resolved = mix(cur_filtered, prev_clamped, hist_w);
             accepted = true;
             reason = select(6u, 7u, use_virtual);
@@ -349,7 +392,7 @@ fn refl_temporal_spatial(
 
       if (is_half_owner && all(h_xy < hdims)) {
         let dominance = select(0.0, 0.98, c_mirror && use_virtual);
-        let react = select(0.0, 0.35, !accepted);
+        let react = max(select(0.0, 0.35, !accepted), mirror_disagree * 0.78);
         textureStore(out_vmotion, vec2i(h_xy), vec4f(virt_mv, dominance, react));
       }
 

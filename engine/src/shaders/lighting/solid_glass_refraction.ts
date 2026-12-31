@@ -442,6 +442,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // 2. Physical Transmission / Refraction (Thin Glass vs Submerged Water vs Solid Glass Slab/Lens)
   var trans_rad = vec3f(0.0);
   var internal_refl_extra = 0.0;
+  var refract_target_pos = p_entry;
+  var glass_curved = 0.0;
   let op_rz = textureLoad(opaque_depth, px, 0);
   let has_op_bg = op_rz > 0.0 && op_rz < g_rz;
   let p_op = select(p_entry - v_dir * 40.0, glass_reconstruct_world(pixel, dims, op_rz), has_op_bg);
@@ -538,12 +540,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let nb = select(nb_raw, -nb_raw, dot(nb_raw, v_dir) < 0.0);
       let surf_curv = select(0.0, length(n1 - nr), has_r) + select(0.0, length(n1 - nb), has_b);
       let curved = smoothstep(0.004, 0.025, surf_curv);
+      glass_curved = curved;
 
       let slab_d = min(raw_slab, max(d_bg * 0.92, 0.02));
       let p_exit = p_entry + t1 * slab_d;
       // Flat slab exits parallel to -v_dir with exact Snell lateral shift; curved lenses deflect along t1.
       let dir_exit = normalize(mix(-v_dir, t1, curved * 0.75));
       let p_target = p_exit + dir_exit * max(d_bg - slab_d, 0.35);
+      refract_target_pos = p_target;
       let clip_t = params.view_proj * vec4f(p_target, 1.0);
       let uv_g = select(
         (vec2f(pixel) + vec2f(0.5)) / dims_f,
@@ -596,12 +600,27 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let prev_valid = prev_clip.w > 1.0e-4;
       let prev_uv = select(curr_uv, vec2f((prev_clip.x / prev_clip.w) * 0.5 + 0.5, 0.5 - (prev_clip.y / prev_clip.w) * 0.5), prev_valid);
       let v_surf = curr_uv - prev_uv;
-      let out_vm = select(
-        vec4f(v_surf, select(0.0, 0.6, prev_valid), clamp(0.25 + 0.25 * r_front, 0.0, 0.55)),
-        vec4f(0.0, 0.0, 0.0, 0.15 * r_front),
-        is_thin
-      );
-      textureStore(optical_vmotion_out, vec2i(hp_vm), out_vm);
+
+      // Dominant optical correspondence: smooth slab transmission tracks refracted target p_target,
+      // while high-Fresnel reflections & thin glass reflections track front surface p_entry.
+      // Passing dominance >= 0.96 lets TAA/TSR super-sample glass cleanly instead of smearing background MV!
+      var opt_mv = v_surf;
+      var opt_dom = select(0.0, 0.96, prev_valid && (r_front > 0.14 || !is_thin));
+      var opt_react = clamp(0.18 + 0.25 * r_front, 0.0, 0.45);
+      if (!is_thin && glass_curved < 0.45 && r_front < 0.35) {
+        let prev_ref_clip = params.prev_view_proj * vec4f(refract_target_pos, 1.0);
+        if (prev_ref_clip.w > 1.0e-4) {
+          let prev_ref_uv = vec2f((prev_ref_clip.x / prev_ref_clip.w) * 0.5 + 0.5, 0.5 - (prev_ref_clip.y / prev_ref_clip.w) * 0.5);
+          opt_mv = curr_uv - prev_ref_uv;
+          opt_dom = 0.96;
+          opt_react = clamp(0.15 + 0.20 * r_front, 0.0, 0.38);
+        }
+      } else if (!is_thin && glass_curved >= 0.45) {
+        // Curved magnifying crystal lens: keep glass surface MV with moderate reactivity so static/slow
+        // TSR super-samples the sphere cleanly without blocky passthrough while fast pans stay crisp.
+        opt_react = 0.42;
+      }
+      textureStore(optical_vmotion_out, vec2i(hp_vm), vec4f(opt_mv, opt_dom, opt_react));
     }
   }
 
