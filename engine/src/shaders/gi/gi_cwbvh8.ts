@@ -6986,11 +6986,14 @@ fn rfr_trace_with_alpha_candidate(
         let hitRef = (clusterIdx << 7u) | origLane;
         let key = vec3u(bitcast<u32>(triHit.x), curOrdinal, hitRef);
         if (${canonicalOrdinary?"any(after!=vec3u(0))&&":""}!rfr_key_less(after, key) ${canonicalOrdinary?"":"|| (!anyHit && !rfr_key_less(key, best.key))"}) { continue; }
-        let origTri = shi_core_cluster_orig_tri(clusterIdx, origLane);
-        if (origTri == 0xffffffffu) {
-          truncated = true;
-          unresT = min(unresT, triHit.x);
-          continue;
+        var origTri = 0u;
+        if (${canonicalOrdinary || withAlphaCandidateHit ? "true" : "curIsAlpha"}) {
+          origTri = shi_core_cluster_orig_tri(clusterIdx, origLane);
+          if (origTri == 0xffffffffu) {
+            truncated = true;
+            unresT = min(unresT, triHit.x);
+            continue;
+          }
         }
         ${canonicalOrdinary?`// Same actual source tie as the standalone watertight closest query.
         if !anyHit&&(key.x>best.key.x||(key.x==best.key.x&&(key.y>best.key.y||(key.y==best.key.y&&origTri>=best.originalPrimitive)))){continue;}
@@ -7213,11 +7216,17 @@ fn rfr_trace_compact(
   return rfr_pack_compact(result, tMaxIn);
 }
 
-fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8RefractHit {
+fn rfr_decode_hit_with_bary_opts(
+  compact: vec4u,
+  rayDir: vec3f,
+  rawBary: vec2f,
+  needOrigTri: bool,
+  needSmoothNormal: bool
+) -> GiCwbvh8RefractHit {
   let hitFound = compact.y < 0xfffffffeu;
   let bestOrdinal = compact.y;
   let bestTriIdx = compact.z;
-  let bestBaryUV=rawBary;
+  let bestBaryUV = rawBary;
   var result: GiCwbvh8RefractHit;
   result.hit = hitFound;
   result.escaped = compact.y == 0xffffffffu;
@@ -7261,14 +7270,21 @@ fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8R
     let bestClusterIdx = bestTriIdx >> 7u;
     let bestOrigLane = bestTriIdx & 127u;
     let hitTri = shi_core_load_cluster_tri(bestClusterIdx, bestOrigLane);
-    let origTri = shi_core_cluster_orig_tri(bestClusterIdx, bestOrigLane);
-    if (!hitTri.valid || origTri == 0xffffffffu) {
+    if (!hitTri.valid) {
       result.hit = false;
       result.escaped = false;
       return result;
     }
+    if (needOrigTri) {
+      let origTri = shi_core_cluster_orig_tri(bestClusterIdx, bestOrigLane);
+      if (origTri == 0xffffffffu) {
+        result.hit = false;
+        result.escaped = false;
+        return result;
+      }
+      result.origTriIdx = origTri;
+    }
     result.matSlot = shi_inst_mat_slot(ord);
-    result.origTriIdx = origTri;
     let ht0 = hitTri.v0;
     let he1 = hitTri.v1 - ht0;
     let he2 = hitTri.v2 - ht0;
@@ -7285,7 +7301,7 @@ fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8R
     result.worldGeomNormal = select(vec3f(0.0, 1.0, 0.0), wgn * inverseSqrt(wgLen2), wgLen2 > 1.0e-18);
     result.worldNormal = result.worldGeomNormal;
 
-    if (shi_core_cfg.counts.w > 0u) {
+    if (needSmoothNormal && shi_core_cfg.counts.w > 0u) {
       let localSmooth = shi_core_v5_cluster_smooth_normal(
         shi_core_meta_base(),
         bestClusterIdx,
@@ -7334,6 +7350,14 @@ fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8R
     result.frontFacing = isDoubleSided || dot(result.worldGeomNormal, rayDir) <= 0.0;
   }
   return result;
+}
+
+fn rfr_decode_hit_with_bary(compact:vec4u,rayDir:vec3f,rawBary:vec2f)->GiCwbvh8RefractHit {
+  return rfr_decode_hit_with_bary_opts(compact, rayDir, rawBary, true, true);
+}
+
+fn rfr_decode_compact_hit_fast(compact: vec4u, rayDir: vec3f, needSmoothNormal: bool) -> GiCwbvh8RefractHit {
+  return rfr_decode_hit_with_bary_opts(compact, rayDir, unpack2x16unorm(compact.w), false, needSmoothNormal);
 }
 
 fn rfr_decode_compact_hit(compact:vec4u,rayDir:vec3f)->GiCwbvh8RefractHit{

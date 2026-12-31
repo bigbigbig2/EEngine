@@ -183,6 +183,7 @@ export interface HybridReflectionsFrameInput {
   readonly camera: HybridReflectionsCamera;
   readonly settings: ScreenSpaceReflectionsSettings;
   readonly reset?: boolean;
+  readonly sceneStaticKey?: string;
   readonly diagnostic?: {
     readonly mode: SssrDiagnosticMode;
     readonly buffer: GPUBuffer;
@@ -253,6 +254,8 @@ interface PendingFrame {
   readonly historyKey: string;
   readonly historyWorldQuery: GiSceneQuery | null;
   readonly historyWorldEpochs: string;
+  readonly sceneStaticKey: string | undefined;
+  readonly staticFrames: number;
   readonly maxAlpha: number;
   readonly strength: number;
   readonly frameTag: number;
@@ -427,6 +430,8 @@ export class HybridReflectionsRuntime {
   private historyKey = "";
   private historyWorldQuery: GiSceneQuery | null = null;
   private historyWorldEpochs = "";
+  private lastSceneStaticKey: string | undefined = undefined;
+  private staticFrames = 0;
   private invalid = true;
   private lastFence: Promise<void> | null = null;
   private retiredBytes = 0;
@@ -1338,6 +1343,23 @@ export class HybridReflectionsRuntime {
       historyWorldEpochs === this.historyWorldEpochs;
     const frameTag = ((this.submittedPhase % 4095) + 1) >>> 0;
     const prevFrameTag = historyValid ? this.lastCommittedTag : 0;
+    let cameraStatic = historyValid;
+    if (cameraStatic) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs((this.previousView[i] ?? 0) - (input.camera.view[i] ?? 0)) > 1e-5) {
+          cameraStatic = false;
+          break;
+        }
+      }
+    }
+    const staticFrames =
+      cameraStatic &&
+      input.sceneStaticKey !== undefined &&
+      input.sceneStaticKey === this.lastSceneStaticKey &&
+      input.diagnostic === undefined &&
+      input.capture === undefined
+        ? Math.min(this.staticFrames + 1, 1024)
+        : 0;
     const pending: PendingFrame = {
       input,
       set,
@@ -1346,6 +1368,8 @@ export class HybridReflectionsRuntime {
       historyKey,
       historyWorldQuery,
       historyWorldEpochs,
+      sceneStaticKey: input.sceneStaticKey,
+      staticFrames,
       maxAlpha,
       strength: settings.strength,
       frameTag,
@@ -1500,8 +1524,16 @@ export class HybridReflectionsRuntime {
       ],
       4
     );
+    const staticHoldEnabled =
+      historyValid &&
+      pending.staticFrames >= 4 &&
+      input.diagnostic === undefined &&
+      input.capture === undefined;
+    const hasReflectionLobesTex =
+      input.gbufReflectionLobes !== null && input.gbufReflectionLobes.width > 1;
+    const stateFlags = ((staticHoldEnabled ? 1 : 0) | (hasReflectionLobesTex ? 2 : 0)) >>> 0;
     uints.set(
-      [this.submittedPhase, 0, Number(historyValid), diagCode],
+      [this.submittedPhase, stateFlags, Number(historyValid), diagCode],
       8
     );
     uints.set(
@@ -2400,7 +2432,15 @@ export class HybridReflectionsRuntime {
     }
 
     let secFiltered = false;
-    if (input.allowCoat && runAtrous && !pending.revertAtrousClearcoat && secAtrous1Pipe && secAtrous2Pipe && secAtrous3Pipe) {
+    if (
+      input.allowCoat &&
+      coatTilesUpper > 0 &&
+      runAtrous &&
+      !pending.revertAtrousClearcoat &&
+      secAtrous1Pipe &&
+      secAtrous2Pipe &&
+      secAtrous3Pipe
+    ) {
       // All ray consumers are finished. hitWorkBuf has at least 8 bytes per trace pixel for
       // two distinct u32 filter planes, and L3 publishes into the retired direction plane.
       const secG0 = this.groups.create(this.device, {
@@ -2492,6 +2532,8 @@ export class HybridReflectionsRuntime {
     this.historyKey = pending.historyKey;
     this.historyWorldQuery = pending.historyWorldQuery;
     this.historyWorldEpochs = pending.historyWorldEpochs;
+    this.lastSceneStaticKey = pending.sceneStaticKey;
+    this.staticFrames = pending.staticFrames;
     // Prepared epochs describe the dispatched product.
     this.submittedPhase = (this.submittedPhase + 1) >>> 0;
     this.lastCommittedTag = pending.frameTag;
@@ -2529,6 +2571,8 @@ export class HybridReflectionsRuntime {
     this.readIndex = 0;
     this.submittedPhase = 0;
     this.lastCommittedTag = 0;
+    this.lastSceneStaticKey = undefined;
+    this.staticFrames = 0;
   }
 
   releaseHistory(): void {

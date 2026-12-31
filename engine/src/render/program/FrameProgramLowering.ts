@@ -2440,6 +2440,11 @@ function compileSceneGraph(
               },
               settings: frame.screenSpaceReflections,
               reset: frame.reflectionReset,
+              sceneStaticKey:
+                !frame.hasMovingInstances &&
+                frame.view.environment.scene.physical_environment.weather.snapshot().enabled !== true
+                  ? `${frame.sceneRevision}/${frame.instanceRevision}/${frame.runtime.shadingPublication.revision}/${frame.view.environment.scene.physical_environment.celestialRevision}`
+                  : undefined,
               diagnostic,
               capture:
                 reflectionCapture < 0

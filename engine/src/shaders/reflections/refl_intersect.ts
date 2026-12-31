@@ -98,7 +98,7 @@ fn refl_sharc_find_cell(cell: vec3i, axis: u32, lod: u32) -> i32 {
   let primary = seed % REFL_SHARC_PRECISE;
   let axisLodMeta = (axis & 7u) | ((lod & 7u) << 3u);
   let geomLen = arrayLength(&refl_sharc_geometry);
-  for (var probe = 0u; probe < 4u; probe++) {
+  for (var probe = 0u; probe < 2u; probe++) {
     let slot = REFL_SHARC_ATLAS + (primary + probe) % REFL_SHARC_PRECISE;
     let existing = refl_sharc_keys[slot];
     if (existing == ${GI_SURFACE_CACHE_KEY_EMPTY}u) {
@@ -132,7 +132,11 @@ fn refl_sharc_find_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
   let nAxis = min(axis >> 1u, 2u);
   let posN = select(select(posCell.z, posCell.y, nAxis == 1u), posCell.x, nAxis == 0u);
   let n0 = i32(floor(posN));
-  let nAlt = n0 + select(1, -1, (posN - f32(n0)) < 0.5);
+  let fracN = posN - f32(n0);
+  if (abs(fracN - 0.5) <= 0.25) {
+    return -1;
+  }
+  let nAlt = n0 + select(1, -1, fracN < 0.5);
   let altCell = select(
     select(vec3i(baseCell.x, baseCell.y, nAlt), vec3i(baseCell.x, nAlt, baseCell.z), nAxis == 1u),
     vec3i(nAlt, baseCell.y, baseCell.z),
@@ -495,9 +499,20 @@ fn sssr_read_mrt_candidate(pixel: vec2u, revert_sec_narrow: bool) -> SssrCandida
     return c;
   }
   let mapped_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let base_n = sssr_read_independent_lobe(pixel,mapped_n).normal;
+  let has_lobes_tex = (frame.state.y & 2u) != 0u;
+  var lobes_xy = vec2u(0u);
+  if (has_lobes_tex) {
+    lobes_xy = sssr_load_lobes(pixel);
+  }
+  let base_n = sssr_decode_independent_lobe(lobes_xy, mapped_n).normal;
   if (has_coat_flag) {
-    let coat = sssr_read_coat_lobe(pixel, rt2.y, mapped_n);
+    var coat: SssrCoatLobe;
+    if (deferred_is_water_coat(rt2.y)) {
+      let water = deferred_decode_water_coat(rt2.y);
+      coat = SssrCoatLobe(mapped_n, water.y, water.x, false);
+    } else {
+      coat = sssr_unpack_coat(lobes_xy, mapped_n);
+    }
     base_r = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(pixel), 0).a);
     base_alpha = base_r * base_r;
     if (!coat.pending && coat.weight > 0.0) {
@@ -683,39 +698,57 @@ fn main(
     }
   }
 
+  let tile_hold_phase = ((frame.state.x >> 2u) ^ frame.state.x) & 3u;
+  let static_hold_skip =
+    in_bounds &&
+    chosen.eligible &&
+    !chosen.dual_sharp &&
+    (frame.state.y & 1u) != 0u &&
+    frame.state.z != 0u &&
+    frame.state.w == 0u &&
+    (((group.x & 1u) | ((group.y & 1u) << 1u)) != tile_hold_phase);
   let classify_checker_skip =
+    (frame.state.y & 1u) == 0u &&
     in_bounds &&
     chosen.eligible &&
     !chosen.dual_sharp &&
     frame.state.z != 0u &&
     frame.state.w == 0u &&
     frame.settings.x <= 0.095 &&
-    chosen.alpha >= 0.0196 &&
+    chosen.alpha >= 0.0064 &&
     (((trace_xy.x ^ trace_xy.y ^ frame.state.x) & 1u) != 0u);
-  if (classify_checker_skip) {
+  if (static_hold_skip) {
+    raw_and_aux[trace_idx] = vec2u(REFL_RADIANCE_INVALID, (chosen_sub & 3u) | (1u << 18u));
+  } else if (classify_checker_skip) {
     raw_and_aux[trace_idx] = vec2u(REFL_RADIANCE_INVALID, 0u);
   }
-  if (in_bounds && chosen.eligible && !classify_checker_skip) {
+  if (in_bounds && chosen.eligible && !static_hold_skip && !classify_checker_skip) {
     let view_normal = sssr_normalize((frame.view * vec4f(chosen.normal, 0.0)).xyz);
     let bn_p = chosen_pixel & vec2u(127u);
     let bn_idx = bn_p.y * 128u + bn_p.x;
     let rnd = refl_blue_noise_from_word(noise_tables[bn_idx >> 1u], bn_idx, frame.state.x);
     var reflected_view: vec3f;
     var used_aniso = false;
-    var sample_valid=true;
-    let kind=sssr_read_independent_lobe(chosen_pixel,chosen.normal).kind;
-    if(chosen.lobe==0u && (kind==1u||kind==2u)){
-      let q=refl_independent_sample(kind,sssr_normalize(view_origin),view_normal,chosen.alpha,chosen_pixel,frame.state.x);
-      reflected_view=q.xyz;
-      sample_valid=q.w>0.0;
-      used_aniso=true;
-    }
-    if (chosen.lobe == 0u && !used_aniso) {
-      let aniso = sssr_read_anisotropy(chosen_pixel);
-      if (aniso.strength > 1.0e-3) {
-        let view_t = sssr_normalize((frame.view * vec4f(aniso.tangent, 0.0)).xyz);
-        reflected_view = sssr_reflection_aniso(sssr_normalize(view_origin), view_normal, view_t, chosen.alpha, aniso.strength, rnd);
+    var sample_valid = true;
+    let has_lobes_tex = (frame.state.y & 2u) != 0u;
+    if (chosen.lobe == 0u && has_lobes_tex) {
+      let lobes_xy = sssr_load_lobes(chosen_pixel);
+      let kind = sssr_decode_independent_lobe(lobes_xy, chosen.normal).kind;
+      if (kind == 1u || kind == 2u) {
+        let q = refl_independent_sample(kind, sssr_normalize(view_origin), view_normal, chosen.alpha, chosen_pixel, frame.state.x);
+        reflected_view = q.xyz;
+        sample_valid = q.w > 0.0;
         used_aniso = true;
+      } else {
+        let aniso_strength = unpack4x8unorm(lobes_xy.y).z;
+        if (aniso_strength > 1.0e-3) {
+          let tangent = deferred_unpack_oct8(lobes_xy.y & 0xffffu);
+          let len2 = dot(tangent, tangent);
+          let aniso_t = select(vec3f(0.0), tangent * inverseSqrt(max(len2, 1.0e-12)), len2 > 1.0e-8);
+          let view_t = sssr_normalize((frame.view * vec4f(aniso_t, 0.0)).xyz);
+          reflected_view = sssr_reflection_aniso(sssr_normalize(view_origin), view_normal, view_t, chosen.alpha, aniso_strength, rnd);
+          used_aniso = true;
+        }
       }
     }
     if (!used_aniso) {
@@ -1326,23 +1359,27 @@ fn main(
     }
     let reflected_view = sssr_normalize((frame.view * vec4f(world_dir, 0.0)).xyz);
 
-    var ray_step_v = 1.0;
-    let min_z_end = min(view_origin.z * 0.5, -0.05);
-    if (view_origin.z + reflected_view.z > min_z_end && reflected_view.z > 1e-4) {
-      ray_step_v = max((min_z_end - view_origin.z) / reflected_view.z, 1e-3);
-    }
-    let ray_dir_ss = sssr_project(view_origin + reflected_view * ray_step_v, frame.projection) - origin;
-
-    let hit = sssr_march(origin, ray_dir_ss, chosen_alpha);
-    var confidence = sssr_validate(hit, uv, world_dir);
-    let distance = sssr_endpoint_length(hit, view_origin);
-    if (distance < 0.0) {
-      confidence = 0.0;
+    let world_flags = u32(frame.physical.w + 0.5);
+    let has_cwbvh8 = (world_flags & 2u) != 0u;
+    var hit = SssrHit(origin, 0u, 0u);
+    var confidence = 0.0;
+    var distance = -1.0;
+    if (!(has_cwbvh8 && reflected_view.z > 0.65)) {
+      var ray_step_v = 1.0;
+      let min_z_end = min(view_origin.z * 0.5, -0.05);
+      if (view_origin.z + reflected_view.z > min_z_end && reflected_view.z > 1e-4) {
+        ray_step_v = max((min_z_end - view_origin.z) / reflected_view.z, 1e-3);
+      }
+      let ray_dir_ss = sssr_project(view_origin + reflected_view * ray_step_v, frame.projection) - origin;
+      hit = sssr_march(origin, ray_dir_ss, chosen_alpha);
+      confidence = sssr_validate(hit, uv, world_dir);
+      distance = sssr_endpoint_length(hit, view_origin);
+      if (distance < 0.0) {
+        confidence = 0.0;
+      }
     }
 
     let hit_px = vec2i(sssr_clamp(vec2i(hit.position.xy * vec2f(frame.dimensions.xy))));
-    let world_flags = u32(frame.physical.w + 0.5);
-    let has_cwbvh8 = (world_flags & 2u) != 0u;
     let exp_cur = current_exposure[0];
 
     var shaded_inline = false;
@@ -1733,7 +1770,7 @@ ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 3.5, true, true), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1, false, 2.2, true, true, 1.5), partial)}
 
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
 @group(0) @binding(1) var<uniform> work_args: SssrIndirectWork;
@@ -1820,16 +1857,17 @@ fn main(
     let view_depth = max(-view_origin.z, 0.1);
     ray_o = world_origin + geom_normal * max(0.004, view_depth * 0.0012);
   }
-  // Physically-grounded GGX ray-cone cluster LOD: preserve exact triangles out to 3.5 m on sharp mirrors
-  // (r <= 0.08), smoothly transitioning to cluster/instance proxy LOD for wide glossy cones (r >= 0.20).
-  let gloss_t = smoothstep(0.0064, 0.0484, chosen_alpha);
-  rfr_cone_lod_min_t = mix(3.5, 0.75, gloss_t);
+  // Physically-grounded GGX ray-cone cluster LOD: preserve exact triangles out to 2.2 m on sharp mirrors
+  // (r <= 0.05), smoothly transitioning to cluster/instance proxy LOD for wide glossy cones (r >= 0.18).
+  let gloss_t = smoothstep(0.0025, 0.0324, chosen_alpha);
+  rfr_cone_lod_min_t = mix(2.2, 0.40, gloss_t);
   rfr_cone_lod_inst_ratio = mix(0.42, 0.68, gloss_t);
   rfr_cone_lod_leaf_ratio = mix(0.45, 0.72, gloss_t);
   let compact_hit = rfr_trace_compact(ray_o, world_dir, 0.004, 1.0e30, 3u, 0xffffffffu, false, false, false, lane);
   let alpha_f16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
   if (compact_hit.y < 0xfffffffeu) {
-    let hit = rfr_decode_compact_hit(compact_hit, world_dir);
+    let need_smooth = chosen_alpha < 0.0036 && bitcast<f32>(compact_hit.x) < 2.5;
+    let hit = rfr_decode_compact_hit_fast(compact_hit, world_dir, need_smooth);
     let n_hit = select(hit.worldNormal, -hit.worldNormal, dot(hit.worldNormal, world_dir) > 0.0);
     let mat_slot = shi_inst_mat_slot(compact_hit.y);
     world_hits_out[i] = vec4u(
@@ -1985,7 +2023,7 @@ fn main(
     let uv = sssr_uv(vec2i(chosen_pixel));
     let view_origin = sssr_unproject(vec3f(uv, chosen_z), frame.inv_projection);
     world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-    var need_rt2 = wh.y < 0xfffffffeu;
+    ray_o = world_origin;
     if (!is_secondary) {
       world_dir = deferred_oct_decode(unpack2x16snorm(raw_and_aux[trace_idx].x));
     } else {
@@ -2007,17 +2045,7 @@ fn main(
         let base_vn = sssr_normalize((frame.view * vec4f(chosen_normal, 0.0)).xyz);
         let rv = reflect(sssr_normalize(view_origin), base_vn);
         world_dir = sssr_normalize((frame.inv_view * vec4f(rv, 0.0)).xyz);
-        let geom_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-        let view_depth = max(-view_origin.z, 0.1);
-        ray_o = world_origin + geom_normal * max(0.004, view_depth * 0.0012);
-        need_rt2 = false;
       }
-    }
-    if (need_rt2) {
-      let rt2_y = textureLoad(gbuf_rt2, vec2i(chosen_pixel), 0).y;
-      let geom_normal = deferred_unpack_oct8((rt2_y >> 8u) & 0xffffu);
-      let view_depth = max(-view_origin.z, 0.1);
-      ray_o = world_origin + geom_normal * max(0.004, view_depth * 0.0012);
     }
   }
 
@@ -2123,7 +2151,7 @@ ${REFL_SECONDARY_POOL_WGSL}
 ${REFL_CHUNK_AND_QUEUE_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 3.5, true, true), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1, false, 2.2, true, true, 1.5), partial)}
 ${giWorldEnvironmentWgsl(air)}
 ${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL + (useAnalyticFog ? FOG_ANALYTIC_HOISTED_WGSL : fogOffAxisQualifiedWgsl(rgbExtinction, directionalIncident)) : ""}
 ${REFL_SHARC_READONLY_WGSL(3, hasSharc)}

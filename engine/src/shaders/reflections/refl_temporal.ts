@@ -416,6 +416,57 @@ fn main(
     let curr_lobe = surf.lobe;
     let curr_id = textureLoad(work_identity, vec2i(full_pixel), 0).x;
 
+    // Converged static-scene 1-tap fast hold: preserves native-res exact history & endpoint source
+    // without running the 9-tap 3x3 fill, dual-motion reprojection, Fermat Jacobian, or virtual-motion math.
+    var static_held = false;
+    var ray_dist = -1.0;
+    if (
+      frame.state.z != 0u &&
+      raw_entry.x == REFL_RADIANCE_INVALID &&
+      (raw_entry.y & (1u << 18u)) != 0u &&
+      (frame.work.z & 16384u) == 0u
+    ) {
+      let sh_packed = textureLoad(history_signal, vec2i(work_xy), 0).x;
+      if (sh_packed != REFL_RADIANCE_INVALID) {
+        let sh_pm = history_stats[refl_primary_history_meta_word(work_xy, frame.work.xy, arrayLength(&history_stats))];
+        if ((sh_pm & 0x40000000u) == 0u && refl_primary_meta_valid(sh_pm) && refl_primary_meta_lobe(sh_pm) == curr_lobe) {
+          let sh_prev_px = vec2i(refl_work_to_full_pixel(work_xy, refl_primary_meta_sub(sh_pm)));
+          let sh_prev_id = textureLoad(previous_identity, sh_prev_px, 0).x;
+          if (sh_prev_id == curr_id) {
+            let sh_prev_z = textureLoad(previous_depth, sh_prev_px, 0);
+            if (sh_prev_z > 0.0 && sh_prev_z <= 1.0 && abs(sh_prev_z - surf.z) <= max(surf.z, 1.0e-6) * 0.05) {
+              let sh_curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
+              let sh_prev_full = temporal_identity_expand(sh_prev_id, seed_view.rev_control.y, seed_view.rev_control.z);
+              if (all(sh_prev_full == sh_curr_full)) {
+                let sh_exp_ratio = exp_cur / max(previous_exposure[0], 1e-20);
+                let sh_col = deferred_unpack_rgb9e5(sh_packed) * sh_exp_ratio;
+                if (sssr_finite3(sh_col) && all(abs(sh_col) <= vec3f(65000.0))) {
+                  let sh_h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
+                  let sh_h_dims = refl_half_dims();
+                  let sh_h_c = min(sh_h_xy, sh_h_dims - vec2u(1u));
+                  let sh_h_rw = (sh_h_dims.x + 1u) >> 1u;
+                  let sh_h_w = history_stats[sh_h_c.y * sh_h_rw + (sh_h_c.x >> 1u)];
+                  let sh_st = refl_unpack_stat16((sh_h_w >> ((sh_h_c.x & 1u) * 16u)) & 0xffffu);
+                  result = sh_col;
+                  result_valid = true;
+                  curr_source = refl_primary_meta_source(sh_pm);
+                  keep_exact_hist = true;
+                  accepted = true;
+                  reason = 6u;
+                  out_variance = sh_st.x;
+                  out_count = min(sh_st.y + 1.0, 63.0);
+                  out_m1 = sh_st.z;
+                  out_vmotion = vec4f(0.0);
+                  static_held = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!static_held) {
     // 2x2 intra-quad signed principal curvature kappa in LDS (0 extra texture loads) for R9 Fermat Jacobian.
     var kappa_sum = 0.0;
     var kappa_w = 0.0;
@@ -458,7 +509,7 @@ fn main(
     );
     own_traced = has_own_sample;
     var own_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(raw_entry.x), has_own_sample);
-    var ray_dist = select(-1.0, refl_aux_hit_dist(raw_entry.y), has_own_sample);
+    ray_dist = select(-1.0, refl_aux_hit_dist(raw_entry.y), has_own_sample);
     var hit_ordinal = select(0xffffffu, refl_aux_ordinal(raw_entry.y), has_own_sample);
 
     // 3x3 traced neighborhood gather (coplanar G-buffer validated) for symmetric variance box & disocclusion fill.
@@ -935,6 +986,7 @@ fn main(
       }
       if aggregateOwnCount>0u{out_count=f32(aggregateOwnCount);if (frame.work.z&32768u)!=0u{out_vmotion=vec4f(0.0);}}
     }
+    }
 
     // Current provisional RGB may be displayed/spatially reconstructed but
     // never becomes exact endpoint history or a virtual-motion proof.
@@ -990,8 +1042,27 @@ fn main(
   if (t_valid_z0) {
     if (!secondary_only) {
       let aux_z0 = raw_and_aux[refl_trace_index(t_xy_z0)];
-      let sky_f = select(0.0, refl_aux_sky_frac(aux_z0.y), aux_z0.x != REFL_RADIANCE_INVALID);
-      wg_sky_u8[lane] = u32(round(clamp(sky_f, 0.0, 1.0) * 255.0)) & 0xffu;
+      if (aux_z0.x == REFL_RADIANCE_INVALID && (aux_z0.y & (1u << 18u)) != 0u) {
+        let w_w0 = secondary_base[0];
+        let w_h0 = secondary_base[1];
+        let tiles_x0 = secondary_base[2];
+        let max_sec0 = secondary_base[3];
+        var prev_sky_u8 = 0u;
+        if (w_w0 > 0u && w_h0 > 0u) {
+          let tiles_y0 = (w_h0 + 7u) >> 3u;
+          let tiles_total0 = max(tiles_x0 * tiles_y0, 1u);
+          let sky_off0 = 4u + tiles_total0 * 2u + max_sec0 * 128u;
+          let sky_rw0 = (w_w0 + 3u) >> 2u;
+          let word_idx0 = sky_off0 + t_xy_z0.y * sky_rw0 + (t_xy_z0.x >> 2u);
+          if (word_idx0 < arrayLength(&secondary_base)) {
+            prev_sky_u8 = (secondary_base[word_idx0] >> ((t_xy_z0.x & 3u) * 8u)) & 0xffu;
+          }
+        }
+        wg_sky_u8[lane] = prev_sky_u8;
+      } else {
+        let sky_f = select(0.0, refl_aux_sky_frac(aux_z0.y), aux_z0.x != REFL_RADIANCE_INVALID);
+        wg_sky_u8[lane] = u32(round(clamp(sky_f, 0.0, 1.0) * 255.0)) & 0xffu;
+      }
     }
 
     let tiles_x = secondary_base[2];
@@ -1435,13 +1506,13 @@ fn main(
       if (surf.eligible) {
         curr_r = sqrt(max(surf.alpha, 0.0));
         let is_stoch_b2 = refl_aux_is_sdf(aux_y);
-        let uv = sssr_uv(vec2i(full_px));
-        view_pos = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
         wg_at_rad[inner_slot] = center_packed;
-        wg_at_vp[inner_slot] = view_pos;
-        wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
-        wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
         if (curr_r > 0.04 || is_stoch_b2) {
+          let uv = sssr_uv(vec2i(full_px));
+          view_pos = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
+          wg_at_vp[inner_slot] = view_pos;
+          wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
+          wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
           let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
           let h_dims = refl_half_dims();
           let h_c = min(h_xy, h_dims - vec2u(1u));
@@ -1494,6 +1565,13 @@ fn main(
   }
   let tile_filters = atomicLoad(&wg_any_filter) != 0u;
   if (tile_filters) {
+    if (valid && surf.eligible && center_packed != REFL_RADIANCE_INVALID && wg_at_meta[inner_slot] == 0u) {
+      let uv = sssr_uv(vec2i(full_px));
+      view_pos = sssr_unproject(vec3f(uv, surf.z), frame.inv_projection);
+      wg_at_vp[inner_slot] = view_pos;
+      wg_at_n[inner_slot] = pack2x16snorm(clamp(deferred_oct_encode(surf.normal), vec2f(-1.0), vec2f(1.0)));
+      wg_at_meta[inner_slot] = (u32(round(clamp(curr_r, 0.0, 1.0) * 65535.0)) & 0xffffu) | ((surf.lobe & 1u) << 16u) | (1u << 17u);
+    }
     // Cooperatively load the 36 perimeter halo pixels into 10x10 LDS once per tile (9x DRAM savings!).
     if (lane < 36u) {
       var lx = 0u;
@@ -1712,7 +1790,7 @@ fn main(
           let whip_boost = select(0.0, 1.0, cur_age < 5.0 && curr_r >= 0.045);
           let eff_cone_px = max(cone_px, whip_boost * 2.4);
           let min_cone_for_stride = f32(${stride}) * 0.75;
-          if (eff_cone_px < min_cone_for_stride) {
+          if (${level === 3 ? "(curr_r < 0.14 && cur_age >= 6.0) || " : ""}eff_cone_px < min_cone_for_stride) {
             atrous_write(pixel, center_packed);
           } else {
             let center_rgb = deferred_unpack_rgb9e5(center_packed);
