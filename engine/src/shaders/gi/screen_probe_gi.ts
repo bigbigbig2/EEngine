@@ -299,6 +299,8 @@ var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
 var<workgroup> wg_hist_any: u32;
 var<workgroup> wg_probe_valid: u32;
+var<workgroup> wg_any_trace: atomic<u32>;
+var<workgroup> wg_dda_base: vec4f;
 var<workgroup> wg_rad_sum: array<vec3f, 64>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -326,6 +328,8 @@ fn screen_probe_trace(
     if (lid == 0u) {
       wg_hist_any = 0u;
       wg_probe_valid = select(0u, 1u, probeValid);
+      atomicStore(&wg_any_trace, 0u);
+      wg_dda_base = select(vec4f(p0, 0.25), wrf_safe_dda_base(p0, n0), probeValid);
     }
     if (probeValid && !resetHist) {
       let prevClip = sp_params.prevViewProj * vec4f(p0, 1.0);
@@ -415,6 +419,18 @@ fn screen_probe_trace(
   var outNear = clamp(hNear, 0.0, 1.0);
 
   if (traceThisRay) {
+    atomicStore(&wg_any_trace, 1u);
+  }
+  if (workgroupUniformLoad(&wg_any_trace) == 0u) {
+    // Inactive 75% steady probes already carry firefly-clamped history: bypass tracing and all 6 reduction barriers!
+    let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
+    let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
+    out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(outRad, outSky));
+    out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, 1.0));
+    return;
+  }
+
+  if (traceThisRay) {
     let basis = sp_probe_basis(n0);
     let r2Idx = (sp_params.flags.x + localId.x * 7u + localId.y * 13u + pCoord.x * 3u + pCoord.y * 5u) & 31u;
     let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.88;
@@ -477,14 +493,6 @@ fn screen_probe_trace(
             skyVis = 0.0;
             radLocal = lookup.rgb;
             resolved = true;
-          } else {
-            let shortDda = wrf_trace_dda(pHit - dir * 0.12, dir, 0.0, 0.85, 0u, false, false);
-            if (shortDda.hit) {
-              nearVis = clamp(evalDist / 0.45, 0.0, 1.0);
-              skyVis = 0.0;
-              radLocal = shortDda.radiance;
-              resolved = true;
-            }
           }
         }
       }
@@ -492,9 +500,11 @@ fn screen_probe_trace(
       tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
     }
 
-    // Stage 2: Seamless 3-cascade hierarchical occupancy-mip DDA through unified WorldRadianceField.
+    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA through unified WorldRadianceField
+    // (uses workgroup-hoisted wg_dda_base so wrf_safe_dda_base runs once per probe instead of 64x!).
     if (!resolved) {
-      let ddaOrigin = wrf_safe_dda_origin(p0, n0, dir, tSafe);
+      let ddaBase = wg_dda_base;
+      let ddaOrigin = ddaBase.xyz + dir * max(0.06 * ddaBase.w, tSafe);
       let ddaHit = wrf_trace_dda(ddaOrigin, dir, 0.0, 110.0, 0u, false, false);
       if (ddaHit.hit) {
         let totalDist = ddaHit.t + tSafe;

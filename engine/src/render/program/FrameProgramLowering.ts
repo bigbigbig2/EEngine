@@ -3046,10 +3046,10 @@ function compileSceneGraph(
     if (emitOpticalVmotion) {
       opticalVirtualMotionId = solidGlassNode.create("Transparency/optical virtual motion", {
         kind: "transient_texture",
-        width: request.internalWidth,
-        height: request.internalHeight,
+        width: Math.max(1, (request.internalWidth + 1) >> 1),
+        height: Math.max(1, (request.internalHeight + 1) >> 1),
         format: "rgba16float",
-        domain: "internal-full",
+        domain: "internal-half",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
     }

@@ -239,6 +239,29 @@ function buildSunCascadeViewProj(
   return [invHalf, invHalf, invSpan];
 }
 
+function boundsContainedInSunCascade(
+  bounds: MovingShadowCasterBounds,
+  basis: { readonly r: [number, number, number]; readonly u: [number, number, number] },
+  anchorX: number,
+  anchorY: number,
+  halfExtent: number
+): boolean {
+  const cx = 0.5 * (bounds.min[0] + bounds.max[0]);
+  const cy = 0.5 * (bounds.min[1] + bounds.max[1]);
+  const cz = 0.5 * (bounds.min[2] + bounds.max[2]);
+  const ex = 0.5 * (bounds.max[0] - bounds.min[0]);
+  const ey = 0.5 * (bounds.max[1] - bounds.min[1]);
+  const ez = 0.5 * (bounds.max[2] - bounds.min[2]);
+  const lx = cx * basis.r[0] + cy * basis.r[1] + cz * basis.r[2];
+  const ly = cx * basis.u[0] + cy * basis.u[1] + cz * basis.u[2];
+  const rx = ex * Math.abs(basis.r[0]) + ey * Math.abs(basis.r[1]) + ez * Math.abs(basis.r[2]);
+  const ry = ex * Math.abs(basis.u[0]) + ey * Math.abs(basis.u[1]) + ez * Math.abs(basis.u[2]);
+  return (
+    Math.abs(lx - anchorX) + rx <= halfExtent &&
+    Math.abs(ly - anchorY) + ry <= halfExtent
+  );
+}
+
 function boundsIntersectSunCascade(
   bounds: MovingShadowCasterBounds,
   basis: { readonly r: [number, number, number]; readonly u: [number, number, number] },
@@ -276,6 +299,36 @@ function boundsIntersectSphere(
   const dy = sy - py;
   const dz = sz - pz;
   return dx * dx + dy * dy + dz * dz <= radius * radius;
+}
+
+/** Tests whether an AABB intersects a column-major Reverse-Z frustum (clip x,y in [-w, w], z in [0, w]). */
+function boundsIntersectFrustum(
+  bounds: MovingShadowCasterBounds,
+  m: Float32Array,
+  off: number
+): boolean {
+  // Column-major matrix M: row r has entries (m[off+r], m[off+4+r], m[off+8+r], m[off+12+r]).
+  const r00 = m[off + 0]!, r01 = m[off + 4]!, r02 = m[off + 8]!, r03 = m[off + 12]!;
+  const r10 = m[off + 1]!, r11 = m[off + 5]!, r12 = m[off + 9]!, r13 = m[off + 13]!;
+  const r20 = m[off + 2]!, r21 = m[off + 6]!, r22 = m[off + 10]!, r23 = m[off + 14]!;
+  const r30 = m[off + 3]!, r31 = m[off + 7]!, r32 = m[off + 11]!, r33 = m[off + 15]!;
+  const minX = bounds.min[0], minY = bounds.min[1], minZ = bounds.min[2];
+  const maxX = bounds.max[0], maxY = bounds.max[1], maxZ = bounds.max[2];
+  // 6 inward-pointing planes: w+x>=0, w-x>=0, w+y>=0, w-y>=0, z>=0 (far), w-z>=0 (near).
+  const check = (a: number, b: number, c: number, d: number): boolean => {
+    const px = a >= 0 ? maxX : minX;
+    const py = b >= 0 ? maxY : minY;
+    const pz = c >= 0 ? maxZ : minZ;
+    return a * px + b * py + c * pz + d >= 0;
+  };
+  return (
+    check(r30 + r00, r31 + r01, r32 + r02, r33 + r03) &&
+    check(r30 - r00, r31 - r01, r32 - r02, r33 - r03) &&
+    check(r30 + r10, r31 + r11, r32 + r12, r33 + r13) &&
+    check(r30 - r10, r31 - r11, r32 - r12, r33 - r13) &&
+    check(r20, r21, r22, r23) &&
+    check(r30 - r20, r31 - r21, r32 - r22, r33 - r23)
+  );
 }
 
 export class UnifiedShadowSystem {
@@ -723,13 +776,28 @@ export class UnifiedShadowSystem {
       let dynamicHit = false;
       if (inputs.hasMovingInstances) {
         if (inputs.movingCasterBounds !== null) {
-          dynamicHit = boundsIntersectSunCascade(
-            inputs.movingCasterBounds,
-            basis,
-            snapped ? Math.round(camLX / texel) * texel : cache.anchorX,
-            snapped ? Math.round(camLY / texel) * texel : cache.anchorY,
-            spec.halfExtent
-          );
+          const ax = snapped ? Math.round(camLX / texel) * texel : cache.anchorX;
+          const ay = snapped ? Math.round(camLY / texel) * texel : cache.anchorY;
+          dynamicHit = boundsIntersectSunCascade(inputs.movingCasterBounds, basis, ax, ay, spec.halfExtent);
+          // For distant coarse cascades (C2/C3), skip redundant per-frame dynamic re-raster when the
+          // moving occluder is already strictly contained inside the finer cascade ci - 1 (all shadows
+          // cast by that occluder are already sampled at higher resolution from cascade ci - 1!).
+          if (dynamicHit && ci >= 2) {
+            const prevSpec = SUN_CASCADES[ci - 1]!;
+            const prevCache = this.sunCascades[ci - 1]!;
+            if (
+              prevCache.valid &&
+              boundsContainedInSunCascade(
+                inputs.movingCasterBounds,
+                basis,
+                prevCache.anchorX,
+                prevCache.anchorY,
+                prevSpec.halfExtent * 0.85
+              )
+            ) {
+              dynamicHit = false;
+            }
+          }
         } else {
           dynamicHit = ci <= 1;
         }
@@ -942,7 +1010,8 @@ export class UnifiedShadowSystem {
       if (inputs.hasMovingInstances) {
         dynamicHit =
           inputs.movingCasterBounds === null ||
-          boundsIntersectSphere(inputs.movingCasterBounds, lx, ly, lz, range);
+          (boundsIntersectSphere(inputs.movingCasterBounds, lx, ly, lz, range) &&
+            boundsIntersectFrustum(inputs.movingCasterBounds, faceFloatsIn, base));
       }
       if (inputs.windTicked) {
         dynamicHit = true;

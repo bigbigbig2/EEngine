@@ -16,11 +16,11 @@ import {
   WRF_DIM_Y,
   WRF_DIM_Z,
   WRF_FACES,
-  WRF_MAX_ACTIVE_VOXELS,
+  WRF_MAX_ACTIVE_FACES,
   WRF_OCC_ARENA_WORDS,
   WRF_PARAMS_BYTES,
-  WRF_TOTAL_MIP1,
-  WRF_TOTAL_MIP2,
+  WRF_TOTAL_COARSE_WORDS,
+  WRF_TOTAL_MASK,
   WRF_TOTAL_VOXELS,
   WRF_VOXEL_SIZES,
   wrfBuildMipsAndCompactWgsl,
@@ -29,6 +29,7 @@ import {
   wrfPropagateBounceWgsl,
   wrfVoxelizeWgsl,
 } from "../../shaders/gi/world_radiance_field.js";
+import type { GiDirtyBox } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
 
@@ -259,7 +260,7 @@ function compilePropagatePipeline(
   return pending;
 }
 
-const ZERO_ACTIVE_ARGS = new Uint32Array([0, 1, 1, 0]);
+const ZERO_ACTIVE_ARGS = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
 
 /**
  * Unified 3-Cascade 6-Face World Radiance Field GPU owner.
@@ -328,10 +329,10 @@ export class WorldRadianceField {
       alloc("WRF/totalA", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw),
       alloc("WRF/totalB", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw),
     ];
-    this.activeVoxelsBuf = alloc("WRF/activeVoxels", (WRF_MAX_ACTIVE_VOXELS + 1) * 4, rw);
+    this.activeVoxelsBuf = alloc("WRF/activeFaces", (WRF_MAX_ACTIVE_FACES + 1) * 4, rw);
     this.activeArgsBuf = alloc(
       "WRF/activeArgs",
-      16,
+      32,
       GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
     );
 
@@ -436,8 +437,8 @@ export class WorldRadianceField {
       WRF_OCC_ARENA_WORDS * 4 +
       WRF_TOTAL_VOXELS * WRF_FACES * 4 * 4 +
       WRF_TOTAL_VOXELS * 4 +
-      (WRF_MAX_ACTIVE_VOXELS + 1) * 4 +
-      16
+      (WRF_MAX_ACTIVE_FACES + 1) * 4 +
+      32
     );
   }
 
@@ -448,6 +449,38 @@ export class WorldRadianceField {
       totalRadiance: this.totalBufs[this.ping],
       directRadiance: this.directBuf,
     };
+  }
+
+  intersectsCascade0(boxes: readonly GiDirtyBox[]): boolean {
+    if (!this.voxelizedOnce) {
+      return true;
+    }
+    const orig = this.cascadeOriginVoxel[0]!;
+    if (!Number.isFinite(orig[0])) {
+      return true;
+    }
+    const s = WRF_VOXEL_SIZES[0]!;
+    const margin = 0.5;
+    const cMinX = orig[0] * s - margin;
+    const cMinY = orig[1] * s - margin;
+    const cMinZ = orig[2] * s - margin;
+    const cMaxX = (orig[0] + WRF_DIM_X) * s + margin;
+    const cMaxY = (orig[1] + WRF_DIM_Y) * s + margin;
+    const cMaxZ = (orig[2] + WRF_DIM_Z) * s + margin;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i]!;
+      if (
+        b.max[0] >= cMinX &&
+        b.min[0] <= cMaxX &&
+        b.max[1] >= cMinY &&
+        b.min[1] <= cMaxY &&
+        b.max[2] >= cMinZ &&
+        b.min[2] <= cMaxZ
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   requestFullReset(): void {
@@ -633,9 +666,9 @@ export class WorldRadianceField {
       const mipPass = beginNativeComputePass(command, 316, { label: "WRF/mips & compact" });
       mipPass.setBindGroup(0, mipG0);
       mipPass.setPipeline(this.shared.buildMip1);
-      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MIP1 / 64));
+      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MASK / 64));
       mipPass.setPipeline(this.shared.buildMip2);
-      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MIP2 / 64));
+      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_COARSE_WORDS / 64));
       mipPass.setPipeline(this.shared.compactActive);
       mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_VOXELS / 64));
       mipPass.setPipeline(this.shared.finalizeArgs);
@@ -693,11 +726,12 @@ export class WorldRadianceField {
         { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmCompareSampler },
       ],
     });
+    const activeArgsOffset = fullDirectBounce ? 0 : 16;
     const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
     dirPass.setPipeline(this.shared.injectDirect);
     dirPass.setBindGroup(0, dirG0);
     dirPass.setBindGroup(1, dirG1);
-    dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, 0);
+    dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
     dirPass.end();
 
     if (doBootstrap) {
@@ -705,7 +739,7 @@ export class WorldRadianceField {
       command.copyBufferToBuffer(this.directBuf, 0, this.totalBufs[this.ping], 0, this.directBuf.size);
     }
 
-    // 5. Multi-Bounce propagation (3 sweeps on F0/bootstrap -> instant 3-bounce GI; 1 sweep steady!).
+    // 5. Multi-Bounce propagation (3 sweeps on F0/bootstrap; 1 quarter-slice active-face sweep steady with L1-cached SRV!).
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
     const envEntries: GPUBindGroupEntry[] =
       physical && input.physical !== null
@@ -732,6 +766,10 @@ export class WorldRadianceField {
     for (let sweep = 0; sweep < sweeps; sweep++) {
       const prevSlot: 0 | 1 = this.ping;
       const curSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;
+      if (!fullDirectBounce) {
+        // Fast DMA preserve of unchanged 3/4 faces so wrf_propagate_bounce only dispatches 1/4 active faces with L1-cached SRV!
+        command.copyBufferToBuffer(this.totalBufs[prevSlot], 0, this.totalBufs[curSlot], 0, this.directBuf.size);
+      }
       const alpha = doBootstrap ? 1.0 : 0.30;
       this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
       const propG0 = this.bindGroups.create(this.device, {
@@ -750,7 +788,7 @@ export class WorldRadianceField {
       pass.setPipeline(propEntry.pipeline);
       pass.setBindGroup(0, propG0);
       pass.setBindGroup(GI_WORLD_ENVIRONMENT_BINDINGS.group, envG2);
-      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, 0);
+      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
       pass.end();
       this.ping = curSlot;
     }

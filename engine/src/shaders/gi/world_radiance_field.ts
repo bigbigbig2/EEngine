@@ -28,25 +28,25 @@ export const WRF_DIM_Z = 64;
 export const WRF_CASCADE_VOXELS = WRF_DIM_X * WRF_DIM_Y * WRF_DIM_Z; // 131,072
 export const WRF_TOTAL_VOXELS = WRF_CASCADES * WRF_CASCADE_VOXELS; // 393,216
 
-export const WRF_MIP1_X = WRF_DIM_X / 2; // 32
-export const WRF_MIP1_Y = WRF_DIM_Y / 2; // 16
-export const WRF_MIP1_Z = WRF_DIM_Z / 2; // 32
-export const WRF_CASCADE_MIP1 = WRF_MIP1_X * WRF_MIP1_Y * WRF_MIP1_Z; // 16,384
-export const WRF_TOTAL_MIP1 = WRF_CASCADES * WRF_CASCADE_MIP1; // 49,152
+export const WRF_MASK_X = WRF_DIM_X / 4; // 16
+export const WRF_MASK_Y = WRF_DIM_Y / 2; // 16
+export const WRF_MASK_Z = WRF_DIM_Z / 4; // 16
+export const WRF_CASCADE_MASK = WRF_MASK_X * WRF_MASK_Y * WRF_MASK_Z; // 4,096 words = 16 KiB (1 bit/voxel in 4x2x4 blocks)
+export const WRF_TOTAL_MASK = WRF_CASCADES * WRF_CASCADE_MASK; // 12,288 words = 49.15 KiB
 
-export const WRF_MIP2_X = WRF_DIM_X / 4; // 16
-export const WRF_MIP2_Y = WRF_DIM_Y / 4; // 8
-export const WRF_MIP2_Z = WRF_DIM_Z / 4; // 16
-export const WRF_CASCADE_MIP2 = WRF_MIP2_X * WRF_MIP2_Y * WRF_MIP2_Z; // 2,048
-export const WRF_TOTAL_MIP2 = WRF_CASCADES * WRF_CASCADE_MIP2; // 6,144
+export const WRF_COARSE_X = WRF_DIM_X / 8; // 8
+export const WRF_COARSE_Y = WRF_DIM_Y / 4; // 8
+export const WRF_COARSE_Z = WRF_DIM_Z / 8; // 8
+export const WRF_CASCADE_COARSE_WORDS = (WRF_COARSE_X * WRF_COARSE_Y * WRF_COARSE_Z) / 32; // 16 words = 64 B (8x4x8 blocks)
+export const WRF_TOTAL_COARSE_WORDS = WRF_CASCADES * WRF_CASCADE_COARSE_WORDS; // 48 words = 192 B
 
 export const WRF_OCC_MIP0_OFFSET = 0;
-export const WRF_OCC_MIP1_OFFSET = WRF_TOTAL_VOXELS;
-export const WRF_OCC_MIP2_OFFSET = WRF_TOTAL_VOXELS + WRF_TOTAL_MIP1;
-export const WRF_OCC_ARENA_WORDS = WRF_OCC_MIP2_OFFSET + WRF_TOTAL_MIP2; // 448,512 words = 1.79 MB
+export const WRF_OCC_MASK_OFFSET = WRF_TOTAL_VOXELS;
+export const WRF_OCC_COARSE_OFFSET = WRF_TOTAL_VOXELS + WRF_TOTAL_MASK;
+export const WRF_OCC_ARENA_WORDS = WRF_OCC_COARSE_OFFSET + WRF_TOTAL_COARSE_WORDS; // 405,552 words = 1.62 MB (49.3 KiB DDA working set!)
 
 export const WRF_FACES = 6;
-export const WRF_MAX_ACTIVE_VOXELS = 131072;
+export const WRF_MAX_ACTIVE_FACES = 262144;
 export const WRF_VOXEL_SIZES: readonly [number, number, number] = [0.25, 0.75, 2.25];
 export const WRF_PARAMS_BYTES = 160; // 10 x vec4
 
@@ -63,16 +63,13 @@ const WRF_DIM_X: u32 = ${WRF_DIM_X}u;
 const WRF_DIM_Y: u32 = ${WRF_DIM_Y}u;
 const WRF_DIM_Z: u32 = ${WRF_DIM_Z}u;
 const WRF_CASCADE_VOXELS: u32 = ${WRF_CASCADE_VOXELS}u;
-const WRF_MIP1_X: u32 = ${WRF_MIP1_X}u;
-const WRF_MIP1_Y: u32 = ${WRF_MIP1_Y}u;
-const WRF_MIP1_Z: u32 = ${WRF_MIP1_Z}u;
-const WRF_CASCADE_MIP1: u32 = ${WRF_CASCADE_MIP1}u;
-const WRF_MIP2_X: u32 = ${WRF_MIP2_X}u;
-const WRF_MIP2_Y: u32 = ${WRF_MIP2_Y}u;
-const WRF_MIP2_Z: u32 = ${WRF_MIP2_Z}u;
-const WRF_CASCADE_MIP2: u32 = ${WRF_CASCADE_MIP2}u;
-const WRF_OCC_MIP1_OFF: u32 = ${WRF_OCC_MIP1_OFFSET}u;
-const WRF_OCC_MIP2_OFF: u32 = ${WRF_OCC_MIP2_OFFSET}u;
+const WRF_MASK_X: u32 = ${WRF_MASK_X}u;
+const WRF_MASK_Y: u32 = ${WRF_MASK_Y}u;
+const WRF_MASK_Z: u32 = ${WRF_MASK_Z}u;
+const WRF_CASCADE_MASK: u32 = ${WRF_CASCADE_MASK}u;
+const WRF_CASCADE_COARSE_WORDS: u32 = ${WRF_CASCADE_COARSE_WORDS}u;
+const WRF_OCC_MASK_OFF: u32 = ${WRF_OCC_MASK_OFFSET}u;
+const WRF_OCC_COARSE_OFF: u32 = ${WRF_OCC_COARSE_OFFSET}u;
 const WRF_SOLID_BIT: u32 = 64u;
 
 struct WrfParams {
@@ -93,12 +90,16 @@ fn wrf_voxel_index(c: u32, vx: u32, vy: u32, vz: u32) -> u32 {
   return c * WRF_CASCADE_VOXELS + ((vz * WRF_DIM_Y + vy) * WRF_DIM_X + vx);
 }
 
-fn wrf_mip1_index(c: u32, x: u32, y: u32, z: u32) -> u32 {
-  return WRF_OCC_MIP1_OFF + c * WRF_CASCADE_MIP1 + ((z * WRF_MIP1_Y + y) * WRF_MIP1_X + x);
+fn wrf_mask_word(c: u32, bx: u32, by: u32, bz: u32) -> u32 {
+  return WRF_OCC_MASK_OFF + c * WRF_CASCADE_MASK + ((bz * WRF_MASK_Y + by) * WRF_MASK_X + bx);
 }
 
-fn wrf_mip2_index(c: u32, x: u32, y: u32, z: u32) -> u32 {
-  return WRF_OCC_MIP2_OFF + c * WRF_CASCADE_MIP2 + ((z * WRF_MIP2_Y + y) * WRF_MIP2_X + x);
+fn wrf_mask_bit(vx: u32, vy: u32, vz: u32) -> u32 {
+  return (vx & 3u) | ((vy & 1u) << 2u) | ((vz & 3u) << 3u);
+}
+
+fn wrf_coarse_bit_index(cx: u32, cy: u32, cz: u32) -> u32 {
+  return (cz * 8u + cy) * 8u + cx;
 }
 
 fn wrf_face_normal(face: u32) -> vec3f {
@@ -173,10 +174,18 @@ fn wrf_cosine_dir(n: vec3f, xi: vec2f) -> vec3f {
  */
 export function wrfDdaHelpersWgsl(
   occBuf: string,
-  radBuf: string | null
+  radBuf: string | null,
+  radIsAtomic = false
 ): string {
+  const loadRad = (idxExpr: string): string =>
+    radIsAtomic ? `atomicLoad(&${radBuf}[${idxExpr}])` : `${radBuf}[${idxExpr}]`;
   const sampleFaceFn = radBuf !== null
     ? /* wgsl */ `
+fn wrf_is_solid_fast(c: u32, vx: u32, vy: u32, vz: u32) -> bool {
+  let mw = ${occBuf}[wrf_mask_word(c, vx >> 2u, vy >> 1u, vz >> 2u)];
+  return (mw & (1u << wrf_mask_bit(vx, vy, vz))) != 0u;
+}
+
 fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   // Sample the 3 cardinal faces aligned with outDir (opposing incoming rayDir).
   let fx = select(1u, 0u, outDir.x >= 0.0);
@@ -187,15 +196,15 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   var sum = vec3f(0.0);
   var wSum = 0.0;
   if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fx]) * wRaw.x;
+    sum += wrf_unpack_rgb9e5(${loadRad("base + fx")}) * wRaw.x;
     wSum += wRaw.x;
   }
   if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fy]) * wRaw.y;
+    sum += wrf_unpack_rgb9e5(${loadRad("base + fy")}) * wRaw.y;
     wSum += wRaw.y;
   }
   if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fz]) * wRaw.z;
+    sum += wrf_unpack_rgb9e5(${loadRad("base + fz")}) * wRaw.z;
     wSum += wRaw.z;
   }
   if (wSum > 1.0e-5) {
@@ -206,7 +215,7 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   var anyCount = 0.0;
   for (var f = 0u; f < 6u; f++) {
     if ((occ & (1u << f)) != 0u) {
-      anySum += wrf_unpack_rgb9e5(${radBuf}[base + f]);
+      anySum += wrf_unpack_rgb9e5(${loadRad("base + f")});
       anyCount += 1.0;
     }
   }
@@ -225,7 +234,7 @@ fn wrf_voxel_size_at(worldPos: vec3f) -> f32 {
   return wrf_cascade_info(WRF_CASCADES - 1u).w;
 }
 
-fn wrf_safe_dda_origin(p0: vec3f, n0: vec3f, dir: vec3f, tSafe: f32) -> vec3f {
+fn wrf_safe_dda_base(p0: vec3f, n0: vec3f) -> vec4f {
   let dimF = vec3f(f32(WRF_DIM_X), f32(WRF_DIM_Y), f32(WRF_DIM_Z));
   var cFound = WRF_CASCADES - 1u;
   for (var c = 0u; c < WRF_CASCADES; c++) {
@@ -250,36 +259,42 @@ fn wrf_safe_dda_origin(p0: vec3f, n0: vec3f, dir: vec3f, tSafe: f32) -> vec3f {
   let tz = select(1.0e9, (bz - p0.z) / n0.z, abs(n0.z) > 0.05);
   let exitN = clamp(min(tx, min(ty, tz)), 0.0, s) + 0.08 * s;
   var pOut = p0 + n0 * exitN;
-  // Guard against sub-millimeter reverse-Z depth error at far distances (e.g. 25..40 m) where p0
-  // reconstructs 1 mm behind a voxel plane and pOut lands inside the surface's own solid voxel:
-  // if pOut is still solid in cFound, step 1 voxel further along n0 into empty air.
+  // Guard against sub-millimeter reverse-Z depth error at far distances using L1-resident 1-bit bitmask.
   let viOut = vec3i(floor((pOut - info.xyz) / s));
   if (
     viOut.x >= 0 && viOut.x < i32(WRF_DIM_X) &&
     viOut.y >= 0 && viOut.y < i32(WRF_DIM_Y) &&
     viOut.z >= 0 && viOut.z < i32(WRF_DIM_Z)
   ) {
-    let occOut = ${occBuf}[wrf_voxel_index(cFound, u32(viOut.x), u32(viOut.y), u32(viOut.z))];
-    if ((occOut & WRF_SOLID_BIT) != 0u) {
+    if (wrf_is_solid_fast(cFound, u32(viOut.x), u32(viOut.y), u32(viOut.z))) {
       pOut += n0 * s;
     }
   }
-  return pOut + dir * max(0.06 * s, tSafe);
+  return vec4f(pOut, s);
+}
+
+fn wrf_safe_dda_origin(p0: vec3f, n0: vec3f, dir: vec3f, tSafe: f32) -> vec3f {
+  let b = wrf_safe_dda_base(p0, n0);
+  return b.xyz + dir * max(0.06 * b.w, tSafe);
 }
 
 fn wrf_lookup_surface_radiance(worldPos: vec3f, normal: vec3f) -> vec4f {
-  // Query finest cascade containing worldPos (check surface voxel, 1 step inward, and 1 step outward).
+  // Query finest cascade containing worldPos using L1-cached 1-bit mask before reading wrf_occ/wrf_total.
   for (var c = 0u; c < WRF_CASCADES; c++) {
     let info = wrf_cascade_info(c);
     let s = info.w;
+    let invS = 1.0 / s;
     let offsets = array<f32, 3>(-0.05, -0.55, 0.25);
     for (var k = 0u; k < 3u; k++) {
-      let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) / s;
+      let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) * invS;
       let vi = vec3i(floor(rel));
       if (vi.x >= 0 && vi.x < i32(WRF_DIM_X) && vi.y >= 0 && vi.y < i32(WRF_DIM_Y) && vi.z >= 0 && vi.z < i32(WRF_DIM_Z)) {
-        let vIdx = wrf_voxel_index(c, u32(vi.x), u32(vi.y), u32(vi.z));
-        let occ = ${occBuf}[vIdx];
-        if ((occ & WRF_SOLID_BIT) != 0u) {
+        let ux = u32(vi.x);
+        let uy = u32(vi.y);
+        let uz = u32(vi.z);
+        if (wrf_is_solid_fast(c, ux, uy, uz)) {
+          let vIdx = wrf_voxel_index(c, ux, uy, uz);
+          let occ = ${occBuf}[vIdx];
           return vec4f(wrf_sample_voxel_dir(vIdx, occ, normal), 1.0);
         }
       }
@@ -308,9 +323,9 @@ struct WrfDdaHit {
   radiance: vec3f,
 }
 
-fn wrf_step_out_of_block(posLocal: vec3f, invDir: vec3f, dirSign: vec3f, blockSize: f32) -> f32 {
-  let bMin = floor(posLocal / blockSize) * blockSize;
-  let bMax = bMin + vec3f(blockSize);
+fn wrf_step_out_of_block3(posLocal: vec3f, invDir: vec3f, dirSign: vec3f, blockSize: vec3f, invBlock: vec3f) -> f32 {
+  let bMin = floor(posLocal * invBlock) * blockSize;
+  let bMax = bMin + blockSize;
   let nextBound = select(bMin, bMax, dirSign > vec3f(0.0));
   let dt = (nextBound - posLocal) * invDir;
   let tStep = min(dt.x, min(dt.y, dt.z));
@@ -344,49 +359,54 @@ fn wrf_trace_dda(
   var t = max(tMin, 0.0);
   var c = startCascade;
   var skippedSelf = !skipStartVoxel;
-  // Advance starting cascade until origin + dir * t lies inside cascade c (or exit if outside all).
+  // L1/L2-resident 2-level bitmask DDA (192 B coarse 8x4x8 + 49.15 KiB exact 4x2x4 1-bit mask -> 0 mip0 loads on empty/shadow!).
   for (var iter = 0u; iter < 24u; iter++) {
     if (t >= tMax || c >= WRF_CASCADES) {
       break;
     }
     let info = wrf_cascade_info(c);
     let s = info.w;
-    let pLocal = (origin + dir * t - info.xyz) / s;
+    let pLocal = (origin + dir * t - info.xyz) * (1.0 / s);
     if (any(pLocal < vec3f(0.0)) || any(pLocal >= dimF)) {
       c += 1u;
       continue;
     }
     let vi = vec3u(clamp(vec3i(floor(pLocal)), vec3i(0), vec3i(i32(WRF_DIM_X) - 1, i32(WRF_DIM_Y) - 1, i32(WRF_DIM_Z) - 1)));
-    // Level 2 (4x4x4) empty-space skip
-    let m2Idx = wrf_mip2_index(c, vi.x >> 2u, vi.y >> 2u, vi.z >> 2u);
-    if (${occBuf}[m2Idx] == 0u) {
+    // Level 2 (192 B): 8x4x8 coarse 1-bit empty-space skip
+    let cBitIdx = wrf_coarse_bit_index(vi.x >> 3u, vi.y >> 2u, vi.z >> 3u);
+    let cWord = ${occBuf}[WRF_OCC_COARSE_OFF + c * WRF_CASCADE_COARSE_WORDS + (cBitIdx >> 5u)];
+    if ((cWord & (1u << (cBitIdx & 31u))) == 0u) {
       skippedSelf = true;
-      t += wrf_step_out_of_block(pLocal, invDir, dirSign, 4.0) * s;
+      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(8.0, 4.0, 8.0), vec3f(0.125, 0.25, 0.125)) * s;
       continue;
     }
-    // Level 1 (2x2x2) empty-space skip
-    let m1Idx = wrf_mip1_index(c, vi.x >> 1u, vi.y >> 1u, vi.z >> 1u);
-    if (${occBuf}[m1Idx] == 0u) {
+    // Level 1+0 (49.15 KiB): 4x2x4 exact 1-bit solid occupancy bitmask with 0-load 2x2x2 register sub-mask skip!
+    let maskWord = ${occBuf}[wrf_mask_word(c, vi.x >> 2u, vi.y >> 1u, vi.z >> 2u)];
+    if (maskWord == 0u) {
       skippedSelf = true;
-      t += wrf_step_out_of_block(pLocal, invDir, dirSign, 2.0) * s;
+      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(4.0, 2.0, 4.0), vec3f(0.25, 0.5, 0.25)) * s;
       continue;
     }
-    // Level 0 exact voxel test
-    let vIdx = wrf_voxel_index(c, vi.x, vi.y, vi.z);
-    let occ = ${occBuf}[vIdx];
-    if ((occ & WRF_SOLID_BIT) != 0u) {
+    let sub2x2Mask = select(0x33333333u, 0xccccccccu, (vi.x & 2u) != 0u) &
+      select(0x0000ffffu, 0xffff0000u, (vi.z & 2u) != 0u);
+    if ((maskWord & sub2x2Mask) == 0u) {
+      skippedSelf = true;
+      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(2.0, 2.0, 2.0), vec3f(0.5, 0.5, 0.5)) * s;
+      continue;
+    }
+    if ((maskWord & (1u << wrf_mask_bit(vi.x, vi.y, vi.z))) != 0u) {
       if (!skippedSelf) {
         skippedSelf = true;
-        t += wrf_step_out_of_block(pLocal, invDir, dirSign, 1.0) * s;
+        t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(1.0), vec3f(1.0)) * s;
         continue;
       }
       result.hit = true;
       result.t = t;
-      ${radBuf !== null ? `if (!shadowOnly) { result.radiance = wrf_sample_voxel_dir(vIdx, occ, -dir); }` : ""}
+      ${radBuf !== null ? `if (!shadowOnly) { let vIdx = wrf_voxel_index(c, vi.x, vi.y, vi.z); result.radiance = wrf_sample_voxel_dir(vIdx, ${occBuf}[vIdx], -dir); }` : ""}
       return result;
     }
     skippedSelf = true;
-    t += wrf_step_out_of_block(pLocal, invDir, dirSign, 1.0) * s;
+    t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(1.0), vec3f(1.0)) * s;
   }
   return result;
 }
@@ -597,51 +617,61 @@ ${WRF_COMMON_WGSL}
 @compute @workgroup_size(64)
 fn wrf_build_mip1(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
-  if (idx >= ${WRF_TOTAL_MIP1}u) {
+  if (idx >= ${WRF_TOTAL_MASK}u) {
     return;
   }
-  let c = idx / WRF_CASCADE_MIP1;
-  let rem = idx - c * WRF_CASCADE_MIP1;
-  let mx = rem % WRF_MIP1_X;
-  let my = (rem / WRF_MIP1_X) % WRF_MIP1_Y;
-  let mz = rem / (WRF_MIP1_X * WRF_MIP1_Y);
-  let bx = mx * 2u;
-  let by = my * 2u;
-  let bz = mz * 2u;
-  var anyOcc = 0u;
-  for (var dz = 0u; dz < 2u; dz++) {
+  let c = idx / WRF_CASCADE_MASK;
+  let rem = idx - c * WRF_CASCADE_MASK;
+  let bx = rem % WRF_MASK_X;
+  let by = (rem / WRF_MASK_X) % WRF_MASK_Y;
+  let bz = rem / (WRF_MASK_X * WRF_MASK_Y);
+  let ox = bx * 4u;
+  let oy = by * 2u;
+  let oz = bz * 4u;
+  var bits = 0u;
+  for (var dz = 0u; dz < 4u; dz++) {
     for (var dy = 0u; dy < 2u; dy++) {
-      for (var dx = 0u; dx < 2u; dx++) {
-        anyOcc |= wrf_occ[wrf_voxel_index(c, bx + dx, by + dy, bz + dz)];
+      let rowBase = wrf_voxel_index(c, ox, oy + dy, oz + dz);
+      for (var dx = 0u; dx < 4u; dx++) {
+        if ((wrf_occ[rowBase + dx] & WRF_SOLID_BIT) != 0u) {
+          bits |= 1u << (dx | (dy << 2u) | (dz << 3u));
+        }
       }
     }
   }
-  wrf_occ[WRF_OCC_MIP1_OFF + idx] = select(0u, 1u, (anyOcc & WRF_SOLID_BIT) != 0u);
+  wrf_occ[WRF_OCC_MASK_OFF + idx] = bits;
 }
 
 @compute @workgroup_size(64)
 fn wrf_build_mip2(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
-  if (idx >= ${WRF_TOTAL_MIP2}u) {
+  if (idx >= ${WRF_TOTAL_COARSE_WORDS}u) {
     return;
   }
-  let c = idx / WRF_CASCADE_MIP2;
-  let rem = idx - c * WRF_CASCADE_MIP2;
-  let mx = rem % WRF_MIP2_X;
-  let my = (rem / WRF_MIP2_X) % WRF_MIP2_Y;
-  let mz = rem / (WRF_MIP2_X * WRF_MIP2_Y);
-  let bx = mx * 2u;
-  let by = my * 2u;
-  let bz = mz * 2u;
-  var anyOcc = 0u;
-  for (var dz = 0u; dz < 2u; dz++) {
-    for (var dy = 0u; dy < 2u; dy++) {
-      for (var dx = 0u; dx < 2u; dx++) {
-        anyOcc |= wrf_occ[wrf_mip1_index(c, bx + dx, by + dy, bz + dz)];
+  let c = idx / WRF_CASCADE_COARSE_WORDS;
+  let w = idx - c * WRF_CASCADE_COARSE_WORDS;
+  let baseBit = w * 32u;
+  var wordBits = 0u;
+  for (var b = 0u; b < 32u; b++) {
+    let ci = baseBit + b;
+    let cx = ci & 7u;
+    let cy = (ci >> 3u) & 7u;
+    let cz = ci >> 6u;
+    let bx = cx * 2u;
+    let by = cy * 2u;
+    let bz = cz * 2u;
+    var anyMask = 0u;
+    for (var dz = 0u; dz < 2u; dz++) {
+      for (var dy = 0u; dy < 2u; dy++) {
+        let mBase = wrf_mask_word(c, bx, by + dy, bz + dz);
+        anyMask |= wrf_occ[mBase] | wrf_occ[mBase + 1u];
       }
     }
+    if (anyMask != 0u) {
+      wordBits |= 1u << b;
+    }
   }
-  wrf_occ[WRF_OCC_MIP2_OFF + idx] = select(0u, 1u, anyOcc != 0u);
+  wrf_occ[WRF_OCC_COARSE_OFF + idx] = wordBits;
 }
 
 @compute @workgroup_size(64)
@@ -651,24 +681,39 @@ fn wrf_compact_active(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let occ = wrf_occ[vIdx];
-  if ((occ & WRF_SOLID_BIT) == 0u) {
+  let faceMask = occ & 63u;
+  if ((occ & WRF_SOLID_BIT) == 0u || faceMask == 0u) {
     return;
   }
-  let slot = atomicAdd(&wrf_active_args[3u], 1u);
-  if (slot < ${WRF_MAX_ACTIVE_VOXELS}u) {
-    wrf_active[slot + 1u] = vIdx;
+  let fCnt = countOneBits(faceMask);
+  let baseSlot = atomicAdd(&wrf_active_args[3u], fCnt);
+  var slot = baseSlot;
+  for (var f = 0u; f < 6u; f++) {
+    if ((faceMask & (1u << f)) != 0u) {
+      if (slot < ${WRF_MAX_ACTIVE_FACES}u) {
+        wrf_active[slot + 1u] = (vIdx << 3u) | f;
+      }
+      slot += 1u;
+    }
   }
 }
 
 @compute @workgroup_size(1)
 fn wrf_finalize_active_args() {
   let rawCount = atomicLoad(&wrf_active_args[3u]);
-  let clamped = min(rawCount, ${WRF_MAX_ACTIVE_VOXELS}u);
+  let clamped = min(rawCount, ${WRF_MAX_ACTIVE_FACES}u);
   atomicStore(&wrf_active_args[3u], clamped);
   wrf_active[0u] = clamped;
+  // Offset 0: full active-face dispatch (bootstrap / revoxelize).
   atomicStore(&wrf_active_args[0u], (clamped + 63u) >> 6u);
   atomicStore(&wrf_active_args[1u], 1u);
   atomicStore(&wrf_active_args[2u], 1u);
+  // Offset 16 B (words 4..6): 100%-SIMD quarter-slice active-face dispatch for steady frames!
+  let qCount = (clamped + 3u) >> 2u;
+  atomicStore(&wrf_active_args[4u], (qCount + 63u) >> 6u);
+  atomicStore(&wrf_active_args[5u], 1u);
+  atomicStore(&wrf_active_args[6u], 1u);
+  atomicStore(&wrf_active_args[7u], 0u);
 }
 `;
 }
@@ -970,19 +1015,17 @@ fn wrf_eval_local_light_irr(
 
 @compute @workgroup_size(64)
 fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
-  let idx = gid.x;
   let activeCount = wrf_active[0u];
+  // 1 thread = 1 active (vIdx, face) pair: eliminates 6x intra-warp face-count divergence!
+  // Steady state (extra.w == 0): 100%-SIMD balanced stride-4 quarter-slice across all cascades.
+  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, wrf_params.extra.w != 0u);
   if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
     return;
   }
-  // In steady state (extra.w == 0), amortize active voxels by whole 64-lane workgroups over 4 frames (100% SIMD utilization).
-  // On F0 / bootstrap / lighting jump (extra.w == 1), inject 100% of active voxels immediately!
-  if (wrf_params.extra.w == 0u && ((idx ^ wrf_params.ctrl.x) & 3u) != 0u) {
-    return;
-  }
-  let vIdx = wrf_active[idx + 1u];
-  let occ = wrf_occ[vIdx];
-  if ((occ & WRF_SOLID_BIT) == 0u) {
+  let packedFace = wrf_active[idx + 1u];
+  let vIdx = packedFace >> 3u;
+  let f = packedFace & 7u;
+  if (f >= 6u) {
     return;
   }
 
@@ -1024,65 +1067,58 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  let base = vIdx * 6u;
-  for (var f = 0u; f < 6u; f++) {
-    if ((occ & (1u << f)) == 0u) {
-      wrf_direct[base + f] = 0u;
-      continue;
-    }
-    let fnrm = wrf_face_normal(f);
-    let fpos = center + fnrm * (0.52 * s);
-    let albedo = unpack4x8unorm(wrf_albedo[base + f]).rgb;
-    var irr = vec3f(0.0);
+  let faceIdx = vIdx * 6u + f;
+  let fnrm = wrf_face_normal(f);
+  let fpos = center + fnrm * (0.52 * s);
+  let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
+  var irr = vec3f(0.0);
 
-    if (hasSun) {
-      let ndl = dot(fnrm, sunDir);
-      if (ndl > 0.0) {
-        let csmVis = wrf_sample_sun_csm(center + fnrm * (0.15 * s), fnrm, sunDir, s);
-        if (csmVis >= 0.0) {
-          irr += sunIrr * (ndl * csmVis);
-        } else {
-          let sh = wrf_trace_dda(center + fnrm * (0.72 * s) + sunDir * (0.20 * s), sunDir, 0.0, 120.0, c, true, false);
-          if (!sh.hit) {
-            irr += sunIrr * ndl;
-          }
-        }
-      }
-    }
-
-    if (totalLights > 0u) {
-      if (!useGrid) {
-        for (var li = 0u; li < totalLights; li++) {
-          irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
-        }
+  if (hasSun) {
+    let ndl = dot(fnrm, sunDir);
+    if (ndl > 0.0) {
+      let csmVis = wrf_sample_sun_csm(center + fnrm * (0.15 * s), fnrm, sunDir, s);
+      if (csmVis >= 0.0) {
+        irr += sunIrr * (ndl * csmVis);
       } else {
-        let count = min(pageCount + globalCount, 24u);
-        for (var m = 0u; m < count; m++) {
-          var lIdx = 0u;
-          if (m < pageCount) {
-            lIdx = wrf_light_grid_data[64u + slots + pageSlot * kLight + m];
-          } else {
-            lIdx = wrf_light_grid_data[m - pageCount];
-          }
-          if (lIdx < arrayLength(&wrf_lights)) {
-            irr += wrf_eval_local_light_irr(wrf_lights[lIdx], fpos, fnrm, s, c);
-          }
+        let sh = wrf_trace_dda(center + fnrm * (0.72 * s) + sunDir * (0.20 * s), sunDir, 0.0, 120.0, c, true, false);
+        if (!sh.hit) {
+          irr += sunIrr * ndl;
         }
       }
     }
-
-    let loDirect = max(emissive + (albedo * WRF_INV_PI) * irr, vec3f(0.0));
-    wrf_direct[base + f] = wrf_pack_rgb9e5(loDirect);
   }
+
+  if (totalLights > 0u) {
+    if (!useGrid) {
+      for (var li = 0u; li < totalLights; li++) {
+        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
+      }
+    } else {
+      let count = min(pageCount + globalCount, 24u);
+      for (var m = 0u; m < count; m++) {
+        var lIdx = 0u;
+        if (m < pageCount) {
+          lIdx = wrf_light_grid_data[64u + slots + pageSlot * kLight + m];
+        } else {
+          lIdx = wrf_light_grid_data[m - pageCount];
+        }
+        if (lIdx < arrayLength(&wrf_lights)) {
+          irr += wrf_eval_local_light_irr(wrf_lights[lIdx], fpos, fnrm, s, c);
+        }
+      }
+    }
+  }
+
+  let loDirect = max(emissive + (albedo * WRF_INV_PI) * irr, vec3f(0.0));
+  wrf_direct[faceIdx] = wrf_pack_rgb9e5(loDirect);
 }
 `;
 }
 
 /**
- * Pass W4: Multi-Bounce Radiance Propagation across all active voxel faces.
- * Traces 8 stratified cosine-hemisphere hierarchical DDA rays per active face against the
- * previous total radiance field (or sky environment on escape) and writes L_total = L_direct + L_indirect.
- * Runs 3 bootstrap passes on Frame 0 so Bounce 1, 2, and 3 are immediately converged.
+ * Pass W4: Multi-Bounce Radiance Propagation across compacted active voxel faces.
+ * Reads L1-cached read-only `wrf_total_prev` (SRV) and writes `wrf_total_cur` (UAV),
+ * tracing 8 stratified cosine-hemisphere bitmask DDA rays per active face at 100% SIMD!
  */
 export function wrfPropagateBounceWgsl(physical: boolean): string {
   return /* wgsl */ `
@@ -1097,28 +1133,23 @@ ${giWorldEnvironmentWgsl(physical)}
 @group(0) @binding(5) var<storage, read> wrf_total_prev: array<u32>;
 @group(0) @binding(6) var<storage, read_write> wrf_total_cur: array<u32>;
 
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total_prev")}
+${wrfDdaHelpersWgsl("wrf_occ", "wrf_total_prev", false)}
 
 @compute @workgroup_size(64)
 fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
-  let idx = gid.x;
   let activeCount = wrf_active[0u];
+  // 1 thread = 1 active (vIdx, face) pair with L1-cached read-only wrf_total_prev SRV!
+  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, wrf_params.extra.w != 0u);
   if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
     return;
   }
-  let vIdx = wrf_active[idx + 1u];
-  let occ = wrf_occ[vIdx];
-  if ((occ & WRF_SOLID_BIT) == 0u) {
+  let packedFace = wrf_active[idx + 1u];
+  let vIdx = packedFace >> 3u;
+  let f = packedFace & 7u;
+  if (f >= 6u) {
     return;
   }
-  let base = vIdx * 6u;
-  // In steady state (extra.w == 0), update 1/4 of active voxels per frame (copying unchanged voxels cleanly).
-  if (wrf_params.extra.w == 0u && ((idx ^ wrf_params.ctrl.x) & 3u) != 0u) {
-    for (var f = 0u; f < 6u; f++) {
-      wrf_total_cur[base + f] = wrf_total_prev[base + f];
-    }
-    return;
-  }
+  let faceIdx = vIdx * 6u + f;
 
   let c = vIdx / WRF_CASCADE_VOXELS;
   let rem = vIdx - c * WRF_CASCADE_VOXELS;
@@ -1132,43 +1163,37 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let alpha = clamp(wrf_params.sunIrradiance.w, 0.05, 1.0);
   let frameSeed = wrf_params.ctrl.x * 1664525u + wrf_params.ctrl.y * 1013904223u;
 
-  for (var f = 0u; f < 6u; f++) {
-    if ((occ & (1u << f)) == 0u) {
-      wrf_total_cur[base + f] = 0u;
-      continue;
-    }
-    let fnrm = wrf_face_normal(f);
-    let fpos = center + fnrm * (0.55 * s);
-    let albedo = unpack4x8unorm(wrf_albedo[base + f]).rgb;
-    let loDirect = wrf_unpack_rgb9e5(wrf_direct[base + f]);
-    let prevTotal = wrf_unpack_rgb9e5(wrf_total_prev[base + f]);
-    let prevInd = max(prevTotal - loDirect, vec3f(0.0));
+  let fnrm = wrf_face_normal(f);
+  let fpos = center + fnrm * (0.55 * s);
+  let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
+  let loDirect = wrf_unpack_rgb9e5(wrf_direct[faceIdx]);
+  let prevTotal = wrf_unpack_rgb9e5(wrf_total_prev[faceIdx]);
+  let prevInd = max(prevTotal - loDirect, vec3f(0.0));
 
-    let h0 = wrf_hash32(vIdx * 7u + f * 31u + frameSeed);
-    let h1 = wrf_hash32(h0 ^ 0x9e3779b9u);
-    let r2Base = vec2f(f32(h0 & 0xffffu), f32(h1 & 0xffffu)) * (1.0 / 65536.0);
+  let h0 = wrf_hash32(vIdx * 7u + f * 31u + frameSeed);
+  let h1 = wrf_hash32(h0 ^ 0x9e3779b9u);
+  let r2Base = vec2f(f32(h0 & 0xffffu), f32(h1 & 0xffffu)) * (1.0 / 65536.0);
 
-    var radSum = vec3f(0.0);
-    // 8 stratified cosine-hemisphere rays (4 azimuth sectors x 2 elevation bands)
-    for (var r = 0u; r < 8u; r++) {
-      let strat = vec2f(
-        (f32(r & 1u) + fract(r2Base.x + f32(r) * 0.7548776662)) * 0.5,
-        (f32(r >> 1u) + fract(r2Base.y + f32(r) * 0.5698402910)) * 0.25
-      );
-      let rayDir = wrf_cosine_dir(fnrm, strat);
-      let rayOrigin = center + fnrm * (0.72 * s) + rayDir * (0.20 * s);
-      let hit = wrf_trace_dda(rayOrigin, rayDir, 0.0, 90.0, c, false, false);
-      if (hit.hit) {
-        radSum += hit.radiance;
-      } else {
-        radSum += max(gi_environment(fpos, rayDir), vec3f(0.0));
-      }
+  var radSum = vec3f(0.0);
+  // 8 stratified cosine-hemisphere rays (4 azimuth sectors x 2 elevation bands)
+  for (var r = 0u; r < 8u; r++) {
+    let strat = vec2f(
+      (f32(r & 1u) + fract(r2Base.x + f32(r) * 0.7548776662)) * 0.5,
+      (f32(r >> 1u) + fract(r2Base.y + f32(r) * 0.5698402910)) * 0.25
+    );
+    let rayDir = wrf_cosine_dir(fnrm, strat);
+    let rayOrigin = center + fnrm * (0.72 * s) + rayDir * (0.20 * s);
+    let hit = wrf_trace_dda(rayOrigin, rayDir, 0.0, 90.0, c, false, false);
+    if (hit.hit) {
+      radSum += hit.radiance;
+    } else {
+      radSum += max(gi_environment(fpos, rayDir), vec3f(0.0));
     }
-    // Cosine-weighted estimator: E = pi * mean(L_in); Lambertian Lo_ind = (albedo / pi) * E = albedo * mean(L_in).
-    let indNew = clamp(albedo * (radSum * 0.125), vec3f(0.0), vec3f(65000.0));
-    let indFinal = mix(prevInd, indNew, alpha);
-    wrf_total_cur[base + f] = wrf_pack_rgb9e5(loDirect + indFinal);
   }
+  // Cosine-weighted estimator: E = pi * mean(L_in); Lambertian Lo_ind = (albedo / pi) * E = albedo * mean(L_in).
+  let indNew = clamp(albedo * (radSum * 0.125), vec3f(0.0), vec3f(65000.0));
+  let indFinal = mix(prevInd, indNew, alpha);
+  wrf_total_cur[faceIdx] = wrf_pack_rgb9e5(loDirect + indFinal);
 }
 `;
 }

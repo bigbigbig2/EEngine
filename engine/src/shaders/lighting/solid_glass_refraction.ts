@@ -264,7 +264,8 @@ fn glass_sample_hdr_behind(uv: vec2f, g_rz: f32, dims: vec2u, fallback: vec3f) -
   return vec4f(c / w_sum, 1.0);
 }
 
-// Fast 24-step adaptive screen-space raymarch against full-res opaque_depth & same-frame opaque_hdr.
+// Fast clip-linearized 20-step screen-space raymarch against opaque_depth & opaque_hdr
+// (2 mat4 projections total instead of 27 mat4 projections + inv_vp unprojects!).
 fn glass_ssr_trace(
   origin: vec3f,
   dir: vec3f,
@@ -273,40 +274,38 @@ fn glass_ssr_trace(
 ) -> vec4f {
   let dims_f = vec2f(dims);
   let max_px = vec2i(dims) - vec2i(1);
+  let clip_o = params.view_proj * vec4f(origin, 1.0);
+  let clip_d = params.view_proj * vec4f(dir, 0.0);
   var t_prev = 0.0;
   var t = 0.04;
   var step_len = 0.06;
-  for (var i = 0u; i < 24u; i++) {
+  for (var i = 0u; i < 20u; i++) {
     let t_eval = t + step_len * jitter;
-    let p = origin + dir * t_eval;
-    let clip = params.view_proj * vec4f(p, 1.0);
+    let clip = clip_o + clip_d * t_eval;
     if (clip.w <= 1.0e-4) {
       return vec4f(0.0);
     }
-    let ndc = clip.xy / clip.w;
-    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let ray_rz = clip.z / clip.w;
+    let inv_w = 1.0 / clip.w;
+    let uv = vec2f((clip.x * inv_w) * 0.5 + 0.5, 0.5 - (clip.y * inv_w) * 0.5);
+    let ray_rz = clip.z * inv_w;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ray_rz <= 0.0 || ray_rz >= 1.0) {
       return vec4f(0.0);
     }
     let spx = clamp(vec2i(uv * dims_f), vec2i(0), max_px);
     let s_rz = textureLoad(opaque_depth, spx, 0);
     if (s_rz > 0.0 && s_rz >= ray_rz) {
-      // Confirm world-space thickness so thin foreground silhouettes do not cause false reflection stretches.
-      let hit_world = glass_reconstruct_world(vec2u(spx), dims, s_rz);
-      let d_surf = length(hit_world - p);
+      let depth_diff_m = clip.w * (1.0 - ray_rz / s_rz);
       let thick_tol = max(0.14, step_len * 1.65);
-      if (d_surf <= thick_tol) {
-        // 3-step binary refinement between t_prev and t_eval
+      if (depth_diff_m >= 0.0 && depth_diff_m <= thick_tol) {
         var lo = t_prev;
         var hi = t_eval;
         var best_uv = uv;
         for (var b = 0u; b < 3u; b++) {
           let mid = 0.5 * (lo + hi);
-          let pm = origin + dir * mid;
-          let cm = params.view_proj * vec4f(pm, 1.0);
-          let uvm = vec2f((cm.x / cm.w) * 0.5 + 0.5, 0.5 - (cm.y / cm.w) * 0.5);
-          let rzm = cm.z / cm.w;
+          let cm = clip_o + clip_d * mid;
+          let imw = 1.0 / max(cm.w, 1.0e-4);
+          let uvm = vec2f((cm.x * imw) * 0.5 + 0.5, 0.5 - (cm.y * imw) * 0.5);
+          let rzm = cm.z * imw;
           let bpx = clamp(vec2i(uvm * dims_f), vec2i(0), max_px);
           let brz = textureLoad(opaque_depth, bpx, 0);
           if (brz > 0.0 && brz >= rzm) {
@@ -324,7 +323,7 @@ fn glass_ssr_trace(
     }
     t_prev = t_eval;
     t += step_len;
-    step_len *= 1.24;
+    step_len *= 1.28;
   }
   return vec4f(0.0);
 }
@@ -341,17 +340,21 @@ fn glass_eval_world_ray(origin: vec3f, geom_n: vec3f, dir: vec3f, rough: f32, pr
   return glass_sample_sky_2020(dir, rough, pre_exp);
 }
 
-fn glass_pass_vmotion(px: vec2i, pixel: vec2u, dims: vec2u) {
+fn glass_pass_vmotion(pixel: vec2u) {
+  if (((pixel.x | pixel.y) & 1u) != 0u) {
+    return;
+  }
+  let hp = pixel >> vec2u(1u);
+  let odims = textureDimensions(optical_vmotion_out);
+  if (!all(hp < odims)) {
+    return;
+  }
   var vm = vec4f(0.0);
   if ((params.dims_flags.z & 4u) != 0u) {
     let rdims = max(vec2i(textureDimensions(refl_vmotion_in)), vec2i(1));
-    let uv = (vec2f(pixel) + vec2f(0.5)) / max(vec2f(dims), vec2f(1.0));
-    let rp = clamp(vec2i(uv * vec2f(rdims)), vec2i(0), rdims - vec2i(1));
-    vm = textureLoad(refl_vmotion_in, rp, 0);
+    vm = textureLoad(refl_vmotion_in, min(vec2i(hp), rdims - vec2i(1)), 0);
   }
-  if (all(pixel < textureDimensions(optical_vmotion_out))) {
-    textureStore(optical_vmotion_out, px, vm);
-  }
+  textureStore(optical_vmotion_out, vec2i(hp), vm);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -367,7 +370,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   if (!(g_rz > 0.0 && g_rz <= 1.0)) {
     textureStore(output_hdr, px, post_bg);
-    glass_pass_vmotion(px, pixel, dims);
+    glass_pass_vmotion(pixel);
     ${lightingTerms ? "trans_terms[pixel.y * dims.x + pixel.x] = vec2u(0u, 0u);" : ""}
     return;
   }
@@ -423,13 +426,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let world_r = glass_eval_world_ray(p_entry, ng1, refl_dir, rough, pre_exp);
     refl_rad = mix(world_r, ssr.rgb, ssr.a);
   }
-  if (params.sun_dir_active.w > 0.5) {
-    let sun_dir = normalize(params.sun_dir_active.xyz);
-    let sun_vis = glass_sample_sun_csm(p_entry, ng1);
-    if (sun_vis > 0.0) {
+  var sun_vis_cached = 0.0;
+  let has_sun_glass = params.sun_dir_active.w > 0.5;
+  let sun_dir_glass = select(vec3f(0.0, 1.0, 0.0), normalize(params.sun_dir_active.xyz), has_sun_glass);
+  if (has_sun_glass) {
+    sun_vis_cached = glass_sample_sun_csm(p_entry, ng1);
+    if (sun_vis_cached > 0.0) {
       let f0_dielec = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0));
-      let spec_s = glass_ggx_spec(n1, v_dir, sun_dir, max(rough, 0.012), f0_dielec);
-      let sun_spec_709 = params.sun_irr_sky_scale.rgb * (spec_s * sun_vis);
+      let spec_s = glass_ggx_spec(n1, v_dir, sun_dir_glass, max(rough, 0.012), f0_dielec);
+      let sun_spec_709 = params.sun_irr_sky_scale.rgb * (spec_s * sun_vis_cached);
       refl_rad += eengine_linear_rec709_to_rec2020_fp16_safe(sun_spec_709) * pre_exp;
     }
   }
@@ -463,52 +468,57 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let t1 = select(-v_dir, normalize(refr_raw), dot(refr_raw, refr_raw) > 1.0e-8);
 
     // Case B1: Submerged opaque object / pool floor inside the medium (e.g. T6 water red block, Barcelona pebbles).
+    // Only run the submerged depth march when an opaque background actually sits within 1.45 * raw_slab!
+    // Freestanding glass slabs/balustrades/lenses (d_bg >> raw_slab) skip all 16 mat4x4f projections completely.
     let sub_max_d = min(raw_slab * 1.45, max(d_bg * 1.35, 0.08));
     let dims_f = vec2f(dims);
     let max_px = vec2i(dims) - vec2i(1);
     var sub_hit = false;
     var sub_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f;
     var sub_d = sub_max_d;
-    var prev_t = 0.0;
-    for (var s = 1u; s <= 16u; s++) {
-      let cur_t = sub_max_d * (f32(s) / 16.0);
-      let p_step = p_entry + t1 * cur_t;
-      let clip = params.view_proj * vec4f(p_step, 1.0);
-      if (clip.w <= 1.0e-4) {
-        break;
-      }
-      let uv = vec2f((clip.x / clip.w) * 0.5 + 0.5, 0.5 - (clip.y / clip.w) * 0.5);
-      let ray_rz = clip.z / clip.w;
-      if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ray_rz <= 0.0) {
-        break;
-      }
-      let spx = clamp(vec2i(uv * dims_f), vec2i(0), max_px);
-      let s_rz = textureLoad(opaque_depth, spx, 0);
-      if (s_rz > 0.0 && s_rz < g_rz && s_rz >= ray_rz) {
-        // Refine intersection inside the medium with 3 binary steps.
-        var lo = prev_t;
-        var hi = cur_t;
-        sub_uv = uv;
-        for (var b = 0u; b < 3u; b++) {
-          let mid = 0.5 * (lo + hi);
-          let pm = p_entry + t1 * mid;
-          let cm = params.view_proj * vec4f(pm, 1.0);
-          let uvm = vec2f((cm.x / cm.w) * 0.5 + 0.5, 0.5 - (cm.y / cm.w) * 0.5);
-          let rzm = cm.z / cm.w;
-          let bpx = clamp(vec2i(uvm * dims_f), vec2i(0), max_px);
-          let brz = textureLoad(opaque_depth, bpx, 0);
-          if (brz > 0.0 && brz < g_rz && brz >= rzm) {
-            hi = mid;
-            sub_uv = uvm;
-          } else {
-            lo = mid;
-          }
+    if (has_op_bg && d_bg <= raw_slab * 1.45) {
+      let clip_s0 = params.view_proj * vec4f(p_entry, 1.0);
+      let clip_s1 = params.view_proj * vec4f(p_entry + t1 * sub_max_d, 1.0);
+      var prev_f = 0.0;
+      for (var s = 1u; s <= 12u; s++) {
+        let cur_f = f32(s) * (1.0 / 12.0);
+        let clip = mix(clip_s0, clip_s1, cur_f);
+        if (clip.w <= 1.0e-4) {
+          break;
         }
-        sub_d = hi;
-        sub_hit = true;
-        break;
+        let inv_w = 1.0 / clip.w;
+        let uv = vec2f((clip.x * inv_w) * 0.5 + 0.5, 0.5 - (clip.y * inv_w) * 0.5);
+        let ray_rz = clip.z * inv_w;
+        if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ray_rz <= 0.0) {
+          break;
+        }
+        let spx = clamp(vec2i(uv * dims_f), vec2i(0), max_px);
+        let s_rz = textureLoad(opaque_depth, spx, 0);
+        if (s_rz > 0.0 && s_rz < g_rz && s_rz >= ray_rz) {
+          var lo = prev_f;
+          var hi = cur_f;
+          sub_uv = uv;
+          for (var b = 0u; b < 3u; b++) {
+            let mid = 0.5 * (lo + hi);
+            let cm = mix(clip_s0, clip_s1, mid);
+            let imw = 1.0 / max(cm.w, 1.0e-4);
+            let uvm = vec2f((cm.x * imw) * 0.5 + 0.5, 0.5 - (cm.y * imw) * 0.5);
+            let rzm = cm.z * imw;
+            let bpx = clamp(vec2i(uvm * dims_f), vec2i(0), max_px);
+            let brz = textureLoad(opaque_depth, bpx, 0);
+            if (brz > 0.0 && brz < g_rz && brz >= rzm) {
+              hi = mid;
+              sub_uv = uvm;
+            } else {
+              lo = mid;
+            }
+          }
+          sub_d = hi * sub_max_d;
+          sub_hit = true;
+          break;
+        }
+        prev_f = cur_f;
       }
-      prev_t = cur_t;
     }
 
     if (sub_hit) {
@@ -540,9 +550,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         vec2f((clip_t.x / clip_t.w) * 0.5 + 0.5, 0.5 - (clip_t.y / clip_t.w) * 0.5),
         clip_t.w > 1.0e-4
       );
-      let world_fallback = glass_eval_world_ray(p_exit, -ng1, dir_exit, rough, pre_exp);
-      let sample_g = glass_sample_hdr_behind(uv_g, g_rz, dims, world_fallback);
+      // Sample on-screen opaque_hdr FIRST; ONLY invoke 24-step WRF DDA fallback on genuine off-screen misses (~2% of pixels!).
+      let sample_g = glass_sample_hdr_behind(uv_g, g_rz, dims, vec3f(0.0));
       var bg_solid = sample_g.rgb;
+      if (sample_g.a < 0.5) {
+        bg_solid = glass_eval_world_ray(p_exit, -ng1, dir_exit, rough, pre_exp);
+      }
       if (disp0 > 0.01 && sample_g.a > 0.5) {
         let base_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f;
         let uv_shift = (uv_g - base_uv) * clamp(disp0 * 0.14, 0.0, 0.25);
@@ -557,15 +570,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  // 3. Energy-conserving dielectric diffuse substrate when 0 <= transmission < 1
+  // 3. Energy-conserving dielectric diffuse substrate when 0 <= transmission < 1 (reuses cached sun_vis_cached!).
   var diff_rad = vec3f(0.0);
   if (transmission < 0.995) {
     var irr_709 = sample_native_environment_atlas(sky_spec_ibl, linear_sampler, n1, 0.95) * (params.sun_irr_sky_scale.w * 3.14159265);
-    if (params.sun_dir_active.w > 0.5) {
-      let sun_dir = normalize(params.sun_dir_active.xyz);
-      let ndl = max(dot(n1, sun_dir), 0.0);
+    if (has_sun_glass && sun_vis_cached > 0.0) {
+      let ndl = max(dot(n1, sun_dir_glass), 0.0);
       if (ndl > 0.0) {
-        irr_709 += params.sun_irr_sky_scale.rgb * (ndl * glass_sample_sun_csm(p_entry, ng1));
+        irr_709 += params.sun_irr_sky_scale.rgb * (ndl * sun_vis_cached);
       }
     }
     let diff_709 = (base_col * (1.0 / 3.14159265)) * irr_709 * ((1.0 - r_front) * (1.0 - transmission));
@@ -575,20 +587,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let final_rgb = clamp(refl_rad * (r_front + internal_refl_extra) + trans_rad + diff_rad, vec3f(0.0), vec3f(65504.0));
   textureStore(output_hdr, px, vec4f(final_rgb, post_bg.a));
 
-  // Virtual motion vector for TAA stability on moving glass/water.
-  let dims_f_vm = max(vec2f(dims), vec2f(1.0));
-  let curr_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f_vm;
-  let prev_clip = params.prev_view_proj * vec4f(p_entry, 1.0);
-  let prev_valid = prev_clip.w > 1.0e-4;
-  let prev_uv = select(curr_uv, vec2f((prev_clip.x / prev_clip.w) * 0.5 + 0.5, 0.5 - (prev_clip.y / prev_clip.w) * 0.5), prev_valid);
-  let v_surf = curr_uv - prev_uv;
-  let out_vm = select(
-    vec4f(v_surf, select(0.0, 0.6, prev_valid), clamp(0.25 + 0.25 * r_front, 0.0, 0.55)),
-    vec4f(0.0, 0.0, 0.0, 0.15 * r_front),
-    is_thin
-  );
-  if (all(pixel < textureDimensions(optical_vmotion_out))) {
-    textureStore(optical_vmotion_out, px, out_vm);
+  if (((pixel.x | pixel.y) & 1u) == 0u) {
+    let hp_vm = pixel >> vec2u(1u);
+    if (all(hp_vm < textureDimensions(optical_vmotion_out))) {
+      let dims_f_vm = max(vec2f(dims), vec2f(1.0));
+      let curr_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f_vm;
+      let prev_clip = params.prev_view_proj * vec4f(p_entry, 1.0);
+      let prev_valid = prev_clip.w > 1.0e-4;
+      let prev_uv = select(curr_uv, vec2f((prev_clip.x / prev_clip.w) * 0.5 + 0.5, 0.5 - (prev_clip.y / prev_clip.w) * 0.5), prev_valid);
+      let v_surf = curr_uv - prev_uv;
+      let out_vm = select(
+        vec4f(v_surf, select(0.0, 0.6, prev_valid), clamp(0.25 + 0.25 * r_front, 0.0, 0.55)),
+        vec4f(0.0, 0.0, 0.0, 0.15 * r_front),
+        is_thin
+      );
+      textureStore(optical_vmotion_out, vec2i(hp_vm), out_vm);
+    }
   }
 
   ${

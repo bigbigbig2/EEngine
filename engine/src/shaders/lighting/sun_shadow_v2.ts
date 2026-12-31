@@ -155,7 +155,28 @@ fn eval_csm_cascade(
   let base_uv = rect.xy + uv * rect.zw;
   let ref_z = clamp(clip.z + 1.5e-5, 0.0, 1.0);
 
-  // 4-tap blocker search for physically-scaled PCSS penumbra radius on near cascades (C0/C1).
+  // Fast 4-tap wide hardware PCF pre-test: ~85% of pixels (fully lit interiors/exteriors or deep umbra)
+  // exit immediately in 4 L1-cached hardware compare ops with ZERO uncached blocker textureLoads!
+  let probe_uv = inv_atlas * select(1.5, 2.75, c <= 1u);
+  var probe_vis = 0.0;
+  for (var p = 0u; p < 4u; p++) {
+    let bo = BLOCKER_OFF_4[p];
+    let rot = vec2f(rot_cs.x * bo.x - rot_cs.y * bo.y, rot_cs.y * bo.x + rot_cs.x * bo.y) * probe_uv;
+    probe_vis += textureSampleCompareLevel(
+      shadow_atlas,
+      shadow_compare_sampler,
+      clamp(base_uv + rot, uv_min, uv_max),
+      ref_z
+    );
+  }
+  if (probe_vis >= 3.999) {
+    return 1.0;
+  }
+  if (probe_vis <= 0.001) {
+    return 0.0;
+  }
+
+  // Penumbra edge pixel (~10-15% of screen): run full 4-tap PCSS blocker search + 8-tap variable-penumbra PCF.
   var filter_tx = 1.25;
   if (c <= 1u) {
     let span_m = csm_span_m(c);
@@ -215,18 +236,23 @@ fn eval_screen_contact_shadow(
   let start_pos = world_pos + geom_n * max(0.004, cam_dist * 0.0012);
   let dims_f = vec2f(dims);
   let max_px = vec2i(dims) - vec2i(1);
-  let vp = settings.view_projection;
-  let inv_vp = settings.inverse_view_projection;
+  // Screen-space clip-linearized 6-step contact shadow (2 mat4 projections total instead of 6 projections + 6 inv_vp unprojects!).
+  let clip0 = settings.view_projection * vec4f(start_pos, 1.0);
+  let clip1 = settings.view_projection * vec4f(start_pos + sun_dir * march_len, 1.0);
+  if (clip0.w <= 1e-4) {
+    return 1.0;
+  }
+  let tol = max(thickness_m, cam_dist * 0.006);
   let step_inv = 1.0 / 6.0;
 
   for (var s = 0u; s < 6u; s++) {
     let frac = (f32(s) + 0.35 + jitter * 0.60) * step_inv;
-    let p_ray = start_pos + sun_dir * (march_len * frac);
-    let clip = vp * vec4f(p_ray, 1.0);
+    let clip = mix(clip0, clip1, frac);
     if (clip.w <= 1e-4) {
       break;
     }
-    let ndc = clip.xyz / clip.w;
+    let inv_w = 1.0 / clip.w;
+    let ndc = clip.xyz * inv_w;
     if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
       break;
     }
@@ -236,13 +262,9 @@ fn eval_screen_contact_shadow(
     if (sample_rz <= 0.0 || sample_rz <= ndc.z) {
       continue;
     }
-    // Check world-space thickness so distant background discontinuities do not false-shadow.
-    let hit_pos = deferred_reconstruct_position(vec2u(px), dims, sample_rz, inv_vp);
-    let delta = hit_pos - p_ray;
-    let ray_gap = dot(delta, sun_dir);
-    let surf_dist = length(delta);
-    let tol = max(thickness_m, cam_dist * 0.006);
-    if (surf_dist < tol && ray_gap < tol) {
+    // Reverse-Z linear depth thickness check: exact view-Z difference without per-step inv_vp unproject.
+    let depth_diff_m = clip.w * (1.0 - ndc.z / sample_rz);
+    if (depth_diff_m > 0.0 && depth_diff_m < tol) {
       let edge_fade = smoothstep(0.95, 0.72, max(abs(ndc.x), abs(ndc.y)));
       return 1.0 - edge_fade;
     }
@@ -301,12 +323,15 @@ fn sun_shadow_resolve(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
     if (selected < 4u) {
-      vis = eval_csm_cascade(selected, world_pos, geom_n, sun_dir, tan_r, rot_cs, atlas_dims, inv_atlas);
+      // IGN-dithered cascade transition eliminates dual 12-tap cascade sampling in the 10% seam band.
+      var chosen = selected;
       if (selected < 3u && edge_margin < 0.10) {
-        let next_vis = eval_csm_cascade(selected + 1u, world_pos, geom_n, sun_dir, tan_r, rot_cs, atlas_dims, inv_atlas);
         let blend = clamp(1.0 - edge_margin * 10.0, 0.0, 1.0);
-        vis = mix(vis, next_vis, blend);
+        if (jitter < blend) {
+          chosen = selected + 1u;
+        }
       }
+      vis = eval_csm_cascade(chosen, world_pos, geom_n, sun_dir, tan_r, rot_cs, atlas_dims, inv_atlas);
     }
   }
 

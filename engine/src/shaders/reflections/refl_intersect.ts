@@ -15,6 +15,7 @@ import {
   REFL_SECONDARY_POOL_WGSL,
   SSSR_RECEIVER_LOBES_WGSL
 } from "../../render/reflections/SssrAbi.js";
+import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "../gi/world_radiance_field.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
@@ -216,13 +217,14 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
         if (surf_z > 0.0 && p32 > 0.0) {
           let ray_lin = p32 / max(pos.z + p22, 1.0e-6);
           let surf_lin = p32 / max(surf_z + p22, 1.0e-6);
-          let thick_tol = clamp(max(frame.settings.y, ray_lin * 0.03), 0.04, 0.42);
+          let thick_tol = clamp(max(frame.settings.y, ray_lin * 0.025), 0.03, 0.35);
           if (ray_lin - surf_lin > thick_tol) {
             // Ray passed behind a thin foreground occluder (e.g. stepping stone / railing / ring):
-            // step past this cell and keep marching to resolve the true on-screen surface behind it!
+            // step past this cell AND bump mip so we do not stall crawling 1 px/step at mip 0!
             if (cell_step > dist + 1.0e-7) {
               dist = cell_step;
               pos = origin + dist * direction;
+              mip = min(mip + 1, max_mip);
               continue;
             }
             return HizHit(pos, false);
@@ -237,21 +239,8 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
 }
 
 fn refl_sample_prev_hdr_unexposed(uv: vec2f, inv_prev_exp: f32) -> vec3f {
-  let dims = vec2f(textureDimensions(prev_hdr));
-  let max_px = vec2i(textureDimensions(prev_hdr)) - vec2i(1);
-  let f_px = uv * dims - vec2f(0.5);
-  let p00 = clamp(vec2i(floor(f_px)), vec2i(0), max_px);
-  let p10 = clamp(p00 + vec2i(1, 0), vec2i(0), max_px);
-  let p01 = clamp(p00 + vec2i(0, 1), vec2i(0), max_px);
-  let p11 = clamp(p00 + vec2i(1, 1), vec2i(0), max_px);
-  let fr = clamp(f_px - vec2f(p00), vec2f(0.0), vec2f(1.0));
-  let c00 = textureLoad(prev_hdr, p00, 0).rgb;
-  let c10 = textureLoad(prev_hdr, p10, 0).rgb;
-  let c01 = textureLoad(prev_hdr, p01, 0).rgb;
-  let c11 = textureLoad(prev_hdr, p11, 0).rgb;
-  let c0 = mix(c00, c10, fr.x);
-  let c1 = mix(c01, c11, fr.x);
-  return max(mix(c0, c1, fr.y) * inv_prev_exp, vec3f(0.0));
+  let c = textureSampleLevel(prev_hdr, linear_sampler, uv, 0.0).rgb;
+  return max(c * inv_prev_exp, vec3f(0.0));
 }
 
 fn refl_trace_wrf_or_sky(
@@ -309,9 +298,13 @@ fn refl_trace_hiz_wrf(
       best_rt2 = textureLoad(gbuf_rt2, vec2i(best_px), 0).xy;
       if (deferred_is_valid_pixel(best_rt2.y, frame.dimensions.w)) {
         let rr = deferred_decode_base_roughness(textureLoad(gbuf_rt1, vec2i(best_px), 0).a);
-        let norm = deferred_oct_decode(unpack2x16snorm(best_rt2.x));
-        best_lobes = refl_receiver_lobes(best_px, best_rt2.y, norm, rr * rr, allow_coat, max_alpha);
-        found = best_lobes.coat_eligible || best_lobes.base_eligible;
+        let base_a_chk = rr * rr;
+        let has_coat_bit = allow_coat && (best_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+        if (base_a_chk < max_alpha || has_coat_bit) {
+          let norm = deferred_oct_decode(unpack2x16snorm(best_rt2.x));
+          best_lobes = refl_receiver_lobes(best_px, best_rt2.y, norm, base_a_chk, allow_coat, max_alpha);
+          found = best_lobes.coat_eligible || best_lobes.base_eligible;
+        }
       }
     }
 
@@ -382,10 +375,12 @@ fn refl_trace_hiz_wrf(
                   }
                 }
                 if (facing_ok) {
-                  let surf_v = sssr_unproject(vec3f(hit.pos.xy, hz), frame.inv_projection);
-                  let ray_v = sssr_unproject(hit.pos, frame.inv_projection);
-                  let err_d = length(surf_v - ray_v);
-                  let eff_thick = clamp(max(frame.settings.y, abs(ray_v.z) * 0.025), 0.03, 0.35);
+                  let p22_c = frame.projection[2].z;
+                  let p32_c = frame.projection[3].z;
+                  let ray_lin_c = p32_c / max(hit.pos.z + p22_c, 1.0e-6);
+                  let surf_lin_c = p32_c / max(hz + p22_c, 1.0e-6);
+                  let err_d = abs(ray_lin_c - surf_lin_c);
+                  let eff_thick = clamp(max(frame.settings.y, ray_lin_c * 0.025), 0.03, 0.35);
                   if (err_d < eff_thick) {
                     let hit_world = sssr_unproject(vec3f(hit.pos.xy, hz), frame.inv_view_projection);
                     let prev_ss = sssr_project(hit_world, frame.previous_view_projection);
@@ -528,7 +523,7 @@ ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${WRF_COMMON_WGSL}
 ${VSM_SAMPLING_TYPES_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
-${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1, false, 0)}
+${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1, false, 10.0)}
 
 // Group 0: Mirror queue, indirect count (uniform), G-Buffer, raw outputs, sky IBL
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -594,14 +589,18 @@ fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3
   for (var c = 0u; c < WRF_CASCADES; c++) {
     let info = wrf_cascade_info(c);
     let s = info.w;
+    let invS = 1.0 / s;
     let offsets = array<f32, 3>(-0.05, -0.55, 0.25);
     for (var k = 0u; k < 3u; k++) {
-      let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) / s;
+      let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) * invS;
       let vi = vec3i(floor(rel));
       if (vi.x >= 0 && vi.x < i32(WRF_DIM_X) && vi.y >= 0 && vi.y < i32(WRF_DIM_Y) && vi.z >= 0 && vi.z < i32(WRF_DIM_Z)) {
-        let vIdx = wrf_voxel_index(c, u32(vi.x), u32(vi.y), u32(vi.z));
-        let occ = wrf_occ[vIdx];
-        if ((occ & WRF_SOLID_BIT) != 0u) {
+        let ux = u32(vi.x);
+        let uy = u32(vi.y);
+        let uz = u32(vi.z);
+        if (wrf_is_solid_fast(c, ux, uy, uz)) {
+          let vIdx = wrf_voxel_index(c, ux, uy, uz);
+          let occ = wrf_occ[vIdx];
           let tot = wrf_sample_voxel_dir(vIdx, occ, normal);
           let dir = mirror_wrf_sample_direct(vIdx, occ, normal);
           return mat2x3f(max(tot - dir, vec3f(0.0)), dir);

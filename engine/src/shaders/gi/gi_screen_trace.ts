@@ -179,7 +179,7 @@ fn gi_screen_trace(
       if hasDirY { tInit.y = (initPlane.y - origin.y) * invDirY; }
       var dist = max(min(tInit.x, tInit.y), 0.0);
       var pos = origin + direction * dist;
-      var mip = select(0, min(1, maxMip), abs(viewOrigin.z) > 10.0);
+      var mip = min(1, maxMip);
       let towardCamera = direction.z > 0.0;
       let spanPx = max(abs(direction.x) * dims0.x, abs(direction.y) * dims0.y);
       let baseSteps = select(24u, 12u, towardCamera);
@@ -264,12 +264,7 @@ fn gi_screen_trace(
         }
       }
       if !hitFlag && lastClearScreenT > 0.0 {
-        let pClear = gi_screen_unproject(
-          clamp(origin.xy + direction.xy * lastClearScreenT, vec2f(0.001), vec2f(0.999)),
-          clamp(origin.z + direction.z * lastClearScreenT, 1e-5, 0.9999),
-          invVPMatrix
-        );
-        safeWorldOrigin = worldOrigin + worldDir * min(length(pClear - worldOrigin), endDist * 0.5);
+        safeWorldOrigin = worldOrigin + worldDir * (endDist * min(lastClearScreenT, 0.5));
       }
     }
   }

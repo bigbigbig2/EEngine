@@ -6307,7 +6307,7 @@ export class Renderer {
             active: true,
             sunDirectionToLight: [sunDirection[0]!, sunDirection[1]!, sunDirection[2]!] as const,
             tanSunAngularRadius,
-            staticSceneVersion: (world.casterRevision ^ effectiveInstanceRevision ^ runtime.shadingPublication.revision) >>> 0,
+            staticSceneVersion: (world.casterRevision ^ runtime.shadingPublication.revision) >>> 0,
             streamingContentRevision: vsmSourceRevision,
             windTicked,
             forceRefresh: false
