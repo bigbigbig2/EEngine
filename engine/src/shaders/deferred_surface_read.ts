@@ -8,6 +8,7 @@ import {
   CLOSURE_PIXEL_FLAG_THIN_FILM,
   CLOSURE_PIXEL_FLAG_TRANSLUCENCY,
   CLOSURE_TILE_FLAG_CANOPY,
+  CLOSURE_TILE_FLAG_F90,
   CLOSURE_TILE_FLAG_INDEPENDENT,
   CLOSURE_TILE_FLAG_COAT,
   CLOSURE_TILE_FLAG_EMISSIVE,
@@ -171,29 +172,32 @@ fn deferred_decode_water_coat(flags: u32) -> vec2f {
 `;
 
 export const DEFERRED_RGB9E5_CODEC_WGSL = /* wgsl */ `
-// IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px) for sparse Slab 1 emissive.
+// Zero-SFU IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px).
+// Extracts exponent via float32 bitcast (0 log2, 0 exp2, 0 divisions).
 fn deferred_pack_rgb9e5(rgb_in: vec3f) -> u32 {
   let rgb = clamp(rgb_in, vec3f(0.0), vec3f(65408.0));
   let max_c = max(rgb.x, max(rgb.y, rgb.z));
   if (!(max_c > 1.0e-7)) {
     return 0u;
   }
-  let exp_shared = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
-  let denom = exp2(f32(exp_shared - 24));
-  let max_m = i32(floor(max_c / denom + 0.5));
-  let exp_final = select(exp_shared, min(exp_shared + 1, 31), max_m == 512);
-  let inv_scale = exp2(f32(24 - exp_final));
-  let r = min(u32(floor(rgb.x * inv_scale + 0.5)), 511u);
-  let g = min(u32(floor(rgb.y * inv_scale + 0.5)), 511u);
-  let b = min(u32(floor(rgb.z * inv_scale + 0.5)), 511u);
-  return r | (g << 9u) | (b << 18u) | (u32(exp_final) << 27u);
+  let exp_raw = i32((bitcast<u32>(max_c) >> 23u) & 0xffu) - 127;
+  var exp_final = u32(clamp(exp_raw + 16, 0, 31));
+  var inv_scale = bitcast<f32>((151u - exp_final) << 23u);
+  if (max_c * inv_scale >= 511.5 && exp_final < 31u) {
+    exp_final += 1u;
+    inv_scale *= 0.5;
+  }
+  let r = min(u32(rgb.x * inv_scale + 0.5), 511u);
+  let g = min(u32(rgb.y * inv_scale + 0.5), 511u);
+  let b = min(u32(rgb.z * inv_scale + 0.5), 511u);
+  return r | (g << 9u) | (b << 18u) | (exp_final << 27u);
 }
 
 fn deferred_unpack_rgb9e5(packed: u32) -> vec3f {
   if (packed == 0u) {
     return vec3f(0.0);
   }
-  let scale = exp2(f32(i32(packed >> 27u) - 24));
+  let scale = bitcast<f32>(((packed >> 27u) + 103u) << 23u);
   let r = f32(packed & 511u);
   let g = f32((packed >> 9u) & 511u);
   let b = f32((packed >> 18u) & 511u);
@@ -301,7 +305,8 @@ fn deferred_pack_mrt(
     if (has_canopy) { tile_flags |= ${CLOSURE_TILE_FLAG_CANOPY}u; }
     if (has_thin_film) { tile_flags |= ${CLOSURE_TILE_FLAG_THIN_FILM}u; }
     if (has_slab2) { tile_flags |= ${CLOSURE_TILE_FLAG_SLAB2}u; }
-    if (has_independent||has_f90) { tile_flags |= ${CLOSURE_TILE_FLAG_INDEPENDENT}u; }
+    if (has_independent || has_f90) { tile_flags |= ${CLOSURE_TILE_FLAG_INDEPENDENT}u; }
+    if (has_f90) { tile_flags |= ${CLOSURE_TILE_FLAG_F90}u; }
 
     var pflags = 0u;
     if (has_emissive) { pflags |= ${CLOSURE_PIXEL_FLAG_EMISSIVE}u; }

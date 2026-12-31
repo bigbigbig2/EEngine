@@ -211,6 +211,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasShadowedSpotCoverageRisk?: boolean;
   readonly hasShadowedLocalSources?: boolean;
   readonly hasIndependentSourceClosures?: boolean;
+  readonly hasDeferredFractionalF90?: boolean;
   readonly hasAuthoredSourceRadiometry?: boolean;
   readonly authoredSourceShadowsRequired?: boolean;
   readonly independentSourceShadowsRequired?: boolean;
@@ -1936,9 +1937,7 @@ export class NativeSurface {
     }> | null;
     deferredLocalDirect: GPUTexture | null;
     deferredLightingAudit: Readonly<{
-      halfGiDiff: GPUTexture | null;
-      halfGiSpec: GPUTexture | null;
-      halfGiMeta: GPUTexture | null;
+      halfGiPacked: GPUTexture | null;
       sunShadowMask: GPUTexture | null;
       sunShadowMaskUnaliased: boolean;
       sunShadowInputs: Readonly<SunShadowProbeInputs>;
@@ -3599,6 +3598,7 @@ export class NativeSurface {
         hasShadowedSpotCoverageRisk: resolve?.hasShadowedSpotCoverageRisk,
         hasShadowedLocalSources: resolve?.hasShadowedLocalSources,
         hasIndependentSourceClosures: resolve?.hasIndependentSourceClosures,
+        hasDeferredFractionalF90: resolve?.hasDeferredFractionalF90,
         hasAuthoredSourceRadiometry: resolve?.hasAuthoredSourceRadiometry,
         authoredSourceShadowsRequired: resolve?.authoredSourceShadowsRequired,
         independentSourceShadowsRequired: resolve?.independentSourceShadowsRequired,

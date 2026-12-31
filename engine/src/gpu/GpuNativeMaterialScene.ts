@@ -1399,6 +1399,7 @@ export class GpuNativeMaterialScene {
     return (this.prepared??this.candidate??this.active)?.sources??[];
   }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
+  get hasDeferredFractionalF90():boolean {return this.deferredClosureSources.some(s=>s.raster?.fractionalF90===true);}
   get hasReflectionF90Lobes():boolean{return this.deferredClosureSources.some(s=>s.raster?.reflectionF90===true);}
   get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined||s.surfaceSummary?.directionalTransport!==undefined);}
   get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
@@ -2642,7 +2643,8 @@ export class GpuNativeMaterialScene {
         (hasTrans ? 4 : 0) |
         (foliageOptics ? 8 : 0) |
         (hasThinFilm ? 16 : 0) |
-        (hasIndependent||fractionalF90||(foliageOptics&&hasTrans) ? 64 : 0);
+        (hasIndependent || fractionalF90 || (foliageOptics && hasTrans) ? 64 : 0) |
+        (fractionalF90 || (foliageOptics && hasTrans) ? 256 : 0);
       sources.push({
         materialSlot: source.materialSlot,
         ...(source.graph.authoredSky ? {authoredSky:source.graph.authoredSky}:{}),
@@ -2677,6 +2679,7 @@ export class GpuNativeMaterialScene {
                 ...(hasEon && constantEonByte!==undefined ? {constantEonByte} : {}),
                 extendedSlab1: needsSlab1,
                 independentSource:hasIndependent,
+                fractionalF90: fractionalF90 || (foliageOptics && hasTrans),
                 fractionalF90Tail:(fractionalF90||(foliageOptics&&hasTrans))&&hasEmissive&&(hasCoat||this.surfaceWeather),
                 extendedSlab2: hasSlab2,
                 extendedTileFlags: extTileFlagsHint

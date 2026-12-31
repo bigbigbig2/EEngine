@@ -111,6 +111,7 @@ export interface NativeMaterialPublicationSource {
     extendedSlab1?: boolean;
     extendedSlab2?: boolean;
     extendedTileFlags?: number;
+    fractionalF90?: boolean;
     fractionalF90Tail?:boolean;
     reflectionF90?:boolean;
     independentSource?:boolean;
@@ -647,9 +648,9 @@ export class GpuNativeMaterialPublication {
       const isExtAny = source.raster?.extendedSlab1 ?? isExtSparseMrt;
       const isExtSlab2 = (isExtSparseMrt && mrt.hasSlab2 === true) || source.raster?.extendedSlab2 === true;
       const extTFlags = isExtSparseMrt
-        ? (mrt.tileFlagsHint ?? 1) & 127
+        ? (mrt.tileFlagsHint ?? 1) & 0x17f
         : isExtAny
-          ? (source.raster?.extendedTileFlags ?? 1) & 127
+          ? (source.raster?.extendedTileFlags ?? 1) & 0x17f
           : 0;
       const rasterFlags =
         ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |

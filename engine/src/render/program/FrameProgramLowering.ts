@@ -1912,6 +1912,7 @@ function compileSceneGraph(
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
           hasActiveLocalContactShadows: false,
           hasIndependentSourceClosures: frame.runtime.nativeMaterials?.hasDeferredIndependent === true,
+          hasDeferredFractionalF90: frame.runtime.nativeMaterials?.hasDeferredFractionalF90 === true,
           independentSourceShadowsRequired: frame.independentSourceShadowsRequired,
           hasAuthoredSourceRadiometry: frame.view.environment.lights.hasAuthoredSourceRadiometry,
           authoredSourceShadowsRequired: frame.authoredSourceShadowsRequired,

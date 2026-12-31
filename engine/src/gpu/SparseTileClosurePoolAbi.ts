@@ -107,6 +107,8 @@ export const CLOSURE_TILE_FLAG_INDEPENDENT = 64;
 /** Set strictly by `pre_alloc_extended_tiles` when spilling a tile after recording its complete 64-px masks
  *  into `ctrl[st + 1..5]`, allowing Scheme 2B HW MRT `closure_pool_write_fragment` to skip spilled tiles in 1 load. */
 export const CLOSURE_TILE_FLAG_PREALLOC_COMPLETE = 128;
+/** Marks a tile containing a fractional-F90 pixel so LocalLightTileCull only pre-routes pure independent tiles. */
+export const CLOSURE_TILE_FLAG_F90 = 256;
 
 export const CLOSURE_PIXEL_FLAG_EMISSIVE = 1;
 export const CLOSURE_PIXEL_FLAG_COAT = 2;
@@ -1395,7 +1397,7 @@ fn pre_alloc_extended_tiles(
             } else {
               atomicOr(&wg_m1_hi, 1u << (bit - 32u));
             }
-            let tf_hint = max((rflags >> 6u) & 127u, 1u);
+            let tf_hint = max((rflags >> 6u) & 0x17fu, 1u);
             let want_s2 = ((rflags & 32u) != 0u) && s2_cap != 0u;
             atomicOr(&wg_tflags, tf_hint | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, want_s2));
             if (want_s2) {
@@ -1443,7 +1445,7 @@ fn pre_alloc_extended_tiles(
         let c2 = countOneBits(m2_lo) + countOneBits(m2_hi);
         let has_s2 = c2 != 0u && s2_cap != 0u;
         let eff_c2 = select(0u, c2, has_s2);
-        let base_tf = max(atomicLoad(&wg_tflags) & select(~${CLOSURE_TILE_FLAG_SLAB2}u, 0x7fu, has_s2), 1u);
+        let base_tf = max(atomicLoad(&wg_tflags) & select(0x17fu & ~${CLOSURE_TILE_FLAG_SLAB2}u, 0x17fu, has_s2), 1u);
         let tf = base_tf;
         let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
         atomicStore(&ctrl[st + 1u], m1_lo);

@@ -51,6 +51,13 @@ export function packPresentRcasStrength(sharpness: number): number {
 }
 
 const PRESENT_COMMON_WGSL = /* wgsl */ `
+override ENABLE_CA: bool = true;
+override ENABLE_RCAS: bool = true;
+override ENABLE_LOCAL_EXPOSURE: bool = true;
+override ENABLE_VIGNETTE: bool = true;
+override ENABLE_GRAIN: bool = true;
+override ENABLE_LENS_DIRT: bool = true;
+
 struct PresentUniforms {
   output_size: vec2u,
   frame_index: u32,
@@ -149,21 +156,19 @@ fn apply_local_exposure(hdr: vec3f, uv: vec2f) -> vec3f {
   return hdr * exp2(gain_ev);
 }
 
-fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
+fn resolve_terminal_scene(position_xy: vec2f, uv: vec2f, exposure_scale: f32) -> vec3f {
   let extent = textureDimensions(surface_radiance);
   let safe_out = max(params.output_size, vec2u(1u));
-  let uv = position_xy / vec2f(safe_out);
   let max_coord = vec2i(extent) - vec2i(1);
   let pixel = select(
     vec2i(min(vec2u(position_xy) * extent / safe_out, extent - vec2u(1u))),
     min(vec2i(position_xy), max_coord),
     all(extent == safe_out)
   );
-  let exposure_scale = (adapted_exposure[0] / max(pre_exposure[0], 1e-6)) * display_exposure;
   var hdr = load_exposed_radiance(pixel, max_coord, exposure_scale);
 
   // Step 1: Radial optical chromatic aberration (3-tap spectral fringe, strict 1-tap early out when 0).
-  if (params.ca_intensity > 1e-4) {
+  if (ENABLE_CA && params.ca_intensity > 1e-4) {
     let centered = uv - vec2f(0.5);
     let r2 = dot(centered, centered);
     let shift = centered * (r2 * params.ca_intensity * 0.032);
@@ -174,7 +179,7 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
   }
 
   // Step 2: Anti-double-sharpening RCAS (suppressed automatically when FSR3 internal RCAS is active).
-  if (params.rcas_strength > 0.0) {
+  if (ENABLE_RCAS && params.rcas_strength > 0.0) {
     let b = load_exposed_radiance(pixel + vec2i(0, -1), max_coord, exposure_scale);
     let d = load_exposed_radiance(pixel + vec2i(-1, 0), max_coord, exposure_scale);
     let e = hdr;
@@ -213,7 +218,7 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
   }
 
   // Step 3: UE5 3D Bilateral Grid Local Exposure & Clarity (bound in PP2; bypassed when flag clear).
-  if ((params.flags & 2u) != 0u) {
+  if (ENABLE_LOCAL_EXPOSURE && (params.flags & 2u) != 0u) {
     hdr = apply_local_exposure(hdr, uv);
   }
 
@@ -227,14 +232,14 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
     } else {
       hdr += safe_glow * params.bloom_weight;
     }
-    if ((params.flags & 8u) != 0u && params.lens_dirt_intensity > 1e-4) {
+    if (ENABLE_LENS_DIRT && (params.flags & 8u) != 0u && params.lens_dirt_intensity > 1e-4) {
       let dirt = textureSampleLevel(lens_dirt, linear_sampler, uv, 0.0).rgb;
       hdr += safe_glow * dirt * params.lens_dirt_intensity;
     }
   }
 
   // Step 5: Physical linear-space cos^4 Vignette (before tone mapping so dark edges keep natural chroma).
-  if (params.vignette_intensity > 1e-4) {
+  if (ENABLE_VIGNETTE && params.vignette_intensity > 1e-4) {
     let aspect = f32(safe_out.x) / f32(safe_out.y);
     let centered = (uv - vec2f(0.5)) * 2.0;
     let scaled = vec2f(centered.x * mix(1.0, aspect, params.vignette_roundness * 0.5), centered.y);
@@ -249,32 +254,32 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
   return max(hdr, vec3f(0.0));
 }
 
+fn present_ign(p: vec2f) -> f32 {
+  return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+
 fn apply_display_finish(display_rgb: vec3f, position_xy: vec2f, clamp_sdr: bool) -> vec3f {
   var out = display_rgb;
-  if (params.grain_intensity > 1e-4 || params.dither_scale > 0.0) {
+  // Step 7: Photographic Silver-Halide Film Grain (animated temporally only when ENABLE_GRAIN && grain_intensity > 0).
+  if (ENABLE_GRAIN && params.grain_intensity > 1e-4) {
     let bn_mask = textureDimensions(blue_noise) - vec2u(1u);
-    // Step 7: Photographic Silver-Halide Film Grain (animated temporally only when grain_intensity > 0).
-    if (params.grain_intensity > 1e-4) {
-      let frame_shift = vec2u(
-        (params.frame_index * 17u) & bn_mask.x,
-        (params.frame_index * 31u) & bn_mask.y
-      );
-      let grain_coord = (vec2u(position_xy) + frame_shift) & bn_mask;
-      let grain_bn = textureLoad(blue_noise, vec2i(grain_coord), 0);
-      let luma = clamp(dot(out, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-      let midtone_bell = 1.0 - pow(luma, mix(3.5, 1.25, params.grain_response));
-      let grain_noise = grain_bn.b - grain_bn.a;
-      out += vec3f(grain_noise * params.grain_intensity * 0.16 * midtone_bell);
-    }
+    let frame_shift = vec2u(
+      (params.frame_index * 17u) & bn_mask.x,
+      (params.frame_index * 31u) & bn_mask.y
+    );
+    let grain_coord = (vec2u(position_xy) + frame_shift) & bn_mask;
+    let grain_bn = textureLoad(blue_noise, vec2i(grain_coord), 0);
+    let luma = clamp(dot(out, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let midtone_bell = 1.0 - pow(luma, mix(3.5, 1.25, params.grain_response));
+    let grain_noise = grain_bn.b - grain_bn.a;
+    out += vec3f(grain_noise * params.grain_intensity * 0.16 * midtone_bell);
+  }
 
-    // Step 8: Spatially-anchored Blue-Noise Triangular-PDF Dithering (0 static buzz, 0 DC bias, deterministic).
-    // Preserve exact zero black channels so deep shadows/unlit regions never receive +1/255 salt noise.
-    if (params.dither_scale > 0.0) {
-      let dither_coord = vec2u(position_xy) & bn_mask;
-      let dither_bn = textureLoad(blue_noise, vec2i(dither_coord), 0);
-      let tpdf = dither_bn.r - dither_bn.g;
-      out = select(vec3f(0.0), out + vec3f(tpdf * params.dither_scale), out > vec3f(0.0));
-    }
+  // Step 8: Spatially-anchored analytic Triangular-PDF IGN Dithering (0 TMU loads, 0 static buzz, 0 DC bias).
+  // Preserve exact zero black channels so deep shadows/unlit regions never receive +1/255 salt noise.
+  if (params.dither_scale > 0.0) {
+    let tpdf = present_ign(position_xy) - present_ign(position_xy + vec2f(47.0, 17.0));
+    out = select(vec3f(0.0), out + vec3f(tpdf * params.dither_scale), out > vec3f(0.0));
   }
 
   if (clamp_sdr) {
@@ -283,14 +288,21 @@ fn apply_display_finish(display_rgb: vec3f, position_xy: vec2f, clamp_sdr: bool)
   return max(out, vec3f(0.0));
 }
 
+struct PresentVertexOut {
+  @builtin(position) position: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) exposure_scale: f32,
+}
+
 @vertex
-fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-  return vec4f(
+fn vs(@builtin(vertex_index) index: u32) -> PresentVertexOut {
+  let ndc = vec2f(
     f32((index << 1u) & 2u) * 2.0 - 1.0,
-    f32(index & 2u) * 2.0 - 1.0,
-    0.0,
-    1.0
+    f32(index & 2u) * 2.0 - 1.0
   );
+  let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let exposure_scale = (adapted_exposure[0] / max(pre_exposure[0], 1e-6)) * display_exposure;
+  return PresentVertexOut(vec4f(ndc, 0.0, 1.0), uv, exposure_scale);
 }
 `;
 
@@ -298,13 +310,13 @@ export const SURFACE_PRESENT_WGSL = /* wgsl */ `
 ${PRESENT_COMMON_WGSL}
 
 @fragment
-fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let hdr = resolve_terminal_scene(position.xy);
+fn fs(in: PresentVertexOut) -> @location(0) vec4f {
+  let hdr = resolve_terminal_scene(in.position.xy, in.uv, in.exposure_scale);
   let encoded = linear_to_lut_coord3(hdr);
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
-  return vec4f(apply_display_finish(graded, position.xy, true), 1.0);
+  return vec4f(apply_display_finish(graded, in.position.xy, true), 1.0);
 }
 `;
 
@@ -314,13 +326,13 @@ export const SURFACE_PRESENT_HDR_WGSL = /* wgsl */ `
 ${PRESENT_COMMON_WGSL}
 
 @fragment
-fn fs_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let scene = resolve_terminal_scene(position.xy);
+fn fs_hdr(in: PresentVertexOut) -> @location(0) vec4f {
+  let scene = resolve_terminal_scene(in.position.xy, in.uv, in.exposure_scale);
   let encoded = linear_to_lut_coord3(scene);
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
   let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
-  return vec4f(apply_display_finish(graded, position.xy, false), 1.0);
+  return vec4f(apply_display_finish(graded, in.position.xy, false), 1.0);
 }
 `;
 
@@ -373,6 +385,7 @@ export interface SurfacePresentPostOptions extends SurfacePresentDynamicState {
 export class SurfacePresentPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedRenderPipeline;
+  private readonly fastPipeline: PreparedRenderPipeline;
   private readonly debugLayout: GPUBindGroupLayout;
   private readonly debugPipeline: PreparedRenderPipeline;
   private overlayPipeline: PreparedRenderPipeline | null = null;
@@ -507,24 +520,25 @@ export class SurfacePresentPass {
       addressModeV: "clamp-to-edge",
       addressModeW: "clamp-to-edge"
     });
+    const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
     this.layout = device.createBindGroupLayout({
       label: "Surface/present uber layout",
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         {
           binding: 1,
-          visibility: GPUShaderStage.FRAGMENT,
+          visibility: vf,
           buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: PRESENT_UNIFORM_BYTES }
         },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: vf, buffer: { type: "read-only-storage" } },
         {
           binding: 3,
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: "float", viewDimension: "3d" }
         },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-        { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 5, visibility: vf, buffer: { type: "read-only-storage" } },
+        { binding: 6, visibility: vf, buffer: { type: "uniform" } },
         { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
@@ -539,11 +553,32 @@ export class SurfacePresentPass {
       label: `Surface/present ${profile}`,
       code: profile === "hdr" ? SURFACE_PRESENT_HDR_WGSL : SURFACE_PRESENT_WGSL
     });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
+    const fragEntry = profile === "hdr" ? "fs_hdr" : "fs";
     this.pipeline = new PreparedRenderPipeline(device, {
       label: `Surface/present ${profile}`,
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+      layout: pipelineLayout,
       vertex: { module, entryPoint: "vs" },
-      fragment: { module, entryPoint: profile === "hdr" ? "fs_hdr" : "fs", targets: [{ format }] },
+      fragment: { module, entryPoint: fragEntry, targets: [{ format }] },
+      primitive: { topology: "triangle-list" }
+    });
+    this.fastPipeline = new PreparedRenderPipeline(device, {
+      label: `Surface/present ${profile} fast`,
+      layout: pipelineLayout,
+      vertex: { module, entryPoint: "vs" },
+      fragment: {
+        module,
+        entryPoint: fragEntry,
+        targets: [{ format }],
+        constants: {
+          ENABLE_CA: 0,
+          ENABLE_RCAS: 0,
+          ENABLE_LOCAL_EXPOSURE: 0,
+          ENABLE_VIGNETTE: 0,
+          ENABLE_GRAIN: 0,
+          ENABLE_LENS_DIRT: 0
+        }
+      },
       primitive: { topology: "triangle-list" }
     });
     this.debugLayout = device.createBindGroupLayout({
@@ -572,7 +607,7 @@ export class SurfacePresentPass {
 
   async preparePipelines(debug = false, overlay = false): Promise<void> {
     await Promise.all([
-      (debug ? this.debugPipeline : this.pipeline).prepare(),
+      ...(debug ? [this.debugPipeline.prepare()] : [this.pipeline.prepare(), this.fastPipeline.prepare()]),
       ...(overlay ? [this.prepareOverlay().prepare()] : [])
     ]);
   }
@@ -863,7 +898,20 @@ export class SurfacePresentPass {
             }
           ]
         });
-        pass.setPipeline((debug ? this.debugPipeline : this.pipeline).requirePrepared());
+        const useFastPresent =
+          !debug &&
+          rcasStrength === 0 &&
+          !hasLocalExposure &&
+          filmFinish.chromaticAberration <= 1e-4 &&
+          filmFinish.vignetteIntensity <= 1e-4 &&
+          filmFinish.filmGrainIntensity <= 1e-4 &&
+          !(hasGlow && bloomSettings.lensDirtIntensity > 1e-4);
+        const activePipeline = debug
+          ? this.debugPipeline
+          : useFastPresent
+            ? this.fastPipeline
+            : this.pipeline;
+        pass.setPipeline(activePipeline.requirePrepared());
         pass.setBindGroup(0, bind, [dynamicOffset]);
         pass.draw(3);
         if (overlay !== undefined) {

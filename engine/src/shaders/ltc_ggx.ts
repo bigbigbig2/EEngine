@@ -280,9 +280,10 @@ export function createLtcGgxLutData(): Uint16Array<ArrayBuffer> {
       out[base + 3] = encodeFloat16(m00 * scale);
 
       // Bake Hill & Heitz (2016) normalized sphere-cap form factor F(l, s * sqrt(l)) / (l * sqrt(l))
-      // with w = 1 - sqrt(1 - l) into free layer-1 .z channel (0 extra bytes, 0.015% RMSE).
+      // with quadratic warp w = l^2 (l = sqrt(w)) into free layer-1 .z channel: dense texels near l=1
+      // with 0 sqrt() SFU ops in the fragment/compute shader (0 extra bytes, < 0.02% RMSE).
       const wCap = y / (dim - 1);
-      const lCap = 1 - (1 - wCap) * (1 - wCap);
+      const lCap = Math.sqrt(wCap);
       const sCap = (x / (dim - 1)) * 2 - 1;
       let normCap = 0;
       if (lCap <= 1e-5) {
@@ -379,7 +380,7 @@ fn ltc_sphere_cap_form_factor_z(len2: f32, vz_in: f32, behind: bool) -> f32 {
   let inv_sqrt_cl = select(inverseSqrt(max(cl, 1.0e-12)), 1.0, clamped);
   let l_32 = cl * (cl * inv_sqrt_cl);
   let s = clamp(vz * (inv_cl * inv_sqrt_cl), -1.0, 1.0);
-  let w = 1.0 - sqrt(max(1.0 - cl, 0.0));
+  let w = cl * cl;
   let uv = vec2f(s * 0.5 + 0.5, w) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
   return max(0.0, textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).z * l_32);
 }
@@ -574,23 +575,25 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   );
 }
 
-// No-Fresnel independent glossy LTC context (legacy-diffuse-glossy): spec_f is algebraically
-// identically vec3f(1.0) so Layer-1 LUT is skipped completely, and Layer-0 LUT is skipped on matte/rough pixels.
-fn ltc_prepare_ind_fast(n: vec3f, v: vec3f, roughness: f32, f0_gloss: vec3f) -> LtcBaseCtx {
+// No-Fresnel independent glossy LTC context (legacy-diffuse-glossy): packs f0_gloss directly
+// into LtcBaseCtx so LocalRectOnlyFast uses ONE unified LTC evaluation path (drops 3 live VGPRs).
+fn ltc_prepare_ind_fast(n: vec3f, v: vec3f, roughness: f32, f0_gloss: vec3f, force_spec_basis: bool) -> LtcBaseCtx {
   let gloss_max = max(f0_gloss.x, max(f0_gloss.y, f0_gloss.z));
-  let need_spec = roughness < 0.52 || gloss_max > 0.06;
+  let has_gloss = gloss_max > 1.0e-4;
+  let need_spec = has_gloss && (force_spec_basis || roughness < 0.52 || gloss_max > 0.06);
   var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
   if (need_spec) {
     let no_v = clamp(dot(n, v), 0.001, 1.0);
     inv_m = ltc_sample_inv_m_only(roughness, no_v);
   }
-  let one_lo = pack2x16float(vec2f(1.0, 0.0)) & 0xffffu;
+  let g_rgb = select(vec3f(0.0), f0_gloss, has_gloss);
+  let b_lo = pack2x16float(vec2f(g_rgb.b, 0.0)) & 0xffffu;
   let bits = 0x10000u | select(0u, 0x20000u, need_spec);
   return LtcBaseCtx(
     pack2x16float(inv_m.xy),
     pack2x16float(inv_m.zw),
-    pack2x16float(vec2f(1.0, 1.0)),
-    one_lo | bits
+    pack2x16float(g_rgb.rg),
+    b_lo | bits
   );
 }
 
@@ -684,7 +687,7 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
 }
 
 // Exact 4-edge Stokes/Arvo vector irradiance sum V(P) for a rectangle in world space.
-// Factored cm/cp unrolled form eliminates 12 vector ops & the 3-way branch ladder per quad.
+// Sequential accumulation lets u1 and u2 die early with zero simultaneous f01..f30 VGPR pressure.
 fn ltc_eval_quad_vsum_world(
   d_center: vec3f,
   right_half: vec3f,
@@ -696,11 +699,11 @@ fn ltc_eval_quad_vsum_world(
   let u1 = ltc_unit(cm + right_half);
   let u2 = ltc_unit(cp + right_half);
   let u3 = ltc_unit(cp - right_half);
-  return
-    ltc_integrate_edge_vec(u0, u1) +
-    ltc_integrate_edge_vec(u1, u2) +
-    ltc_integrate_edge_vec(u2, u3) +
-    ltc_integrate_edge_vec(u3, u0);
+  var vsum = ltc_integrate_edge_vec(u0, u1);
+  vsum += ltc_integrate_edge_vec(u1, u2);
+  vsum += ltc_integrate_edge_vec(u2, u3);
+  vsum += ltc_integrate_edge_vec(u3, u0);
+  return vsum;
 }
 
 // Hoisted diffuse LTC evaluator (reuses precomputed cz and n_span from culling test).
@@ -725,8 +728,7 @@ fn ltc_eval_rect_diff_z(
 }
 
 // Hoisted specular LTC evaluator (reuses pixel-constant (t1, t2) view tangent and precomputed cz/rz/uz).
-// When the transformed quad lies strictly in the upper hemisphere (qcz >= z_span), evaluates ONLY the
-// scalar Z component of the 4 cross products (eliminates 16 FMAs + full vec3f vsum accumulation).
+// Sequential edge accumulation keeps peak VGPRs minimal on TU117.
 fn ltc_eval_rect_spec_basis(
   d_center: vec3f,
   right_half: vec3f,
@@ -758,19 +760,17 @@ fn ltc_eval_rect_spec_basis(
   let u1 = ltc_unit(cm + qr);
   let u2 = ltc_unit(cp + qr);
   let u3 = ltc_unit(cp - qr);
-  let f01 = ltc_edge_factor(u0, u1);
-  let f12 = ltc_edge_factor(u1, u2);
-  let f23 = ltc_edge_factor(u2, u3);
-  let f30 = ltc_edge_factor(u3, u0);
   if (qcz >= z_span) {
-    let vz =
-      (u0.x * u1.y - u0.y * u1.x) * f01 +
-      (u1.x * u2.y - u1.y * u2.x) * f12 +
-      (u2.x * u3.y - u2.y * u3.x) * f23 +
-      (u3.x * u0.y - u3.y * u0.x) * f30;
+    var vz = (u0.x * u1.y - u0.y * u1.x) * ltc_edge_factor(u0, u1);
+    vz += (u1.x * u2.y - u1.y * u2.x) * ltc_edge_factor(u1, u2);
+    vz += (u2.x * u3.y - u2.y * u3.x) * ltc_edge_factor(u2, u3);
+    vz += (u3.x * u0.y - u3.y * u0.x) * ltc_edge_factor(u3, u0);
     return clamp(select(vz, -vz, behind), 0.0, 1.0);
   }
-  let vsum = cross(u0, u1) * f01 + cross(u1, u2) * f12 + cross(u2, u3) * f23 + cross(u3, u0) * f30;
+  var vsum = ltc_integrate_edge_vec(u0, u1);
+  vsum += ltc_integrate_edge_vec(u1, u2);
+  vsum += ltc_integrate_edge_vec(u2, u3);
+  vsum += ltc_integrate_edge_vec(u3, u0);
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
 }
 

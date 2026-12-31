@@ -175,8 +175,7 @@ fn ee_authored_sky_lut_le_cached(
     return vec3f(0.0);
   }
   let d = reflect(-wo, n);
-  let b_raw = vec3f(d.x, -d.z, d.y);
-  let b = b_raw * inverseSqrt(max(dot(b_raw, b_raw), 1.0e-12));
+  let b = vec3f(d.x, -d.z, d.y);
   let ct = max(b.z, 0.00099999983);
   let cg = clamp(dot(sun, b), -1.0, 1.0);
   let fu = clamp(sqrt(ct) * 63.0, 0.0, 63.0);

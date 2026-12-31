@@ -345,10 +345,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let u = (f32(gid.x) + 0.5) / f32(params.dst_width);
   let v = (f32(gid.y) + 0.5) / f32(params.dst_height);
   let sc = clamp(vec2i(i32(floor(u * f32(src_dims.x))), i32(floor(v * f32(src_dims.y)))), vec2i(0), max(src_dims - vec2i(1), vec2i(0)));
-  let packed = textureLoad(src_tex, sc, 0).x;
+  let tex = textureLoad(src_tex, sc, 0);
+  let pre_exp = max(exposure_buf[0], 1.0e-20);
+  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
+  if (params.mode == 1u) {
+    let valid = select(0.0, 1.0, tex.w != 0u);
+    let diff = select(vec3f(0.0), deferred_unpack_rgb9e5(tex.x) / gi_scale, tex.w != 0u);
+    out_f32[gid.y * params.dst_width + gid.x] = vec4f(diff, valid);
+    return;
+  }
+  if (params.mode == 2u) {
+    let sky = select(0.0, unpack4x8unorm(tex.z).z, tex.w != 0u);
+    let spec = select(vec3f(0.0), deferred_unpack_rgb9e5(tex.y) / gi_scale, tex.w != 0u);
+    out_f32[gid.y * params.dst_width + gid.x] = vec4f(sky, spec);
+    return;
+  }
+  let packed = tex.x;
   let conf = select(0.0, 1.0, packed != 0u);
   let raw_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(packed), packed != 0u);
-  let pre_exp = max(exposure_buf[0], 1.0e-20);
   let rgb_709 = max(eengine_linear_rec2020_to_rec709(raw_rgb) / pre_exp, vec3f(0.0));
   out_f32[gid.y * params.dst_width + gid.x] = vec4f(rgb_709, conf);
 }
@@ -374,11 +388,10 @@ struct Params {
 @group(0) @binding(1) var rt1_tex: texture_2d<f32>;
 @group(0) @binding(2) var rt2_tex: texture_2d<u32>;
 @group(0) @binding(3) var<storage, read> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(4) var gi_diff_tex: texture_2d<f32>;
+@group(0) @binding(4) var gi_packed_tex: texture_2d<u32>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> out_f32: array<vec4f>;
-@group(0) @binding(7) var gi_spec_tex: texture_2d<f32>;
-@group(0) @binding(8) var sssr_rad_tex: texture_2d<u32>;
+@group(0) @binding(7) var sssr_rad_tex: texture_2d<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -420,22 +433,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       out_val = vec4f(0.0, 0.0, 0.0, 0.0);
     }
   } else if (params.mode == 5u) {
-    let gdims = vec2i(textureDimensions(gi_diff_tex));
+    let gdims = vec2i(textureDimensions(gi_packed_tex));
     let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
-    let gi_raw = textureLoad(gi_diff_tex, gc, 0);
+    let gp = textureLoad(gi_packed_tex, gc, 0);
     let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
-    let gi_irrad = gi_raw.rgb * inv_gi_scale;
-    out_val = vec4f(gi_irrad * diffuse * valid, gi_raw.a * valid);
+    let gi_valid = select(0.0, 1.0, gp.w != 0u);
+    let gi_irrad = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) * inv_gi_scale, gp.w != 0u);
+    out_val = vec4f(gi_irrad * diffuse * valid, gi_valid * valid);
   } else if (params.mode == 6u) {
     let alpha = roughness * roughness;
     var spec_rad = vec3f(0.0);
     var sssr_conf = 0.0;
     if ((params.flags & 1u) != 0u) {
-      let gdims = vec2i(textureDimensions(gi_spec_tex));
+      let gdims = vec2i(textureDimensions(gi_packed_tex));
       let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
+      let gp = textureLoad(gi_packed_tex, gc, 0);
       let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
-      let gi_spec = max(textureLoad(gi_spec_tex, gc, 0).rgb * inv_gi_scale, vec3f(0.0));
-      let gi_diff = max(textureLoad(gi_diff_tex, gc, 0).rgb * inv_gi_scale, vec3f(0.0));
+      let gi_spec = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.y) * inv_gi_scale, gp.w != 0u);
+      let gi_diff = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) * inv_gi_scale, gp.w != 0u);
       spec_rad = mix(gi_spec, gi_diff, alpha);
     }
     if ((params.flags & 2u) != 0u && alpha < params.sssr_max_alpha && params.sssr_strength > 0.0) {
@@ -618,14 +633,13 @@ struct ProbeParams {
 @group(0) @binding(6) var rt2_tex: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(8) var local_direct_tex: texture_2d<f32>;
-@group(0) @binding(9) var gi_diff_tex: texture_2d<f32>;
-@group(0) @binding(10) var gi_spec_tex: texture_2d<f32>;
-@group(0) @binding(11) var sssr_tex: texture_2d<u32>;
-@group(0) @binding(12) var sun_shadow_tex: texture_2d<f32>;
-@group(0) @binding(13) var inst_tex: texture_2d<u32>;
-@group(0) @binding(14) var<storage, read> exposure_buf: array<f32>;
-@group(0) @binding(15) var<uniform> params: ProbeParams;
-@group(0) @binding(16) var<storage, read_write> out_words: array<u32>;
+@group(0) @binding(9) var gi_packed_tex: texture_2d<u32>;
+@group(0) @binding(10) var sssr_tex: texture_2d<u32>;
+@group(0) @binding(11) var sun_shadow_tex: texture_2d<f32>;
+@group(0) @binding(12) var inst_tex: texture_2d<u32>;
+@group(0) @binding(13) var<storage, read> exposure_buf: array<f32>;
+@group(0) @binding(14) var<uniform> params: ProbeParams;
+@group(0) @binding(15) var<storage, read_write> out_words: array<u32>;
 
 fn scaled_coord(u: f32, v: f32, dims: vec2i) -> vec2i {
   return clamp(vec2i(i32(floor(u * f32(dims.x))), i32(floor(v * f32(dims.y)))), vec2i(0), max(dims - vec2i(1), vec2i(0)));
@@ -713,22 +727,22 @@ fn main() {
   out_words[34] = bitcast<u32>(ld_phys.b);
   out_words[35] = bitcast<u32>(ld.a);
 
-  // 36..39: GI irradiance / gi_scale + gi_valid
+  // 36..43: GI irradiance / gi_scale + gi_valid & GI spec / gi_scale + gi_sky (fused rgba32uint)
   let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
-  let gd = textureLoad(gi_diff_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_diff_tex))), 0);
-  let gi_rgb = gd.rgb / gi_scale;
+  let gp = textureLoad(gi_packed_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_packed_tex))), 0);
+  let gi_valid = select(0.0, 1.0, gp.w != 0u);
+  let gi_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) / gi_scale, gp.w != 0u);
   out_words[36] = bitcast<u32>(gi_rgb.r);
   out_words[37] = bitcast<u32>(gi_rgb.g);
   out_words[38] = bitcast<u32>(gi_rgb.b);
-  out_words[39] = bitcast<u32>(gd.a);
+  out_words[39] = bitcast<u32>(gi_valid);
 
-  // 40..43: GI local spec / gi_scale + gi_sky
-  let gs = textureLoad(gi_spec_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_spec_tex))), 0);
-  let gs_rgb = gs.rgb / gi_scale;
+  let gs_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.y) / gi_scale, gp.w != 0u);
+  let gi_sky = select(0.0, unpack4x8unorm(gp.z).z, gp.w != 0u);
   out_words[40] = bitcast<u32>(gs_rgb.r);
   out_words[41] = bitcast<u32>(gs_rgb.g);
   out_words[42] = bitcast<u32>(gs_rgb.b);
-  out_words[43] = bitcast<u32>(gs.a);
+  out_words[43] = bitcast<u32>(gi_sky);
 
   // 44..47: SSSR Rec709 / preExposure + confidence (M4 packed RGB9E5 r32uint, 0u = invalid)
   let sr_packed = textureLoad(sssr_tex, scaled_coord(u, v, vec2i(textureDimensions(sssr_tex))), 0).x;
@@ -1287,11 +1301,10 @@ export class EcpAuditReadback {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
       ]
     });
     const gbufPipeline = device.createComputePipeline({
@@ -1354,14 +1367,13 @@ export class EcpAuditReadback {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 13, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 16, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
       ]
     });
     const fullProbePipeline = device.createComputePipeline({
@@ -1793,7 +1805,8 @@ export class EcpAuditReadback {
       colorSpace: string,
       components: number,
       useF32: boolean,
-      missingReason: string
+      missingReason: string,
+      mode = 0
     ): Promise<EcpAovChannelResult> => {
       if (!srcTex) {
         return { channel: ch, available: false, reason: missingReason };
@@ -1811,7 +1824,7 @@ export class EcpAuditReadback {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       });
       try {
-        device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w, h, 0, 0]));
+        device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w, h, mode, 0]));
         const bg = device.createBindGroup({
           label: `ECP2/bg-${ch}`,
           layout: pipes.hdrUintRgb9e5Layout,
@@ -1859,8 +1872,8 @@ export class EcpAuditReadback {
       if (!gbuf) {
         return { channel: ch, available: false, reason: "Deferred GBuffer is inactive on this frame" };
       }
-      if (requireGi && !halfGi.halfGiDiff) {
-        return { channel: ch, available: false, reason: "Half-res GI diffuse product is inactive" };
+      if (requireGi && !halfGi.halfGiPacked) {
+        return { channel: ch, available: false, reason: "Half-res GI product is inactive" };
       }
       const [w, h] = this.resolveTargetSize(gbuf.rt0.width, gbuf.rt0.height, maxWidth);
       const byteLength = w * h * 16;
@@ -1878,7 +1891,7 @@ export class EcpAuditReadback {
         const pBuf = new ArrayBuffer(32);
         const pU32 = new Uint32Array(pBuf);
         const pF32 = new Float32Array(pBuf);
-        const hasGi = Boolean(halfGi.halfGiDiff && halfGi.halfGiSpec);
+        const hasGi = Boolean(halfGi.halfGiPacked);
         const hasSssr = Boolean(audit.sssr?.radiance);
         pU32[0] = w;
         pU32[1] = h;
@@ -1897,11 +1910,10 @@ export class EcpAuditReadback {
             { binding: 1, resource: gbuf.rt1.createView() },
             { binding: 2, resource: gbuf.rt2.createView() },
             { binding: 3, resource: { buffer: gbuf.closurePool ?? pipes.dummyStorageBuf } },
-            { binding: 4, resource: (halfGi.halfGiDiff ?? pipes.dummyFloatTex).createView() },
+            { binding: 4, resource: (halfGi.halfGiPacked ?? pipes.dummyUintTex).createView() },
             { binding: 5, resource: { buffer: paramBuf } },
             { binding: 6, resource: { buffer: outBuf } },
-            { binding: 7, resource: (halfGi.halfGiSpec ?? pipes.dummyFloatTex).createView() },
-            { binding: 8, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() }
+            { binding: 7, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() }
           ]
         });
         const raw = await this.runComputeReadback(device, pipes.gbufPipeline, bg, outBuf, byteLength, w, h);
@@ -2072,25 +2084,25 @@ export class EcpAuditReadback {
           "No deferred local_direct texture on this frame"
         );
       case "gi_irradiance":
-        return runHdrLike(
-          halfGi.halfGiDiff,
-          2,
+        return runUintRgb9e5HdrLike(
+          halfGi.halfGiPacked,
           "linear-rec709-irradiance-over-pi",
           3,
           false,
-          "Half-res GI diffuse product is inactive"
+          "Half-res GI diffuse product is inactive",
+          1
         );
       case "gi_sky_vis":
-        return runHdrLike(
-          halfGi.halfGiSpec,
-          3,
+        return runUintRgb9e5HdrLike(
+          halfGi.halfGiPacked,
           "linear-scalar-sky-vis",
           1,
           false,
-          "Half-res GI specular/sky product is inactive"
+          "Half-res GI specular/sky product is inactive",
+          2
         );
       case "indirect_specular":
-        if (!audit.sssr?.radiance && !halfGi.halfGiSpec) {
+        if (!audit.sssr?.radiance && !halfGi.halfGiPacked) {
           return { channel: ch, available: false, reason: "Neither SSSR nor GI specular product is active" };
         }
         return runGbufLike(6, "linear-rec709-cdm2", false);
@@ -2359,7 +2371,7 @@ export class EcpAuditReadback {
       (gbuf ? 1 : 0) |
       (gbuf?.closurePool ? 2 : 0) |
       (surface.deferredLocalDirect ? 4 : 0) |
-      (halfGi.halfGiDiff ? 8 : 0) |
+      (halfGi.halfGiPacked ? 8 : 0) |
       (audit.sssr ? 16 : 0) |
       (audit.taaHdr ? 32 : 0) |
       (halfGi.sunShadowMask ? 64 : 0) |
@@ -2397,14 +2409,13 @@ export class EcpAuditReadback {
           { binding: 6, resource: (gbuf?.rt2 ?? pipes.dummyUintTex).createView() },
           { binding: 7, resource: { buffer: gbuf?.closurePool ?? pipes.dummyStorageBuf } },
           { binding: 8, resource: (surface.deferredLocalDirect ?? pipes.dummyFloatTex).createView() },
-          { binding: 9, resource: (halfGi.halfGiDiff ?? pipes.dummyFloatTex).createView() },
-          { binding: 10, resource: (halfGi.halfGiSpec ?? pipes.dummyFloatTex).createView() },
-          { binding: 11, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() },
-          { binding: 12, resource: (halfGi.sunShadowMask ?? pipes.dummyFloatTex).createView() },
-          { binding: 13, resource: (audit.seed.identity ?? pipes.dummyUintTex).createView() },
-          { binding: 14, resource: { buffer: audit.exposureBuffer ?? pipes.dummyExposureBuf } },
-          { binding: 15, resource: { buffer: paramBuf } },
-          { binding: 16, resource: { buffer: outBuf } }
+          { binding: 9, resource: (halfGi.halfGiPacked ?? pipes.dummyUintTex).createView() },
+          { binding: 10, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() },
+          { binding: 11, resource: (halfGi.sunShadowMask ?? pipes.dummyFloatTex).createView() },
+          { binding: 12, resource: (audit.seed.identity ?? pipes.dummyUintTex).createView() },
+          { binding: 13, resource: { buffer: audit.exposureBuffer ?? pipes.dummyExposureBuf } },
+          { binding: 14, resource: { buffer: paramBuf } },
+          { binding: 15, resource: { buffer: outBuf } }
         ]
       });
 

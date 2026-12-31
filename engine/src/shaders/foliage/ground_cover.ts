@@ -1154,10 +1154,8 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
 
   ${
     useSunMask
-      ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
-  let pending_sun = gc_shadow_sample.a > 0.0 && gc_shadow_sample.a <= 0.5;
-  let sun_shadow_rgb = select(select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5), vec3f(0.0), pending_sun);
-  let sun_shadow_vis = select(max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b)),-1.0,pending_sun);`
+      ? `let sun_shadow_vis = textureLoad(sun_shadow_mask, pixel_i, 0).r;
+  let sun_shadow_rgb = vec3f(sun_shadow_vis);`
       : `let sun_shadow_rgb = vec3f(1.0);
   let sun_shadow_vis = 1.0;`
   }
@@ -1679,10 +1677,8 @@ fn fs_ground_cover_mesh_shade(
   let pixel_u = vec2u(in.clip_pos.xy);
   ${
     useSunMask
-      ? `let gc_shadow_sample = textureLoad(sun_shadow_mask, pixel_i, 0);
-  let pending_sun = gc_shadow_sample.a > 0.0 && gc_shadow_sample.a <= 0.5;
-  let sun_shadow_rgb = select(select(gc_shadow_sample.rgb, vec3f(1.0), gc_shadow_sample.a > 0.5), vec3f(0.0), pending_sun);
-  let sun_shadow_vis = select(max(sun_shadow_rgb.r, max(sun_shadow_rgb.g, sun_shadow_rgb.b)),-1.0,pending_sun);`
+      ? `let sun_shadow_vis = textureLoad(sun_shadow_mask, pixel_i, 0).r;
+  let sun_shadow_rgb = vec3f(sun_shadow_vis);`
       : `let sun_shadow_rgb = vec3f(1.0);
   let sun_shadow_vis = 1.0;`
   }

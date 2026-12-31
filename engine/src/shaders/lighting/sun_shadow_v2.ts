@@ -106,6 +106,13 @@ const BLOCKER_OFF_4 = array<vec2f, 4>(
   vec2f(0.25, -0.65)
 );
 
+const COMP_PCF_4 = array<vec2f, 4>(
+  vec2f(0.28, -0.22),
+  vec2f(0.22, 0.28),
+  vec2f(-0.28, 0.22),
+  vec2f(-0.22, -0.28)
+);
+
 // Group 0: frame, G-Buffer depth/normal, shadow atlas, output mask
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var<uniform> params: SunResolveParams;
@@ -157,7 +164,8 @@ fn eval_csm_cascade(
 
   // Fast 4-tap wide hardware PCF pre-test: ~85% of pixels (fully lit interiors/exteriors or deep umbra)
   // exit immediately in 4 L1-cached hardware compare ops with ZERO uncached blocker textureLoads!
-  let probe_uv = inv_atlas * select(1.5, 2.75, c <= 1u);
+  let probe_tx = select(1.25, 2.25, c <= 1u);
+  let probe_uv = inv_atlas * probe_tx;
   var probe_vis = 0.0;
   for (var p = 0u; p < 4u; p++) {
     let bo = BLOCKER_OFF_4[p];
@@ -176,7 +184,8 @@ fn eval_csm_cascade(
     return 0.0;
   }
 
-  // Penumbra edge pixel (~10-15% of screen): run full 4-tap PCSS blocker search + 8-tap variable-penumbra PCF.
+  // Penumbra edge pixel (~10-15% of screen): reuse the 4 pre-test PCF taps + 4 inner complement taps
+  // whenever filter_tx matches probe_tx (100% of far cascades c >= 2 and mid-penumbra c <= 1: 8 taps vs 12).
   var filter_tx = 1.25;
   if (c <= 1u) {
     let span_m = csm_span_m(c);
@@ -204,6 +213,22 @@ fn eval_csm_cascade(
     }
   }
 
+  if (c >= 2u || abs(filter_tx - probe_tx) < 0.70) {
+    let comp_uv = inv_atlas * filter_tx;
+    var vis_reuse = probe_vis;
+    for (var t = 0u; t < 4u; t++) {
+      let co = COMP_PCF_4[t];
+      let rot = vec2f(rot_cs.x * co.x - rot_cs.y * co.y, rot_cs.y * co.x + rot_cs.x * co.y) * comp_uv;
+      vis_reuse += textureSampleCompareLevel(
+        shadow_atlas,
+        shadow_compare_sampler,
+        clamp(base_uv + rot, uv_min, uv_max),
+        ref_z
+      );
+    }
+    return vis_reuse * 0.125;
+  }
+
   let radius_uv = inv_atlas * filter_tx;
   var vis = 0.0;
   for (var t = 0u; t < 8u; t++) {
@@ -229,23 +254,30 @@ fn eval_screen_contact_shadow(
   max_dist_m: f32
 ) -> f32 {
   let cam_dist = length(world_pos - settings.camera_position_exposure.xyz);
-  if (cam_dist > 35.0) {
+  if (cam_dist > 20.0) {
     return 1.0;
   }
   let march_len = min(max_dist_m, max(0.06, cam_dist * 0.035));
   let start_pos = world_pos + geom_n * max(0.004, cam_dist * 0.0012);
   let dims_f = vec2f(dims);
   let max_px = vec2i(dims) - vec2i(1);
-  // Screen-space clip-linearized 6-step contact shadow (2 mat4 projections total instead of 6 projections + 6 inv_vp unprojects!).
+  // Screen-space clip-linearized span-clamped contact shadow (2..6 steps based on projected screen length).
   let clip0 = settings.view_projection * vec4f(start_pos, 1.0);
   let clip1 = settings.view_projection * vec4f(start_pos + sun_dir * march_len, 1.0);
   if (clip0.w <= 1e-4) {
     return 1.0;
   }
+  let ndc0 = clip0.xy / clip0.w;
+  let ndc1 = clip1.xy / max(clip1.w, 1e-4);
+  let span_px = length((ndc1 - ndc0) * (dims_f * 0.5));
+  if (span_px < 1.0) {
+    return 1.0;
+  }
+  let step_count = clamp(u32(ceil(span_px * 0.75)), 2u, 6u);
   let tol = max(thickness_m, cam_dist * 0.006);
-  let step_inv = 1.0 / 6.0;
+  let step_inv = 1.0 / f32(step_count);
 
-  for (var s = 0u; s < 6u; s++) {
+  for (var s = 0u; s < step_count; s++) {
     let frac = (f32(s) + 0.35 + jitter * 0.60) * step_inv;
     let clip = mix(clip0, clip1, frac);
     if (clip.w <= 1e-4) {
@@ -290,14 +322,15 @@ fn sun_shadow_resolve(@builtin(global_invocation_id) gid: vec3u) {
   let flags = params.dims_frame_flags.w;
   let sun_dir = params.sun_dir_tan_r.xyz;
   let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-  let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let ndl_g = dot(geom_n, sun_dir);
-  let ndl_s = dot(shade_n, sun_dir);
 
-  // Backfacing surfaces receive zero direct sun unless translucent/double-sided; keep smooth terminator.
-  if (ndl_g <= -0.10 && ndl_s <= 0.0) {
-    textureStore(out_mask, pixel_i, vec4f(0.0, 0.0, 0.0, 0.0));
-    return;
+  // Backfacing surfaces receive zero direct sun unless shading normal faces sun; skip shade_n decode on frontfaces!
+  if (ndl_g <= -0.10) {
+    let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+    if (dot(shade_n, sun_dir) <= 0.0) {
+      textureStore(out_mask, pixel_i, vec4f(0.0, 0.0, 0.0, 0.0));
+      return;
+    }
   }
 
   let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
