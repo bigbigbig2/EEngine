@@ -279,6 +279,7 @@ ${LOCAL_VSM_ABI_WGSL}
 @group(0) @binding(5) var vsm_atlas_depth: texture_depth_2d;
 @group(0) @binding(6) var vsm_local_compare_sampler: sampler_comparison;
 @group(0) @binding(7) var out_mask: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(8) var<storage, read_write> out_tile_lit_mask: array<u32>;
 
 ${LOCAL_SHADOW_CORE_HELPERS_WGSL}
 
@@ -301,6 +302,7 @@ var<workgroup> wg_rz_min: array<f32, 8>;
 var<workgroup> wg_rz_max: array<f32, 8>;
 var<workgroup> wg_corner: array<vec3f, 8>;
 var<workgroup> wg_tile_light_mask: atomic<u32>;
+var<workgroup> wg_quad_lit: array<atomic<u32>, 4>;
 
 fn load_face_from_dir(fi: u32) -> CachedFaceProj {
   let base = lighting_ranges.local_shadow_meta.z + fi * LOCAL_VSM_FACE_PROJ_WORDS;
@@ -420,18 +422,25 @@ fn sample_cached_face(
 fn main(
   @builtin(global_invocation_id) gid: vec3u,
   @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
   if (lid == 0u) {
     wg_light_count = min(lighting_ranges.local_shadow_meta.y, 16u);
     wg_face_count = min(lighting_ranges.local_shadow_meta.w, MAX_LDS_FACES);
   }
+  if (lid < 4u) {
+    atomicStore(&wg_quad_lit[lid], 0u);
+  }
   let dims = settings.dimensions.xy;
+  let tiles_x = (dims.x + 7u) >> 3u;
+  let tiles_y = (dims.y + 7u) >> 3u;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
   let in_bounds = gid.x < half_dims.x && gid.y < half_dims.y;
   let half_px = vec2i(gid.xy);
   let pixel = min(gid.xy * 2u, dims - vec2u(1u));
   let pixel_i = vec2i(pixel);
+  let quad_idx = ((local_id.y >> 2u) << 1u) | (local_id.x >> 2u);
 
   var rz = 0.0;
   var rt2 = vec2u(0u);
@@ -451,6 +460,16 @@ fn main(
   if (light_count == 0u) {
     if (in_bounds) {
       textureStore(out_mask, half_px, vec4u(0xffffffffu));
+    }
+    if (lid < 4u) {
+      let tx = group_id.x * 2u + (lid & 1u);
+      let ty = group_id.y * 2u + (lid >> 1u);
+      if (tx < tiles_x && ty < tiles_y) {
+        let tidx = ty * tiles_x + tx;
+        if (tidx < arrayLength(&out_tile_lit_mask)) {
+          out_tile_lit_mask[tidx] = 0xffffu;
+        }
+      }
     }
     return;
   }
@@ -527,117 +546,138 @@ fn main(
   }
   workgroupBarrier();
 
-  if (!in_bounds) {
-    return;
-  }
   let tile_mask = atomicLoad(&wg_tile_light_mask);
-  if (!valid_receiver || tile_mask == 0u) {
-    textureStore(out_mask, half_px, vec4u(0xffffffffu));
-    return;
-  }
-
-  let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
-  let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-  let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
-  let inv_atlas = vec2f(1.0) / max(atlas_dims, vec2f(1.0));
-
-  let frame_f = f32(settings.dimensions.z & 31u);
-  let p_ign = vec2f(gid.xy) + vec2f(frame_f * 5.588238, frame_f * 5.588238);
-  let ang = fract(52.9829189 * fract(0.06711056 * p_ign.x + 0.00583715 * p_ign.y)) * 6.2831853;
-  let rot_cs = vec2f(cos(ang), sin(ang));
-
-  let cos_gs = clamp(dot(geom_n, shade_n), 0.0, 1.0);
-  let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
-  let max_back = min(0.12, sin_gs * 0.55);
-
-  var p0 = 0xffffffffu;
-  var p1 = 0xffffffffu;
-  var p2 = 0xffffffffu;
-  var p3 = 0xffffffffu;
-  var smask = tile_mask;
-  while (smask != 0u) {
-    let li = countTrailingZeros(smask);
-    smask &= ~(1u << li);
-    let hdr = wg_hdr[li];
-    let first_face = hdr.info.x;
-    let face_count = hdr.info.y;
-    let light_type = (hdr.info.w >> 8u) & 0xffu;
-    let far_d = max(hdr.params.y, 0.1);
-    let light_radius = max(hdr.params.z, 0.02);
-    let bias_scale = max(hdr.params.w, 1.0);
-    let fp_cull = get_face(first_face, face_count_lds);
-    var vis = 1.0;
-
-    if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
-      if (face_count > 1u) {
-        var vis_sum = 0.0;
-        var w_sum = 0.0;
-        for (var k = 0u; k < face_count; k++) {
-          let fi = first_face + k;
-          let fp = get_face(fi, face_count_lds);
-          let to_l = fp.light_pos_tan.xyz - world_pos;
-          let d2 = dot(to_l, to_l);
-          if (d2 >= far_d * far_d) {
-            continue;
-          }
-          let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-          if (dot(geom_n, l_dir) <= -0.06) {
-            continue;
-          }
-          let v = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
-          let w = max(dot(shade_n, l_dir), 0.05) / max(d2, 0.25);
-          vis_sum += v * w;
-          w_sum += w;
-        }
-        if (w_sum > 0.0) {
-          vis = vis_sum / w_sum;
-        }
-      } else {
-        let to_l = fp_cull.light_pos_tan.xyz - world_pos;
-        let d2 = dot(to_l, to_l);
-        if (d2 < far_d * far_d) {
-          let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-          vis = sample_cached_face(fp_cull, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
-        }
+  var lit_bits = 0u;
+  if (in_bounds) {
+    if (!valid_receiver || tile_mask == 0u) {
+      textureStore(out_mask, half_px, vec4u(0xffffffffu));
+      if (rz > 0.0 && rz <= 1.0) {
+        lit_bits = 0xffffu;
       }
     } else {
-      let to_l = fp_cull.light_pos_tan.xyz - world_pos;
-      let d2 = dot(to_l, to_l);
-      if (d2 < far_d * far_d) {
-        let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
-        let ndl_g = dot(geom_n, l_dir);
-        if (ndl_g <= -max_back) {
-          vis = 0.0;
+      let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
+      let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+      let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
+      let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
+      let inv_atlas = vec2f(1.0) / max(atlas_dims, vec2f(1.0));
+
+      let frame_f = f32(settings.dimensions.z & 31u);
+      let p_ign = vec2f(gid.xy) + vec2f(frame_f * 5.588238, frame_f * 5.588238);
+      let ang = fract(52.9829189 * fract(0.06711056 * p_ign.x + 0.00583715 * p_ign.y)) * 6.2831853;
+      let rot_cs = vec2f(cos(ang), sin(ang));
+
+      let cos_gs = clamp(dot(geom_n, shade_n), 0.0, 1.0);
+      let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
+      let max_back = min(0.12, sin_gs * 0.55);
+
+      var p0 = 0xffffffffu;
+      var p1 = 0xffffffffu;
+      var p2 = 0xffffffffu;
+      var p3 = 0xffffffffu;
+      lit_bits = (~tile_mask) & 0xffffu;
+      var smask = tile_mask;
+      while (smask != 0u) {
+        let li = countTrailingZeros(smask);
+        smask &= ~(1u << li);
+        let hdr = wg_hdr[li];
+        let first_face = hdr.info.x;
+        let face_count = hdr.info.y;
+        let light_type = (hdr.info.w >> 8u) & 0xffu;
+        let far_d = max(hdr.params.y, 0.1);
+        let light_radius = max(hdr.params.z, 0.02);
+        let bias_scale = max(hdr.params.w, 1.0);
+        let fp_cull = get_face(first_face, face_count_lds);
+        var vis = 1.0;
+
+        if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
+          if (face_count > 1u) {
+            var vis_sum = 0.0;
+            var w_sum = 0.0;
+            for (var k = 0u; k < face_count; k++) {
+              let fi = first_face + k;
+              let fp = get_face(fi, face_count_lds);
+              let to_l = fp.light_pos_tan.xyz - world_pos;
+              let d2 = dot(to_l, to_l);
+              if (d2 >= far_d * far_d) {
+                continue;
+              }
+              let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
+              if (dot(geom_n, l_dir) <= -0.06) {
+                continue;
+              }
+              let v = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
+              let w = max(dot(shade_n, l_dir), 0.05) / max(d2, 0.25);
+              vis_sum += v * w;
+              w_sum += w;
+            }
+            if (w_sum > 0.0) {
+              vis = vis_sum / w_sum;
+            }
+          } else {
+            let to_l = fp_cull.light_pos_tan.xyz - world_pos;
+            let d2 = dot(to_l, to_l);
+            if (d2 < far_d * far_d) {
+              let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
+              vis = sample_cached_face(fp_cull, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
+            }
+          }
         } else {
-          var face_index = first_face;
-          if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
-            face_index = first_face + local_shadow_cube_face(-to_l);
+          let to_l = fp_cull.light_pos_tan.xyz - world_pos;
+          let d2 = dot(to_l, to_l);
+          if (d2 < far_d * far_d) {
+            let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
+            let ndl_g = dot(geom_n, l_dir);
+            if (ndl_g <= -max_back) {
+              vis = 0.0;
+            } else {
+              var face_index = first_face;
+              if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
+                face_index = first_face + local_shadow_cube_face(-to_l);
+              }
+              let fp = get_face(face_index, face_count_lds);
+              let sampled = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, false);
+              let horizon = smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g);
+              vis = sampled * horizon;
+            }
           }
-          let fp = get_face(face_index, face_count_lds);
-          let sampled = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, false);
-          let horizon = smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g);
-          vis = sampled * horizon;
+        }
+
+        let q = u32(round(clamp(vis, 0.0, 1.0) * 255.0));
+        if (q > 0u) {
+          lit_bits |= (1u << li);
+        }
+        let shift = (li & 3u) * 8u;
+        let clear_mask = ~(0xffu << shift);
+        let word_i = li >> 2u;
+        if (word_i == 0u) {
+          p0 = (p0 & clear_mask) | (q << shift);
+        } else if (word_i == 1u) {
+          p1 = (p1 & clear_mask) | (q << shift);
+        } else if (word_i == 2u) {
+          p2 = (p2 & clear_mask) | (q << shift);
+        } else {
+          p3 = (p3 & clear_mask) | (q << shift);
         }
       }
-    }
 
-    let q = u32(round(clamp(vis, 0.0, 1.0) * 255.0));
-    let shift = (li & 3u) * 8u;
-    let clear_mask = ~(0xffu << shift);
-    let word_i = li >> 2u;
-    if (word_i == 0u) {
-      p0 = (p0 & clear_mask) | (q << shift);
-    } else if (word_i == 1u) {
-      p1 = (p1 & clear_mask) | (q << shift);
-    } else if (word_i == 2u) {
-      p2 = (p2 & clear_mask) | (q << shift);
-    } else {
-      p3 = (p3 & clear_mask) | (q << shift);
+      textureStore(out_mask, half_px, vec4u(p0, p1, p2, p3));
+    }
+    if (lit_bits != 0u) {
+      atomicOr(&wg_quad_lit[quad_idx], lit_bits);
     }
   }
+  workgroupBarrier();
 
-  textureStore(out_mask, half_px, vec4u(p0, p1, p2, p3));
+  if (lid < 4u) {
+    let tx = group_id.x * 2u + (lid & 1u);
+    let ty = group_id.y * 2u + (lid >> 1u);
+    if (tx < tiles_x && ty < tiles_y) {
+      let tidx = ty * tiles_x + tx;
+      if (tidx < arrayLength(&out_tile_lit_mask)) {
+        out_tile_lit_mask[tidx] = atomicLoad(&wg_quad_lit[lid]);
+      }
+    }
+  }
 }
 `;
 }

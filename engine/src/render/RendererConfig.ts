@@ -286,7 +286,7 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     profile: "performance",
     contactOcclusion: 0.4,
     shortRangeAoRadiusMeters: 0.35,
-    sssrMaxRoughness: 0.45
+    sssrMaxRoughness: 0.32
   }),
   bloom: true,
   toneMapping: "engine",

@@ -143,6 +143,8 @@ export const OPAQUE_DEFERRED_REFL_SECONDARY_BINDING = 17;
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
 export const OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING = 21;
+/** Wave 4.8D per-8x8-tile local-light active mask binding inside Group 0 of EnvGiFast/EnvGiExt. */
+export const OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING = 22;
 /** Capture-only half-res GI EnvDirect diffuse/specular split textures inside Group 1 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_HALF_GI_ENV_DIFF_BINDING = 27;
 export const OPAQUE_DEFERRED_GI_GAP_STATS_BINDING = 26;
@@ -602,15 +604,17 @@ export interface LocalLightTileCullOptions {
   readonly hasRectLights: boolean;
   readonly hasPunctualOrDir: boolean;
   readonly hasInd: boolean;
+  readonly hasLocalShadows: boolean;
+  readonly skipEmptyTiles: boolean;
 }
 
 /**
  * Pass 2A-0: Ultra-lean HZB-Mip2 Tile Culler (`@workgroup_size(8, 8)` = 1 thread per 8x8 pixel tile,
- * ~510 workgroups total at 1080p — 64x fewer threads & light reads, 0 scene_depth reads, 0 rt2 reads,
- * 259 KiB DRAM total -> ~0.04 ms!). Emits compact Rect (`[0..3]`) and Punctual (`[16..19]`) tile queues.
+ * ~510 workgroups total at 1080p). Tests exact oriented-rect capsule bounds + 3x3 dilated shadow-mask
+ * visibility, writes `local_tile_active[tile_idx]`, and compacts ONLY genuinely lit tiles.
  */
 export function opaqueDeferredLocalLightTileCullWgsl(opts: LocalLightTileCullOptions): string {
-  const { hasRectLights, hasPunctualOrDir } = opts;
+  const { hasRectLights, hasPunctualOrDir, hasLocalShadows, skipEmptyTiles } = opts;
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -628,6 +632,9 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 @group(0) @binding(9) var<storage, read_write> local_jobs: array<u32>;
 @group(0) @binding(10) var<storage, read_write> local_indirect: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;
+@group(0) @binding(12) var<storage, read_write> local_tile_active: array<u32>;${
+  hasLocalShadows ? "\n@group(0) @binding(13) var<storage, read> tile_shadow_lit_mask: array<u32>;" : ""
+}
 
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 @group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
@@ -639,8 +646,12 @@ const MAX_LDS_LOCAL_LIGHTS: u32 = 24u;
 
 // Light culling cache loaded ONCE per 64 tiles (~510x total at 1080p!).
 var<workgroup> wg_c_pos_r: array<vec4f, 24>;
-var<workgroup> wg_c_dir_cone: array<vec4f, 24>;
-var<workgroup> wg_c_meta: array<vec2u, 24>;
+var<workgroup> wg_c_dir_cone: array<vec4f, 24>;${
+  hasRectLights
+    ? "\nvar<workgroup> wg_c_right: array<vec4f, 24>;\nvar<workgroup> wg_c_up: array<vec4f, 24>;"
+    : ""
+}
+var<workgroup> wg_c_meta: array<vec4u, 24>; // x=kind, y=twoSided/radBits, z=shadowId (0xffffffff=unshadowed)
 var<workgroup> wg_ctrl: u32;
 var<workgroup> wg_dir_mask: u32;
 var<workgroup> wg_all_rect: atomic<u32>;
@@ -688,7 +699,7 @@ fn main(
     let tuple = local_light_all_tuple(lid);
     let kind = tuple >> 24u;
     let slot = tuple & 0xffffffu;
-    var c_meta = vec2u(3u, 0u);${
+    var c_meta = vec4u(3u, 0u, 0xffffffffu, 0u);${
       hasRectLights
         ? `
     if (kind == 2u) {
@@ -698,10 +709,13 @@ fn main(
         let rx = max(dot(s.right_half, s.right_half), 1.0e-8);
         let ry = max(dot(s.up_half, s.up_half), 1.0e-8);
         let has_range = s.distance > 0.0 && s.distance < 1.0e18;
-        let r_bound = select(1.0e30, s.distance + sqrt(rx) + sqrt(ry), has_range);
-        wg_c_pos_r[lid] = vec4f(s.position, r_bound);
+        let dist_cap = select(1.0e30, s.distance, has_range);
+        let sh_id = select(0xffffffffu, s.shadow_id, (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < 16u);
+        wg_c_pos_r[lid] = vec4f(s.position, dist_cap);
         wg_c_dir_cone[lid] = vec4f(s.direction, 0.0);
-        c_meta = vec2u(2u, select(0u, 1u, (s.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u));
+        wg_c_right[lid] = vec4f(s.right_half, 1.0 / rx);
+        wg_c_up[lid] = vec4f(s.up_half, 1.0 / ry);
+        c_meta = vec4u(2u, select(0u, 1u, (s.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u), sh_id, 0u);
         atomicOr(&wg_all_rect, 1u << lid);
       }
     }`
@@ -713,18 +727,20 @@ fn main(
       let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       if (any(s.color != vec3f(0.0))) {
         let r_bound = select(1.0e30, s.distance + s.radius, s.distance > 0.0 && s.distance < 1.0e18);
+        let sh_id = select(0xffffffffu, s.shadow_id, (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < 16u);
         wg_c_pos_r[lid] = vec4f(s.position, r_bound);
         wg_c_dir_cone[lid] = vec4f(0.0, -1.0, 0.0, -2.0);
-        c_meta = vec2u(0u, bitcast<u32>(s.radius));
+        c_meta = vec4u(0u, bitcast<u32>(s.radius), sh_id, 0u);
         atomicOr(&wg_all_punc, 1u << lid);
       }
     } else if (kind == 1u) {
       let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       if (any(s.color != vec3f(0.0))) {
         let r_bound = select(1.0e30, s.distance + s.radius, s.distance > 0.0 && s.distance < 1.0e18);
+        let sh_id = select(0xffffffffu, s.shadow_id, (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < 16u);
         wg_c_pos_r[lid] = vec4f(s.position, r_bound);
         wg_c_dir_cone[lid] = vec4f(s.direction, s.coneCos);
-        c_meta = vec2u(1u, bitcast<u32>(s.radius));
+        c_meta = vec4u(1u, bitcast<u32>(s.radius), sh_id, 0u);
         atomicOr(&wg_all_punc, 1u << lid);
       }
     }`
@@ -747,6 +763,7 @@ fn main(
 
   if (tx < tiles_x && ty < tiles_y) {
     let tile_idx = ty * tiles_x + tx;
+    var tile_has_local = 0u;
     var all_spilled = false;
     if (tile_idx < wg_ctrl_cap) {
       let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
@@ -784,7 +801,8 @@ fn main(
 
       if (zmax > 0.0) {
         let packed_tile = (tx & 0xffffu) | ((ty & 0xffffu) << 16u);
-        if (!abi_ok) {${
+        if (!abi_ok) {
+          tile_has_local = 1u;${
           hasPunctualOrDir
             ? `
           let s = atomicAdd(&wg_p_cnt, 1u);
@@ -793,13 +811,51 @@ fn main(
           let s = atomicAdd(&wg_r_cnt, 1u);
           wg_r_jobs[s] = vec2u(packed_tile, 0x40000000u);`
         }
-        } else {
+        } else {${
+          hasLocalShadows
+            ? `
+          // 3x3 dilated shadow-lit bitmask: exact conservative match for +-1 half-res bilateral shadow taps.
+          var tile_lit_sh = 0u;
+          let sh_len = arrayLength(&tile_shadow_lit_mask);
+          let ty_min = select(ty - 1u, 0u, ty == 0u);
+          let ty_max = min(ty + 1u, tiles_y - 1u);
+          let tx_min = select(tx - 1u, 0u, tx == 0u);
+          let tx_max = min(tx + 1u, tiles_x - 1u);
+          for (var sy = ty_min; sy <= ty_max; sy++) {
+            let row_off = sy * tiles_x;
+            for (var sx = tx_min; sx <= tx_max; sx++) {
+              let idx_s = row_off + sx;
+              if (idx_s < sh_len) {
+                tile_lit_sh |= tile_shadow_lit_mask[idx_s];
+              } else {
+                tile_lit_sh = 0xffffu;
+              }
+            }
+          }`
+            : ""
+        }
           var tile_rect_mask = 0u;
           var tile_punc_mask = 0u;
           if (!(zmin > 0.0)) {
-            // Sky+geometry silhouette tile (zmin == 0): conservatively keep all active lights (zero false culling).
-            tile_rect_mask = all_rect_mask;
-            tile_punc_mask = all_punc_mask;
+            // Sky+geometry silhouette tile (zmin == 0): conservatively keep all active lights (filtered by 3x3 shadow mask).
+            for (var li = 0u; li < lds_cnt; li++) {
+              let c_meta = wg_c_meta[li];
+              if (c_meta.x >= 3u) {
+                continue;
+              }${
+                hasLocalShadows
+                  ? `
+              if (c_meta.z < 16u && (tile_lit_sh & (1u << c_meta.z)) == 0u) {
+                continue;
+              }`
+                  : ""
+              }
+              if (c_meta.x == 2u) {
+                tile_rect_mask |= 1u << li;
+              } else {
+                tile_punc_mask |= 1u << li;
+              }
+            }
           } else {
             let c0 = deferred_reconstruct_position(vec2u(px0, py0), dims, zmin, settings.inverse_view_projection);
             let c1 = deferred_reconstruct_position(vec2u(px1, py0), dims, zmin, settings.inverse_view_projection);
@@ -818,9 +874,18 @@ fn main(
               let c_meta = wg_c_meta[li];
               if (c_meta.x >= 3u) {
                 continue;
+              }${
+                hasLocalShadows
+                  ? `
+              if (c_meta.z < 16u && (tile_lit_sh & (1u << c_meta.z)) == 0u) {
+                continue;
+              }`
+                  : ""
               }
               let pos_r = wg_c_pos_r[li];
-              var alive = true;
+              var alive = true;${
+                hasRectLights
+                  ? `
               if (c_meta.x == 2u) {
                 let ldir = wg_c_dir_cone[li].xyz;
                 if (c_meta.y == 0u) {
@@ -830,50 +895,60 @@ fn main(
                   }
                 }
                 if (alive && pos_r.w < 1.0e18) {
-                  let nearest_pt = clamp(pos_r.xyz, tmin, tmax);
-                  let d_vec = nearest_pt - pos_r.xyz;
-                  if (dot(d_vec, d_vec) >= pos_r.w * pos_r.w) {
+                  // Exact conservative oriented-rect capsule bound: dist(t_center, Q) >= s.distance + t_half_rad
+                  // guarantees min_{p in AABB, q in Q} ||p - q|| >= s.distance (eliminates +sqrt(rx)+sqrt(ry) bloat!).
+                  let r_v = wg_c_right[li];
+                  let u_v = wg_c_up[li];
+                  let rel_c = t_center - pos_r.xyz;
+                  let ru = clamp(dot(rel_c, r_v.xyz) * r_v.w, -1.0, 1.0);
+                  let rv = clamp(dot(rel_c, u_v.xyz) * u_v.w, -1.0, 1.0);
+                  let d_q = rel_c - r_v.xyz * ru - u_v.xyz * rv;
+                  let lim = pos_r.w + t_half_rad;
+                  if (dot(d_q, d_q) >= lim * lim) {
                     alive = false;
                   }
                 }
                 if (alive) {
                   tile_rect_mask |= 1u << li;
                 }
-              } else {
-                if (pos_r.w < 1.0e18) {
-                  let nearest_pt = clamp(pos_r.xyz, tmin, tmax);
-                  let d_vec = nearest_pt - pos_r.xyz;
-                  if (dot(d_vec, d_vec) >= pos_r.w * pos_r.w) {
+                continue;
+              }`
+                  : ""
+              }
+              if (pos_r.w < 1.0e18) {
+                let nearest_pt = clamp(pos_r.xyz, tmin, tmax);
+                let d_vec = nearest_pt - pos_r.xyz;
+                if (dot(d_vec, d_vec) >= pos_r.w * pos_r.w) {
+                  alive = false;
+                }
+              }
+              if (alive && c_meta.x == 1u) {
+                let dir_cone = wg_c_dir_cone[li];
+                let t_rad = t_half_rad + bitcast<f32>(c_meta.y);
+                let v_tile = t_center - pos_r.xyz;
+                let axis_proj = dot(v_tile, dir_cone.xyz);
+                if (axis_proj < -t_rad) {
+                  alive = false;
+                } else if (dir_cone.w > 0.0) {
+                  let sin_c = sqrt(max(1.0 - dir_cone.w * dir_cone.w, 0.0));
+                  let perp = sqrt(max(dot(v_tile, v_tile) - axis_proj * axis_proj, 0.0));
+                  if (perp * dir_cone.w - axis_proj * sin_c > t_rad) {
                     alive = false;
                   }
                 }
-                if (alive && c_meta.x == 1u) {
-                  let dir_cone = wg_c_dir_cone[li];
-                  let t_rad = t_half_rad + bitcast<f32>(c_meta.y);
-                  let v_tile = t_center - pos_r.xyz;
-                  let axis_proj = dot(v_tile, dir_cone.xyz);
-                  if (axis_proj < -t_rad) {
-                    alive = false;
-                  } else if (dir_cone.w > 0.0) {
-                    let sin_c = sqrt(max(1.0 - dir_cone.w * dir_cone.w, 0.0));
-                    let perp = sqrt(max(dot(v_tile, v_tile) - axis_proj * axis_proj, 0.0));
-                    if (perp * dir_cone.w - axis_proj * sin_c > t_rad) {
-                      alive = false;
-                    }
-                  }
-                }
-                if (alive) {
-                  tile_punc_mask |= 1u << li;
-                }
+              }
+              if (alive) {
+                tile_punc_mask |= 1u << li;
               }
             }
           }
 
           let has_rect = tile_rect_mask != 0u;
-          let has_punc = (tile_punc_mask != 0u) || (dir_mask != 0u);${
+          let has_punc = (tile_punc_mask != 0u) || (dir_mask != 0u);
+          tile_has_local = select(0u, 1u, has_rect || has_punc);${
             hasRectLights
               ? `
-          if (has_rect${hasPunctualOrDir ? "" : " || !has_punc"}) {
+          if (has_rect${skipEmptyTiles || hasPunctualOrDir ? "" : " || !has_punc"}) {
             let s = atomicAdd(&wg_r_cnt, 1u);
             wg_r_jobs[s] = vec2u(packed_tile, tile_rect_mask | select(0u, 0x80000000u, has_punc));
           }`
@@ -881,7 +956,7 @@ fn main(
           }${
             hasPunctualOrDir
               ? `
-          if (has_punc || !has_rect) {
+          if (has_punc${skipEmptyTiles ? "" : " || !has_rect"}) {
             let s = atomicAdd(&wg_p_cnt, 1u);
             wg_p_jobs[s] = vec4u(packed_tile, tile_punc_mask | select(0u, 0x80000000u, has_rect), tile_rect_mask, 0u);
           }`
@@ -889,6 +964,9 @@ fn main(
           }
         }
       }
+    }
+    if (tile_idx < arrayLength(&local_tile_active)) {
+      local_tile_active[tile_idx] = tile_has_local;
     }
   }
 
@@ -3903,7 +3981,7 @@ ${
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
-${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;` : ""}
+${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
 
 ${fastSplit || extSplit ? "const CLOSURE_WAVE_SPILL: bool = false;" : "override CLOSURE_WAVE_SPILL: bool = false;"}
 
@@ -4440,8 +4518,17 @@ fn main(
         }
       }
       let eon_on = select(0u, 2u, tiles_x != 0u && deferred_closure_pool[2u].x != 0u);
-      let all_spilled = select(0u, 4u, s_lo == 0xffffffffu && s_hi == 0xffffffffu);
-      wg_env_tile_flags = s1_on | eon_on | all_spilled;
+      let all_spilled = select(0u, 4u, s_lo == 0xffffffffu && s_hi == 0xffffffffu);${
+        fastSplit
+          ? `
+      let loc_tx = (dims.x + 7u) >> 3u;
+      let loc_idx = tile_xy.y * loc_tx + tile_xy.x;
+      let loc_len = arrayLength(&local_tile_active);
+      let loc_on = select(0u, 8u, loc_len <= 1u || (loc_idx < loc_len && local_tile_active[loc_idx] != 0u));`
+          : `
+      let loc_on = 8u;`
+      }
+      wg_env_tile_flags = s1_on | eon_on | all_spilled | loc_on;
       ${fastSplit ? `atomicStore(&wg_env_ext_lo, 0u);\n      atomicStore(&wg_env_ext_hi, 0u);\n      atomicStore(&wg_env_fast_any, 0u);${reflHalfRate ? "\n      atomicStore(&wg_env_needs_refl, 0u);" : ""}` : ""}
     }
     let init_tile_flags = workgroupUniformLoad(&wg_env_tile_flags);
@@ -4466,7 +4553,11 @@ fn main(
         s1_on = 1u;
       }
     }
-    wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
+    let loc_tx = (dims.x + 7u) >> 3u;
+    let loc_idx = tile_xy.y * loc_tx + tile_xy.x;
+    let loc_len = arrayLength(&local_tile_active);
+    let loc_on = select(0u, 8u, loc_len <= 1u || (loc_idx < loc_len && local_tile_active[loc_idx] != 0u));
+    wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u) | loc_on;
   }
   let tile_flags_u = workgroupUniformLoad(&wg_env_tile_flags);`
       : `if (CLOSURE_WAVE_SPILL) {
@@ -4482,7 +4573,8 @@ fn main(
           s1_on = 1u;
         }
       }
-      wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u);
+      let loc_on = 8u;
+      wg_env_tile_flags = s1_on | select(0u, 2u, tx_e != 0u && deferred_closure_pool[2u].x != 0u) | loc_on;
     }
     workgroupBarrier();
   }
@@ -4795,7 +4887,7 @@ fn main(
   }`
   }
   if (lighting_mode == 0u || lighting_mode == 4u) {
-    if (all(textureDimensions(local_direct_in) == dims)) {
+    if (${fastSplit || extSplit ? "(tile_flags_u & 8u) != 0u && " : ""}all(textureDimensions(local_direct_in) == dims)) {
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
       let local_product=textureLoad(local_direct_in,vec2i(pixel),0);
       local_visibility_complete=local_product.a>=0.0;
