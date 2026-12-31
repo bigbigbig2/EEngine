@@ -16,8 +16,8 @@ import {
   SSSR_RECEIVER_LOBES_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
-import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
-import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "../gi/world_radiance_field.js";
+import { giCwbvh8OpaqueMirrorCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl, wrfSurfaceLookupHelpersWgsl } from "../gi/world_radiance_field.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./refl_common.js";
@@ -72,7 +72,7 @@ fn refl_raw_aux_rough(a: u32) -> f32 { return f32((a >> 21u) & 255u) * (1.0 / 25
 
 /**
  * Pass R1: Unified Half-Res Hi-Z + WorldRadianceField DDA Reflection Tracer (`@workgroup_size(8, 8)`).
- * Storage buffer count: 7 (<= 8 WebGPU Core limit).
+ * Storage buffer count: 6 (4 in Group 0 + 2 in Group 1 <= 8 WebGPU Core limit).
  */
 export function reflUnifiedTraceHizWrfWgsl(): string {
   return /* wgsl */ `
@@ -169,8 +169,8 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
   let is_rough = alpha >= 0.0225;
   let is_mirror = alpha < ${REFL_MIRROR_EXACT_MAX_ALPHA};
   let max_mip = i32(min(frame.dimensions.z, lighting.flags.w));
-  var mip = select(select(min(1, max_mip), 0, is_mirror), min(2, max_mip), is_rough);
-  let max_steps = select(select(20u, 32u, is_mirror), 12u, is_rough);
+  var mip = select(min(1, max_mip), min(2, max_mip), is_rough);
+  let max_steps = select(select(20u, 48u, is_mirror), 12u, is_rough);
 
   let p22 = frame.projection[2].z;
   let p32 = frame.projection[3].z;
@@ -523,7 +523,7 @@ ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${WRF_COMMON_WGSL}
 ${VSM_SAMPLING_TYPES_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
-${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1, false, 10.0)}
+${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 10.0)}
 
 // Group 0: Mirror queue, indirect count (uniform), G-Buffer, raw outputs, sky IBL
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -537,7 +537,7 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1,
 @group(0) @binding(8) var env_spec: texture_2d<f32>;
 @group(0) @binding(9) var linear_sampler: sampler;
 
-// Group 1: Core8 CWBVH-8 inline trace resources (declared by giCwbvh8RefractTraceCore8InlineWgsl)
+// Group 1: Core8 CWBVH-8 inline trace resources (declared by giCwbvh8OpaqueMirrorCore8InlineWgsl)
 
 // Group 2: Shared WorldRadianceField (total + direct -> exact pure multi-bounce GI!) + Sun CSM
 @group(2) @binding(0) var<uniform> wrf_params: WrfParams;
@@ -548,7 +548,7 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 8, false, withWpo, false, false, 1,
 @group(2) @binding(5) var vsm_atlas_depth: texture_depth_2d;
 @group(2) @binding(6) var vsm_compare_sampler: sampler_comparison;
 
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
+${wrfSurfaceLookupHelpersWgsl("wrf_occ", "wrf_total")}
 
 fn mirror_wrf_sample_direct(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   let fx = select(1u, 0u, outDir.x >= 0.0);
@@ -691,35 +691,59 @@ fn refl_mirror_exact(
   let rd = deferred_oct_decode(unpack2x16snorm(entry.y));
   let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
 
-  // Exact Core8 CWBVH-8 opaque triangle intersection (mask = 1u skips alpha-foliage traversal blowout).
-  let q = rfr_trace_with_alpha_candidate(ro, rd, 0.0, 40.0, 1u, 0xffffffffu, false, false, false, lid, vec3u(0u));
-  let hit_ok = (q.status == RFR_QUERY_HIT || q.status == RFR_QUERY_ALPHA) && q.key.y < 0xfffffffeu;
+  // Stripped opaque-only Core8 CWBVH-8 closest-hit traversal.
+  let hit = mrr_trace_opaque_closest(ro, rd, 40.0, lid);
+  let hit_ok = hit.y < 0xfffffffeu;
 
   var rad_2020 = vec3f(0.0);
   var hit_dist = -1.0;
   var is_sky = true;
 
   if (hit_ok) {
-    let ord = q.key.y;
-    let hit_t = bitcast<f32>(q.key.x);
-    let tri_idx = q.key.z;
-    let hit_tri = shi_core_load_cluster_tri(tri_idx >> 7u, tri_idx & 127u);
+    let ord = hit.y;
+    let hit_t = bitcast<f32>(hit.x);
+    let tri_idx = hit.z;
 
     var n_out = -rd;
-    if (hit_tri.valid) {
-      let ord_flags = shi_inst_flags(ord);
-      let local_n = cross(hit_tri.v1 - hit_tri.v0, hit_tri.v2 - hit_tri.v0);
-      let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
-      let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
-      let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
-      var wgn = vec3f(dot(m0, local_n), dot(m1, local_n), dot(m2, local_n));
-      if ((ord_flags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
-        wgn = -wgn;
+    if ((tri_idx & 0x80000000u) != 0u) {
+      // Distant cluster/instance proxy normal decode.
+      let proxy_axis = (tri_idx >> 1u) & 3u;
+      let proxy_sign = select(1.0, -1.0, (tri_idx & 1u) != 0u);
+      var proxy_n = vec3f(0.0, 1.0, 0.0);
+      if ((tri_idx & 8u) == 0u) {
+        proxy_n = select(
+          select(vec3f(0.0, 0.0, proxy_sign), vec3f(0.0, proxy_sign, 0.0), proxy_axis == 1u),
+          vec3f(proxy_sign, 0.0, 0.0),
+          proxy_axis == 0u
+        );
+      } else {
+        let base_elem = min(proxy_axis, 2u);
+        let col = vec3f(
+          shi_w2o_elem(ord, base_elem),
+          shi_w2o_elem(ord, 4u + base_elem),
+          shi_w2o_elem(ord, 8u + base_elem)
+        ) * proxy_sign;
+        let col_l2 = dot(col, col);
+        proxy_n = select(-rd, col * inverseSqrt(col_l2), col_l2 > 1.0e-18);
       }
-      let l2 = dot(wgn, wgn);
-      if (l2 > 1.0e-18) {
-        let wn = wgn * inverseSqrt(l2);
-        n_out = select(wn, -wn, dot(wn, rd) > 0.0);
+      n_out = select(proxy_n, -proxy_n, dot(proxy_n, rd) > 0.0);
+    } else {
+      let hit_tri = shi_core_load_cluster_tri(tri_idx >> 7u, tri_idx & 127u);
+      if (hit_tri.valid) {
+        let ord_flags = shi_inst_flags(ord);
+        let local_n = cross(hit_tri.v1 - hit_tri.v0, hit_tri.v2 - hit_tri.v0);
+        let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
+        let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
+        let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
+        var wgn = vec3f(dot(m0, local_n), dot(m1, local_n), dot(m2, local_n));
+        if ((ord_flags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
+          wgn = -wgn;
+        }
+        let l2 = dot(wgn, wgn);
+        if (l2 > 1.0e-18) {
+          let wn = wgn * inverseSqrt(l2);
+          n_out = select(wn, -wn, dot(wn, rd) > 0.0);
+        }
       }
     }
 

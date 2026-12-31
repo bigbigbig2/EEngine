@@ -168,6 +168,63 @@ fn wrf_cosine_dir(n: vec3f, xi: vec2f) -> vec3f {
 `;
 
 /**
+ * Minimal surface radiance lookup helpers (no DDA loop) for shaders that only perform point
+ * queries into `WorldRadianceField` (e.g. `Refl/TraceCwbvh8` exact mirror shading).
+ */
+export function wrfSurfaceLookupHelpersWgsl(occBuf: string, radBuf: string): string {
+  return /* wgsl */ `
+fn wrf_cascade_info(c: u32) -> vec4f {
+  if (c == 0u) {
+    return wrf_params.cascade0;
+  }
+  if (c == 1u) {
+    return wrf_params.cascade1;
+  }
+  return wrf_params.cascade2;
+}
+
+fn wrf_is_solid_fast(c: u32, vx: u32, vy: u32, vz: u32) -> bool {
+  let mw = ${occBuf}[wrf_mask_word(c, vx >> 2u, vy >> 1u, vz >> 2u)];
+  return (mw & (1u << wrf_mask_bit(vx, vy, vz))) != 0u;
+}
+
+fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
+  let fx = select(1u, 0u, outDir.x >= 0.0);
+  let fy = select(3u, 2u, outDir.y >= 0.0);
+  let fz = select(5u, 4u, outDir.z >= 0.0);
+  let wRaw = outDir * outDir;
+  let base = vIdx * 6u;
+  var sum = vec3f(0.0);
+  var wSum = 0.0;
+  if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
+    sum += wrf_unpack_rgb9e5(${radBuf}[base + fx]) * wRaw.x;
+    wSum += wRaw.x;
+  }
+  if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
+    sum += wrf_unpack_rgb9e5(${radBuf}[base + fy]) * wRaw.y;
+    wSum += wRaw.y;
+  }
+  if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
+    sum += wrf_unpack_rgb9e5(${radBuf}[base + fz]) * wRaw.z;
+    wSum += wRaw.z;
+  }
+  if (wSum > 1.0e-5) {
+    return sum / wSum;
+  }
+  var anySum = vec3f(0.0);
+  var anyCount = 0.0;
+  for (var f = 0u; f < 6u; f++) {
+    if ((occ & (1u << f)) != 0u) {
+      anySum += wrf_unpack_rgb9e5(${radBuf}[base + f]);
+      anyCount += 1.0;
+    }
+  }
+  return select(vec3f(0.0), anySum / max(anyCount, 1.0), anyCount > 0.0);
+}
+`;
+}
+
+/**
  * Generates read-only hierarchical 3-cascade DDA functions bound to `occBuf` and optional `radBuf`.
  * Keeps the shader modular so `wrfInjectDirect` (shadow-only), `wrfPropagateBounce`, and `ScreenProbeGi`
  * share the exact same watertight traversal math.

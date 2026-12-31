@@ -19,7 +19,8 @@ import {
   screenProbeAtrousShWgsl,
   screenProbePlaceWgsl,
   screenProbeProjectShWgsl,
-  screenProbeTraceWgsl,
+  screenProbeReprojectCompactWgsl,
+  screenProbeTraceActiveWgsl,
   type ScreenProbeGridDims,
 } from "../../shaders/gi/screen_probe_gi.js";
 import type { WorldRadianceField } from "./WorldRadianceField.js";
@@ -59,6 +60,8 @@ export interface ScreenProbeEncodeInput {
 interface ScreenProbeSharedPipelines {
   readonly place: GPUComputePipeline;
   readonly placeG0: GPUBindGroupLayout;
+  readonly reproject: GPUComputePipeline;
+  readonly reprojectG0: GPUBindGroupLayout;
   readonly trace: GPUComputePipeline;
   readonly traceG0: GPUBindGroupLayout;
   readonly traceG1: GPUBindGroupLayout;
@@ -89,6 +92,8 @@ interface ScreenProbeViewResources {
   readonly octBufPingPong: readonly [GPUBuffer, GPUBuffer];
   readonly nearBufPingPong: readonly [GPUBuffer, GPUBuffer];
   readonly probeGeometry: GPUBuffer;
+  readonly activeProbesBuf: GPUBuffer;
+  readonly activeArgsBuf: GPUBuffer;
   readonly envSh0Buf: GPUBuffer;
   readonly envSh1Buf: GPUBuffer;
   readonly envSh0ScratchBuf: GPUBuffer;
@@ -116,9 +121,13 @@ function compileSharedPipelines(
       label: "ScreenProbeGi/place",
       code: screenProbePlaceWgsl(),
     }));
+    const reprojectMod = lazyPipelineShaderModule(device, () => ({
+      label: "ScreenProbeGi/reprojectCompact",
+      code: screenProbeReprojectCompactWgsl(),
+    }));
     const traceMod = lazyPipelineShaderModule(device, () => ({
-      label: "ScreenProbeGi/trace",
-      code: screenProbeTraceWgsl(),
+      label: "ScreenProbeGi/traceActive",
+      code: screenProbeTraceActiveWgsl(),
     }));
     const atrousMod = lazyPipelineShaderModule(device, () => ({
       label: "ScreenProbeGi/atrous",
@@ -137,11 +146,14 @@ function compileSharedPipelines(
       );
     pending = Promise.all([
       run("ScreenProbeGi/place", placeMod, "screen_probe_place"),
-      run("ScreenProbeGi/trace", traceMod, "screen_probe_trace"),
+      run("ScreenProbeGi/reprojectCompact", reprojectMod, "screen_probe_reproject_compact"),
+      run("ScreenProbeGi/traceActive", traceMod, "screen_probe_trace_active"),
       run("ScreenProbeGi/atrous", atrousMod, "screen_probe_atrous_sh"),
-    ]).then(([place, trace, atrous]) => ({
+    ]).then(([place, reproject, trace, atrous]) => ({
       place,
       placeG0: place.getBindGroupLayout(0),
+      reproject,
+      reprojectG0: reproject.getBindGroupLayout(0),
       trace,
       traceG0: trace.getBindGroupLayout(0),
       traceG1: trace.getBindGroupLayout(1),
@@ -199,6 +211,7 @@ function compileProjectPipeline(
 
 const ATROUS_STEP_1 = new Uint32Array([1, 0, 0, 0]);
 const ATROUS_STEP_2 = new Uint32Array([2, 0, 0, 0]);
+const ACTIVE_ARGS_RESET = new Uint32Array([0, 1, 1, 0]);
 
 /**
  * Unified Screen-Space Radiance Probe GI owner backed by `WorldRadianceField`.
@@ -477,21 +490,41 @@ export class ScreenProbeGi {
     placePass.dispatchWorkgroups(Math.ceil(res.dims.probeW / 8), Math.ceil(res.dims.probeH / 8));
     placePass.end();
 
-    // 2. Fused Reproject + Near Hi-Z Screen Trace + 3-Cascade WRF DDA
+    // 2a. Ultra-lean History Reprojection + Active-Probe Compaction (~22 VGPRs)
+    command.writeBuffer(res.activeArgsBuf, 0, ACTIVE_ARGS_RESET.buffer, 0, 16);
+    const reprojectG0 = this.bindGroups.create(this.device, {
+      layout: this.shared.reprojectG0,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuf } },
+        { binding: 1, resource: { buffer: res.probeGeometry } },
+        { binding: 2, resource: prevMetaView },
+        { binding: 3, resource: { buffer: res.octBufPingPong[readSlot] } },
+        { binding: 4, resource: { buffer: res.nearBufPingPong[readSlot] } },
+        { binding: 5, resource: { buffer: res.octBufPingPong[writeSlot] } },
+        { binding: 6, resource: { buffer: res.nearBufPingPong[writeSlot] } },
+        { binding: 7, resource: { buffer: res.activeProbesBuf } },
+        { binding: 8, resource: { buffer: res.activeArgsBuf } },
+      ],
+    });
+    const reprojectPass = beginNativeComputePass(command, 321, { label: "ScreenProbeGi/reprojectCompact" });
+    reprojectPass.setPipeline(this.shared.reproject);
+    reprojectPass.setBindGroup(0, reprojectG0);
+    reprojectPass.dispatchWorkgroups(res.dims.probeW, res.dims.probeH);
+    reprojectPass.end();
+
+    // 2b. Indirect Active-Probe Near Hi-Z Screen Trace + 3-Cascade WRF DDA
     const traceG0 = this.bindGroups.create(this.device, {
       layout: this.shared.traceG0,
       entries: [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: { buffer: input.camera } },
         { binding: 2, resource: { buffer: res.probeGeometry } },
-        { binding: 3, resource: depthView },
-        { binding: 4, resource: nearestView },
-        { binding: 5, resource: rt2View },
-        { binding: 6, resource: prevMetaView },
-        { binding: 7, resource: { buffer: res.octBufPingPong[readSlot] } },
-        { binding: 8, resource: { buffer: res.nearBufPingPong[readSlot] } },
-        { binding: 9, resource: { buffer: res.octBufPingPong[writeSlot] } },
-        { binding: 10, resource: { buffer: res.nearBufPingPong[writeSlot] } },
+        { binding: 3, resource: { buffer: res.activeProbesBuf } },
+        { binding: 4, resource: depthView },
+        { binding: 5, resource: nearestView },
+        { binding: 6, resource: rt2View },
+        { binding: 7, resource: { buffer: res.octBufPingPong[writeSlot] } },
+        { binding: 8, resource: { buffer: res.nearBufPingPong[writeSlot] } },
       ],
     });
     const traceG1 = this.bindGroups.create(this.device, {
@@ -506,7 +539,7 @@ export class ScreenProbeGi {
     tracePass.setPipeline(this.shared.trace);
     tracePass.setBindGroup(0, traceG0);
     tracePass.setBindGroup(1, traceG1);
-    tracePass.dispatchWorkgroups(res.dims.probeW, res.dims.probeH);
+    tracePass.dispatchWorkgroupsIndirect(res.activeArgsBuf, 0);
     tracePass.end();
 
     // 3. Spatial gather + SH-L1 & 0-frame Sky SH-L1 projection
@@ -730,6 +763,16 @@ export class ScreenProbeGi {
       Math.max(256, dims.probeCount * SCREEN_PROBE_GEOMETRY_BYTES),
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
+    const activeProbesBuf = makeBuf(
+      "ScreenProbeGi/activeProbes",
+      Math.max(256, dims.probeCount * 4),
+      GPUBufferUsage.STORAGE
+    );
+    const activeArgsBuf = makeBuf(
+      "ScreenProbeGi/activeArgs",
+      16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    );
 
     const paddedRowBytes = Math.ceil((dims.probeW * 16) / 256) * 256;
     const paddedRowVec4s = paddedRowBytes / 16;
@@ -761,6 +804,8 @@ export class ScreenProbeGi {
       octBufPingPong,
       nearBufPingPong,
       probeGeometry,
+      activeProbesBuf,
+      activeArgsBuf,
       envSh0Buf,
       envSh1Buf,
       envSh0ScratchBuf,
@@ -791,6 +836,8 @@ export class ScreenProbeGi {
       res.nearBufPingPong[0].destroy();
       res.nearBufPingPong[1].destroy();
       res.probeGeometry.destroy();
+      res.activeProbesBuf.destroy();
+      res.activeArgsBuf.destroy();
       res.envSh0Buf.destroy();
       res.envSh1Buf.destroy();
       res.envSh0ScratchBuf.destroy();

@@ -58,6 +58,7 @@ var<workgroup> wg_z: array<f32, 144>;
 var<workgroup> wg_n: array<u32, 144>;
 var<workgroup> wg_sky_u8: array<u32, 64>;
 var<workgroup> wg_stat16: array<u32, 64>;
+var<workgroup> wg_any_valid: atomic<u32>;
 
 fn refl_read_prev_stat16(h_xy: vec2u, hdims: vec2u) -> vec3f {
   let c = min(h_xy, hdims - vec2u(1u));
@@ -89,6 +90,11 @@ fn refl_temporal_spatial(
   let work_max = vec2i(work_dims) - vec2i(1);
   let tile_origin = vec2i(wg_id.xy * 8u) - vec2i(2);
 
+  if (lid == 0u) {
+    atomicStore(&wg_any_valid, 0u);
+  }
+  workgroupBarrier();
+
   // Cooperative load of 12x12 work-grid neighborhood into LDS (144 slots by 64 threads).
   for (var slot = lid; slot < 144u; slot += 64u) {
     let sx = i32(slot % 12u);
@@ -99,6 +105,9 @@ fn refl_temporal_spatial(
     wg_rad[slot] = rad_p;
     wg_aux[slot] = aux;
     if (rad_p != REFL_RADIANCE_INVALID && refl_raw_aux_valid(aux)) {
+      if (sx >= 2 && sx < 10 && sy >= 2 && sy < 10) {
+        atomicStore(&wg_any_valid, 1u);
+      }
       let fpx = refl_work_to_full_pixel(c, refl_raw_aux_sub(aux));
       wg_z[slot] = textureLoad(final_depth, vec2i(fpx), 0);
       wg_n[slot] = textureLoad(gbuf_rt2, vec2i(fpx), 0).x;
@@ -107,11 +116,25 @@ fn refl_temporal_spatial(
       wg_n[slot] = 0u;
     }
   }
-  workgroupBarrier();
+  let any_valid_tile = workgroupUniformLoad(&wg_any_valid) != 0u;
 
   let work_xy = gid.xy;
   let in_bounds = all(work_xy < work_dims);
   let rate_u = refl_work_rate();
+
+  if (!any_valid_tile && frame.state.w == 0u && (frame.work.z & 0x100u) == 0u) {
+    if (in_bounds) {
+      textureStore(out_rad, vec2i(work_xy), vec4u(REFL_RADIANCE_INVALID, 0u, 0u, 0u));
+      let hdims = refl_half_dims();
+      let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
+      let is_half_owner = (rate_u >= 2u) || (((work_xy.x & 1u) == 0u) && ((work_xy.y & 1u) == 0u));
+      if (is_half_owner && all(h_xy < hdims)) {
+        textureStore(out_vmotion, vec2i(h_xy), vec4f(0.0));
+      }
+    }
+    return;
+  }
+
   let exp_cur = max(curr_exposure[0], 1.0e-20);
   let exp_prev = max(prev_exposure[0], 1.0e-20);
   let inv_exp_prev = 1.0 / exp_prev;

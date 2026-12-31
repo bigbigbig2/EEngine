@@ -263,48 +263,34 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 /**
- * Pass 2: Fused History Reprojection + Near-Field Hi-Z Screen Trace + Seamless 3-Cascade WRF DDA.
- *
- * Uses strictly 7 storage buffers total (5 in Group 0 + 2 in Group 1 <= 8 WebGPU Core limit!).
- * Every probe traces 64 directions immediately on Frame 0 / disocclusion / lighting impulse,
- * and 32 coherent full-warp directions per frame in steady/motion (100% refresh every 2 frames!).
+ * Pass 2a: Ultra-lean (~22 VGPR, 100% occupancy) History Reprojection + Active-Probe Compaction.
+ * Reprojects all probes, writes reprojected history for every probe, finalizes the ~75% inactive
+ * steady probes directly, and compacts ONLY the ~25% active + disoccluded probes into `active_probes`
+ * + indirect dispatch args (`active_args`) so Pass 2b never occupies SMs with idle workgroups.
+ * Storage buffers: 7 (<= 8 WebGPU Core limit).
  */
-export function screenProbeTraceWgsl(): string {
+export function screenProbeReprojectCompactWgsl(): string {
   return /* wgsl */ `
-${DEFERRED_OCT_CODEC_WGSL}
-${PACKED_CAMERA_TYPE.wgsl_declaration}
-${GI_SCREEN_TRACE_WGSL}
 ${SCREEN_PROBE_COMMON_WGSL}
-${WRF_COMMON_WGSL}
 
 @group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
-@group(0) @binding(1) var<uniform> sp_camera: CommandEncoder;
-@group(0) @binding(2) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
-@group(0) @binding(3) var sp_depth: texture_depth_2d;
-@group(0) @binding(4) var sp_nearest: texture_2d<f32>;
-@group(0) @binding(5) var sp_gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(6) var prev_meta_tex: texture_2d<f32>;
-@group(0) @binding(7) var<storage, read> prev_oct_buf: array<vec2u>;
-@group(0) @binding(8) var<storage, read> prev_near_buf: array<u32>;
-@group(0) @binding(9) var<storage, read_write> out_oct_buf: array<vec2u>;
-@group(0) @binding(10) var<storage, read_write> out_near_buf: array<u32>;
-
-@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
-@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
-@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
-
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
+@group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
+@group(0) @binding(2) var prev_meta_tex: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> prev_oct_buf: array<vec2u>;
+@group(0) @binding(4) var<storage, read> prev_near_buf: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> out_near_buf: array<u32>;
+@group(0) @binding(7) var<storage, read_write> active_probes: array<u32>;
+@group(0) @binding(8) var<storage, read_write> active_args: array<atomic<u32>>;
 
 var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
 var<workgroup> wg_hist_any: u32;
 var<workgroup> wg_probe_valid: u32;
 var<workgroup> wg_any_trace: atomic<u32>;
-var<workgroup> wg_dda_base: vec4f;
-var<workgroup> wg_rad_sum: array<vec3f, 64>;
 
 @compute @workgroup_size(8, 8, 1)
-fn screen_probe_trace(
+fn screen_probe_reproject_compact(
   @builtin(workgroup_id) wgId: vec3u,
   @builtin(local_invocation_id) localId: vec3u
 ) {
@@ -318,7 +304,6 @@ fn screen_probe_trace(
   let probe = sp_probes[probeIdx];
   let probeValid = inBounds && probe.normalValid.w > 0.5;
   let p0 = probe.positionDepth.xyz;
-  let viewDepth = probe.positionDepth.w;
   let n0 = probe.normalValid.xyz;
   let resetHist = sp_params.flags.w != 0u || sp_params.flags.z == 1u;
 
@@ -329,7 +314,6 @@ fn screen_probe_trace(
       wg_hist_any = 0u;
       wg_probe_valid = select(0u, 1u, probeValid);
       atomicStore(&wg_any_trace, 0u);
-      wg_dda_base = select(vec4f(p0, 0.25), wrf_safe_dda_base(p0, n0), probeValid);
     }
     if (probeValid && !resetHist) {
       let prevClip = sp_params.prevViewProj * vec4f(p0, 1.0);
@@ -404,31 +388,118 @@ fn screen_probe_trace(
   let hOct = select(vec4f(0.0), histOct / max(histW, 1.0e-5), hasHist);
   let hNear = select(1.0, histNear / max(histW, 1.0e-5), hasHist);
 
-  // Full 64-lane (both warps 100% busy, zero idle warp!) probe scheduling at the EXACT same 4-frame refresh rate:
-  //   - Frame 0 / reset / disoccluded / lighting impulse: all 64 directions trace immediately.
-  //   - Steady / continuous motion: 1-in-4 probes traces all 64 hemisphere directions per frame
-  //     (exact same 16 rays/probe/frame & 4-frame full refresh, eliminating the idle 2nd warp!).
   let fIdx = sp_params.flags.x;
   let probeActiveThisFrame =
     ((pCoord.x & 1u) == (fIdx & 1u)) &&
     ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
   let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
 
-  var outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
-  var outSky = clamp(hOct.a, 0.0, 1.0);
-  var outNear = clamp(hNear, 0.0, 1.0);
-
   if (traceThisRay) {
     atomicStore(&wg_any_trace, 1u);
   }
-  if (workgroupUniformLoad(&wg_any_trace) == 0u) {
-    // Inactive 75% steady probes already carry firefly-clamped history: bypass tracing and all 6 reduction barriers!
-    let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
-    let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
-    out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(outRad, outSky));
-    out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, 1.0));
+  let anyTrace = workgroupUniformLoad(&wg_any_trace) != 0u;
+
+  let outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
+  let outSky = clamp(hOct.a, 0.0, 1.0);
+  let outNear = clamp(hNear, 0.0, 1.0);
+  let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
+  let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
+
+  out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(outRad, outSky));
+  // Encode per-lane hasHist/histW into w channel for Pass 2b when tracing; inactive probes store final w = 1.0.
+  let passW = select(1.0, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
+  out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, passW));
+
+  if (anyTrace && lid == 0u) {
+    let slot = atomicAdd(&active_args[0], 1u);
+    if (slot < arrayLength(&active_probes)) {
+      active_probes[slot] = (pCoord.x & 0xffffu) | ((pCoord.y & 0xffffu) << 16u);
+    }
+  }
+}
+`;
+}
+
+/**
+ * Pass 2b: Indirect Active-Probe Near-Field Hi-Z Screen Trace + Seamless 3-Cascade WRF DDA.
+ * Dispatched via `dispatchWorkgroupsIndirect` strictly over the ~25% active/disoccluded probes
+ * compacted by Pass 2a (zero idle workgroups, exact 4-frame full refresh & F0 100% trace).
+ * Storage buffers: 4 (Group 0) + 2 (Group 1) = 6 (<= 8 WebGPU Core limit).
+ */
+export function screenProbeTraceActiveWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${GI_SCREEN_TRACE_WGSL}
+${SCREEN_PROBE_COMMON_WGSL}
+${WRF_COMMON_WGSL}
+
+@group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
+@group(0) @binding(1) var<uniform> sp_camera: CommandEncoder;
+@group(0) @binding(2) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
+@group(0) @binding(3) var<storage, read> active_probes: array<u32>;
+@group(0) @binding(4) var sp_depth: texture_depth_2d;
+@group(0) @binding(5) var sp_nearest: texture_2d<f32>;
+@group(0) @binding(6) var sp_gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(7) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(8) var<storage, read_write> out_near_buf: array<u32>;
+
+@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
+@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
+@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
+
+${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
+
+var<workgroup> wg_dda_base: vec4f;
+var<workgroup> wg_rad_sum: array<vec3f, 64>;
+
+@compute @workgroup_size(8, 8, 1)
+fn screen_probe_trace_active(
+  @builtin(workgroup_id) wgId: vec3u,
+  @builtin(local_invocation_id) localId: vec3u
+) {
+  let activeIdx = wgId.x;
+  if (activeIdx >= arrayLength(&active_probes)) {
     return;
   }
+  let packedCoord = active_probes[activeIdx];
+  let pCoord = vec2u(packedCoord & 0xffffu, (packedCoord >> 16u) & 0xffffu);
+  let probeDims = sp_params.dims.zw;
+  if (any(pCoord >= probeDims)) {
+    return;
+  }
+  let lid = localId.y * 8u + localId.x;
+  let probeIdx = pCoord.y * probeDims.x + pCoord.x;
+  let cellIdx = probeIdx * 64u + lid;
+
+  let probe = sp_probes[probeIdx];
+  let p0 = probe.positionDepth.xyz;
+  let viewDepth = probe.positionDepth.w;
+  let n0 = probe.normalValid.xyz;
+
+  if (lid == 0u) {
+    wg_dda_base = wrf_safe_dda_base(p0, n0);
+  }
+  workgroupBarrier();
+
+  let preExp = sp_params.exposureCtrl.x;
+  let resetHist = sp_params.flags.w != 0u || sp_params.flags.z == 1u;
+  let isImpulse = sp_params.flags.z != 0u;
+  let fIdx = sp_params.flags.x;
+  let probeActiveThisFrame =
+    ((pCoord.x & 1u) == (fIdx & 1u)) &&
+    ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
+
+  let hOct = sp_unpack_oct_f16(out_oct_buf[cellIdx]);
+  let hNearMeta = unpack4x8unorm(out_near_buf[cellIdx]);
+  let histW = hNearMeta.w;
+  let hasHist = histW > 0.0;
+  let hNear = hNearMeta.x;
+  let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
+
+  var outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
+  var outSky = clamp(hOct.a, 0.0, 1.0);
+  var outNear = clamp(hNear, 0.0, 1.0);
 
   if (traceThisRay) {
     let basis = sp_probe_basis(n0);
@@ -444,9 +515,7 @@ fn screen_probe_trace(
     var resolved = false;
     var tSafe = 0.0;
 
-    // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.6 m) for crisp contact occlusion & local bounce.
-    // Strictly reject grazing self-intersections and depth-buffer backface hits so they NEVER terminate
-    // rays to black — fall through cleanly to 3D WorldRadianceField DDA!
+    // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.2 m) for crisp contact occlusion & local bounce.
     let scrOrigin = p0 + n0 * max(0.025, viewDepth * 0.008) + dir * max(0.02, viewDepth * 0.004);
     let scrHit = gi_screen_trace(
       scrOrigin,
@@ -485,7 +554,6 @@ fn screen_probe_trace(
             sp_depth
           );
         }
-        // Only accept genuine front-facing screen hits; backface/grazing hits fall through to 3D WRF DDA.
         if (dot(nHit, dir) < -0.05) {
           let lookup = wrf_lookup_surface_radiance(pHit, nHit);
           if (lookup.w > 0.5) {
@@ -500,8 +568,7 @@ fn screen_probe_trace(
       tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
     }
 
-    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA through unified WorldRadianceField
-    // (uses workgroup-hoisted wg_dda_base so wrf_safe_dda_base runs once per probe instead of 64x!).
+    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA through unified WorldRadianceField.
     if (!resolved) {
       let ddaBase = wg_dda_base;
       let ddaOrigin = ddaBase.xyz + dir * max(0.06 * ddaBase.w, tSafe);

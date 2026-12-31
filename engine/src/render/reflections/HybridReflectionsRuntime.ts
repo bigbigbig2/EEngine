@@ -863,7 +863,7 @@ export class HybridReflectionsRuntime {
         void this.prepareOpticalProfile(undefined, { withWpo: true });
       }
       mirrorPipe = wantWpo && this.mirrorWpoPipe !== null ? this.mirrorWpoPipe : this.programs.mirrorPlain;
-      mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1, {
+      mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1!, {
         smoothNormals: false
       });
     }
@@ -998,7 +998,7 @@ export class HybridReflectionsRuntime {
       ]
     });
     const r2G1 = this.bindGroups.create(this.device, {
-      layout: this.programs.temporalSpatial.g1,
+      layout: this.programs.temporalSpatial.g1!,
       entries: [
         { binding: 0, resource: createNativeTextureView(set.radiance[write]) },
         { binding: 1, resource: createNativeTextureView(set.virtualMotion) },
