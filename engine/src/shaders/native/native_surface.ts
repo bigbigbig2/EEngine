@@ -2468,15 +2468,10 @@ ${microMaterial}
   const directEnabled = "shading_view.lighting_mode == 0u || shading_view.lighting_mode == 4u";
   // Debug sampling uses the existing invocation facts; no cross-pass mask.
   const vsmDebug =
-    !deferred && costSlice === "G" && profile.physicalSun && !profile.unlit && (directionalProduct || !profile.bootstrap)
-      ? directionalProduct ? /* wgsl */ `
+    !deferred && costSlice === "G" && profile.physicalSun && !profile.unlit && directionalProduct
+      ? /* wgsl */ `
   if (directional_product.a < 0.0) {
     output_radiance = eengine_linear_rec709_to_rec2020(directional_product.rgb);
-  }
-` : /* wgsl */ `
-  if (vsm_constants.identity.z != 0u) {
-    output_radiance = eengine_linear_rec709_to_rec2020(select(vec3f(1.0,0.0,1.0),vsm_debug_color(resolved_position,
-      (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u, sun_visibility),sun_visibility>=0.0));
   }
 `
       : "";
@@ -3008,7 +3003,7 @@ ${
     !profile.bootstrap &&
     !directionalProduct &&
     ["G", "K"].includes(costSlice)
-      ? `if ((${directEnabled} || vsm_constants.identity.z == 1u) &&
+      ? `if ((${directEnabled}) &&
       (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) {
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);

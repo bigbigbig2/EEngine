@@ -9,7 +9,6 @@ import { sourceIndependentNeedsInstanceScale } from "../shaders/native/authored_
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { SssrProfile } from "../render/reflections/SssrAbi.js";
-import { prepareVsmGeometryProfile } from "../render/vsm/VsmGeometryRaster.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent,appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
@@ -3302,24 +3301,8 @@ export class GpuNativeMaterialScene {
     await queue.withScope(effectiveScope, () => this.prepareRasterProfile(snapshot));
   }
 
-  async prepareShadowPipelines(
-    pageCapacity = 64,
-    fullUpgrade = false,
-    residentSlots = pageCapacity,
-    activeMode?: import("../render/vsm/VsmGeometryRaster.js").VsmGeometryRasterMode
-  ): Promise<void> {
-    const snapshot = (fullUpgrade ? this.upgrade : null) ?? this.candidate ?? this.active;
-    if (!snapshot || this.stopped) {
-      throw new Error("Native shadow preparation requires a live scene");
-    }
-    await prepareVsmGeometryProfile(
-      this.graphics,
-      snapshot.publication,
-      pageCapacity,
-      this.hasWindAnimated,
-      residentSlots,
-      activeMode
-    );
+  async prepareShadowPipelines(): Promise<void> {
+    // UnifiedShadowSystem owns its own depth-only & masked shadow pipelines.
   }
 
   /** Explicit retry after reporting a candidate error; the committed publication

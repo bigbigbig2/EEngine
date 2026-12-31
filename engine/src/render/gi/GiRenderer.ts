@@ -480,6 +480,11 @@ export class GiRenderer {
       readonly gbufRt2?: GPUTexture;
       readonly gbufFrameIndex?: number;
       readonly previousReceiverIdentity?: unknown;
+      readonly sunCsm?: {
+        readonly constants: GPUBuffer;
+        readonly atlasView: GPUTextureView;
+        readonly compareSampler: GPUSampler;
+      };
       readonly sunVsm?: unknown;
       readonly preExposureBuffer?: GPUBuffer;
       readonly prevPreExposureBuffer?: GPUBuffer;
@@ -591,6 +596,7 @@ export class GiRenderer {
           forceRevoxelize,
           revoxelizeNearOnly,
           forceBootstrap,
+          sunCsm: resources.sunCsm,
           gbuf:
             resources.gbufRt0 !== undefined && resources.gbufRt2 !== undefined
               ? {

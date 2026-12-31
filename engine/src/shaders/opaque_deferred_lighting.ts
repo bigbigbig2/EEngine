@@ -25,7 +25,10 @@ import {
   POINT_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../gpu/LightDatabase.js";
-import { VSM_LOCAL_SAMPLING_WGSL } from "./vsm/vsm_local_sampling.js";
+import {
+  NATIVE_LOCAL_VSM_SAMPLER_BINDING,
+  VSM_LOCAL_SAMPLING_WGSL
+} from "./vsm/vsm_local_sampling.js";
 import {
   LIGHTING_BRDF_MATH_WGSL,
   LIGHTING_BRDF_TYPES_WGSL,
@@ -334,7 +337,7 @@ export function opaqueDeferredLocalLightWgsl(
     true,
     true,
     includeRect,
-    profile.localShadows,
+    false,
     !includeWaveCtrl,
     assumeBaseRoute,
     usePreloadedWaveSlab1
@@ -371,13 +374,14 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${profile.localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<u32>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
 
 // Group 1: Local lighting (read-only lighting_directory -> Turing L1 RO cache) and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
 ${localLighting.declarations}
 ${directoryDecl}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
+${profile.localShadows ? `@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;` : ""}
 ${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
 ${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
@@ -549,7 +553,7 @@ ${DEFERRED_LOCAL_BASE_BRDF_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${localShadows ? "\n@group(0) @binding(8) var<storage, read> local_vsm_vis_mask: array<u32>;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(9) var<storage, read_write> local_ext_tiles: array<u32>;
 @group(0) @binding(10) var<storage, read_write> local_ext_indirect: array<atomic<u32>>;
 @group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;
@@ -559,6 +563,7 @@ ${DEFERRED_LOCAL_BASE_BRDF_WGSL}
 ${directoryDecl}
 @group(1) @binding(3) var<storage, read> local_data: LocalLightData;
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
+${localShadows ? `@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;` : ""}
 ${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
 struct CachedDirectLight {
@@ -566,6 +571,7 @@ struct CachedDirectLight {
   col_rad: vec4f,
   dir_cone: vec4f,
   info: vec4u, // x=kind, y=flags, z=shadow_id, w=bitcast<u32>(penumbraCos)
+  smooth_pad: vec4f, // x=quadratic_smooth
 }
 
 var<workgroup> wg_d_lights: array<CachedDirectLight, 16>;
@@ -659,7 +665,8 @@ fn main(
         vec4f(s.position, s.distance),
         vec4f(s.color, s.radius),
         vec4f(0.0, -1.0, 0.0, -2.0),
-        vec4u(0u, s.flags, s.shadow_id, bitcast<u32>(-2.0))
+        vec4u(0u, s.flags, s.shadow_id, bitcast<u32>(-2.0)),
+        vec4f(s.quadratic_smooth, 0.0, 0.0, 0.0)
       );
     } else if (kind == 1u) {
       let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
@@ -667,10 +674,11 @@ fn main(
         vec4f(s.position, s.distance),
         vec4f(s.color, s.radius),
         vec4f(s.direction, s.coneCos),
-        vec4u(1u, s.flags, s.shadow_id, bitcast<u32>(s.penumbraCos))
+        vec4u(1u, s.flags, s.shadow_id, bitcast<u32>(s.penumbraCos)),
+        vec4f(s.quadratic_smooth, 0.0, 0.0, 0.0)
       );
     } else {
-      wg_d_lights[lid] = CachedDirectLight(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4u(2u, 0u, 0u, 0u));
+      wg_d_lights[lid] = CachedDirectLight(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4u(2u, 0u, 0u, 0u), vec4f(0.0));
     }
   }
   workgroupBarrier();
@@ -713,7 +721,7 @@ fn main(
           );
           let ms_comp = vec3f(1.0) + f0 * (1.0 / ms_e - 1.0);
           let occ_vis = rt0.a;
-          ${localShadows ? "let pi=pixel.y*dims.x+pixel.x;\n          let vsm_mask=vec2u(local_vsm_vis_mask[2u*pi],local_vsm_vis_mask[2u*pi+1u]);\n          let vsm_valid=(local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)]>>((pi&3u)*8u))&255u;\n          var local_pending=false;\n          let has_vsm = lighting_ranges.local_shadow_meta.w > 0u && (rt2.y & "+OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW+"u) != 0u;" : ""}
+          ${localShadows ? "var local_pending = false;\n          let has_vsm = lighting_ranges.local_shadow_meta.y > 0u && (rt2.y & " + OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW + "u) != 0u;\n          let local_sh_mask = select(vec4u(0xffffffffu), textureLoad(local_shadow_mask, vec2i(pixel), 0), has_vsm);" : ""}
           let eon = closure_pool_eon_roughness(pixel);
           var total: ReflectedLight;
 
@@ -753,26 +761,24 @@ fn main(
               }
               let inc_rad = l_rad / max(center_d, max(l_rad, 1.0e-2));
               var inc_col: vec3f;
+              let smooth_atten = light_quadratic_smooth_factor(dist2, ld.smooth_pad.x);
               if (kind == 1u) {
                 let ang_cos = dot(l_dir, -ld.dir_cone.xyz);
                 let spot_attenuation = light_get_sphere_spot_attenuation(ld.dir_cone.w, bitcast<f32>(ld.info.w), ang_cos, inc_rad);
                 if (!(spot_attenuation > 0.0)) { continue; }
-                inc_col = ld.col_rad.xyz * spot_attenuation;
-                inc_col *= light_sphere_distance_attenuation(center_d, l_rad, l_dist);
+                inc_col = ld.col_rad.xyz * (spot_attenuation * light_sphere_distance_attenuation(center_d, l_rad, l_dist) * smooth_atten);
               } else {
-                inc_col = ld.col_rad.xyz * light_sphere_distance_attenuation(center_d, l_rad, l_dist);
+                inc_col = ld.col_rad.xyz * (light_sphere_distance_attenuation(center_d, l_rad, l_dist) * smooth_atten);
               }
               if (!any(inc_col != vec3f(0.0))) {
                 continue;
               }${localShadows ? `
-              if (has_vsm && (ld.info.y & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) {
-                if(ld.info.z>=8u||(vsm_valid&(1u<<(ld.info.z&7u)))==0u){local_pending=true;continue;}
-                let vw = select(vsm_mask.x, vsm_mask.y, ld.info.z >= 4u);
-                let vq = (vw >> ((ld.info.z & 3u) * 8u)) & 0xffu;
-                if (vq == 0u) {
+              if (has_vsm && (ld.info.y & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && ld.info.z < 16u) {
+                let sh_w = local_sh_mask[ld.info.z >> 2u];
+                shadow = min(shadow, f32((sh_w >> ((ld.info.z & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
+                if (shadow <= 0.0) {
                   continue;
                 }
-                shadow = f32(vq) * (1.0 / 255.0);
               }` : ""}${localContactShadows ? `
               let tuple_c = wg_d_tuples[i];
               let cs_ch = select(select(select(select(-1, 3, tuple_c == lighting_ranges.local_contact_tuples.w), 2, tuple_c == lighting_ranges.local_contact_tuples.z), 1, tuple_c == lighting_ranges.local_contact_tuples.y), 0, tuple_c == lighting_ranges.local_contact_tuples.x);
@@ -803,26 +809,28 @@ fn main(
               let slot = tuple & 0xffffffu;
               var l_flags = 0u;
               var l_shid = 0u;
+              var l_pos = vec3f(0.0);
               var inc: GpuPrimitiveTypeTable;
               if (kind == 0u) {
                 let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
                 l_flags = s.flags;
                 l_shid = s.shadow_id;
+                l_pos = s.position;
                 inc = get_point_light_info(s, position);
               } else {
                 let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
                 l_flags = s.flags;
                 l_shid = s.shadow_id;
+                l_pos = s.position;
                 inc = get_spot_light_info(s, position);
               }
               if (!any(inc.color != vec3f(0.0)) || dot(mapped_normal, inc.direction) <= 0.0) {
                 continue;
               }
               var shadow = 1.0;${localShadows ? `
-              if (has_vsm && (l_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u ) {
-                if(l_shid>=8u||(vsm_valid&(1u<<(l_shid&7u)))==0u){local_pending=true;continue;}
-                let vw = select(vsm_mask.x, vsm_mask.y, l_shid >= 4u);
-                shadow = min(shadow, f32((vw >> ((l_shid & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
+              if (has_vsm && (l_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && l_shid < 16u) {
+                let sh_w = local_sh_mask[l_shid >> 2u];
+                shadow = min(shadow, f32((sh_w >> ((l_shid & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
               }` : ""}
               ${localContactShadows ? `
               let cs_ch = select(select(select(select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w), 2, tuple == lighting_ranges.local_contact_tuples.z), 1, tuple == lighting_ranges.local_contact_tuples.y), 0, tuple == lighting_ranges.local_contact_tuples.x);
@@ -967,978 +975,6 @@ export function opaqueDeferredLocalLightExtWgsl(profile: OpaqueDeferredLightingD
     );
 }
 
-/**
- * M2 Roofline 3-Stage Screen-Space Dilated Compact-Indirect Direct Local VSM:
- *   Stage 1 (`opaqueDeferredLocalVsmClassifyWgsl`, @workgroup_size(8,8), ~28 VGPRs, ZERO cross-tap / PCSS):
- *     Evaluates active lights in 8x8 light-major lockstep with ONLY 1 center HW bilinear compare per pixel.
- *     Writes fast 0/255 visibility into `local_vsm_vis_mask` and a 16-bit per-tile polarity mask
- *     (2 bits per shadow_id 0..7: bit0 = any occluded, bit1 = any lit) into `local_vsm_tile_flags`.
- *   Stage 2 (`opaqueDeferredLocalVsmDilateWgsl`, 1 thread per 8x8 tile, ~0.005 ms):
- *     ORs the 3x3 screen-space tile neighborhood (covers +-8..16 px / +-12..24 shadow texels with ZERO
- *     false slope self-shadowing and ZERO extra VSM reads!), appending only true shadow-edge (tile, sid)
- *     jobs to `local_vsm_penumbra_tiles` and incrementing `local_vsm_indirect[0]` directly.
- *   Stage 3 (`opaqueDeferredLocalVsmRefineWgsl`, @workgroup_size(8,8), Indirect):
- *     1 workgroup = 1 (8x8 tile, single light sid). Calls exact single-source `vsm_sample_local_shadow`
- *     4+4 seamless cross-face PCSS and updates byte `sid` race-free via `atomicAnd` + `atomicOr`.
- */
-export function opaqueDeferredLocalVsmClassifyWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${LOCAL_LIGHT_TYPES_WGSL}
-${LIGHT_DATABASE_READ_WGSL}
-
-// Group 0: Depth + Normal G-Buffer + packed 8x8-bit Local VSM visibility mask + 16-bit tile flags + indirect/tuples
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-@group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read_write> local_vsm_vis_mask: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read_write> local_vsm_tile_flags: array<u32>;
-@group(0) @binding(5) var<storage, read_write> local_vsm_indirect: array<atomic<u32>>;
-
-// Group 1: Local light work + read-only lighting_directory (Turing L1 RO cache) + VSM atlas
-@group(1) @binding(0) var<storage, read> node: array<u32>;
-@group(1) @binding(1) var<uniform> local_parameters: LocalLightParameters;
-${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!}
-@group(1) @binding(3) var<storage, read> local_data: LocalLightData;
-@group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
-@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-${localLightConsumerHelpersWgsl()}
-${VSM_LOCAL_SAMPLING_WGSL}
-
-// 1.3 KiB workgroup LDS cache: loads <= 8 shadowed lights + SpotLight proj matrices ONCE per 8x8 tile
-// (64x fewer LightDatabase / lighting_directory reads, 0 integer div per pixel!).
-struct CachedClassifyLight {
-  pos_dist: vec4f,     // xyz = position, w = distance
-  dir_cone: vec4f,     // xyz = direction, w = coneCos
-  rad_near_far_bias: vec4f, // x = radius, y = near_p, z = far_p, w = bias_scale
-  info: vec4u,         // x = kind, y = first_face, z = face_count, w = filter_mode
-  tuple: u32,
-  valid: u32,
-  focal_scale_bits: u32,
-  penumbra_cos_bits: u32,
-}
-var<workgroup> wg_c_lights: array<CachedClassifyLight, 8>;
-var<workgroup> wg_c_spot_proj: array<mat4x4f, 8>;
-var<workgroup> wg_active_mask: atomic<u32>;
-var<workgroup> wg_active_u: u32;
-var<workgroup> wg_abi_ok_u: u32;
-var<workgroup> wg_use_linear_u: u32;
-var<workgroup> wg_admitted_u: u32;
-var<workgroup> wg_light_tuples: array<atomic<u32>, 8>;
-var<workgroup> wg_vis_flags: atomic<u32>;
-var<workgroup> wg_max_rad: array<atomic<u32>, 8>;
-
-fn local_vsm_load_proj_mat4(face_index: u32) -> mat4x4f {
-  let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
-  return mat4x4f(
-    vec4f(bitcast<f32>(lighting_directory[base + 0u]), bitcast<f32>(lighting_directory[base + 1u]), bitcast<f32>(lighting_directory[base + 2u]), bitcast<f32>(lighting_directory[base + 3u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 4u]), bitcast<f32>(lighting_directory[base + 5u]), bitcast<f32>(lighting_directory[base + 6u]), bitcast<f32>(lighting_directory[base + 7u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 8u]), bitcast<f32>(lighting_directory[base + 9u]), bitcast<f32>(lighting_directory[base + 10u]), bitcast<f32>(lighting_directory[base + 11u])),
-    vec4f(bitcast<f32>(lighting_directory[base + 12u]), bitcast<f32>(lighting_directory[base + 13u]), bitcast<f32>(lighting_directory[base + 14u]), bitcast<f32>(lighting_directory[base + 15u]))
-  );
-}
-
-@compute @workgroup_size(8, 8)
-fn main(
-  @builtin(global_invocation_id) id: vec3u,
-  @builtin(local_invocation_index) lid: u32,
-  @builtin(workgroup_id) group_id: vec3u
-) {
-  let dims = settings.dimensions.xy;
-  let tiles_x = (dims.x + 7u) >> 3u;
-  let tile_idx = group_id.y * tiles_x + group_id.x;
-  let lighting_mode = shading_view.lighting_mode;
-  if ((lighting_mode != 0u && lighting_mode != 4u) || lighting_ranges.local_shadow_meta.w == 0u) {
-    if (lid == 0u) {
-      local_vsm_tile_flags[tile_idx] = 0u;
-    }
-    return;
-  }
-  if (lid == 0u) {
-    let abi_diff =
-      (local_data.abi ^ 1u) |
-      (local_data.epoch ^ local_parameters.context.x) |
-      (local_data.frame ^ local_parameters.context.y) |
-      (local_data.frame ^ shading_view.frame_index) |
-      (local_parameters.grid.x ^ shading_view.width) |
-      (local_parameters.grid.y ^ shading_view.height) |
-      (local_data.publication ^ local_parameters.context.z) |
-      (local_data.admitted ^ local_parameters.context.w) |
-      (local_data.flags & 12u);
-    let ok = abi_diff == 0u && local_data.admitted != 0u;
-    wg_abi_ok_u = select(0u, 1u, ok);
-    wg_use_linear_u = select(0u, 1u, ok && local_data.mode == 1u && local_data.admitted <= 16u);
-    wg_admitted_u = select(0u, min(local_data.admitted, 16u), ok);
-    atomicStore(&wg_active_mask, 0u);
-  }
-  if (lid < 8u) {
-    wg_c_lights[lid].valid = 0u;
-  }
-  if (workgroupUniformLoad(&wg_abi_ok_u) == 0u) {
-    if (lid == 0u) {
-      local_vsm_tile_flags[tile_idx] = 0u;
-    }
-    return;
-  }
-
-  let use_linear = workgroupUniformLoad(&wg_use_linear_u) != 0u;
-  let admitted_n = workgroupUniformLoad(&wg_admitted_u);
-  let face_total = lighting_ranges.local_shadow_meta.w;
-
-  let pixel = id.xy;
-  var px_valid = false;
-  var position = vec3f(0.0);
-  var mapped_normal = vec3f(0.0, 1.0, 0.0);
-  var geom_n_vsm = vec3f(0.0, 1.0, 0.0);
-  var has_extra_n = false;
-  var my_light_mask = 0u;
-
-  if (use_linear) {
-    // Fast linear path (<= 16 lights): load each shadowed light ONCE into LDS (64x fewer DB/header/proj loads!).
-    if (lid < admitted_n) {
-      let tuple = local_light_all_tuple(lid);
-      let kind = tuple >> 24u;
-      if (kind < 2u) {
-        let slot = tuple & 0xffffffu;
-        if (kind == 0u) {
-          let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          if ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < 8u && any(s.color != vec3f(0.0))) {
-            let sid = s.shadow_id;
-            let h0 = local_vsm_read_header(sid);
-            if (h0.info.y > 0u && h0.info.x < face_total) {
-              wg_c_lights[sid] = CachedClassifyLight(
-                vec4f(s.position, s.distance),
-                vec4f(0.0, -1.0, 0.0, -2.0),
-                vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
-                vec4u(0u, h0.info.x, h0.info.y, h0.info.z),
-                tuple, 1u, bitcast<u32>(1.0), 0u
-              );
-              atomicOr(&wg_active_mask, 1u << sid);
-            }
-          }
-        } else {
-          let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-          if ((s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && s.shadow_id < 8u && any(s.color != vec3f(0.0))) {
-            let sid = s.shadow_id;
-            let h0 = local_vsm_read_header(sid);
-            if (h0.info.y > 0u && h0.info.x < face_total) {
-              let proj = local_vsm_load_proj_mat4(h0.info.x);
-              let fscale = max(length(vec3f(proj[0].x, proj[1].x, proj[2].x)), 1e-4);
-              wg_c_spot_proj[sid] = proj;
-              wg_c_lights[sid] = CachedClassifyLight(
-                vec4f(s.position, s.distance),
-                vec4f(s.direction, s.coneCos),
-                vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
-                vec4u(1u, h0.info.x, h0.info.y, h0.info.z),
-                tuple, 1u, bitcast<u32>(fscale), bitcast<u32>(s.penumbraCos)
-              );
-              atomicOr(&wg_active_mask, 1u << sid);
-            }
-          }
-        }
-      }
-    }
-    if (all(pixel < dims)) {
-      let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-      if (reverse_z > 0.0 && reverse_z <= 1.0) {
-        let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-        if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index) && (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-          px_valid = true;
-          position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-          mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-          geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-          has_extra_n = (rt2.y & (${OPAQUE_DEFERRED_FLAG_COAT}u | ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)) != 0u;
-        }
-      }
-    }
-  } else {
-    // Clustered fallback (when fog forces mode == 2).
-    if (all(pixel < dims)) {
-      let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-      if (reverse_z > 0.0 && reverse_z <= 1.0) {
-        position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-        let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
-        var range = LocalLightLookup(0u, 0u);
-        if (local_data.mode == 2u) {
-          range = final_pixel_receiver_lookup(local_light_cluster(pixel, view_depth, local_parameters));
-        }
-        let total_local = local_light_receiver_count(range.count);
-        if (total_local > 0u) {
-          let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-          if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index) && (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-            px_valid = true;
-            mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-            geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-            has_extra_n = (rt2.y & (${OPAQUE_DEFERRED_FLAG_COAT}u | ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)) != 0u;
-            for (var i = 0u; i < total_local; i++) {
-              let tuple = local_light_receiver_tuple(i, range.offset, range.count);
-              let kind = tuple >> 24u;
-              if (kind >= 2u) {
-                continue;
-              }
-              let slot = tuple & 0xffffffu;
-              var light_shadow_id = 8u;
-              var light_active = false;
-              if (kind == 0u) {
-                let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-                if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && source.shadow_id < 8u && any(source.color != vec3f(0.0))) {
-                  let to_l = source.position - position;
-                  let dist2 = dot(to_l, to_l);
-                  let in_range = !(source.distance > 0.0 && source.distance < 1.0e18) || dist2 < (source.radius + source.distance) * (source.radius + source.distance);
-                  if (in_range) {
-                    let l_dir = to_l * inverseSqrt(max(dist2, 1.0e-12));
-                    light_active = has_extra_n || dot(mapped_normal, l_dir) > 0.0;
-                    light_shadow_id = source.shadow_id;
-                  }
-                }
-              } else {
-                let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-                if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && source.shadow_id < 8u && any(source.color != vec3f(0.0))) {
-                  let to_l = source.position - position;
-                  let dist2 = dot(to_l, to_l);
-                  let in_range = !(source.distance > 0.0 && source.distance < 1.0e18) || dist2 < (source.radius + source.distance) * (source.radius + source.distance);
-                  if (in_range) {
-                    let incident=get_spot_light_info(source,position);
-                    light_active=any(incident.color!=vec3f(0.0))&&(has_extra_n||dot(mapped_normal,incident.direction)>0.0);
-                    light_shadow_id = source.shadow_id;
-                  }
-                }
-              }
-              if (light_active) {
-                my_light_mask |= (1u << light_shadow_id);
-                atomicStore(&wg_light_tuples[light_shadow_id], tuple);
-              }
-            }
-            if (my_light_mask != 0u) {
-              atomicOr(&wg_active_mask, my_light_mask);
-            }
-          }
-        }
-      }
-    }
-  }
-  workgroupBarrier();
-  if (lid == 0u) {
-    wg_active_u = atomicLoad(&wg_active_mask);
-  }
-  let active_mask = workgroupUniformLoad(&wg_active_u);
-  if (active_mask == 0u) {
-    if (lid == 0u) {
-      local_vsm_tile_flags[tile_idx] = 0u;
-    }
-    if (px_valid) {
-      let pair=vec2u(0xffffffffu);let pi=pixel.y*dims.x+pixel.x;
-    atomicStore(&local_vsm_vis_mask[2u*pi],pair.x);
-    atomicStore(&local_vsm_vis_mask[2u*pi+1u],pair.y);
-    atomicOr(&local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)],(0u&255u)<<((pi&3u)*8u));
-    }
-    return;
-  }
-
-  // Clustered mode: load discovered light descriptors once per tile into wg_c_lights[sid].
-  if (!use_linear && lid < 8u && ((active_mask & (1u << lid)) != 0u)) {
-    let tuple = atomicLoad(&wg_light_tuples[lid]);
-    let kind = tuple >> 24u;
-    let slot = tuple & 0xffffffu;
-    let h0 = local_vsm_read_header(lid);
-    if (kind == 0u) {
-      let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      wg_c_lights[lid] = CachedClassifyLight(
-        vec4f(s.position, s.distance), vec4f(0.0, -1.0, 0.0, -2.0),
-        vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
-        vec4u(0u, h0.info.x, h0.info.y, h0.info.z), tuple, 1u, bitcast<u32>(1.0), 0u
-      );
-    } else {
-      let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      let proj = local_vsm_load_proj_mat4(h0.info.x);
-      let fscale = max(length(vec3f(proj[0].x, proj[1].x, proj[2].x)), 1e-4);
-      wg_c_spot_proj[lid] = proj;
-      wg_c_lights[lid] = CachedClassifyLight(
-        vec4f(s.position, s.distance), vec4f(s.direction, s.coneCos),
-        vec4f(s.radius, h0.params.x, h0.params.y, h0.params.w),
-        vec4u(1u, h0.info.x, h0.info.y, h0.info.z), tuple, 1u, bitcast<u32>(fscale), bitcast<u32>(s.penumbraCos)
-      );
-    }
-  }
-  workgroupBarrier();
-
-  // 1-barrier loop across all active lights (0 per-light workgroupBarriers, 1 projection + 1 cascade resolve!).
-  if (lid == 0u) {
-    atomicStore(&wg_vis_flags, 0u);
-  }
-  if (lid < 8u) {
-    atomicStore(&wg_max_rad[lid], 1u);
-  }
-  workgroupBarrier();
-
-  let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
-  let local_flags = (lighting_ranges.local_shadow_desc.w >> 16u) & 0xffffu;
-  let revert_normal_bias = (local_flags & 1u) != 0u;
-  let revert_terminator = (local_flags & 8u) != 0u;
-  let revert_m2_seam = (local_flags & 16u) != 0u;
-  let revert_dilation = (local_flags & 32u) != 0u;
-  let revert_pcss_quality = (local_flags & 64u) != 0u;
-  if (lid == 0u) {
-    atomicStore(&local_vsm_indirect[20u], local_flags);
-  }
-  let vp = settings.view_projection;
-  let p11 = max(length(vec3f(vp[0].y, vp[1].y, vp[2].y)), 0.1);
-  let cam_clip_w = select(1.0, max(vp[0].w * position.x + vp[1].w * position.y + vp[2].w * position.z + vp[3].w, 0.05), px_valid);
-  let px_size_m = (2.0 * cam_clip_w) / max(p11 * f32(dims.y), 1.0);
-  let stride = f32(LOCAL_VSM_SLOT_STRIDE);
-  let border = f32(LOCAL_VSM_BORDER);
-  let page_size = f32(LOCAL_VSM_PAGE_SIZE);
-
-  var vis_lo = 0xffffffffu;
-  var vis_hi = 0xffffffffu;
-  var my_tile_flags = 0u;
-  var valid_mask=0u;
-
-  for (var sid = 0u; sid < 8u; sid++) {
-    if ((active_mask & (1u << sid)) == 0u) {
-      continue;
-    }
-    let lc = wg_c_lights[sid];
-    let light_pos = lc.pos_dist.xyz;
-    let light_dist = lc.pos_dist.w;
-    let light_rad = lc.rad_near_far_bias.x;
-    let near_p = lc.rad_near_far_bias.y;
-    let far_p = lc.rad_near_far_bias.z;
-    let bias_scale = lc.rad_near_far_bias.w;
-    let kind = lc.info.x;
-    let first_face = lc.info.y;
-    let face_count = lc.info.z;
-    let filter_mode = lc.info.w;
-    let tuple = lc.tuple;
-
-    if (lid == 0u && filter_mode != 0u) {
-      atomicStore(&local_vsm_indirect[4u + sid], tuple);
-    }
-
-    var want_px = false;
-    var px_vis = 1.0;
-
-    if (px_valid) {
-      if (use_linear) {
-        let to_l = light_pos - position;
-        let dist2 = dot(to_l, to_l);
-        let in_range = !(light_dist > 0.0 && light_dist < 1.0e18) || dist2 < (light_rad + light_dist) * (light_rad + light_dist);
-        if (in_range) {
-          let center_distance=sqrt(dist2);
-          let l_dir=to_l/max(center_distance,1.0e-7);
-          let inc_rad=light_rad/max(center_distance,max(light_rad,1.0e-2));
-          let cone_ok=kind==0u||light_get_sphere_spot_attenuation(lc.dir_cone.w,bitcast<f32>(lc.penumbra_cos_bits),dot(l_dir,-lc.dir_cone.xyz),inc_rad)>0.0;
-          want_px=cone_ok&&(has_extra_n||dot(mapped_normal,l_dir)>0.0);
-        }
-      } else {
-        want_px = (my_light_mask & (1u << sid)) != 0u;
-      }
-    }
-
-    if (want_px) {
-      // Qualification follows the physical receiver and current demand, including each evaluated tap.
-      let qv=vsm_sample_local_shadow_qualified(sid,light_pos,position,geom_n_vsm,mapped_normal,vec2f(pixel)+vec2f(0.5),false,
-          local_vsm_primary_world_pixel(position,settings.camera_position_exposure.xyz));
-      px_vis=qv.visibility;
-      // The typed sampler already proves every actual tap; conservative proposal
-      // envelope rejection is not a valid reason to discard this evaluated result.
-      let qualified=qv.valid;
-      if (qualified) {valid_mask|=1u<<sid;}
-      if (filter_mode!=0u) {
-        let pf=select(0u,1u,px_vis<0.999)|select(0u,2u,px_vis>0.001);
-        my_tile_flags|=select(3u,pf,qualified)<<(sid*2u);
-        let dist=max(length(position-light_pos),1.0e-4);
-        let approx_texel=(2.0*dist/max(bitcast<f32>(lc.focal_scale_bits),1.0e-4))/f32(LOCAL_VSM_VIRTUAL_RESOLUTION);
-        let max_pen_w=select(2.5*approx_texel,min(light_rad*2.5,56.0*approx_texel),filter_mode==2u);
-        if (!revert_dilation) {atomicMax(&wg_max_rad[sid],clamp(u32(ceil(max_pen_w/max(px_size_m*8.0,1.0e-4)))+1u,1u,10u));}
-      }
-    }
-
-    if (want_px) {
-      // Visibility keeps all 256 values; validity is independent of its numerical value.
-      let q_scale=255.0;
-      let q = u32(clamp(px_vis, 0.0, 1.0) * q_scale + 0.5);
-      let shift = (sid & 3u) * 8u;
-      let mask = ~(0xffu << shift);
-      if (sid < 4u) {
-        vis_lo = (vis_lo & mask) | (q << shift);
-      } else {
-        vis_hi = (vis_hi & mask) | (q << shift);
-      }
-    }
-  }
-
-  if (my_tile_flags != 0u) {
-    atomicOr(&wg_vis_flags, my_tile_flags);
-  }
-  workgroupBarrier();
-  if (lid == 0u) {
-    local_vsm_tile_flags[tile_idx] = atomicLoad(&wg_vis_flags);
-  }
-  if (lid < 8u && ((active_mask & (1u << lid)) != 0u)) {
-    // Only tiles that actually contain shadow pixels commit their screen-space penumbra radius:
-    // prevents close-up fully-lit foreground pixels from inflating distant shadows across the whole screen.
-    let vis_flags_u = atomicLoad(&wg_vis_flags);
-    let rad = atomicLoad(&wg_max_rad[lid]);
-    if (rad > 0u && (((vis_flags_u >> (lid * 2u)) & 1u) != 0u)) {
-      atomicMax(&local_vsm_indirect[12u + lid], rad);
-    }
-  }
-  if (px_valid) {
-    let pair=vec2u(vis_lo,vis_hi);let pi=pixel.y*dims.x+pixel.x;
-    atomicStore(&local_vsm_vis_mask[2u*pi],pair.x);
-    atomicStore(&local_vsm_vis_mask[2u*pi+1u],pair.y);
-    atomicOr(&local_vsm_vis_mask[2u*dims.x*dims.y+(pi>>2u)],(valid_mask&255u)<<((pi&3u)*8u));
-  }
-}
-`;
-}
-
-export function opaqueDeferredLocalVsmDilateHWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var<storage, read> local_vsm_tile_flags: array<u32>;
-@group(0) @binding(2) var<storage, read_write> local_vsm_tile_flags_h: array<u32>;
-@group(0) @binding(3) var<storage, read> local_vsm_indirect: array<u32>;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = settings.dimensions.xy;
-  let tiles_x = (dims.x + 7u) >> 3u;
-  let tiles_y = (dims.y + 7u) >> 3u;
-  if (id.x >= tiles_x || id.y >= tiles_y) {
-    return;
-  }
-  let row = id.y * tiles_x;
-  let tx_i = i32(id.x);
-  let max_tx = i32(tiles_x) - 1;
-  let local_flags = local_vsm_indirect[20u];
-  let revert_dilation = (local_flags & 32u) != 0u;
-  var out_flags = local_vsm_tile_flags[row + id.x];
-  for (var sid = 0u; sid < 8u; sid++) {
-    let rad_raw = local_vsm_indirect[12u + sid];
-    if (rad_raw == 0u) {
-      continue;
-    }
-    let rad = i32(select(clamp(rad_raw, 1u, 10u), 1u, revert_dilation));
-    let shift = sid * 2u;
-    var bits = (out_flags >> shift) & 3u;
-    if (bits == 3u) {
-      continue;
-    }
-    let x0 = max(tx_i - rad, 0);
-    let x1 = min(tx_i + rad, max_tx);
-    for (var nx = x0; nx <= x1; nx++) {
-      bits |= (local_vsm_tile_flags[row + u32(nx)] >> shift) & 3u;
-      if (bits == 3u) {
-        break;
-      }
-    }
-    out_flags |= (bits << shift);
-  }
-  local_vsm_tile_flags_h[row + id.x] = out_flags;
-}
-`;
-}
-
-export function opaqueDeferredLocalVsmDilateWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var<storage, read> local_vsm_tile_flags: array<u32>;
-@group(0) @binding(2) var<storage, read> local_vsm_tile_flags_h: array<u32>;
-@group(0) @binding(3) var<storage, read_write> local_vsm_penumbra_tiles: array<vec2u>;
-@group(0) @binding(4) var<storage, read_write> local_vsm_tile_penumbra_mask: array<u32>;
-@group(0) @binding(5) var<storage, read_write> local_vsm_indirect: array<atomic<u32>>;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = settings.dimensions.xy;
-  let tiles_x = (dims.x + 7u) >> 3u;
-  let tiles_y = (dims.y + 7u) >> 3u;
-  if (id.x >= tiles_x || id.y >= tiles_y) {
-    return;
-  }
-  let tile_idx = id.y * tiles_x + id.x;
-  let center_flags = local_vsm_tile_flags[tile_idx];
-  if (center_flags == 0u) {
-    local_vsm_tile_penumbra_mask[tile_idx] = 0u;
-    return;
-  }
-  let ty_i = i32(id.y);
-  let max_ty = i32(tiles_y) - 1;
-  let local_flags = atomicLoad(&local_vsm_indirect[20u]);
-  let revert_dilation = (local_flags & 32u) != 0u;
-  let revert_pcss_quality = (local_flags & 64u) != 0u;
-  let max_jobs = arrayLength(&local_vsm_penumbra_tiles);
-  let tile_xy_bits = (id.x & 0x1ffu) | ((id.y & 0x1ffu) << 9u);
-  var pmask = 0u;
-  for (var sid = 0u; sid < 8u; sid++) {
-    let shift = sid * 2u;
-    let cf = (center_flags >> shift) & 3u;
-    if (cf == 0u) {
-      continue;
-    }
-    let rad_raw = atomicLoad(&local_vsm_indirect[12u + sid]);
-    let rad = i32(select(clamp(max(rad_raw, 1u), 1u, 10u), 1u, revert_dilation));
-    var bits = (local_vsm_tile_flags_h[tile_idx] >> shift) & 3u;
-    if (bits != 3u) {
-      let y0 = max(ty_i - rad, 0);
-      let y1 = min(ty_i + rad, max_ty);
-      for (var ny = y0; ny <= y1; ny++) {
-        bits |= (local_vsm_tile_flags_h[u32(ny) * tiles_x + id.x] >> shift) & 3u;
-        if (bits == 3u) {
-          break;
-        }
-      }
-    }
-    if (bits == 3u) {
-      pmask |= (1u << sid);
-      let tuple = atomicLoad(&local_vsm_indirect[4u + sid]);
-      let slot_idx = atomicAdd(&local_vsm_indirect[0], 1u);
-      if (slot_idx < max_jobs) {
-        let wide_bit = select(0u, 1u << 21u, !revert_pcss_quality && rad >= 3);
-        let pcss_flag_bit = select(1u << 22u, 0u, revert_pcss_quality);
-        local_vsm_penumbra_tiles[slot_idx] = vec2u(tile_xy_bits | (sid << 18u) | wide_bit | pcss_flag_bit, tuple);
-      }
-    }
-  }
-  local_vsm_tile_penumbra_mask[tile_idx] = pmask;
-}
-`;
-}
-
-export function opaqueDeferredLocalVsmDenoiseWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-
-// Stage 4 (M2f): Active-tile depth+normal-guided LDS bilateral filter over Local VSM visibility mask.
-// Runs inside the same compute pass (Scope 344) right after Refine:
-//   - Non-penumbra tiles (~75% of screen): 1-instruction vec2u passthrough copy (0 texture reads, 0 barriers!).
-//   - Penumbra tiles: 12x12 LDS patch (2.3 KiB), deterministic radius from physical light tile_rad
-//     (3x3 for tile_rad <= 2, 5x5 for tile_rad >= 3), strict geometric-normal & linear-depth crease guard.
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-@group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read> local_vsm_vis_raw: array<u32>;
-@group(0) @binding(4) var<storage, read_write> local_vsm_vis_out: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> local_vsm_tile_penumbra_mask: array<u32>;
-@group(0) @binding(6) var<storage, read> local_vsm_indirect: array<u32>;
-
-var<workgroup> wg_dn_pmask: u32;
-var<workgroup> wg_dn_m2f: u32;
-var<workgroup> wg_dn_z: array<f32, 144>;
-var<workgroup> wg_dn_n: array<u32, 144>;
-var<workgroup> wg_dn_lo: array<u32, 144>;
-var<workgroup> wg_dn_hi: array<u32, 144>;
-var<workgroup> wg_dn_valid: array<u32,144>;
-fn local_vis_raw_pair(pi:u32)->vec2u{return vec2u(local_vsm_vis_raw[2u*pi],local_vsm_vis_raw[2u*pi+1u]);}
-fn local_vis_raw_valid(pi:u32,np:u32)->u32{return (local_vsm_vis_raw[2u*np+(pi>>2u)]>>((pi&3u)*8u))&255u;}
-fn local_vis_write(pi:u32,np:u32,v:vec2u,valid:u32){atomicStore(&local_vsm_vis_out[2u*pi],v.x);atomicStore(&local_vsm_vis_out[2u*pi+1u],v.y);atomicOr(&local_vsm_vis_out[2u*np+(pi>>2u)],(valid&255u)<<((pi&3u)*8u));}
-
-fn local_vsm_remap_254_u32(w: u32) -> u32 {
-  let b0 = w & 0xffu;
-  let b1 = (w >> 8u) & 0xffu;
-  let b2 = (w >> 16u) & 0xffu;
-  let b3 = (w >> 24u) & 0xffu;
-  return select(b0, 255u, b0 >= 254u) |
-    (select(b1, 255u, b1 >= 254u) << 8u) |
-    (select(b2, 255u, b2 >= 254u) << 16u) |
-    (select(b3, 255u, b3 >= 254u) << 24u);
-}
-
-@compute @workgroup_size(8, 8)
-fn main(
-  @builtin(workgroup_id) wg_id: vec3u,
-  @builtin(local_invocation_id) local_id: vec3u,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let dims = settings.dimensions.xy;
-  let tiles_x = (dims.x + 7u) >> 3u;
-  if (lid == 0u) {
-    let local_flags = local_vsm_indirect[20u];
-    let revert_pcss = (local_flags & 64u) != 0u;
-    let raw_pmask = local_vsm_tile_penumbra_mask[wg_id.y * tiles_x + wg_id.x];
-    wg_dn_pmask = select(raw_pmask, 0u, revert_pcss);
-    wg_dn_m2f = select(1u, 0u, revert_pcss);
-  }
-  let pmask = workgroupUniformLoad(&wg_dn_pmask);
-  let m2f_active = workgroupUniformLoad(&wg_dn_m2f) != 0u;
-  let pixel = wg_id.xy * 8u + local_id.xy;
-  let in_bounds = all(pixel < dims);
-  if (pmask == 0u) {
-    if (in_bounds) {
-      let px_idx = pixel.y * dims.x + pixel.x;
-      let raw_v=local_vis_raw_pair(px_idx);
-      local_vis_write(px_idx,dims.x*dims.y,select(
-        raw_v,
-        raw_v,
-        m2f_active
-      ),local_vis_raw_valid(px_idx,dims.x*dims.y));
-    }
-    return;
-  }
-
-  let dims_i = vec2i(dims);
-  let max_px = max(dims_i - vec2i(1), vec2i(0));
-  let base_px = vec2i(wg_id.xy * 8u) - vec2i(2, 2);
-  let inv_w2 = settings.inverse_view_projection[2].w;
-  let inv_w3 = settings.inverse_view_projection[3].w;
-
-  for (var i = lid; i < 144u; i += 64u) {
-    let lx = i32(i % 12u);
-    let ly = i32(i / 12u);
-    let sp = clamp(base_px + vec2i(lx, ly), vec2i(0), max_px);
-    let rz = textureLoad(scene_depth, sp, 0);
-    if (rz > 0.0 && rz <= 1.0) {
-      wg_dn_z[i] = 1.0 / max(inv_w2 * rz + inv_w3, 1.0e-7);
-      let rt2_y = textureLoad(deferred_rt2, sp, 0).y;
-      wg_dn_n[i] = (rt2_y >> 8u) & 0xffffu;
-      let pi=u32(sp.y)*dims.x+u32(sp.x);
-      let v=local_vis_raw_pair(pi);
-      wg_dn_valid[i]=local_vis_raw_valid(pi,dims.x*dims.y);
-      wg_dn_lo[i] = v.x;
-      wg_dn_hi[i] = v.y;
-    } else {
-      wg_dn_z[i] = -1.0;
-      wg_dn_n[i] = 0u;
-      wg_dn_lo[i] = 0xffffffffu;
-      wg_dn_hi[i] = 0xffffffffu;
-      wg_dn_valid[i]=0u;
-    }
-  }
-  workgroupBarrier();
-
-  if (!in_bounds) {
-    return;
-  }
-  let px_idx = pixel.y * dims.x + pixel.x;
-  let cx = i32(local_id.x) + 2;
-  let cy = i32(local_id.y) + 2;
-  let cidx = u32(cy * 12 + cx);
-  let cz = wg_dn_z[cidx];
-  var out_lo=wg_dn_lo[cidx];
-  var out_hi=wg_dn_hi[cidx];
-  if (!(cz > 0.0)) {
-    local_vis_write(px_idx,dims.x*dims.y,vec2u(out_lo,out_hi),wg_dn_valid[cidx]);
-    return;
-  }
-
-  let cn = deferred_unpack_oct8(wg_dn_n[cidx]);
-  let inv_z_tol = 1.0 / max(0.03, 0.025 * cz);
-  let w5 = array<f32, 5>(0.25, 0.68, 1.0, 0.68, 0.25);
-  let w3 = array<f32, 3>(0.50, 1.0, 0.50);
-  let out_scale=1.0;
-
-  for (var sid = 0u; sid < 8u; sid++) {
-    if ((pmask & (1u << sid)) == 0u || (wg_dn_valid[cidx]&(1u<<sid))==0u) {
-      continue;
-    }
-    let rad_tiles = local_vsm_indirect[12u + sid];
-    let use_5x5 = rad_tiles >= 3u;
-    let r = select(1, 2, use_5x5);
-    let shift = (sid & 3u) * 8u;
-    let is_hi = sid >= 4u;
-    let c_raw = (select(wg_dn_lo[cidx], wg_dn_hi[cidx], is_hi) >> shift) & 0xffu;
-    let c_is_hole=false;
-    var acc = select(f32(c_raw), 0.0, c_is_hole);
-    var wsum = select(1.0, 0.0, c_is_hole);
-
-    for (var dy = -r; dy <= r; dy++) {
-      let wy = select(w3[u32(clamp(dy + 1, 0, 2))], w5[u32(clamp(dy + 2, 0, 4))], use_5x5);
-      let row_off = u32((cy + dy) * 12);
-      for (var dx = -r; dx <= r; dx++) {
-        if (dx == 0 && dy == 0) {
-          continue;
-        }
-        let nidx = row_off + u32(cx + dx);
-        if ((wg_dn_valid[nidx]&(1u<<sid))==0u) {continue;}
-        let nw = select(wg_dn_lo[nidx], wg_dn_hi[nidx], is_hi);
-        let nb = (nw >> shift) & 0xffu;
-
-        let nz = wg_dn_z[nidx];
-        if (!(nz > 0.0)) {
-          continue;
-        }
-        let dz = abs(nz - cz) * inv_z_tol;
-        if (dz > select(2.2, 4.0, c_is_hole)) {
-          continue;
-        }
-        let nn = deferred_unpack_oct8(wg_dn_n[nidx]);
-        let nd = dot(cn, nn);
-        if (nd < select(0.85, 0.55, c_is_hole)) {
-          continue;
-        }
-        let wx = select(w3[u32(clamp(dx + 1, 0, 2))], w5[u32(clamp(dx + 2, 0, 4))], use_5x5);
-        let nd2 = nd * nd;
-        let w = (wx * wy) * (nd2 * nd2) / (1.0 + dz * dz * 1.5);
-        acc += f32(nb) * w;
-        wsum += w;
-      }
-    }
-    let q = select(
-      u32(clamp((acc / max(wsum, 1.0e-5)) * out_scale + 0.5, 0.0, 255.0)),
-      255u,
-      wsum <= 1.0e-5
-    );
-    let mask = ~(0xffu << shift);
-    if (!is_hi) {
-      out_lo = (out_lo & mask) | (q << shift);
-    } else {
-      out_hi = (out_hi & mask) | (q << shift);
-    }
-  }
-  local_vis_write(px_idx,dims.x*dims.y,vec2u(out_lo,out_hi),wg_dn_valid[cidx]);
-}
-`;
-}
-
-export function opaqueDeferredLocalVsmRefineWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${LOCAL_LIGHT_TYPES_WGSL}
-${LIGHT_DATABASE_READ_WGSL}
-
-// Group 0: Depth + Normal G-Buffer + atomic 8x8-bit Local VSM visibility mask + compact penumbra jobs
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-@group(0) @binding(2) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(3) var<storage, read_write> local_vsm_vis_mask: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read> local_vsm_penumbra_tiles: array<vec2u>;
-
-// Group 1: Light DB + read-only lighting_directory (Turing L1 RO cache) + VSM atlas (0 PBR VGPRs!)
-@group(1) @binding(0) var<storage, read> node: array<u32>;
-${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!}
-@group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
-@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-${VSM_LOCAL_SAMPLING_WGSL}
-
-var<workgroup> wg_ref_pos_dist: vec4f;
-var<workgroup> wg_ref_dir_cone: vec4f;
-var<workgroup> wg_ref_rad_kind: vec3u;
-
-@compute @workgroup_size(8, 8)
-fn main(
-  @builtin(workgroup_id) group_id: vec3u,
-  @builtin(local_invocation_id) local_id: vec3u,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let dims = settings.dimensions.xy;
-  let job = local_vsm_penumbra_tiles[group_id.x];
-  let tile_x = job.x & 0x1ffu;
-  let tile_y = (job.x >> 9u) & 0x1ffu;
-  let sid = (job.x >> 18u) & 7u;
-  let is_wide = (job.x & (1u << 21u)) != 0u;
-  let m2f_quant = (job.x & (1u << 22u)) != 0u;
-  let tuple = job.y;
-  if (lid == 0u) {
-    let kind = tuple >> 24u;
-    let slot = tuple & 0xffffffu;
-    if (kind == 0u) {
-      let s = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      wg_ref_pos_dist = vec4f(s.position, s.distance);
-      wg_ref_dir_cone = vec4f(0.0, -1.0, 0.0, -2.0);
-      wg_ref_rad_kind = vec3u(bitcast<u32>(s.radius), 0u,0u);
-    } else {
-      let s = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      wg_ref_pos_dist = vec4f(s.position, s.distance);
-      wg_ref_dir_cone = vec4f(s.direction, s.coneCos);
-      wg_ref_rad_kind = vec3u(bitcast<u32>(s.radius), 1u,bitcast<u32>(s.penumbraCos));
-    }
-  }
-  workgroupBarrier();
-
-  // Each receiver must own an independently qualified center sample.
-  let lx=local_id.x;
-  let ly=local_id.y;
-  let pixel = vec2u(tile_x * 8u + lx, tile_y * 8u + ly);
-  if (any(pixel >= dims)) {
-    return;
-  }
-  let shift = (sid & 3u) * 8u;
-  let word_idx = (pixel.y * dims.x + pixel.x) * 2u + (sid >> 2u);
-  let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
-    return;
-  }
-  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
-    return;
-  }
-
-  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-  let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  let geom_n_vsm = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-  let has_extra_n = (rt2.y & (${OPAQUE_DEFERRED_FLAG_COAT}u | ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u)) != 0u;
-
-  let light_pos = wg_ref_pos_dist.xyz;
-  let light_dist = wg_ref_pos_dist.w;
-  let light_rad = bitcast<f32>(wg_ref_rad_kind.x);
-  let kind = wg_ref_rad_kind.y;
-  let to_l = light_pos - position;
-  let dist2 = dot(to_l, to_l);
-  var light_active = false;
-  let in_range = !(light_dist > 0.0 && light_dist < 1.0e18) || dist2 < (light_rad + light_dist) * (light_rad + light_dist);
-  if (in_range) {
-    let center_distance=sqrt(dist2);
-    let l_dir=to_l/max(center_distance,1.0e-7);
-    let inc_rad=light_rad/max(center_distance,max(light_rad,1.0e-2));
-    let in_cone=kind==0u||light_get_sphere_spot_attenuation(wg_ref_dir_cone.w,bitcast<f32>(wg_ref_rad_kind.z),dot(l_dir,-wg_ref_dir_cone.xyz),inc_rad)>0.0;
-    light_active=in_cone&&(has_extra_n||dot(mapped_normal,l_dir)>0.0);
-  }
-
-  if (!light_active) {return;}
-  let qv=vsm_sample_local_shadow_qualified(sid,light_pos,position,geom_n_vsm,mapped_normal,vec2f(pixel)+vec2f(0.5),false,local_vsm_primary_world_pixel(position,settings.camera_position_exposure.xyz));
-  let pi=pixel.y*dims.x+pixel.x;
-  let vi=2u*dims.x*dims.y+(pi>>2u);
-  let vb=1u<<(((pi&3u)*8u)+sid);
-  if(!qv.valid){atomicAnd(&local_vsm_vis_mask[vi],~vb);return;}
-  atomicOr(&local_vsm_vis_mask[vi],vb);
-  let vis=qv.visibility;
-  let q_scale=255.0;
-  let q = u32(clamp(vis, 0.0, 1.0) * q_scale + 0.5);
-  atomicAnd(&local_vsm_vis_mask[word_idx], ~(0xffu << shift));
-  atomicOr(&local_vsm_vis_mask[word_idx], q << shift);
-}
-`;
-}
-
-export const opaqueDeferredLocalVsmMaskWgsl = opaqueDeferredLocalVsmRefineWgsl;
-
-/**
- * Design §4.2 Contingency (activated on Turing after measured +2.575 ms Pass 2B VGPR spill):
- * Ultra-lean, zero-V5-decode Sun Shadow Pass (`rgba8unorm`, 4 B/px, 0 B / 0.00 ms when Sun VSM
- * is off). Reads ONLY G-Buffer Layer 0 (`geometry_normal`, `receives_shadow`, `frame_tag`) and
- * `scene_depth` to evaluate Castano 13-tap Sun VSM at full Turing occupancy
- * (< 32 VGPRs), isolating Pass 2B from VSM register pressure while preserving lossless VSM debug.
- */
-export function opaqueDeferredSunShadowWgsl(
-  vsmFilter: "point" | "stable-pcf" | "soft-pcss"
-): string {
-  const vsmDirectoryWgsl = /* wgsl */ `
-${FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL}
-fn final_pixel_vsm_descriptor_count() -> u32 {
-  return lighting_ranges.local_vsm.w;
-}
-fn final_pixel_vsm_descriptor(index: u32) -> VsmSamplingDescriptor {
-  let at = lighting_ranges.local_vsm.z + index * 4u;
-  if (index >= lighting_ranges.local_vsm.w || at + 3u >= arrayLength(&lighting_directory)) {
-    return VsmSamplingDescriptor(0u, 0u, VSM_QUERY_MISSING, 0u);
-  }
-  return VsmSamplingDescriptor(lighting_directory[at], lighting_directory[at + 1u],
-    lighting_directory[at + 2u], lighting_directory[at + 3u]);
-}
-`;
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-fn saturate(value: f32) -> f32 {
-  return clamp(value, 0.0, 1.0);
-}
-struct GpuPrimitiveTypeTable {
-  direction: vec3f,
-  color: vec3f,
-  radius: f32,
-  distance: f32,
-}
-${vsmDirectoryWgsl}
-${vsmSamplingWgsl(true, vsmFilter)}
-${DEFERRED_OCT_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
-
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(2) var scene_depth: texture_depth_2d;
-@group(0) @binding(3) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;
-
-@group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
-@group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
-@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
-@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
-@group(1) @binding(16) var vsm_atlas_sampler: sampler;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = settings.dimensions.xy;
-  if (any(id.xy >= dims)) {
-    return;
-  }
-  let pixel = id.xy;
-  let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(1.0, 0.0, 0.0, 0.0));
-    return;
-  }
-  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(1.0, 0.0, 0.0, 0.0));
-    return;
-  }
-
-  let lighting_mode = shading_view.lighting_mode;
-  let direct_enabled = (lighting_mode == 0u) || (lighting_mode == 4u);
-  let vsm_debug_mode = vsm_constants.identity.z != 0u;
-  let sun_active = (native_physical_sun.solar_disabled == 0u) &&
-    any(native_physical_sun.sun_irradiance > vec3f(0.0)) &&
-    (native_physical_sun.sun_direction_world.y > -0.15);
-  let moon_active = (native_physical_sun.moon_intensity > 0.0) &&
-    (native_physical_sun.moon_direction_world.y > -0.15);
-
-  if (!((direct_enabled && (sun_active || moon_active)) || vsm_debug_mode)) {
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(1.0, 0.0, 0.0, 0.0));
-    return;
-  }
-
-  let receives_shadow = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
-  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-  var sun_shadow = 1.0;
-  if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow) {
-    let is_translucent = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
-    let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-    let shading_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-    let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
-    let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
-    var incident: GpuPrimitiveTypeTable;
-    incident.direction = normalize(native_physical_sun.sun_direction_world);
-    incident.color = vec3f(1.0);
-    let sun_ndl_g = dot(sun_face, incident.direction);
-    let sun_cos_gs = clamp(dot(sun_face, shading_normal), 0.0, 1.0);
-    let sun_sin_gs = sqrt(max(1.0 - sun_cos_gs * sun_cos_gs, 0.0));
-    let sun_back_tol = clamp(sun_sin_gs * 0.55, 0.0, 0.12);
-    if (!vsm_debug_mode && !is_translucent && sun_ndl_g <= -sun_back_tol) {
-      sun_shadow = 0.0;
-    } else if (is_translucent && sun_ndl_g < 0.0) {
-      // Backlit translucent foliage: bias VSM lookup toward the sun-facing back of the thin leaf
-      // so the leaf never self-shadows while opaque blockers behind it still cast full shadow (0 cave glow).
-      sun_shadow = vsm_sample_qualified_directional(position, -sun_face, incident, pixel).visibility;
-    } else {
-      let sun_term_gap = max(dot(shading_normal, incident.direction) - sun_ndl_g, 0.0);
-      let sun_bias_n_raw = mix(sun_face, shading_normal, saturate(sun_term_gap * 2.5) * 0.5);
-      let sun_bias_n = select(sun_face, normalize(sun_bias_n_raw), dot(sun_bias_n_raw, sun_bias_n_raw) > 1e-6);
-      sun_shadow = vsm_sample_qualified_directional(position, sun_bias_n, incident, pixel).visibility;
-      if (!vsm_debug_mode && !is_translucent && sun_ndl_g < 0.06) {
-        sun_shadow *= smoothstep(-sun_back_tol, max(sun_back_tol * 0.5, 0.03), sun_ndl_g);
-      }
-    }
-  }
-  if (vsm_debug_mode) {
-    let dbg = select(vec3f(1.0,0.0,1.0),clamp(vsm_debug_color(position, receives_shadow, sun_shadow), vec3f(0.0), vec3f(1.0)),sun_shadow>=0.0);
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(dbg, 1.0));
-  } else {
-    textureStore(sun_shadow_out, vec2i(pixel), vec4f(saturate(sun_shadow), 0.0, 0.0, select(0.25,0.0,sun_shadow>=0.0)));
-  }
-}
-`;
-}
-
 /** Status word layout of `opaqueDeferredSunShadowProbeWgsl` (w component). */
 export const SUN_SHADOW_PROBE_FLAGS = Object.freeze({
   statusMask: 0xf,
@@ -1952,62 +988,37 @@ export const SUN_SHADOW_PROBE_FLAGS = Object.freeze({
   vsmActive: 1 << 25,
   evaluated: 1 << 26,
   transitionBlend: 1 << 27,
-  unqualified:1<<28,
-  /** status value when no VSM query ran (not a receiver, VSM inactive, or invalid pixel). */
+  unqualified: 1 << 28,
   statusNotQueried: 7,
-  /** selected-level value when the distance selector returned VSM_INVALID_SLOT. */
   selectedInvalid: 0xff
 });
 
-/**
- * Diagnostic decomposition of the sun-shadow mask (devtools capture only, never in a production frame).
- * Derived textually from `opaqueDeferredSunShadowWgsl` so declarations, VSM directory and filter code are the
- * production bytes; only the output binding and the entry point differ. Per pixel, vec4u:
- *   x = bitcast f32: production-filtered VSM visibility (vsm_sample_directional)
- *   y = bitcast f32: unfiltered visibility = what production computes with filterMode "point" (single nearest
- *       texel per endpoint, same query/reference/bias, same clip-transition blend)
- *   z = bitcast f32: reserved auxiliary shadow multiplier (1.0)
- *   w = SUN_SHADOW_PROBE_FLAGS word (query status, used level/mip, distance-selected level, flags)
- * Contract: x reproduces the VSM production mask for evaluated receivers (outside VSM debug views).
- */
-export function opaqueDeferredSunShadowProbeWgsl(
-  vsmFilter: "point" | "stable-pcf" | "soft-pcss"
-): string {
-  const production = opaqueDeferredSunShadowWgsl(vsmFilter);
-  const outputDecl = "@group(0) @binding(3) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;";
-  const entry = "@compute @workgroup_size(8, 8)\nfn main(";
-  const at = production.indexOf(entry);
-  if (production.split(outputDecl).length !== 2 || at < 0) {
-    throw new Error("opaqueDeferredSunShadowWgsl changed shape; update opaqueDeferredSunShadowProbeWgsl");
-  }
+export function opaqueDeferredSunShadowProbeWgsl(vsmFilter: "point" | "stable-pcf" | "soft-pcss"): string {
   const F = SUN_SHADOW_PROBE_FLAGS;
-  const prelude = production
-    .slice(0, at)
-    .replace(outputDecl, "@group(0) @binding(3) var<storage, read_write> probe_out: array<vec4u>;");
-  return /* wgsl */ `${prelude}
-fn probe_point_visibility(query: VsmPageQuery, light: vec3f, normal_ws: vec3f, incident_dir: vec3f) -> f32 {
-  if (query.status != VSM_QUERY_FINE && query.status != VSM_QUERY_COARSE) {
-    return 1.0;
-  }
-  // Same reference construction as vsm_sample_directional / vsm_sample_query; one texel, no filter.
-  let receiver_cosine = clamp(dot(normal_ws, incident_dir), 1e-3, 1.0);
-  let angular_bias = vsm_constants.filter_params.x * (1.0 - receiver_cosine);
-  let reference_depth = (vsm_constants.depth_range.y - light.z) * vsm_constants.depth_range.z;
-  let extent = vsm_constants.clip_origin_extent[query.level].z;
-  let texel_size = extent / f32(vsm_constants.dimensions.x * vsm_constants.dimensions.y) *
-    exp2(f32(query.mip));
-  let depth_per_texel = texel_size * vsm_constants.depth_range.z;
-  let plane_gradient = vsm_receiver_plane_gradient(normal_ws, depth_per_texel);
-  let reference = reference_depth + (vsm_constants.filter_params.y + angular_bias) * depth_per_texel;
-  return vsm_sample_point(query, light.xy, reference, plane_gradient);
-}
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+fn saturate(value: f32) -> f32 { return clamp(value, 0.0, 1.0); }
+struct GpuPrimitiveTypeTable { direction: vec3f, color: vec3f, radius: f32, distance: f32, }
+${vsmSamplingWgsl(true, vsmFilter)}
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
+
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var<storage, read_write> probe_out: array<vec4u>;
+
+@group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
+@group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
+@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+@group(1) @binding(16) var vsm_atlas_sampler: sampler;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = settings.dimensions.xy;
-  if (any(id.xy >= dims)) {
-    return;
-  }
+  if (any(id.xy >= dims)) { return; }
   let pixel = id.xy;
   let out_index = pixel.y * dims.x + pixel.x;
   let one = bitcast<u32>(1.0);
@@ -2023,7 +1034,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let receives_shadow = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
-  let vsm_active = vsm_constants.depth_range.w != 0.0;
+  let vsm_active = vsm_constants.atlas_and_control.z >= 0.5;
   let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
   let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
   let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
@@ -2031,52 +1042,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var incident: GpuPrimitiveTypeTable;
   incident.direction = normalize(native_physical_sun.sun_direction_world);
   incident.color = vec3f(1.0);
-
-  var vis_filtered = 1.0;
-  var vis_unfiltered = 1.0;
-  var query_status = ${F.statusNotQueried}u;
-  var used_level = 0u;
-  var used_mip = 0u;
-  var selected_level = ${F.selectedInvalid}u;
-  var blended = false;
+  var vis = 1.0;
   if (receives_shadow && vsm_active) {
-    vis_filtered = vsm_sample_qualified_directional(position, sun_face, incident, pixel).visibility;
-    let light = (vsm_constants.light_view * vec4f(position, 1.0)).xyz;
-    let distance = length(position - vsm_constants.selector.xyz);
-    let selected = vsm_clip_level(distance);
-    if (selected != VSM_INVALID_SLOT) {
-      selected_level = selected;
-    }
-    let query = vsm_query_directional(light.xy, distance);
-    query_status = query.status;
-    used_level = query.level;
-    used_mip = query.mip;
-    vis_unfiltered = probe_point_visibility(query, light, sun_face, incident.direction);
-    // Mirror vsm_sample_directional's clip-transition blend so y equals the production point-mode result.
-    if (query.status == VSM_QUERY_FINE && query.level == selected) {
-      let weight = vsm_clip_transition_weight(distance, query.level);
-      if (weight > 0.0) {
-        let adjacent = vsm_lookup(query.level + 1u, light.xy, 0u);
-        if (adjacent.status == VSM_QUERY_FINE || adjacent.status == VSM_QUERY_EMPTY) {
-          blended = true;
-          let adjacent_vis = select(probe_point_visibility(adjacent, light, sun_face, incident.direction), 1.0,
-            adjacent.status == VSM_QUERY_EMPTY);
-          vis_unfiltered = mix(vis_unfiltered, adjacent_vis, weight);
-        }
-      }
-    }
+    vis = vsm_sample_qualified_directional(position, sun_face, incident, pixel).visibility;
   }
-  let aux_vis = 1.0;
-  var flags = (query_status & ${F.statusMask}u) |
-    ((used_level & ${F.levelMask}u) << ${F.levelShift}u) |
-    ((used_mip & ${F.mipMask}u) << ${F.mipShift}u) |
-    ((selected_level & ${F.selectedMask}u) << ${F.selectedShift}u) |
-    ${F.evaluated >>> 0}u;
-  if (receives_shadow) { flags = flags | ${F.receivesShadow >>> 0}u; }
-  if (vsm_active) { flags = flags | ${F.vsmActive >>> 0}u; }
-  if (blended) { flags = flags | ${F.transitionBlend >>> 0}u; }
-  if vis_filtered<0.0 {flags|=${F.unqualified>>>0}u;}
-  probe_out[out_index] = vec4u(bitcast<u32>(vis_filtered), bitcast<u32>(vis_unfiltered), bitcast<u32>(aux_vis), flags);
+  var flags = ${F.evaluated >>> 0}u;
+  if (receives_shadow) { flags |= ${F.receivesShadow >>> 0}u; }
+  if (vsm_active) { flags |= ${F.vsmActive >>> 0}u; }
+  probe_out[out_index] = vec4u(bitcast<u32>(vis), bitcast<u32>(vis), one, flags);
 }
 `;
 }

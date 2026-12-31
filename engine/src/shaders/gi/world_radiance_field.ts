@@ -2,6 +2,7 @@ import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
+import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 
@@ -757,6 +758,7 @@ export function wrfInjectDirectWgsl(): string {
   return /* wgsl */ `
 ${WRF_COMMON_WGSL}
 ${LIGHT_ATTENUATION_WGSL}
+${VSM_SAMPLING_TYPES_WGSL}
 
 struct WrfLightGridUniform {
   origin: vec4i,
@@ -780,8 +782,48 @@ struct WrfLightRecord {
 @group(1) @binding(0) var<uniform> wrf_light_uniform: WrfLightGridUniform;
 @group(1) @binding(1) var<storage, read> wrf_lights: array<WrfLightRecord>;
 @group(1) @binding(2) var<storage, read> wrf_light_grid_data: array<u32>;
+@group(1) @binding(3) var<uniform> wrf_sun_csm: VsmSamplingConstants;
+@group(1) @binding(4) var wrf_sun_atlas: texture_depth_2d;
+@group(1) @binding(5) var wrf_sun_compare_sampler: sampler_comparison;
 
 ${wrfDdaHelpersWgsl("wrf_occ", null)}
+
+fn wrf_csm_texel_world(c: u32) -> f32 {
+  let v = wrf_sun_csm.cascade_texel_world;
+  return select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
+}
+
+fn wrf_sample_sun_csm(worldPos: vec3f, normal: vec3f, sunDir: vec3f, voxelSize: f32) -> f32 {
+  if (wrf_sun_csm.atlas_and_control.z < 0.5) {
+    return -1.0;
+  }
+  let ndl = clamp(dot(normal, sunDir), 0.0, 1.0);
+  for (var c = 0u; c < 4u; c++) {
+    let texel = wrf_csm_texel_world(c);
+    let bias = texel * (2.5 + 1.5 * (1.0 - ndl));
+    let p = worldPos + normal * bias;
+    let clip = wrf_sun_csm.cascade_vp[c] * vec4f(p, 1.0);
+    if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
+      let rect = wrf_sun_csm.cascade_atlas[c];
+      let invAtlas = wrf_sun_csm.atlas_and_control.xy;
+      let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+      let baseUv = rect.xy + uv * rect.zw;
+      let pad = invAtlas * 1.5;
+      let uvMin = rect.xy + pad;
+      let uvMax = rect.xy + rect.zw - pad;
+      let refZ = clamp(clip.z + 2.0e-5, 0.0, 1.0);
+      // 4-tap rotated cross with hardware 2x2 bilinear PCF captures sub-voxel foliage/louver filtration
+      // while clamping radius to <= 2.25 texels so window frames/thin walls never leak exterior sun.
+      let rUv = invAtlas * clamp((0.20 * voxelSize) / max(texel, 1.0e-4), 1.0, 2.25);
+      let v0 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv + vec2f(rUv.x, 0.0), uvMin, uvMax), refZ);
+      let v1 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv - vec2f(rUv.x, 0.0), uvMin, uvMax), refZ);
+      let v2 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv + vec2f(0.0, rUv.y), uvMin, uvMax), refZ);
+      let v3 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv - vec2f(0.0, rUv.y), uvMin, uvMax), refZ);
+      return 0.25 * (v0 + v1 + v2 + v3);
+    }
+  }
+  return -1.0;
+}
 
 fn wrf_eval_local_light_irr(
   rec: WrfLightRecord,
@@ -996,9 +1038,14 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
     if (hasSun) {
       let ndl = dot(fnrm, sunDir);
       if (ndl > 0.0) {
-        let sh = wrf_trace_dda(center + fnrm * (0.72 * s) + sunDir * (0.20 * s), sunDir, 0.0, 120.0, c, true, false);
-        if (!sh.hit) {
-          irr += sunIrr * ndl;
+        let csmVis = wrf_sample_sun_csm(center + fnrm * (0.15 * s), fnrm, sunDir, s);
+        if (csmVis >= 0.0) {
+          irr += sunIrr * (ndl * csmVis);
+        } else {
+          let sh = wrf_trace_dda(center + fnrm * (0.72 * s) + sunDir * (0.20 * s), sunDir, 0.0, 120.0, c, true, false);
+          if (!sh.hit) {
+            irr += sunIrr * ndl;
+          }
         }
       }
     }

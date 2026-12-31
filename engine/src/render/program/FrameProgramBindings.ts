@@ -16,9 +16,8 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import type { PreExposureContract } from "../RadiometryContract.js";
 import { frameTemporalPolicy, type FrameProgram } from "./FrameProgram.js";
 import type { LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
-import type { VsmResources } from "../vsm/VsmResources.js";
-import type { VsmDirectionalFrameConstants } from "../vsm/VsmReceiverDemandPass.js";
-import type { VsmGenerationState } from "../vsm/VsmGeneration.js";
+import type { UnifiedShadowSystem } from "../shadows/UnifiedShadowSystem.js";
+import type { LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
 import type { AmbientOcclusionSettings } from "../ao/AmbientOcclusionSettings.js";
 import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.js";
 
@@ -144,23 +143,24 @@ export type SceneFrameBindings = Readonly<{
   lightningBoltOwner?: import("../environment/LightningBoltPass.js").LightningBoltPass;
   environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
-  /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
-  vsm: VsmResources | null;
-  /** Frame-local directional light/clipmap constants published by the environment owner. */
-  vsmFrame: VsmDirectionalFrameConstants | null;
-  /** CPU lifecycle facts consumed by the graph-local VSM invalidation pass. */
-  vsmGeneration: VsmGenerationState;
-  /** M4 foliage WPO distance cutoff and static/dynamic page caching state. */
-  vsmWpo?: import("../../shaders/vsm/vsm_foliage_wpo.js").VsmFoliageWpoFrame;
-  localVsm?: import("../vsm/LocalVsmDirector.js").LocalVsmFramePlan | null;
-  localVsmOwner?: import("../vsm/LocalVsmPass.js").LocalVsmPass;
+  /** Unified 4096x4096 Shadow Atlas owner (Sun CSM + Cached Local Shadow Atlas); null when shadows are disabled. */
+  unifiedShadows: UnifiedShadowSystem | null;
+  /** Frame-local Sun CSM parameters. */
+  unifiedShadowSun: Readonly<{
+    readonly active: boolean;
+    readonly sunDirectionToLight: readonly [number, number, number];
+    readonly tanSunAngularRadius: number;
+    readonly staticSceneVersion: number;
+    readonly streamingContentRevision: number;
+    readonly windTicked: boolean;
+    readonly forceRefresh: boolean;
+  }> | null;
+  localVsm?: LocalVsmFramePlan | null;
   localVsmCamera?: Readonly<{
     inverseViewProjection: ArrayLike<number>;
     position: readonly [number, number, number];
     tanHalfFovY: number;
   }>;
-  vsmFirstView: boolean;
-  vsmAccumulateViews: boolean;
   finalizeVirtualTexture: boolean;
 }>;
 
@@ -388,34 +388,8 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     throw new Error("Frame Program background/IBL source mismatch");
   }
   const shadowProfile = request.shadowProfile ?? "off";
-  if (shadowProfile !== "off" && shadowProfile !== "shadow-disabled" && bindings.vsm === null) {
-    throw new Error("Frame Program VSM profile requires a persistent VSM owner");
-  }
-  if (
-    bindings.vsm !== null &&
-    shadowProfile !== "off" &&
-    shadowProfile !== "shadow-disabled" &&
-    bindings.vsm.profile !== shadowProfile
-  ) {
-    throw new Error("Frame Program VSM capability profile changed");
-  }
-  if (shadowProfile !== "off" && shadowProfile !== "shadow-disabled" && bindings.vsmFrame === null) {
-    throw new Error("Frame Program VSM profile requires directional clipmap constants");
-  }
-  if (
-    plan.products.includes("shadow-geometry-work") &&
-    (!bindings.job.shadowFrame || !bindings.job.prepared.shadowGeometry)
-  ) {
-    throw new Error("Frame Program requires independent light-view Geometry publication");
-  }
-  if (
-    bindings.vsmGeneration.deviceEpoch !== bindings.deviceEpoch ||
-    (bindings.vsmFrame !== null &&
-      (bindings.vsmFrame.generation !== bindings.vsmGeneration.generation ||
-        bindings.vsmFrame.projectionEpoch !== bindings.vsmGeneration.projectionEpoch ||
-        bindings.vsmFrame.namespace !== bindings.vsm?.namespace))
-  ) {
-    throw new Error("Frame Program VSM generation facts are stale");
+  if (shadowProfile !== "off" && shadowProfile !== "shadow-disabled" && bindings.unifiedShadows === null) {
+    throw new Error("Frame Program shadow profile requires a UnifiedShadowSystem owner");
   }
   if (bindings.environment !== null) {
     if (bindings.environment.parameters.size < 208) {

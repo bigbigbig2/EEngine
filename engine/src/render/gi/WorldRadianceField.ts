@@ -8,6 +8,7 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
 import {
   WRF_CASCADES,
@@ -45,6 +46,11 @@ export interface WrfStepInput {
   readonly forceRevoxelize: boolean;
   readonly revoxelizeNearOnly?: boolean;
   readonly forceBootstrap: boolean;
+  readonly sunCsm?: {
+    readonly constants: GPUBuffer;
+    readonly atlasView: GPUTextureView;
+    readonly compareSampler: GPUSampler;
+  };
   readonly gbuf?: {
     readonly camera: GPUBuffer;
     readonly depth: GPUTexture;
@@ -275,6 +281,10 @@ export class WorldRadianceField {
   private readonly activeArgsBuf: GPUBuffer;
   private readonly dummyEnvTex: GPUTexture;
   private readonly dummyEnvView: GPUTextureView;
+  private readonly dummyCsmConstantsBuf: GPUBuffer;
+  private readonly dummyCsmAtlasTex: GPUTexture;
+  private readonly dummyCsmAtlasView: GPUTextureView;
+  private readonly dummyCsmCompareSampler: GPUSampler;
 
   private shared: WrfSharedPipelines | null = null;
   private voxelizeWpo: WrfVoxelizeEntry | null = null;
@@ -331,11 +341,33 @@ export class WorldRadianceField {
       usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.dummyEnvView = this.dummyEnvTex.createView();
+    this.dummyCsmConstantsBuf = alloc(
+      "WRF/dummySunCsmConstants",
+      VSM_PROJECTION_CONSTANT_BYTES,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
+    this.dummyCsmAtlasTex = device.createTexture({
+      label: "WRF/dummySunCsmAtlas",
+      size: [1, 1],
+      format: "depth32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.dummyCsmAtlasView = this.dummyCsmAtlasTex.createView({ aspect: "depth-only" });
+    this.dummyCsmCompareSampler = device.createSampler({
+      label: "WRF/dummySunCsmCompare",
+      magFilter: "linear",
+      minFilter: "linear",
+      compare: "greater-equal",
+    });
     if (accounting) {
       this.handles.push(
         accounting.created(
           { kind: "texture", category: "resident", owner: "GI/WRF", label: "WRF/dummyEnv", bytes: 8 },
           this.dummyEnvTex
+        ),
+        accounting.created(
+          { kind: "texture", category: "resident", owner: "GI/WRF", label: "WRF/dummySunCsmAtlas", bytes: 4 },
+          this.dummyCsmAtlasTex
         )
       );
     }
@@ -654,6 +686,9 @@ export class WorldRadianceField {
         { binding: 0, resource: { buffer: input.lightGrid.uniform } },
         { binding: 1, resource: { buffer: input.lightGrid.records } },
         { binding: 2, resource: { buffer: input.lightGrid.gridData } },
+        { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstantsBuf } },
+        { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
+        { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmCompareSampler },
       ],
     });
     const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
@@ -738,6 +773,8 @@ export class WorldRadianceField {
     this.activeVoxelsBuf.destroy();
     this.activeArgsBuf.destroy();
     this.dummyEnvTex.destroy();
+    this.dummyCsmConstantsBuf.destroy();
+    this.dummyCsmAtlasTex.destroy();
     if (this.accounting) {
       for (const h of this.handles) {
         this.accounting.destroyed(h);

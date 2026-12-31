@@ -844,16 +844,7 @@ export class EngineAgentBridge {
     if (renderer.devtoolsFailure) {
       warnings.push(`DevTools failure: ${renderer.devtoolsFailure}`);
     }
-    const rawVsm = renderer.shadowVisibilityEnabled ? renderer.vsmDiagnostics() : null;
-    const vsm = rawVsm
-      ? {
-          atlasPixels: rawVsm.atlasPixels,
-          staticAtlasBytes: rawVsm.staticAtlasBytes,
-          fineCapacity: rawVsm.admission?.fineCapacity ?? null,
-          samplingFallback: rawVsm.samplingFallback,
-          overflowMask: rawVsm.overflowMask
-        }
-      : null;
+    const vsm = null;
     const giEv = this.scene ? renderer.globalIlluminationEvidence(this.scene) : null;
     const gi = {
       enabled: renderer.globalIlluminationSettings.enabled,

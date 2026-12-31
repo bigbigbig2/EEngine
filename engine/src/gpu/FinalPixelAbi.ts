@@ -447,11 +447,11 @@ export function planFinalPixelLightingDirectory(
   const localShadowFaceOffset = localShadowHeaderOffset + localShadowHeaderBytes;
   const localShadowFaceBytes = localShadowFaceCount * LOCAL_VSM_FACE_PROJ_BYTES;
   const localShadowDescriptorOffset = localShadowFaceOffset + localShadowFaceBytes;
-  const localShadowDescriptorCount = localShadowFaceCount * LOCAL_VSM_FACE_STRIDE;
-  const localShadowDescriptorBytes = localShadowDescriptorCount * 4;
-  const localShadowFootprintOffset = localShadowDescriptorOffset + localShadowDescriptorBytes;
-  const localShadowFootprintBytes = localShadowFaceCount > 0 ? 8 : 0;
-  const bytes = localShadowFootprintOffset + localShadowFootprintBytes;
+  const localShadowDescriptorCount = 0;
+  const localShadowDescriptorBytes = 0;
+  const localShadowFootprintOffset = localShadowDescriptorOffset;
+  const localShadowFootprintBytes = 0;
+  const bytes = localShadowFootprintOffset;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||

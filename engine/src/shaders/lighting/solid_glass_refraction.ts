@@ -2691,63 +2691,22 @@ ${
 @group(2) @binding(1) var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
 @group(2) @binding(2) var vsm_atlas_depth: texture_depth_2d;
 
-fn fs_sample_vsm_sun(world_pos: vec3f, cam_dist: f32) -> u32 {
-  if (vsm_constants.control.x == 0u || vsm_constants.depth_range.w == 0.0) {
+fn fs_sample_vsm_sun(world_pos: vec3f, _cam_dist: f32) -> u32 {
+  if (vsm_constants.atlas_and_control.z < 0.5) {
     return 0u;
   }
-  let lp = (vsm_constants.light_view * vec4f(world_pos, 1.0)).xyz;
-  let rz = (vsm_constants.depth_range.y - lp.z) * vsm_constants.depth_range.z;
-  if (rz < 0.0 || rz > 1.0) {
-    return select(0u, 2u, rz > 1.0);
-  }
-  let pages = max(1u, vsm_constants.dimensions.x);
-  let levels = min(${VSM_MAX_CLIP_LEVELS}u, vsm_constants.control.x);
-  let sel = vsm_select_clip(
-    cam_dist,
-    vsm_constants.clip_origin_extent[0].z,
-    vsm_constants.selector.w,
-    levels,
-    pages
-  );
-  if (sel == VSM_INVALID_SLOT) {
-    return 0u;
-  }
-  let size = vsm_constants.dimensions.y;
-  let border = vsm_constants.dimensions.z;
-  let stride = size + 2u * border;
-  let res = f32(pages * size);
-  let max_desc = arrayLength(&vsm_sampling_descriptors);
-  for (var try_i = 0u; try_i < 5u; try_i++) {
-    let lvl = select(
-      min(sel + try_i, levels - 1u),
-      select(min(sel + 1u, levels - 1u), levels - 1u, try_i == 4u),
-      try_i >= 3u
-    );
-    let mip = select(0u, 5u, try_i >= 2u);
-    let clip = vsm_constants.clip_origin_extent[lvl];
-    let wp = vsm_world_page(lp.xy, clip, mip, pages);
-    if (!vsm_world_in_window(wp, clip, mip, pages)) {
-      continue;
-    }
-    let idx = vsm_sampling_index(lvl, mip, wp, pages);
-    if (idx >= max_desc) {
-      continue;
-    }
-    let d = vsm_sampling_descriptors[idx];
-    let empty_pg = (d.reserved & ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u) == ${VSM_SPATIAL_VALID | VSM_SPATIAL_EMPTY_DEPTH}u;
-    if (empty_pg || d.status == VSM_QUERY_EMPTY) {
-      return 2u;
-    }
-    if ((mip == 0u && d.status == VSM_QUERY_FINE) || (mip == 5u && d.status == VSM_QUERY_COARSE)) {
-      let axis = max(1u, pages >> mip);
-      let page_world = clip.z / f32(axis);
-      let local_uv = fract(lp.xy / page_world);
-      let coord = vec2i(clamp(floor(local_uv * f32(size)), vec2f(0.0), vec2f(f32(size - 1u))));
-      let base = vec2i(vec2u(d.slot_x, d.slot_y) * stride + vec2u(border));
-      let stored = textureLoad(vsm_atlas_depth, base + coord, 0);
-      let texel = (clip.z / res) * exp2(f32(mip));
-      let bias = max(max(vsm_constants.filter_params.y, 2.0) * texel, 0.025) * vsm_constants.depth_range.z;
-      return select(2u, 1u, stored > rz + bias);
+  let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
+  let max_coord = vec2i(atlas_dims) - vec2i(1);
+  for (var c = 0u; c < 4u; c++) {
+    let clip = vsm_constants.cascade_vp[c] * vec4f(world_pos, 1.0);
+    if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
+      let rect = vsm_constants.cascade_atlas[c];
+      let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+      let atlas_uv = rect.xy + uv * rect.zw;
+      let coord = clamp(vec2i(atlas_uv * atlas_dims), vec2i(0), max_coord);
+      let stored = textureLoad(vsm_atlas_depth, coord, 0);
+      let bias = 4.0e-4;
+      return select(2u, 1u, stored > clip.z + bias);
     }
   }
   return 0u;

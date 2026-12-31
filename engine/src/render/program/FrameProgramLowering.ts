@@ -34,11 +34,9 @@ import {
   sssrSignalCaptureMode,
   type SssrDebug
 } from "../reflections/SssrDebug.js";
-import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { transparentDemandContext } from "../ViewGeometryExecution.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native/native_surface_lighting.js";
-import { selectLocalLightRouting } from "../../shaders/lighting/megalights_v2.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -61,12 +59,6 @@ import type { LocalLightWorkGenerator } from "../lighting/LocalLightWorkGenerato
 import type { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { vbaoNoiseIndex, type InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
-import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
-import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
-import type { VsmAllocatePagesPass } from "../vsm/VsmAllocatePagesPass.js";
-import type { VsmAtlasRasterPass } from "../vsm/VsmAtlasRasterPass.js";
-import type { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
-import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
 import {
   frameHasOit,
@@ -83,9 +75,8 @@ import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 
 // The actual sky-disc source size is shared by primary visibility and the
 // current world incident product. Do not infer a second angular radius.
-function sceneSunTanAngularRadius(frame:SceneFrameBindings):number{
- const lightSize=frame.vsmFrame?.settings?.lightSize??1.0;
- return Math.max(.0005,lightSize*.00465);
+function sceneSunTanAngularRadius(frame: SceneFrameBindings): number {
+  return frame.unifiedShadowSun?.tanSunAngularRadius ?? 0.00465;
 }
 export type FrameProgramOwners = Readonly<{
   diagnosticLayoutKey?: string;
@@ -108,11 +99,6 @@ export type FrameProgramOwners = Readonly<{
   debug: RenderDebugViewPass;
   environmentResolve: EnvironmentResolvePass;
   localLightWork: LocalLightWorkGenerator;
-  vsmDepthBounds: VsmDepthBoundsPass;
-  vsmReceiverDemand: VsmReceiverDemandPass;
-  vsmAllocatePages: VsmAllocatePagesPass;
-  vsmAtlasRaster: VsmAtlasRasterPass;
-  vsmInvalidation: VsmInvalidationPass;
 }>;
 
 type SceneBind = <T extends object>(name: string, resolve: (bindings: SceneFrameBindings) => T) => T;
@@ -206,21 +192,10 @@ function compileSceneGraph(
   );
   const usesDeferred = frameUsesDeferredGBuffer(request);
   const reflectionsActive = usesDeferred && isSssrProfile(request.reflectionProfile);
-  const needsFrameLobes = (frame: SceneFrameBindings, hasCoat: boolean, hasIndependent = false): boolean => {
-    // Independent source publishes its true alternate normal at first winner, before closure spill waves.
+  const needsFrameLobes = (_frame: SceneFrameBindings, hasCoat: boolean, hasIndependent = false): boolean => {
     if (reflectionsActive || hasIndependent) return true;
     if (!hasCoat) return false;
-    const lights = frame.view.environment.lights;
-    return request.aoProfile !== "off" || request.globalIllumination !== undefined ||
-      selectLocalLightRouting({
-        localLightCount: lights.activeLocalLightIds.length,
-        hasDirectionalLights: lights.directionalLights.count > 0,
-        hasShadowedRectAreaLights: lights.hasShadowedRectAreaLights,
-        hasLocalShadows: Boolean(frame.localVsm?.active),
-        hasShadowedLocalSources: lights.hasShadowedLocalSources,
-        hasAuthoredSourceRadiometry: lights.hasAuthoredSourceRadiometry,
-        hasShadowedSpotCoverageRisk: lights.hasArmedShadowedSpotSources
-      }) === "megaLightsV2";
+    return request.aoProfile !== "off" || request.globalIllumination !== undefined;
   };
   const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
   const vtResources: ResourceId[] = [];
@@ -639,182 +614,9 @@ function compileSceneGraph(
           { kind: "imported" },
           bind("final-lighting-ranges", (bindings) => bindings.finalPixelLighting!.ranges)
         );
-  let vsmOwnerBinding: NonNullable<SceneFrameBindings["vsm"]> | null = null;
-  let vsmFrameBinding: NonNullable<SceneFrameBindings["vsmFrame"]> | null = null;
-  let vsmAllocation: VsmAllocationFrame | null = null;
-  let vsmRequested: ResourceId | null = null;
   let vsmAtlasDepth: ResourceId | null = null;
   let vsmSamplingConstants: ResourceId | null = null;
-  let vsmDepthRange: ResourceId | null = null;
-  let vsmContentVersion: ResourceId | null = null;
-  if (plan.products.includes("shadow-demand")) {
-    if (initial.vsm === null || initial.vsmFrame === null) {
-      throw new Error("Frame Program VSM demand requires persistent resources and clipmap constants");
-    }
-    const vsmOwner = bind("vsm-owner", (bindings) => {
-      if (bindings.vsm === null) throw new Error("Frame Program VSM owner publication is missing");
-      return bindings.vsm;
-    });
-    const vsmFrame = bind("vsm-frame", (bindings) => {
-      if (bindings.vsmFrame === null) throw new Error("Frame Program VSM clipmap publication is missing");
-      return bindings.vsmFrame;
-    });
-    vsmOwnerBinding = vsmOwner;
-    vsmFrameBinding = vsmFrame;
-    const contentVersion = graph.withStage("vsm", "vsmInvalidation", () =>
-      owners.vsmInvalidation.addToGraph(
-        graph,
-        bind("vsm-invalidation-job", (bindings) => ({
-          resources: vsmOwner,
-          state: bindings.vsmGeneration,
-          frame: vsmFrame,
-          firstView: bindings.vsmFirstView
-        }))
-      )
-    );
-    if (contentVersion === null) {
-      throw new Error("Enabled VSM requires invalidation publication");
-    }
-    const activeSlots = graph.import_resource(
-      "VSM/world active instance slots",
-      { kind: "imported" },
-      bind("vsm-active-instance-slots", (bindings) => bindings.runtime.activeSlots)
-    );
-    const casterInvalidation = graph.withStage("vsm", "vsmDepthBounds", () =>
-      owners.vsmDepthBounds.addToGraph(
-        graph,
-        bind("vsm-depth-range-job", (bindings) => ({
-          resources: vsmOwner,
-          frame: vsmFrame,
-          state: bindings.vsmGeneration,
-          instances,
-          activeSlots,
-          instanceCount: bindings.runtime.instanceCount,
-          firstView: bindings.vsmFirstView,
-          deferReceiverDepth: !request.fog && !request.hasTransparency && !bindings.vsmAccumulateViews &&
-            (request.debugView === undefined || request.debugView === RenderDebugViewValue.None),
-          contentVersion,
-          wpo: bindings.vsmWpo
-        }))
-      )
-    );
-    const depthRange = casterInvalidation.depthRange;
-    vsmDepthRange = depthRange;
-    const demand = graph.withStage("vsm", "vsmReceiverDemand", () =>
-      owners.vsmReceiverDemand.addToGraph(
-        graph,
-        bind("vsm-receiver-job", (bindings) => ({
-          viewIdentity: bindings.view,
-          viewState: bindings.vsmAccumulateViews
-            ? undefined
-            : [
-                  ...bindings.camera.viewMatrix,
-                  bindings.camera.fovRadians,
-                  bindings.camera.aspect,
-                  bindings.camera.near,
-                  bindings.camera.far,
-                  bindings.sceneRevision,
-                  bindings.instanceRevision,
-                  bindings.vsmGeneration.generation,
-                  bindings.vsmGeneration.projectionEpoch,
-                  bindings.view.environment.scene.renderSourceRevision,
-                  bindings.runtime.shadingPublication.revision,
-                  bindings.runtime.materialPublicationRevision,
-                  bindings.job.sseThreshold,
-                  request.fog ? bindings.view.environment.scene.volumetrics.snapshot().revision : -1,
-                  request.hasTransparency ? 1 : 0,
-                  ...bindings.camera.projectionMatrix,
-                  ...vsmFrame.lightView,
-                  ...vsmFrame.clipOriginExtent.flat(),
-                  vsmFrame.settings?.filterMode === "point"
-                    ? 0
-                    : vsmFrame.settings?.filterMode === "soft-pcss"
-                      ? 2
-                      : 1,
-                  vsmFrame.settings?.lightSize ?? 1,
-                  vsmFrame.settings?.clipSelectionBias ?? 1,
-                  vsmFrame.settings?.clipTransitionRatio ?? 0.16,
-                  vsmFrame.settings?.filterRadiusTexels ?? 1.5,
-                  result.frame.domain.width,
-                  result.frame.domain.height
-                ],
-          viewPhase: [
-            ...bindings.view.gpu_camera_state.viewProjectionMatrix,
-            bindings.runtime.nativeMaterials?.publication.rasterClasses.some((route) => route.hashed) &&
-            temporalFilterEnabled
-              ? bindings.nativeTaa.preparedFrameIndex % 16
-              : 0
-          ],
-          media:
-            request.fog && fogParamsResource !== undefined && fogVolumesResource !== undefined
-              ? { parameters: fogParamsResource, volumes: fogVolumesResource }
-              : undefined,
-          transparentExecution: request.hasTransparency
-            ? bindings.job.prepared.execution.transparent!
-            : undefined,
-          transparentCapacity: request.hasTransparency
-            ? bindings.job.prepared.execution.transparent!.capacity.refs
-            : undefined,
-          transparentGeometry: request.hasTransparency
-            ? nativeWinnerGeometry(
-                bindings.job.prepared.execution.transparent ?? bindings.job.prepared.execution,
-                bindings.runtime
-              )
-            : undefined,
-          transparentResources: transparentGeometryResources,
-          width: result.frame.domain.width,
-          height: result.frame.domain.height,
-          camera: cameraBuffer,
-          depth: result.frame.depth,
-          instanceId: identity,
-          instances,
-          frameInstances: result.frame.frameInstances,
-          depthRange,
-          frame: vsmFrame,
-          resources: vsmOwner,
-          generation: bindings.vsmFrame!.generation,
-          filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
-          accumulate: !bindings.vsmFirstView,
-          temporal: temporalFilterEnabled,
-          filterPhase: temporalFilterEnabled ? bindings.aoSampleIndex % VSM_FILTER_NOISE_PHASES : 0
-        }))
-      )
-    );
-    vsmSamplingConstants = demand.samplingConstants;
-    vsmRequested = demand.demand;
-    if (plan.products.includes("shadow-allocation")) {
-      if (contentVersion === null) {
-        throw new Error("Enabled VSM requires its content publication");
-      }
-      vsmAllocation = graph.withStage("vsm", "vsmAllocatePages", () =>
-        owners.vsmAllocatePages.addToGraph(
-          graph,
-          bind("vsm-allocation-job", (bindings) => ({
-            demand: demand.demand,
-            priority: demand.priority,
-            resources: vsmOwner,
-            generation: bindings.vsmFrame!.generation,
-            contentVersion: casterInvalidation.contentVersion,
-            frameSerial: bindings.vsmGeneration.frameSerial,
-            frame: vsmFrame,
-            wpo: bindings.vsmWpo,
-            materialPublication: bindings.runtime.nativeMaterials?.publication,
-            impostorShadowActive: Boolean(request.hasImpostors && owners.impostors !== undefined &&
-              bindings.runtime.instanceCount > 0)
-          }))
-        )
-      );
-      vsmRequested = vsmAllocation.admitted;
-    }
-  }
-  const materialRecords =
-    vsmAllocation !== null
-      ? graph.import_resource(
-          "material-records",
-          { kind: "imported", label: "published material records" },
-          bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
-        )
-      : undefined;
+  const vsmContentVersion: ResourceId | null = null;
   const needsDirectLight = plan.stages.includes("local-light-work");
   const vertexPayload = graph.import_resource(
     "vertex-payload",
@@ -844,210 +646,102 @@ function compileSceneGraph(
         )
       )
     : undefined;
-  if (vsmAllocation !== null && vsmOwnerBinding !== null && vsmFrameBinding !== null) {
-    const geometryRecords = graph.import_resource(
-      "vsm-geometry-records",
-      { kind: "imported", label: "VSM geometry records" },
-      bind("vsm-geometry-records", (bindings) => bindings.job.assets.geometryRecords)
+  if (initial.unifiedShadows !== null) {
+    vsmAtlasDepth = graph.import_resource(
+      "UnifiedShadow/4096x4096 depth atlas",
+      { kind: "imported", label: "Unified shadow atlas depth" },
+      bind("unified-shadow-atlas-depth", (bindings) => bindings.unifiedShadows!.atlasDepth)
     );
-    const meshletRecords = graph.import_resource(
-      "vsm-meshlet-records",
-      { kind: "imported", label: "VSM meshlet records" },
-      bind("vsm-meshlet-records", (bindings) => bindings.job.assets.meshletRecords)
+    vsmSamplingConstants = graph.import_resource(
+      "UnifiedShadow/sun CSM constants",
+      { kind: "imported", label: "Unified sun CSM constants" },
+      bind("unified-shadow-sun-constants", (bindings) => bindings.unifiedShadows!.sunConstantsBuffer)
     );
-    const meshletVertexIndices = graph.import_resource(
-      "vsm-meshlet-vertex-indices",
-      { kind: "imported", label: "VSM meshlet vertex indices" },
-      bind("vsm-meshlet-vertex-indices", (bindings) => bindings.job.assets.meshletVertexIndices)
-    );
-    const meshletTriangleIndices = graph.import_resource(
-      "vsm-meshlet-triangle-indices",
-      { kind: "imported", label: "VSM meshlet triangle indices" },
-      bind("vsm-meshlet-triangle-indices", (bindings) => bindings.job.assets.meshletTriangleIndices)
-    );
-    const vertexStreamData = graph.import_resource(
-      "vsm-vertex-stream-data",
-      { kind: "imported", label: "VSM vertex stream data" },
-      bind("vsm-vertex-stream-data", (bindings) => bindings.job.assets.vertexStreamData)
-    );
-    const shadowWork = graph.import_resource(
-      "shadow-meshlet-work",
-      { kind: "imported" },
-      bind("shadow-meshlet-work", (bindings) => {
-        const shadow = bindings.job.prepared.shadowGeometry;
-        if (!shadow) throw new Error("VSM requires Shadow Geometry work publication");
-        return shadow.execution.refs;
-      })
-    );
-    const shadow = graph.withStage("vsm", "visibility", () =>
-      owners.visibility.addShadowToGraph(
-        graph,
-        bind("shadow-geometry-job", (bindings) => bindings.job),
-        {
-          camera: cameraBuffer,
-          instances,
-          meshletWork: shadowWork,
-          allocation: vsmAllocation!.allocation,
-          meshletBounds: graph.import_resource(
-            "shadow-meshlet-bounds",
-            { kind: "imported" },
-            bind("shadow-meshlet-bounds", (bindings) => bindings.job.prepared.shadowGeometry!.bounds.records)
-          ),
-          frameInstances: result.frame.frameInstances,
-          productHeap: virtualMetadata,
-          productBanks: virtualBanks,
-          geometrySources: [
-            geometryRecords,
-            meshletRecords,
-            meshletVertexIndices,
-            meshletTriangleIndices,
-            vertexStreamData,
-            graph.import_resource(
-              "shadow-cluster-records",
-              { kind: "imported" },
-              bind("shadow-cluster-records", (bindings) => bindings.job.assets.clusterRecords)
-            ),
-            graph.import_resource(
-              "shadow-cluster-children",
-              { kind: "imported" },
-              bind("shadow-cluster-children", (bindings) => bindings.job.assets.clusterChildren)
-            )
-          ]
-        }
-      )
-    );
-    frameInstancesAfterShadow = shadow.frameInstances;
-    const atlas = graph.withStage("vsm", "vsmAtlasRaster", () =>
-      owners.vsmAtlasRaster.addToGraph(
-        graph,
-        bind("vsm-atlas-job", (bindings) => ({
-          meshletWork: shadow.meshletWork,
-          meshletBounds: shadow.meshletBounds,
-          workCapacity: Math.max(
-            1,
-            Math.min(
-              bindings.job.prepared.shadowGeometry!.execution.capacity.refs,
-              bindings.job.prepared.shadowGeometry!.execution.plan.batches.reduce(
-                (maximum, batch) => Math.max(maximum, batch.upperBound), 0
-              )
-            )
-          ),
-          publication: {
-            runtime: bindings.runtime,
-            assets: bindings.job.assets,
-            shadow: bindings.job.prepared.shadowGeometry!,
-            streaming: bindings.job.streamingRuntime,
-            demandFrame: bindings.job.demandFrameIndex,
-            demandContext: bindings.job.runtime.scene
-          },
-          camera: cameraBuffer,
-          frameInstances: shadow.frameInstances,
-          cameraPosition: [
-            bindings.camera.worldMatrix[12]!,
-            bindings.camera.worldMatrix[13]!,
-            bindings.camera.worldMatrix[14]!
-          ],
-          viewMatrix: bindings.camera.viewMatrix,
-          clipFromWorld: bindings.camera.viewProjectionMatrix,
-          frameGeometry: result.frame.frameGeometry,
-          depthRange: vsmDepthRange!,
-          resources: bindings.vsm!,
-          frame: bindings.vsmFrame!,
-          generation: bindings.vsmFrame!.generation,
-          pageTable: vsmAllocation!.pageTable,
-          allocation: vsmAllocation!.allocation,
-          metaTable: vsmAllocation!.metaTable,
-          contentVersion: vsmAllocation!.contentVersion,
-          samplingConstants: vsmSamplingConstants!,
-          samplingTarget:
-            finalLighting === undefined
-              ? undefined
-              : {
-                  resource: finalLighting,
-                  offset: bindings.finalPixelLighting!.plan.descriptorOffset,
-                  size: bindings.finalPixelLighting!.plan.descriptorBytes
-                },
-          instances,
-          meshlets: meshletRecords,
-          meshletVertices: meshletVertexIndices,
-          meshletTriangles: meshletTriangleIndices,
-          vertexData: vertexStreamData,
-          geometries: geometryRecords,
-          materials: materialRecords!,
-          productHeap: virtualMetadata,
-          productBanks: virtualBanks,
-          windField,
-          wpo: bindings.vsmWpo,
-          impostors: request.hasImpostors ? owners.impostors : undefined
-        }))
-      )
-    );
-    vsmAtlasDepth = atlas.atlasDepth;
-    vsmContentVersion = atlas.contentVersion;
-    if (finalLighting !== undefined) {
-      // With a target, the publication pass returns the new version of the
-      // Final Pixel directory after copying the VSM descriptor segment. Keep
-      // that version for the solar and local-light consumers; without a
-      // target, the returned resource is the persistent VSM descriptor store.
-      finalLighting = atlas.samplingDescriptors;
-    }
-    if (vsmOwnerBinding.pageConstants === null) {
-      throw new Error("Frame Program VSM sampling constants are unavailable");
-    }
-    if (vsmSamplingConstants === null) {
-      throw new Error("VSM sampling constants have no producer");
-    }
-  }
-  if (request.localShadows && initial.vsm?.atlasDepth) {
-    if (vsmAtlasDepth === null) {
-      vsmAtlasDepth = graph.import_resource(
-        "LocalVSM/depth atlas",
-        { kind: "imported", label: "VSM depth atlas" },
-        bind("local-vsm-atlas-depth", (bindings) => bindings.vsm!.atlasDepth!)
-      );
-    }
-    const localVsmNode = graph.withStage("vsm", "localVsm", () =>
-      graph.add(
-        "LocalVSM/demand-allocate-raster",
-        bind("local-vsm-frame", (bindings) => ({ bindings })),
-        (data, resources, context) => {
-          const f = data.bindings;
-          if (!f.localVsm?.active || !f.localVsmOwner || !f.vsm?.atlasDepth || !f.localVsmCamera) {
-            return;
+    if (plan.products.includes("shadow-demand")) {
+      const sunCsmNode = graph.withStage("vsm", "sunCsm", () =>
+        graph.add(
+          "UnifiedShadow/SunCSM",
+          bind("unified-shadow-sun-frame", (bindings) => ({ bindings })),
+          (data, _resources, context) => {
+            const f = data.bindings;
+            if (!f.unifiedShadows || !f.unifiedShadowSun) {
+              return;
+            }
+            const camPos: readonly [number, number, number] = [
+              f.camera.worldMatrix[12]!,
+              f.camera.worldMatrix[13]!,
+              f.camera.worldMatrix[14]!
+            ];
+            f.unifiedShadows.encodeSun(context.encoder as GPUCommandContext, {
+              active: f.unifiedShadowSun.active,
+              sunDirectionToLight: f.unifiedShadowSun.sunDirectionToLight,
+              tanSunAngularRadius: f.unifiedShadowSun.tanSunAngularRadius,
+              cameraPosition: camPos,
+              frameIndex: f.aoSampleIndex,
+              staticSceneVersion: f.unifiedShadowSun.staticSceneVersion,
+              streamingContentRevision: f.unifiedShadowSun.streamingContentRevision,
+              hasMovingInstances: f.hasMovingInstances === true,
+              movingCasterBounds: f.movingCasterBounds ?? null,
+              windTicked: f.unifiedShadowSun.windTicked,
+              forceRefresh: f.unifiedShadowSun.forceRefresh,
+              runtime: f.runtime,
+              scene: f.job.scene,
+              mainExecution: f.job.prepared.execution,
+              cameraBuffer: f.view.gpu_camera_state.buffer,
+              demandFrameIndex: f.job.demandFrameIndex ?? f.frameIndex,
+              sseThreshold: f.job.sseThreshold
+            });
           }
-          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
-          f.localVsmOwner.encode(context.encoder as GPUCommandContext, {
-            plan: f.localVsm,
-            vsmResources: f.vsm,
-            runtime: f.runtime,
-            scene: f.job.scene,
-            mainExecution: f.job.prepared.execution,
-            cameraBuffer: f.view.gpu_camera_state.buffer,
-            depthTexture: depthRes.gpu_texture ?? depthRes,
-            width: result.frame.domain.width,
-            height: result.frame.domain.height,
-            inverseViewProjection: f.localVsmCamera.inverseViewProjection,
-            cameraPosition: f.localVsmCamera.position,
-            tanHalfFovY: f.localVsmCamera.tanHalfFovY,
-            viewMatrix: f.camera.viewMatrix,
-            projectionMatrix: f.camera.projectionMatrix,
-            hasMovingInstances: f.hasMovingInstances,
-            streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
-            demandFrameIndex: f.job.demandFrameIndex,
-            sseThreshold: f.job.sseThreshold,
-            lightingDirectory: f.finalPixelLighting
-              ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }
-              : undefined
-          });
-        }
-      )
-    );
-    localVsmNode.read(result.frame.depth);
-    localVsmNode.read(frameInstancesAfterShadow);
-    localVsmNode.read(cameraBuffer);
-    vsmAtlasDepth = localVsmNode.write(vsmAtlasDepth);
-    if (finalLighting !== undefined) {
-      finalLighting = localVsmNode.write(finalLighting);
+        )
+      );
+      sunCsmNode.read(frameInstancesAfterShadow);
+      sunCsmNode.read(cameraBuffer);
+      sunCsmNode.read(windField);
+      vsmAtlasDepth = sunCsmNode.write(vsmAtlasDepth);
+      vsmSamplingConstants = sunCsmNode.write(vsmSamplingConstants);
+    }
+    if (request.localShadows) {
+      const localAtlasNode = graph.withStage("vsm", "localShadowAtlas", () =>
+        graph.add(
+          "UnifiedShadow/LocalAtlas",
+          bind("unified-shadow-local-frame", (bindings) => ({ bindings })),
+          (data, _resources, context) => {
+            const f = data.bindings;
+            if (!f.unifiedShadows || !f.localVsm?.active || !f.localVsmCamera) {
+              return;
+            }
+            f.unifiedShadows.encodeLocal(context.encoder as GPUCommandContext, {
+              plan: f.localVsm,
+              cameraPosition: f.localVsmCamera.position,
+              width: result.frame.domain.width,
+              height: result.frame.domain.height,
+              tanHalfFovY: f.localVsmCamera.tanHalfFovY,
+              staticSceneVersion: f.localVsm.staticSceneVersion,
+              streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
+              hasMovingInstances: f.hasMovingInstances === true,
+              movingCasterBounds: f.movingCasterBounds ?? null,
+              windTicked: f.unifiedShadowSun?.windTicked === true,
+              forceRefresh: f.unifiedShadowSun?.forceRefresh === true,
+              runtime: f.runtime,
+              scene: f.job.scene,
+              mainExecution: f.job.prepared.execution,
+              cameraBuffer: f.view.gpu_camera_state.buffer,
+              demandFrameIndex: f.job.demandFrameIndex ?? f.frameIndex,
+              sseThreshold: f.job.sseThreshold,
+              lightingDirectory: f.finalPixelLighting
+                ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }
+                : undefined
+            });
+          }
+        )
+      );
+      localAtlasNode.read(frameInstancesAfterShadow);
+      localAtlasNode.read(cameraBuffer);
+      localAtlasNode.read(windField);
+      vsmAtlasDepth = localAtlasNode.write(vsmAtlasDepth);
+      if (finalLighting !== undefined) {
+        finalLighting = localAtlasNode.write(finalLighting);
+      }
     }
   }
   const transparentGeometryResourcesAfterShadow = request.hasTransparency
@@ -1783,7 +1477,14 @@ function compileSceneGraph(
             texture:texture(previousIdentity),revisions:resources.get(instanceRevs) as GPUBuffer,
             currBase:frame.temporalSeed.frame.currRevBase,prevBase:frame.temporalSeed.frame.prevRevBase
           }:undefined,
-          // M1: same sun VSM inputs as the froxel fog (atlas raster + sampling publication ran in the vsm stage).
+          sunCsm:
+            frame.unifiedShadows !== null && frame.unifiedShadowSun?.active === true && vsmAtlasDepth !== null && vsmSamplingConstants !== null
+              ? {
+                  constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                  atlasView: resolveTextureView(resources.get(vsmAtlasDepth)),
+                  compareSampler: frame.unifiedShadows.compareSampler
+                }
+              : undefined,
           sunVsm:
             vsmAtlasDepth !== null && vsmSamplingConstants !== null && finalLighting !== undefined && frame.finalPixelLighting
               ? {
@@ -2066,11 +1767,9 @@ function compileSceneGraph(
   }
   if (usesDeferred && request.hasSunShadow && owners.sunShadow !== undefined) {
     const sunOwner = owners.sunShadow;
-    // Card H2 Guardrail #2: explicitly read groundCoverDepth ?? result.frame.depth so 215k uninstanced
-    // grass blades receive 0-25 cm contact + 0.25-45 m CWBVH-8/VSM hybrid shadows.
     const sunInputDepth = groundCoverDepth ?? result.frame.depth;
     const sunNode = graph.withStage("surface", "SunShadow", () =>
-      graph.add("SunShadow/V2-H2-Ultra hybrid", nativeFrame, (data, resources, context) => {
+      graph.add("SunShadow/CSM-PCSS-Resolve", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
         const command = context.encoder as GPUCommandContext;
         const scene = frame.view.environment.scene;
@@ -2082,21 +1781,6 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const vsmActive = vsmSamplingConstants !== null && vsmAtlasDepth !== null;
-        const lightingEntries: GPUBindGroupEntry[] = [
-          { binding: 4, resource: { buffer: surfaceInputs.shadingView } },
-          ...nativeSurfacePhysicalSunEntries({ parameters: frame.environment!.parameters })
-        ];
-        if (vsmActive) {
-          const sampler16 = owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!;
-          lightingEntries.push(
-            { binding: 2, resource: { buffer: resources.get(clusters!.lookup) as GPUBuffer } },
-            { binding: 8, resource: { buffer: resources.get(vsmSamplingConstants!) as GPUBuffer } },
-            { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
-            { binding: 10, resource: resolveTextureView(resources.get(vsmAtlasDepth!)) },
-            sampler16
-          );
-        }
         let sunDir: [number, number, number] = [0.39036, 0.89225, 0.22306];
         if (frame.environment !== null) {
           const s = scene.physical_environment.sunDirectionWorld;
@@ -2113,82 +1797,57 @@ function compileSceneGraph(
             }
           }
         }
-        const vsmSettings = frame.vsmFrame?.settings;
-        const vsmFilter = vsmSettings?.filterMode ?? "stable-pcf";
-        const vsmDebugActive = vsmActive && (vsmSettings?.debugView ?? "none") !== "none";
-        const tanSunAngularRadius = sceneSunTanAngularRadius(frame);
-        const p5 = frame.view.gpu_camera_state.projectionMatrix[5] ?? 1.732;
-        const tanHalfFovY = Math.abs(p5) > 1e-4 ? 1.0 / Math.abs(p5) : 0.577;
-        const pxSizePerMeter = (2.0 * tanHalfFovY) / Math.max(1, request.internalHeight);
+        const csmActive =
+          frame.unifiedShadows !== null &&
+          frame.unifiedShadowSun?.active === true &&
+          vsmSamplingConstants !== null &&
+          vsmAtlasDepth !== null;
+        const neutralConstants = owners.surface.neutralLightingEntries.find((e) => e.binding === 8)!.resource as { buffer: GPUBuffer };
+        const neutralAtlas = owners.surface.neutralLightingEntries.find((e) => e.binding === 10)!.resource as GPUTextureView;
+        const compareSampler =
+          frame.unifiedShadows?.compareSampler ??
+          (owners.surface.localVsmCompareSamplerEntry.resource as GPUSampler);
         const cs = scene.contactShadows;
         const contactEnabled = cs.enabled !== false;
         const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
-        const shadowOutput = texture(sunShadowMask!);
         sunOwner.encode(command, {
           width: request.internalWidth,
           height: request.internalHeight,
           settings: surfaceInputs.settings,
-          lightingEntries,
+          sunConstantsBuffer: csmActive
+            ? (resources.get(vsmSamplingConstants!) as GPUBuffer)
+            : neutralConstants.buffer,
+          shadowAtlasView: csmActive
+            ? resolveTextureView(resources.get(vsmAtlasDepth!))
+            : neutralAtlas,
+          compareSampler,
           contactDepthTexture: texture(sunInputDepth),
-          previousDepthTexture: frame.previousDepth?.gpu_texture ?? null,
-          currentIdentityTexture: texture(identity),
-          previousIdentityTexture: previousIdentity !== undefined ? texture(previousIdentity) : null,
-          sourceInstancesBuffer: resources.get(instances) as GPUBuffer,
           deferredRt2View: surfaceInputs.rt2View,
-          independentSourceLobes: frame.runtime.nativeMaterials?.hasDeferredIndependent === true ? surfaceInputs.reflectionLobesView : null,
-          outputTexture: shadowOutput,
-          vsmActive,
-          vsmFilter,
-          vsmDebugActive,
-          vsmCullAux: frame.vsm?.vsmCullAux ?? null,
+          outputTexture: texture(sunShadowMask!),
+          csmActive,
           sunDirectionToLight: sunDir,
-          tanSunAngularRadius,
-          pxSizePerMeter,
+          tanSunAngularRadius: sceneSunTanAngularRadius(frame),
           frameIndex: frame.aoSampleIndex,
-          temporalSeedView: resources.get(seedView) as GPUBuffer,
-          temporalReset: frame.restirReset === true,
-          temporalJitter: frame.frameJitter ?? [0, 0],
           contactEnabled,
           contactThicknessM,
-          wpoActive: Boolean(frame.vsmWpo?.enabled),
-          wpoTicked: Boolean(frame.vsmWpo?.windTicked),
-          wpoDisableDistanceM: frame.vsmWpo?.disableDistance ?? 0,
-          shadowQuery: resolveInlineQuery(frame),
-          broadUncertainRisk:(frame.worldQuery?.owner.prepareCurrentRisk(command)??null),
           transparentCasterBounds: frame.transparentCasterBounds ?? null,
-          viewProjectionMatrix: frame.view.gpu_camera_state.viewProjectionMatrix,
-          unjitteredViewProjMatrix: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
-          maxVisibleReceiverDistM: frame.maxVisibleReceiverDistM,
-          hasGroundCover: groundCoverDepth !== undefined,
-          nativeReceiverDepthTexture:groundCoverDepth!==undefined?texture(result.frame.depth):null,
-          hasMovingInstances: frame.hasMovingInstances === true,
-          movingCasterBounds: frame.movingCasterBounds ?? null
+          shadowQuery: resolveInlineQuery(frame)
         });
       })
     );
     for (const id of [
       sunInputDepth,
-      ...(groundCoverDepth!==undefined?[result.frame.depth]:[]),
-      identity,
-      previousIdentity,
-      instances,
       deferredGbufToken,
       cameraBuffer,
-      seedView,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
-      clusters?.lookup,
-      finalLighting,
-      lightingRanges,
-      physicalEnvironmentSun,
-      giField
+      physicalEnvironmentSun
     ]) {
       if (id !== undefined && id !== null) {
         sunNode.read(id);
       }
     }
-    sunShadowMask = sunNode.create("SunShadow/V2-H2-Ultra mask", {
+    sunShadowMask = sunNode.create("SunShadow/CSM-PCSS mask", {
       kind: "transient_texture",
       width: request.internalWidth,
       height: request.internalHeight,
@@ -4363,7 +4022,7 @@ function lowerVisibility(
         view: bindings.view,
         hasConsumers:
           hasGroundCover ||
-          bindings.vsmWpo?.enabled === true ||
+          bindings.unifiedShadowSun?.windTicked === true ||
           bindings.runtime.nativeMaterials?.hasWindAnimated === true
       })),
       (data, _resources, context) => {

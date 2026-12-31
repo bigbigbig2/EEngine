@@ -3,12 +3,27 @@ import { VSM_PAGE_WORK_HEADER_BYTES, VSM_PAGE_WORK_WORDS, vsmDemandWordsBytes } 
  * Device-local VSM profile negotiation.  The negotiated profile is immutable
  * for a device epoch; per-frame demand and residency never participate in it.
  */
-import {
-  VSM_PAGE_ENTRY_WORDS,
-  VSM_DEMAND_RECORD_WORDS,
-  vsmEntriesPerClipLevel,
-  vsmScanBytes
-} from "./VsmPageState.js";
+const VSM_PAGE_ENTRY_WORDS = 12;
+const VSM_DEMAND_RECORD_WORDS = 4;
+const VSM_SCAN_LANES = 64;
+const VSM_STORED_MIPS = [0, 5] as const;
+
+function vsmEntriesPerClipLevel(pagesPerAxis: number): number {
+  let count = 0;
+  for (const mip of VSM_STORED_MIPS) {
+    const base = Math.max(1, Math.floor(pagesPerAxis / 2 ** mip));
+    const axis = mip === 5 ? base * 2 : base;
+    count += axis * axis;
+  }
+  return count;
+}
+
+function vsmScanBytes(entries: number, requestCapacity: number): number {
+  const words = Math.ceil(entries / 32);
+  const groups = Math.ceil(words / VSM_SCAN_LANES);
+  const missGroups = Math.ceil(requestCapacity / VSM_SCAN_LANES);
+  return (words + groups * 2 + 1 + requestCapacity + missGroups * 2) * 16;
+}
 import {
   computeVsmCullAuxLayout,
   VSM_BORDER,

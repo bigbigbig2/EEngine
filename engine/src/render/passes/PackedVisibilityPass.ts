@@ -2,9 +2,6 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
-import type { VsmDirectionalFrameConstants } from "../vsm/VsmReceiverDemandPass.js";
-import type { VsmFoliageWpoFrame } from "../../shaders/vsm/vsm_foliage_wpo.js";
-import type { PreparedShadowGeometry } from "../ShadowGeometryWork.js";
 import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
@@ -31,8 +28,6 @@ import {
 import { visibilityBindingSet, type VisibilityBindingSet } from "../VisibilityBindingSet.js";
 
 export interface PackedVisibilityPrepareJob {
-  readonly shadowFrame?: VsmDirectionalFrameConstants | null;
-  readonly shadowWpo?: VsmFoliageWpoFrame;
   readonly runtime: GpuRenderWorldRuntime;
   readonly assets: GpuAssetBindings;
   readonly scene: GpuSceneBindings;
@@ -172,7 +167,6 @@ export interface PackedVisibilityPreparationEvidence {
 export interface PreparedPackedVisibility {
   readonly execution: ViewGeometryExecution;
   readonly bindings: VisibilityBindingSet;
-  readonly shadowGeometry?: PreparedShadowGeometry | null;
   readonly currentHzbLateRecheck: boolean;
 }
 export const PACKED_VISIBILITY_FRAGMENT_EVIDENCE = Object.freeze({
