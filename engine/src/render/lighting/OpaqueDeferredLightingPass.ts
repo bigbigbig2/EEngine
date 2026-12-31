@@ -174,9 +174,11 @@ export interface SunShadowProbeInputs {
 interface LocalPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
   readonly fastLayouts?: readonly GPUBindGroupLayout[];
+  readonly fastPuncLayouts?: readonly GPUBindGroupLayout[];
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
   fastPipeline?: GPUComputePipeline;
+  fastPuncPipeline?: GPUComputePipeline;
   wavePipeline?: GPUComputePipeline;
 }
 
@@ -732,7 +734,7 @@ export class OpaqueDeferredLightingPass {
               ? [this.prepareMegaLightsV2DetVsmVis(hasShadowedRect, PipelineCompilationPriority.Material)]
               : []),
             ...(hasDetWork
-              ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, demand?.hasDirectionalLights === true, PipelineCompilationPriority.Material)]
+              ? [this.prepareMegaLightsV2DetDirect(hasLocalShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, demand?.hasDirectionalLights === true, hasPunctualLights, PipelineCompilationPriority.Material)]
               : []),
             this.prepareMegaLightsV2StochRayGen(compactSort, PipelineCompilationPriority.Material),
             this.prepareMegaLightsV2Trace(false, compactSort, false, PipelineCompilationPriority.Material),
@@ -1522,22 +1524,24 @@ export class OpaqueDeferredLightingPass {
     hasAuthoredRect = true,
     hasIndependent = false,
     hasDirectionalLights = false,
+    hasPunctualLights = true,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}/${Number(hasPunctualLights)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
     }
-    const { layouts, fastLayouts, source, fastSource } = this.buildMegaLightsV2DetDirectResources(
+    const { layouts, fastLayouts, fastPuncLayouts, source, fastSource, fastPuncSource } = this.buildMegaLightsV2DetDirectResources(
       localShadows,
       hasDetRect,
       hasShadowedRect,
       hasAuthoredRect,
       hasIndependent,
-      hasDirectionalLights
+      hasDirectionalLights,
+      hasPunctualLights
     );
-    const entry: LocalPipelineEntry = { layouts, fastLayouts, ready: Promise.resolve() };
+    const entry: LocalPipelineEntry = { layouts, fastLayouts, fastPuncLayouts, ready: Promise.resolve() };
     const ready = Promise.all([
       this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectFast/${key}`, fastLayouts, fastSource, priority),
       this.compileComputePipeline(
@@ -1545,12 +1549,16 @@ export class OpaqueDeferredLightingPass {
       ),
       this.compileComputePipeline(
         `Opaque deferred MegaLightsV2 DetDirect wave/${key}`, layouts, source, priority, { CLOSURE_WAVE_SPILL: 1 }
-      )
+      ),
+      ...(fastPuncSource !== undefined && fastPuncLayouts !== undefined
+        ? [this.compileComputePipeline(`Opaque deferred MegaLightsV2 DetDirectFastPunc/${key}`, fastPuncLayouts, fastPuncSource, priority)]
+        : [Promise.resolve(undefined)])
     ])
-      .then(([fastPipeline, pipeline, wavePipeline]) => {
+      .then(([fastPipeline, pipeline, wavePipeline, fastPuncPipeline]) => {
         entry.fastPipeline = fastPipeline;
         entry.pipeline = pipeline;
         entry.wavePipeline = wavePipeline;
+        entry.fastPuncPipeline = fastPuncPipeline;
       })
       .catch((error) => {
         if (this.megaLightsV2DetDirectPipelines.get(key) === entry) {
@@ -2036,12 +2044,15 @@ export class OpaqueDeferredLightingPass {
     hasShadowedRect = true,
     hasAuthoredRect = true,
     hasIndependent = false,
-    hasDirectionalLights = false
+    hasDirectionalLights = false,
+    hasPunctualLights = true
   ): {
     readonly layouts: GPUBindGroupLayout[];
     readonly fastLayouts: GPUBindGroupLayout[];
+    readonly fastPuncLayouts?: GPUBindGroupLayout[];
     readonly source: string;
     readonly fastSource: string;
+    readonly fastPuncSource?: string;
   } {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -2077,13 +2088,16 @@ export class OpaqueDeferredLightingPass {
     ];
     const g0Ext: GPUBindGroupLayoutEntry[] = [...g0Base, read(8)];
     const g0Fast: GPUBindGroupLayoutEntry[] = [...g0Base, rw(8)];
-    const g1: GPUBindGroupLayoutEntry[] = [
+    const g1Base: GPUBindGroupLayoutEntry[] = [
       read(0),
       uniform(1),
       read(2),
       read(3),
       uniform(4),
-      uniform(9),
+      uniform(9)
+    ];
+    const g1: GPUBindGroupLayoutEntry[] = [
+      ...g1Base,
       ...(hasDetRect
         ? [
             {
@@ -2100,6 +2114,14 @@ export class OpaqueDeferredLightingPass {
         : [])
     ];
     const g1Layout = this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirect/g1", entries: g1 });
+    const splitFast =
+      hasDetRect && (hasPunctualLights || hasDirectionalLights) && (hasIndependent || hasShadowedRect);
+    const fastPuncLayouts = splitFast
+      ? [
+          this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFastPunc/g0", entries: g0Base }),
+          this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFastPunc/g1", entries: g1Base })
+        ]
+      : undefined;
     return {
       layouts: [
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectExt/g0", entries: g0Ext }),
@@ -2109,8 +2131,14 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ label: "MegaLightsV2/DetDirectFast/g0", entries: g0Fast }),
         g1Layout
       ],
-      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, true, true),
-      fastSource: megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights)
+      fastPuncLayouts,
+      source: megaLightsV2DetDirectWgsl(localShadows, hasDetRect, false, hasAuthoredRect, true, true, hasPunctualLights),
+      fastSource: splitFast
+        ? megaLightsV2DetDirectFastWgsl(localShadows, true, hasShadowedRect, hasAuthoredRect, hasIndependent, false, false, false)
+        : megaLightsV2DetDirectFastWgsl(localShadows, hasDetRect, hasShadowedRect, hasAuthoredRect, hasIndependent, hasDirectionalLights, hasPunctualLights, false),
+      fastPuncSource: splitFast
+        ? megaLightsV2DetDirectFastWgsl(localShadows, false, false, false, hasIndependent, hasDirectionalLights, hasPunctualLights, true)
+        : undefined
     };
   }
 
@@ -2408,11 +2436,17 @@ export class OpaqueDeferredLightingPass {
     hasShadowedRect = true,
     hasAuthoredRect = true,
     hasIndependent = false,
-    hasDirectionalLights = false
+    hasDirectionalLights = false,
+    hasPunctualLights = true
   ): LocalPipelineEntry | null {
-    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}`;
+    const key = `${Number(localShadows)}/${Number(hasDetRect)}/${Number(hasShadowedRect)}/${Number(hasAuthoredRect)}/${Number(hasIndependent)}/${Number(hasDirectionalLights)}/${Number(hasPunctualLights)}`;
     const existing = this.megaLightsV2DetDirectPipelines.get(key);
-    if (existing !== undefined && existing.pipeline !== undefined && existing.fastPipeline !== undefined) {
+    if (
+      existing !== undefined &&
+      existing.pipeline !== undefined &&
+      existing.fastPipeline !== undefined &&
+      (!(hasDetRect && (hasPunctualLights || hasDirectionalLights) && (hasIndependent || hasShadowedRect)) || existing.fastPuncPipeline !== undefined)
+    ) {
       return existing;
     }
     void this.prepareMegaLightsV2DetDirect(
@@ -2422,6 +2456,7 @@ export class OpaqueDeferredLightingPass {
       hasAuthoredRect,
       hasIndependent,
       hasDirectionalLights,
+      hasPunctualLights,
       PipelineCompilationPriority.Material
     ).catch(() => undefined);
     return null;
@@ -2587,7 +2622,7 @@ export class OpaqueDeferredLightingPass {
     const detVsmTilesX = Math.max(1, (detVsmHalfW + 7) >> 3);
     const detVsmTilesY = Math.max(1, (detVsmHalfH + 7) >> 3);
     const detVsmVisBytes = hasDetWork && hasLocalVsm
-      ? Math.max(16, (detVsmHalfW * detVsmHalfH * 4 + detVsmTilesX * detVsmTilesY * 2) * 4)
+      ? Math.max(16, (detVsmHalfW * detVsmHalfH * 4 + detVsmTilesX * detVsmTilesY * 4) * 4)
       : 16;
     if (
       this.megaV2HistA === null ||
@@ -3922,7 +3957,7 @@ export class OpaqueDeferredLightingPass {
             ? this.getReadyMegaLightsV2DetVsmVisOrKickAsync(hasShadowedRect)
             : null;
         const compiledDetDirect = wantDetWork
-          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(hasVsmAtlasEntry, hasDetRect, hasShadowedRect, authoredSource, independentSource, frame.hasDirectionalLights === true)
+          ? this.getReadyMegaLightsV2DetDirectOrKickAsync(hasVsmAtlasEntry, hasDetRect, hasShadowedRect, authoredSource, independentSource, frame.hasDirectionalLights === true, hasPunctualLights)
           : null;
         const hasDetWork =
           wantDetWork &&
@@ -4221,6 +4256,20 @@ export class OpaqueDeferredLightingPass {
             prepPass.setBindGroup(0, detFastG0);
             prepPass.setBindGroup(1, detG1);
             prepPass.dispatchWorkgroups(groupsX, groupsY);
+            if (compiledDetDirect.fastPuncPipeline !== undefined && compiledDetDirect.fastPuncLayouts !== undefined) {
+              const detFastPuncG0 = this.bindGroups.create(this.device, {
+                layout: compiledDetDirect.fastPuncLayouts[0]!,
+                entries: detBaseEntries.filter((entry) => entry.binding !== 8)
+              });
+              const detFastPuncG1 = this.bindGroups.create(this.device, {
+                layout: compiledDetDirect.fastPuncLayouts[1]!,
+                entries: frame.lightingEntries.filter((entry) => detShadeG1Wanted.has(entry.binding))
+              });
+              prepPass.setPipeline(compiledDetDirect.fastPuncPipeline);
+              prepPass.setBindGroup(0, detFastPuncG0);
+              prepPass.setBindGroup(1, detFastPuncG1);
+              prepPass.dispatchWorkgroups(groupsX, groupsY);
+            }
             prepPass.setPipeline(compiledDetDirect.pipeline!);
             prepPass.setBindGroup(0, detExtG0);
             prepPass.setBindGroup(1, detG1);

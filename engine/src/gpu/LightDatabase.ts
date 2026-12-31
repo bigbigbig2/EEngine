@@ -1,4 +1,9 @@
-import { AUTHORED_SKY_WORDS } from "../material/InternalAuthoredDirectionalSky.js";
+import {
+  AUTHORED_SKY_LUT_WORDS,
+  AUTHORED_SKY_WORDS,
+  authoredDirectionalSkyLutWgsl,
+  bakeAuthoredDirectionalSkyLut
+} from "../material/InternalAuthoredDirectionalSky.js";
 /**
  * LightDatabase：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
@@ -166,8 +171,13 @@ const BASE_LIGHT_SCHEMA = {
   shadow_directional: SHADOW_DIRECTIONAL_RECORD_TYPE,
 };
 export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from(BASE_LIGHT_SCHEMA);
-const AUTHORED_LIGHT_DATABASE_DEFINITION=GPUDatabaseDefinition.from({...BASE_LIGHT_SCHEMA,light_rect_directional_profile:ArrayType.from(WGSL_f32,AUTHORED_SKY_WORDS)});
-const AUTHORED_LIGHT_DESCRIPTOR=AUTHORED_LIGHT_DATABASE_DEFINITION.get("light_rect_directional_profile")!;
+const AUTHORED_LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
+  ...BASE_LIGHT_SCHEMA,
+  light_rect_directional_profile: ArrayType.from(WGSL_f32, AUTHORED_SKY_WORDS),
+  light_rect_directional_lut: ArrayType.from(WGSL_u32, AUTHORED_SKY_LUT_WORDS)
+});
+const AUTHORED_LIGHT_DESCRIPTOR = AUTHORED_LIGHT_DATABASE_DEFINITION.get("light_rect_directional_profile")!;
+const AUTHORED_LIGHT_LUT_DESCRIPTOR = AUTHORED_LIGHT_DATABASE_DEFINITION.get("light_rect_directional_lut")!;
 
 export const POINT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_point")!;
 export const DIRECTIONAL_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_directional")!;
@@ -251,6 +261,8 @@ fn authored_light_sample_xi(pixel:vec2u,frame:u32,tuple:u32)->vec2f {
 fn authored_rect_needs_sample(light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref})->bool{
     return (light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)!=0u || light.quadratic_smooth>0.0;
 }
+${authoredDirectionalSkyLutWgsl()}
+
 fn authored_rect_le(database:ptr<storage,array<u32>,read>,slot:u32,light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},wo:vec3f)->vec3f{
     if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)==0u) { return light.color; }
     let lookup=${AUTHORED_LIGHT_DESCRIPTOR.page_lookup_address}u+slot/${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u;
@@ -260,6 +272,25 @@ fn authored_rect_le(database:ptr<storage,array<u32>,read>,slot:u32,light:${RECT_
     let base=page+${AUTHORED_LIGHT_DESCRIPTOR.page_header_words}u+slot%${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u*${AUTHORED_SKY_WORDS}u;
     if(base+${AUTHORED_SKY_WORDS}u>arrayLength(database)){return vec3f(0.0);}
     return ee_authored_sky_le(database,base,wo,-light.direction,select(1.0,0.0,dot(wo,light.direction)>0.0));
+}
+
+fn authored_rect_le_fast(database: ptr<storage, array<u32>, read>, slot: u32, light: ${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref}, wo: vec3f) -> vec3f {
+    if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u) == 0u) {
+        return light.color;
+    }
+    let lookup = ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_lookup_address}u + slot / ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u;
+    if (lookup >= arrayLength(database)) {
+        return vec3f(0.0);
+    }
+    let page = (*database)[lookup];
+    if (page == 0xffffffffu) {
+        return vec3f(0.0);
+    }
+    let base = page + ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_header_words}u + (slot % ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u) * ${AUTHORED_SKY_LUT_WORDS}u;
+    if (base + ${AUTHORED_SKY_LUT_WORDS}u > arrayLength(database)) {
+        return vec3f(0.0);
+    }
+    return ee_authored_sky_lut_le(database, base, wo, -light.direction, select(1.0, 0.0, dot(wo, light.direction) > 0.0));
 }
 
 fn get_directional_light_info(light: ${DIRECTIONAL_LIGHT_RECORD_TYPE.wgsl_ref}) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
@@ -1058,7 +1089,12 @@ export class GPULightCollection {
     const pointTable = this.pointLights;
     const spotTable = this.spotLights;
     const rectAreaTable = this.rectAreaLights;
-    const authoredTable=this.hasAuthoredProfileTable?this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>:null;
+    const authoredTable = this.hasAuthoredProfileTable
+      ? (this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>)
+      : null;
+    const authoredLutTable = this.hasAuthoredProfileTable
+      ? (this.database.get("light_rect_directional_lut") as GPUTypedTable<ArrayLike<number>>)
+      : null;
     const nextAuthoredSlots=new Map<number,AuthoredDirectionalEmitter>();
     const directionalTable = this.directionalLights;
     const lights = this.source.elements;
@@ -1126,9 +1162,13 @@ export class GPULightCollection {
         const slot = rectAreaCount++;
         rectIdentities.push(light.id);
         const authored=internalAuthoredDirectionalEmitter(rectLight);
-        if(authored){
-          if(!authoredTable)throw new Error("Authored emitter must be admitted before creation of its actual light database");
-          authoredTable.set(slot,authored.profile.words);nextAuthoredSlots.set(slot,authored);
+        if (authored) {
+          if (!authoredTable || !authoredLutTable) {
+            throw new Error("Authored emitter must be admitted before creation of its actual light database");
+          }
+          authoredTable.set(slot, authored.profile.words);
+          authoredLutTable.set(slot, bakeAuthoredDirectionalSkyLut(authored.profile));
+          nextAuthoredSlots.set(slot, authored);
         }
         rectAreaTable.set(slot, record);
         if (hasRadiance) {
@@ -1190,7 +1230,14 @@ export class GPULightCollection {
       directionalTable.remove(i);
     }
 
-    if(authoredTable){for(const slot of this.authoredSlots.keys())if(!nextAuthoredSlots.has(slot))authoredTable.remove(slot);}
+    if (authoredTable) {
+      for (const slot of this.authoredSlots.keys()) {
+        if (!nextAuthoredSlots.has(slot)) {
+          authoredTable.remove(slot);
+          authoredLutTable?.remove(slot);
+        }
+      }
+    }
     this.authoredSlots=nextAuthoredSlots;
     this.previousPointCount = pointCount;
     this.previousSpotCount = spotCount;

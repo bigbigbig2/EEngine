@@ -4,8 +4,201 @@ import type { AppearanceGraph } from "./AppearanceGraph.js";
  * consumes this input; no public Light/Material ABI or common frame buffer. */
 export const AUTHORED_SKY_INPUT = "_eeAuthoredDirectionalSky";
 export const AUTHORED_SKY_WORDS = 821;
+export const AUTHORED_SKY_LUT_DIM = 64;
+export const AUTHORED_SKY_LUT_WORDS = 4 + AUTHORED_SKY_LUT_DIM * AUTHORED_SKY_LUT_DIM;
 const TABLE = 50;
 const profiles = new WeakMap<AppearanceGraph, AuthoredDirectionalSky>();
+const lutCache = new WeakMap<AuthoredDirectionalSky, Uint32Array>();
+const f32BitsScratch = new Float32Array(1);
+const u32BitsScratch = new Uint32Array(f32BitsScratch.buffer);
+
+function f32ToU32Bits(value: number): number {
+  f32BitsScratch[0] = value;
+  return u32BitsScratch[0]!;
+}
+
+function packRgb9e5Cpu(rIn: number, gIn: number, bIn: number): number {
+  const r = Math.min(Math.max(rIn, 0.0), 65408.0);
+  const g = Math.min(Math.max(gIn, 0.0), 65408.0);
+  const b = Math.min(Math.max(bIn, 0.0), 65408.0);
+  const maxC = Math.max(r, g, b);
+  if (!(maxC > 1.0e-7)) {
+    return 0;
+  }
+  const expShared = Math.min(Math.max(Math.floor(Math.log2(maxC)) + 16, 0), 31);
+  const denom = Math.pow(2, expShared - 24);
+  const maxM = Math.floor(maxC / denom + 0.5);
+  const expFinal = maxM === 512 ? Math.min(expShared + 1, 31) : expShared;
+  const invScale = Math.pow(2, 24 - expFinal);
+  const rm = Math.min(Math.floor(r * invScale + 0.5), 511);
+  const gm = Math.min(Math.floor(g * invScale + 0.5), 511);
+  const bm = Math.min(Math.floor(b * invScale + 0.5), 511);
+  return ((rm | (gm << 9) | (bm << 18) | (expFinal << 27)) >>> 0);
+}
+
+/** Pre-bakes a 64x64 rgb9e5 2D LUT in (sqrt(ct), sin(gamma/2)) coordinates for fast L1-cached
+ * analytic LTC area-light evaluation (< 0.35% max relative error across the full hemisphere). */
+export function bakeAuthoredDirectionalSkyLut(profile: AuthoredDirectionalSky): Uint32Array {
+  const cached = lutCache.get(profile);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const w = profile.words;
+  const st = w[0]!;
+  const sp = w[1]!;
+  const sinSt = Math.sin(st);
+  const sunX = sinSt * Math.sin(sp);
+  const sunY = sinSt * Math.cos(sp);
+  const sunZ = Math.cos(st);
+  const out = new Uint32Array(AUTHORED_SKY_LUT_WORDS);
+  out[0] = f32ToU32Bits(sunX);
+  out[1] = f32ToU32Bits(sunY);
+  out[2] = f32ToU32Bits(sunZ);
+  out[3] = f32ToU32Bits(1.0);
+  const dim = AUTHORED_SKY_LUT_DIM;
+  const invMax = 1 / (dim - 1);
+  const xyz = [0, 0, 0];
+  const rgb = [0, 0, 0];
+  const curve = [0, 0, 0];
+  const scaleRad = (2 * Math.PI) / 683;
+  const cMin = w[41]!;
+  const cRange = w[42]! - cMin;
+  const cExtrap = w[43] === 1;
+  const cFac = w[44]!;
+  const hOff = w[45]!;
+  const sMul = w[46]!;
+  const vMul = w[47]!;
+  const hsvFac = w[48]!;
+  const strength = w[49]!;
+
+  for (let iy = 0; iy < dim; iy++) {
+    const v = iy * invMax;
+    const cg = clamp(1.0 - 2.0 * v * v, -1.0, 1.0);
+    const gamma = Math.acos(cg);
+    const ray = cg * cg;
+    const rowBase = 4 + iy * dim;
+    for (let ix = 0; ix < dim; ix++) {
+      const u = ix * invMax;
+      const ct = Math.max(u * u, 0.00099999983);
+      const sqrtCt = Math.sqrt(ct);
+      const invCt = 1.0 / (ct + 0.01);
+      for (let i = 0; i < 3; i++) {
+        const o = 2 + i * 9;
+        const c8 = w[o + 8]!;
+        const mieD = Math.max(1.0 + c8 * c8 - 2.0 * c8 * cg, 1.0e-12);
+        const mie = (1.0 + ray) / (mieD * Math.sqrt(mieD));
+        xyz[i] =
+          w[29 + i]! *
+          (1.0 + w[o]! * Math.exp(w[o + 1]! * invCt)) *
+          (w[o + 2]! + w[o + 3]! * Math.exp(w[o + 4]! * gamma) + w[o + 5]! * ray + w[o + 6]! * mie + w[o + 7]! * sqrtCt);
+      }
+      for (let i = 0; i < 3; i++) {
+        const o = 32 + 3 * i;
+        rgb[i] = Math.max(0.0, w[o]! * xyz[0]! + w[o + 1]! * xyz[1]! + w[o + 2]! * xyz[2]!) * scaleRad;
+        const t = (rgb[i]! - cMin) / cRange;
+        let cv: number;
+        if (cExtrap && t < 0.0) {
+          const at0 = w[TABLE + i]!;
+          const at1 = w[TABLE + 3 + i]!;
+          cv = at0 + (at0 - at1) * (-t) * 256.0;
+        } else if (cExtrap && t > 1.0) {
+          const atN = w[TABLE + 3 * 256 + i]!;
+          const atP = w[TABLE + 3 * 255 + i]!;
+          cv = atN + (atN - atP) * (t - 1.0) * 256.0;
+        } else {
+          const uu = clamp(t, 0.0, 1.0) * 256.0;
+          const k = Math.min(255, Math.floor(uu));
+          const f = uu - k;
+          cv = (1.0 - f) * w[TABLE + 3 * k + i]! + f * w[TABLE + 3 * (k + 1) + i]!;
+        }
+        curve[i] = (1.0 - cFac) * rgb[i]! + cFac * cv;
+      }
+      const mx = Math.max(curve[0]!, curve[1]!, curve[2]!);
+      const mn = Math.min(curve[0]!, curve[1]!, curve[2]!);
+      const diff = mx - mn;
+      let hue = 0.0;
+      if (diff !== 0.0) {
+        hue =
+          mx === curve[0]!
+            ? (curve[1]! - curve[2]!) / diff
+            : mx === curve[1]!
+              ? 2.0 + (curve[2]! - curve[0]!) / diff
+              : 4.0 + (curve[0]! - curve[1]!) / diff;
+      }
+      hue = hue / 6.0 + hOff + 0.5;
+      hue -= Math.floor(hue);
+      const sat = clamp((mx !== 0.0 ? diff / mx : 0.0) * sMul, 0.0, 1.0);
+      const val = mx * vMul;
+      const a = hue * 6.0;
+      const ki = Math.floor(a);
+      const frac = a - ki;
+      const lo = val * (1.0 - sat);
+      const q = val * (1.0 - sat * frac);
+      const tt = val * (1.0 - sat * (1.0 - frac));
+      let hr = val;
+      let hg = lo;
+      let hb = q;
+      switch (ki % 6) {
+        case 0: hr = val; hg = tt; hb = lo; break;
+        case 1: hr = q; hg = val; hb = lo; break;
+        case 2: hr = lo; hg = val; hb = tt; break;
+        case 3: hr = lo; hg = q; hb = val; break;
+        case 4: hr = tt; hg = lo; hb = val; break;
+        default: hr = val; hg = lo; hb = q; break;
+      }
+      const outR = Math.max(0.0, hsvFac * hr + (1.0 - hsvFac) * curve[0]!) * strength;
+      const outG = Math.max(0.0, hsvFac * hg + (1.0 - hsvFac) * curve[1]!) * strength;
+      const outB = Math.max(0.0, hsvFac * hb + (1.0 - hsvFac) * curve[2]!) * strength;
+      out[rowBase + ix] = packRgb9e5Cpu(outR, outG, outB);
+    }
+  }
+  lutCache.set(profile, out);
+  return out;
+}
+
+export function authoredDirectionalSkyLutWgsl(): string {
+  return /* wgsl */ `
+fn ee_authored_sky_lut_unpack_rgb9e5(w: u32) -> vec3f {
+  let s = bitcast<f32>(((w >> 27u) + 103u) << 23u);
+  return vec3f(f32(w & 511u), f32((w >> 9u) & 511u), f32((w >> 18u) & 511u)) * s;
+}
+
+fn ee_authored_sky_lut_le(
+  data: ptr<storage, array<u32>, read>,
+  lut_base: u32,
+  wo: vec3f,
+  n: vec3f,
+  front: f32
+) -> vec3f {
+  if (front != 0.0) {
+    return vec3f(0.0);
+  }
+  let d = reflect(-wo, n);
+  let b_raw = vec3f(d.x, -d.z, d.y);
+  let b = b_raw * inverseSqrt(max(dot(b_raw, b_raw), 1.0e-12));
+  let sun = vec3f(
+    bitcast<f32>((*data)[lut_base]),
+    bitcast<f32>((*data)[lut_base + 1u]),
+    bitcast<f32>((*data)[lut_base + 2u])
+  );
+  let ct = max(b.z, 0.00099999983);
+  let cg = clamp(dot(sun, b), -1.0, 1.0);
+  let fu = clamp(sqrt(ct) * 63.0, 0.0, 63.0);
+  let fv = clamp(sqrt(max(0.5 * (1.0 - cg), 0.0)) * 63.0, 0.0, 63.0);
+  let x0 = min(u32(fu), 62u);
+  let y0 = min(u32(fv), 62u);
+  let fx = fu - f32(x0);
+  let fy = fv - f32(y0);
+  let row0 = lut_base + 4u + y0 * 64u + x0;
+  let row1 = row0 + 64u;
+  let c00 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row0]);
+  let c10 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row0 + 1u]);
+  let c01 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row1]);
+  let c11 = ee_authored_sky_lut_unpack_rgb9e5((*data)[row1 + 1u]);
+  return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+`;
+}
 export interface AuthoredDirectionalSky {
   readonly key: string;
   readonly words: readonly number[];

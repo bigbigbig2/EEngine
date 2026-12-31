@@ -101,7 +101,7 @@ fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughnes
   let alpha=clamp(roughness,0.0,1.0)*clamp(roughness,0.0,1.0);
   let a2=alpha*alpha;
   // A true delta is a sampling measure, never an artificially broadened eval.
-  if ((kind!=1u && kind!=2u) || nv<=0.0 || nl<=0.0 || a2<=2e-10) {
+  if (!any(glossy > vec3f(1.0e-5)) || (kind!=1u && kind!=2u) || nv<=0.0 || nl<=0.0 || a2<=2e-10) {
     return AuthoredIndependentResponse(d,vec3f(0.0));
   }
   let hv=v+l;

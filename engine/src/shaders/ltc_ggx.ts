@@ -552,6 +552,32 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
 }
 
+// Exact 4-edge Stokes/Arvo vector irradiance sum V(P) for a rectangle in world space.
+// Independent of surface normal N; when all 4 corners lie above the pixel horizon,
+// diffuse irradiance is exactly dot(V(P), N) (zero branches in the 4-edge loop).
+fn ltc_eval_quad_vsum_world(
+  d_center: vec3f,
+  right_half: vec3f,
+  up_half: vec3f
+) -> vec3f {
+  let u_first = ltc_unit(d_center - right_half - up_half);
+  var u_prev = u_first;
+  var vsum = vec3f(0.0);
+  for (var e = 0u; e < 4u; e++) {
+    var u_next = u_first;
+    if (e == 0u) {
+      u_next = ltc_unit(d_center + right_half - up_half);
+    } else if (e == 1u) {
+      u_next = ltc_unit(d_center + right_half + up_half);
+    } else if (e == 2u) {
+      u_next = ltc_unit(d_center - right_half + up_half);
+    }
+    vsum += ltc_integrate_edge_vec(u_prev, u_next);
+    u_prev = u_next;
+  }
+  return vsum;
+}
+
 // Linear-algebra 3-basis LTC evaluator: skips tangent basis construction completely for diffuse
 // (SO(3) rotational invariance of vsum) and uses Stokes upper-hemisphere fast path when unclipped.
 fn ltc_eval_rect_world(
@@ -598,23 +624,7 @@ fn ltc_eval_rect_world(
     vz_axis = vec3f(0.0, 0.0, 1.0);
     all_upper = qcz >= z_span;
   }
-  // 4-edge loop uses 1 inlined ltc_integrate_edge_vec instance instead of 4 copies and never holds
-  // all 4 unit vertices live simultaneously (-12 VGPR across DeferredLocalDirect & MegaLightsV2!).
-  let u_first = ltc_unit(qc - qr - qu);
-  var u_prev = u_first;
-  var vsum = vec3f(0.0);
-  for (var e = 0u; e < 4u; e++) {
-    var u_next = u_first;
-    if (e == 0u) {
-      u_next = ltc_unit(qc + qr - qu);
-    } else if (e == 1u) {
-      u_next = ltc_unit(qc + qr + qu);
-    } else if (e == 2u) {
-      u_next = ltc_unit(qc - qr + qu);
-    }
-    vsum += ltc_integrate_edge_vec(u_prev, u_next);
-    u_prev = u_next;
-  }
+  let vsum = ltc_eval_quad_vsum_world(qc, qr, qu);
   let vz = dot(vsum, vz_axis);
   if (all_upper) {
     return clamp(select(vz, -vz, behind), 0.0, 1.0);
