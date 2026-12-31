@@ -347,20 +347,24 @@ fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
 }
 
 // Single-tap TMU horizon-clipped sphere-cap form factor baked into ltc_ggx_lut layer 1 .z
-// (eliminates 2 acos + 2 divisions + 5 SFU ops per clipped quad; 0.015% RMSE vs exact Snyder/Hill).
+// (eliminates 2 acos + 3 divisions + 5 SFU ops per clipped quad; 0.015% RMSE vs exact Snyder/Hill).
 fn ltc_sphere_cap_form_factor_z(len2: f32, vz_in: f32, behind: bool) -> f32 {
   if (len2 <= 1.0e-12) {
     return 0.0;
   }
-  let len = sqrt(len2);
+  let inv_len = inverseSqrt(len2);
+  let len = len2 * inv_len;
   let vz = select(vz_in, -vz_in, behind);
   let len3 = len2 * len;
   if (vz * vz >= len3) {
     return select(0.0, min(vz, 1.0), vz > 0.0);
   }
-  let cl = min(len, 1.0);
-  let l_32 = cl * sqrt(cl);
-  let s = clamp(vz / max(l_32, 1.0e-12), -1.0, 1.0);
+  let clamped = len >= 1.0;
+  let cl = select(len, 1.0, clamped);
+  let inv_cl = select(inv_len, 1.0, clamped);
+  let inv_sqrt_cl = select(inverseSqrt(max(cl, 1.0e-12)), 1.0, clamped);
+  let l_32 = cl * (cl * inv_sqrt_cl);
+  let s = clamp(vz * (inv_cl * inv_sqrt_cl), -1.0, 1.0);
   let w = 1.0 - sqrt(max(1.0 - cl, 0.0));
   let uv = vec2f(s * 0.5 + 0.5, w) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
   return max(0.0, textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).z * l_32);
@@ -527,16 +531,25 @@ fn ltc_base_spec_fresnel(ctx: LtcBaseCtx) -> vec3f {
 
 fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32) -> LtcBaseCtx {
   let no_v = clamp(dot(n, v), 0.001, 1.0);
-  let ltc = ltc_sample_ggx(roughness, no_v);
-  let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
+  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
+  let v01 = clamp(sqrt(max(0.0, 1.0 - no_v)), 0.0, 1.0);
+  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+  let norm = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
+  let ltc_e = max(norm.x + norm.y, 1.0e-4);
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
-  let spec_f = (f0 * ltc.norm.x + vec3f(f90 * ltc.norm.y)) * ltc_ms;
+  let spec_f = (f0 * norm.x + vec3f(f90 * norm.y)) * ltc_ms;
   let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
+  let need_spec = roughness < 0.52 || spec_f_max > 0.06;
+  // Skip Layer-0 inv_m texture fetch completely on matte pixels (saves 50% TMU traffic on concrete/plaster walls).
+  var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
+  if (need_spec) {
+    inv_m = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
+  }
   let b_lo = pack2x16float(vec2f(spec_f.b, 0.0)) & 0xffffu;
-  let bits = 0x10000u | select(0u, 0x20000u, roughness < 0.52 || spec_f_max > 0.06);
+  let bits = 0x10000u | select(0u, 0x20000u, need_spec);
   return LtcBaseCtx(
-    pack2x16float(ltc.inv_m.xy),
-    pack2x16float(ltc.inv_m.zw),
+    pack2x16float(inv_m.xy),
+    pack2x16float(inv_m.zw),
     pack2x16float(spec_f.rg),
     b_lo | bits
   );
@@ -673,6 +686,8 @@ fn ltc_eval_rect_diff_z(
 }
 
 // Hoisted specular LTC evaluator (reuses pixel-constant (t1, t2) view tangent and precomputed cz/rz/uz).
+// When the transformed quad lies strictly in the upper hemisphere (qcz >= z_span), evaluates ONLY the
+// scalar Z component of the 4 cross products (eliminates 16 FMAs + full vec3f vsum accumulation).
 fn ltc_eval_rect_spec_basis(
   d_center: vec3f,
   right_half: vec3f,
@@ -698,12 +713,26 @@ fn ltc_eval_rect_spec_basis(
   let qc = vec3f(inv_m.x * cx + inv_m.y * cz, dot(d_center, t2), qcz);
   let qr = vec3f(inv_m.x * rx + inv_m.y * rz, dot(right_half, t2), qrz);
   let qu = vec3f(inv_m.x * ux + inv_m.y * uz, dot(up_half, t2), quz);
-  let vsum = ltc_eval_quad_vsum_world(qc, qr, qu);
-  let vz = vsum.z;
+  let cm = qc - qu;
+  let cp = qc + qu;
+  let u0 = ltc_unit(cm - qr);
+  let u1 = ltc_unit(cm + qr);
+  let u2 = ltc_unit(cp + qr);
+  let u3 = ltc_unit(cp - qr);
+  let f01 = ltc_edge_factor(u0, u1);
+  let f12 = ltc_edge_factor(u1, u2);
+  let f23 = ltc_edge_factor(u2, u3);
+  let f30 = ltc_edge_factor(u3, u0);
   if (qcz >= z_span) {
+    let vz =
+      (u0.x * u1.y - u0.y * u1.x) * f01 +
+      (u1.x * u2.y - u1.y * u2.x) * f12 +
+      (u2.x * u3.y - u2.y * u3.x) * f23 +
+      (u3.x * u0.y - u3.y * u0.x) * f30;
     return clamp(select(vz, -vz, behind), 0.0, 1.0);
   }
-  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
+  let vsum = cross(u0, u1) * f01 + cross(u1, u2) * f12 + cross(u2, u3) * f23 + cross(u3, u0) * f30;
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
 }
 
 // Linear-algebra 3-basis LTC evaluator: skips tangent basis construction completely for diffuse

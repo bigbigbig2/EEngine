@@ -219,21 +219,20 @@ fn micro_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   return select(fallback, value * inverseSqrt(len2), len2 > 1.0e-20);
 }
 
-fn micro_world_vertex(
-  desc_slot: u32,
+fn micro_world_vertex_loaded(
+  cluster: HotRasterCluster,
+  inst: EEngineFrameInstanceRecord,
   inst_slot: u32,
   local_v: u32
 ) -> vec3f {
-  let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
   let lp = resident_position(cluster, local_v);
-  let a0 = frame_instances[inst_slot].affine_0;
-  let a1 = frame_instances[inst_slot].affine_1;
-  let a2 = frame_instances[inst_slot].affine_2;
+  let a0 = inst.affine_0;
+  let a1 = inst.affine_1;
+  let a2 = inst.affine_2;
   var wp = a0.xyz * lp.x + a1.xyz * lp.y + a2.xyz * lp.z + vec3f(a0.w, a1.w, a2.w);
   ${
     wind
-      ? `let inst_flags = frame_instances[inst_slot].flags;
-  if ((inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+      ? `if ((inst.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
     let cold_inst = source_instances[inst_slot];
     let has_vc = resident_has_vertex_color(cluster);
     let wind_bits = eengine_instance_wind_params_bits(cold_inst);
@@ -326,10 +325,10 @@ fn micro_vis_attr_interpolate(
             if (!any(tri >= vec3u(v_cnt))) {
               let amask = hot_raster_attr_mask(cl);
               let islot = dec0.instance_slot;
-              let dslot = dec0.descriptor_slot;
-              let w0 = micro_world_vertex(dslot, islot, tri.x);
-              let w1 = micro_world_vertex(dslot, islot, tri.y);
-              let w2 = micro_world_vertex(dslot, islot, tri.z);
+              let inst = frame_instances[islot];
+              let w0 = micro_world_vertex_loaded(cl, inst, islot, tri.x);
+              let w1 = micro_world_vertex_loaded(cl, inst, islot, tri.y);
+              let w2 = micro_world_vertex_loaded(cl, inst, islot, tri.z);
               wg_u_coeffs = winner_build_coefficients(
                 settings.view_projection * vec4f(w0, 1.0),
                 settings.view_projection * vec4f(w1, 1.0),
@@ -340,7 +339,6 @@ fn micro_vis_attr_interpolate(
               wg_u_w2 = w2;
               let geom = micro_safe_normal(cross(w1 - w0, w2 - w0), vec3f(0.0, 0.0, 1.0));
               wg_u_geom_oct = micro_vis_oct_encode(geom);
-              let inst = frame_instances[islot];
               let nmat = hot_instance_normal_matrix(inst);
               wg_u_wn0 = nmat * resident_normal(cl, tri.x);
               wg_u_wn1 = nmat * resident_normal(cl, tri.y);
@@ -511,218 +509,171 @@ fn micro_vis_attr_interpolate(
   }
   let inst_slot = decoded.instance_slot;
   let desc_slot = decoded.descriptor_slot;
-  if (frame_instances[inst_slot].generation != select(settings.dimensions.w, settings.source.y, settings.source.y != 0u)) {
+  let inst = frame_instances[inst_slot];
+  if (inst.generation != select(settings.dimensions.w, settings.source.y, settings.source.y != 0u)) {
     micro_attrs[local_idx].v0 = vec4u(0u);
     return;
   }
-  var tri_packed = 0u;
-  var attr_mask = 0u;
-  {
-    let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
-    let v_cnt = hot_raster_vertex_count(cluster);
-    let t_cnt = hot_raster_triangle_count(cluster);
-    if (decoded.local_primitive >= t_cnt) {
-      micro_attrs[local_idx].v0 = vec4u(0u);
-      return;
+  let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
+  let v_cnt = hot_raster_vertex_count(cluster);
+  let t_cnt = hot_raster_triangle_count(cluster);
+  if (decoded.local_primitive >= t_cnt) {
+    micro_attrs[local_idx].v0 = vec4u(0u);
+    return;
+  }
+  let tri = resident_triangle(cluster, decoded.local_primitive);
+  if (any(tri >= vec3u(v_cnt))) {
+    micro_attrs[local_idx].v0 = vec4u(0u);
+    return;
+  }
+  let t0 = tri.x;
+  let t1 = tri.y;
+  let t2 = tri.z;
+  let attr_mask = hot_raster_attr_mask(cluster);
+  let has_authored_t = (attr_mask & 4u) != 0u;
+
+  // Single-load vertex/position + barycentrics + UV0 + implicit tangent (1x cluster read, 1x instance read, 3x vertex decompress).
+  let w0 = micro_world_vertex_loaded(cluster, inst, inst_slot, t0);
+  let w1 = micro_world_vertex_loaded(cluster, inst, inst_slot, t1);
+  let w2 = micro_world_vertex_loaded(cluster, inst, inst_slot, t2);
+  let coeffs = winner_build_coefficients(
+    settings.view_projection * vec4f(w0, 1.0),
+    settings.view_projection * vec4f(w1, 1.0),
+    settings.view_projection * vec4f(w2, 1.0)
+  );
+  let interp = winner_interpolate(coeffs, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
+  if ((interp.flags & WINNER_VALUE_VALID) == 0u) {
+    micro_attrs[local_idx].v0 = vec4u(0u);
+    return;
+  }
+  let w = interp.weights;
+  let dx = interp.dx;
+  let dy = interp.dy;
+  let world_pos = w0 * w.x + w1 * w.y + w2 * w.z;
+  let e1 = w1 - w0;
+  let e2 = w2 - w0;
+  let geometric = micro_safe_normal(cross(e1, e2), vec3f(0.0, 0.0, 1.0));
+  let geom_oct = micro_vis_oct_encode(geometric);
+
+  let u0 = resident_uv(cluster, t0, 0u);
+  let u1 = resident_uv(cluster, t1, 0u);
+  let u2 = resident_uv(cluster, t2, 0u);
+  let uv0_c = u0 * w.x + u1 * w.y + u2 * w.z;
+  let uv0_dx = u0 * dx.x + u1 * dx.y + u2 * dx.z;
+  let uv0_dy = u0 * dy.x + u1 * dy.y + u2 * dy.z;
+  let out_v2 = vec4u(
+    bitcast<u32>(uv0_c.x),
+    bitcast<u32>(uv0_c.y),
+    micro_vis_pack_half2(uv0_dx),
+    micro_vis_pack_half2(uv0_dy)
+  );
+
+  // Compute implicit tangent while e1/e2 & u0/u1/u2 are already in registers (eliminates 2nd vertex decompression!).
+  var imp_t_vec = vec3f(0.0);
+  var imp_det = 0.0;
+  if (!has_authored_t) {
+    var iu0 = u0;
+    var iu1 = u1;
+    var iu2 = u2;
+    if ((attr_mask & 8u) == 0u) {
+      iu0 = resident_uv(cluster, t0, 1u);
+      iu1 = resident_uv(cluster, t1, 1u);
+      iu2 = resident_uv(cluster, t2, 1u);
     }
-    let tri = resident_triangle(cluster, decoded.local_primitive);
-    if (any(tri >= vec3u(v_cnt))) {
-      micro_attrs[local_idx].v0 = vec4u(0u);
-      return;
+    let duv1 = iu1 - iu0;
+    let duv2 = iu2 - iu0;
+    imp_det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(imp_det) > 1.0e-12) {
+      let sgn = select(-1.0, 1.0, imp_det >= 0.0);
+      imp_t_vec = (e1 * duv2.y - e2 * duv1.y) * sgn;
     }
-    tri_packed = (tri.x & 0xffu) | ((tri.y & 0xffu) << 8u) | ((tri.z & 0xffu) << 16u);
-    attr_mask = hot_raster_attr_mask(cluster);
   }
 
-  // Phase 1: perspective-correct barycentrics + world_pos + geometric normal.
-  // Immediately flush v0.xyz and v1.y so positions/clip coords/matrices die before Phase 2.
-  var w_xy: vec2f;
-  var dx_xy: vec2f;
-  var dy_xy: vec2f;
-  var view_oct: u32;
-  var geom_oct: u32;
-  {
-    let t0 = tri_packed & 0xffu;
-    let t1 = (tri_packed >> 8u) & 0xffu;
-    let t2 = (tri_packed >> 16u) & 0xffu;
-    let w0 = micro_world_vertex(desc_slot, inst_slot, t0);
-    let w1 = micro_world_vertex(desc_slot, inst_slot, t1);
-    let w2 = micro_world_vertex(desc_slot, inst_slot, t2);
-    let coeffs = winner_build_coefficients(
-      settings.view_projection * vec4f(w0, 1.0),
-      settings.view_projection * vec4f(w1, 1.0),
-      settings.view_projection * vec4f(w2, 1.0)
-    );
-    let interp = winner_interpolate(coeffs, vec2f(pixel) + vec2f(0.5), vec2f(settings.dimensions.xy));
-    if ((interp.flags & WINNER_VALUE_VALID) == 0u) {
-      micro_attrs[local_idx].v0 = vec4u(0u);
-      return;
-    }
-    w_xy = interp.weights.xy;
-    dx_xy = interp.dx.xy;
-    dy_xy = interp.dy.xy;
-    let world_pos = w0 * interp.weights.x + w1 * interp.weights.y + w2 * interp.weights.z;
-    let geometric = micro_safe_normal(cross(w1 - w0, w2 - w0), vec3f(0.0, 0.0, 1.0));
-    geom_oct = micro_vis_oct_encode(geometric);
-    view_oct = micro_vis_oct_encode(
-      micro_safe_normal(settings.camera_position_exposure.xyz - world_pos, vec3f(0.0, 0.0, 1.0))
-    );
-    micro_attrs[local_idx].v0.x = bitcast<u32>(world_pos.x);
-    micro_attrs[local_idx].v0.y = bitcast<u32>(world_pos.y);
-    micro_attrs[local_idx].v0.z = bitcast<u32>(world_pos.z);
-    micro_attrs[local_idx].v1.y = geom_oct;
+  // Smooth normal + specular AA variance.
+  let n0 = resident_normal(cluster, t0);
+  let n1 = resident_normal(cluster, t1);
+  let n2 = resident_normal(cluster, t2);
+  let nmat = hot_instance_normal_matrix(inst);
+  let wn_raw = nmat * (n0 * w.x + n1 * w.y + n2 * w.z);
+  let inv_len = inverseSqrt(max(dot(wn_raw, wn_raw), 1.0e-12));
+  let dn_dx = (nmat * (n0 * dx.x + n1 * dx.y + n2 * dx.z)) * inv_len;
+  let dn_dy = (nmat * (n0 * dy.x + n1 * dy.y + n2 * dy.z)) * inv_len;
+  let geom_ex_x = max(length(dn_dx) - 0.025, 0.0);
+  let geom_ex_y = max(length(dn_dy) - 0.025, 0.0);
+  let spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
+  let spec_aa_u8 = u32(round(clamp(spec_aa_var * (1.0 / 0.18), 0.0, 1.0) * 255.0));
+  let unflipped_n = micro_safe_normal(wn_raw, geometric);
+  let view_dir = micro_safe_normal(settings.camera_position_exposure.xyz - world_pos, vec3f(0.0, 0.0, 1.0));
+  let inst_flags = inst.flags;
+  let flip_n = (inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u && dot(unflipped_n, view_dir) < 0.0;
+  let normal = select(unflipped_n, -unflipped_n, flip_n);
+
+  // Tangent (authored or already-computed implicit).
+  var raw_t = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (has_authored_t) {
+    let n_sign = hot_instance_det_sign(inst_flags);
+    let xform = mat3x3f(inst.affine_0.xyz, inst.affine_1.xyz, inst.affine_2.xyz);
+    let a0 = resident_tangent(cluster, t0);
+    let a1 = resident_tangent(cluster, t1);
+    let a2 = resident_tangent(cluster, t2);
+    let raw_obj = a0 * w.x + a1 * w.y + a2 * w.z;
+    raw_t = vec4f(xform * raw_obj.xyz, raw_obj.w * n_sign);
+  } else if (abs(imp_det) > 1.0e-12) {
+    let tw = select(-1.0, 1.0, imp_det * dot(unflipped_n, geometric) <= 0.0);
+    raw_t = vec4f(imp_t_vec, tw);
   }
+  let fallback = micro_safe_normal(
+    cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped_n.z) > 0.99), unflipped_n),
+    vec3f(1.0, 0.0, 0.0)
+  );
+  let proj = raw_t.xyz - unflipped_n * dot(unflipped_n, raw_t.xyz);
+  let proj_len2 = dot(proj, proj);
+  let valid_t = proj_len2 > 1.0e-20;
+  let t_dir = select(fallback, proj * inverseSqrt(proj_len2), valid_t);
+  let t_w = select(1.0, raw_t.w, valid_t || has_authored_t);
+  let tangent_neg = select(t_w, -t_w, flip_n) < 0.0;
 
-  // Phase 2: smooth normal + specular AA variance -> immediately flush v1.x and v1.w.
-  var unflipped_oct: u32;
-  var flip_n: bool;
-  {
-    let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
-    let t0 = tri_packed & 0xffu;
-    let t1 = (tri_packed >> 8u) & 0xffu;
-    let t2 = (tri_packed >> 16u) & 0xffu;
-    let wz = 1.0 - w_xy.x - w_xy.y;
-    let dxz = -dx_xy.x - dx_xy.y;
-    let dyz = -dy_xy.x - dy_xy.y;
-    let n0 = resident_normal(cluster, t0);
-    let n1 = resident_normal(cluster, t1);
-    let n2 = resident_normal(cluster, t2);
-    let inst = frame_instances[inst_slot];
-    let nmat = hot_instance_normal_matrix(inst);
-    let wn_raw = nmat * (n0 * w_xy.x + n1 * w_xy.y + n2 * wz);
-    let inv_len = inverseSqrt(max(dot(wn_raw, wn_raw), 1.0e-12));
-    let dn_dx = (nmat * (n0 * dx_xy.x + n1 * dx_xy.y + n2 * dxz)) * inv_len;
-    let dn_dy = (nmat * (n0 * dy_xy.x + n1 * dy_xy.y + n2 * dyz)) * inv_len;
-    let geom_ex_x = max(length(dn_dx) - 0.025, 0.0);
-    let geom_ex_y = max(length(dn_dy) - 0.025, 0.0);
-    let spec_aa_var = min(0.18, 0.08333333 * (geom_ex_x * geom_ex_x + geom_ex_y * geom_ex_y));
-    let spec_aa_u8 = u32(round(clamp(spec_aa_var * (1.0 / 0.18), 0.0, 1.0) * 255.0));
-    let unflipped_n = micro_safe_normal(wn_raw, micro_vis_oct_decode(geom_oct));
-    unflipped_oct = micro_vis_oct_encode(unflipped_n);
-    flip_n = (inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u &&
-      dot(unflipped_n, micro_vis_oct_decode(view_oct)) < 0.0;
-    let normal = select(unflipped_n, -unflipped_n, flip_n);
-    var ext_flags = 0u;
-    if ((inst.flags & ${GPU_INSTANCE_FLAGS.NoSurfaceWeather}u) != 0u) { ext_flags |= ${MICRO_VIS_ATTR_EXT_NO_SURFACE_WEATHER}u; }
-    if ((inst.flags & ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower}u) != 0u) { ext_flags |= ${MICRO_VIS_ATTR_EXT_IMPOSTOR_FOLLOWER}u; }
-    micro_attrs[local_idx].v1.x = micro_vis_oct_encode(normal);
-    micro_attrs[local_idx].v1.w = (hot_instance_material(inst) & 0xffffu) | ext_flags | (spec_aa_u8 << 24u);
-  }
+  var flags8 = ${MICRO_VIS_ATTR_FLAG_VALID}u;
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_RECEIVES_SHADOW}u; }
+  if ((inst_flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_MOTION_VALID}u; }
+  if (tangent_neg) { flags8 |= ${MICRO_VIS_ATTR_FLAG_TANGENT_NEG}u; }
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_DOUBLE_SIDED}u; }
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_WIND_ANIMATED}u; }
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_HAS_IMPOSTOR}u; }
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_ALPHA_TESTED}u; }
+  var ext_flags = 0u;
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.NoSurfaceWeather}u) != 0u) { ext_flags |= ${MICRO_VIS_ATTR_EXT_NO_SURFACE_WEATHER}u; }
+  if ((inst_flags & ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower}u) != 0u) { ext_flags |= ${MICRO_VIS_ATTR_EXT_IMPOSTOR_FOLLOWER}u; }
 
-  // Phase 3: UV0 + analytic pixel footprint derivatives (flush v2) + tangent (flush v1.z and v0.w).
-  {
-    let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
-    let t0 = tri_packed & 0xffu;
-    let t1 = (tri_packed >> 8u) & 0xffu;
-    let t2 = (tri_packed >> 16u) & 0xffu;
-    let wz = 1.0 - w_xy.x - w_xy.y;
-    let dxz = -dx_xy.x - dx_xy.y;
-    let dyz = -dy_xy.x - dy_xy.y;
-    let u0 = resident_uv(cluster, t0, 0u);
-    let u1 = resident_uv(cluster, t1, 0u);
-    let u2 = resident_uv(cluster, t2, 0u);
-    let uv0_c = u0 * w_xy.x + u1 * w_xy.y + u2 * wz;
-    let uv0_dx = u0 * dx_xy.x + u1 * dx_xy.y + u2 * dxz;
-    let uv0_dy = u0 * dy_xy.x + u1 * dy_xy.y + u2 * dyz;
-    micro_attrs[local_idx].v2 = vec4u(
-      bitcast<u32>(uv0_c.x),
-      bitcast<u32>(uv0_c.y),
-      micro_vis_pack_half2(uv0_dx),
-      micro_vis_pack_half2(uv0_dy)
-    );
-
-    let inst_flags = frame_instances[inst_slot].flags;
-    let unflipped_n = micro_vis_oct_decode(unflipped_oct);
-    let has_authored_t = (attr_mask & 4u) != 0u;
-    var raw_t = vec4f(0.0, 0.0, 0.0, 1.0);
-    if (has_authored_t) {
-      let n_sign = hot_instance_det_sign(inst_flags);
-      let xform = mat3x3f(
-        frame_instances[inst_slot].affine_0.xyz,
-        frame_instances[inst_slot].affine_1.xyz,
-        frame_instances[inst_slot].affine_2.xyz
-      );
-      let a0 = resident_tangent(cluster, t0);
-      let a1 = resident_tangent(cluster, t1);
-      let a2 = resident_tangent(cluster, t2);
-      let raw_obj = a0 * w_xy.x + a1 * w_xy.y + a2 * wz;
-      raw_t = vec4f(xform * raw_obj.xyz, raw_obj.w * n_sign);
-    } else {
-      var iu0 = u0;
-      var iu1 = u1;
-      var iu2 = u2;
-      if ((attr_mask & 8u) == 0u) {
-        iu0 = resident_uv(cluster, t0, 1u);
-        iu1 = resident_uv(cluster, t1, 1u);
-        iu2 = resident_uv(cluster, t2, 1u);
-      }
-      let duv1 = iu1 - iu0;
-      let duv2 = iu2 - iu0;
-      let det = duv1.x * duv2.y - duv1.y * duv2.x;
-      if (abs(det) > 1.0e-12) {
-        let wp0 = micro_world_vertex(desc_slot, inst_slot, t0);
-        let wp1 = micro_world_vertex(desc_slot, inst_slot, t1);
-        let wp2 = micro_world_vertex(desc_slot, inst_slot, t2);
-        let e1 = wp1 - wp0;
-        let e2 = wp2 - wp0;
-        let sgn = select(-1.0, 1.0, det >= 0.0);
-        let imp_t = (e1 * duv2.y - e2 * duv1.y) * sgn;
-        // glTF 2.0 sec 3.9.3 / MikkTSpace: align bitangent with -dP/dv (det * dot(N, geom) <= 0 -> +1).
-        let tw = select(-1.0, 1.0, det * dot(unflipped_n, micro_vis_oct_decode(geom_oct)) <= 0.0);
-        raw_t = vec4f(imp_t, tw);
-      }
-    }
-    let fallback = micro_safe_normal(
-      cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped_n.z) > 0.99), unflipped_n),
-      vec3f(1.0, 0.0, 0.0)
-    );
-    let proj = raw_t.xyz - unflipped_n * dot(unflipped_n, raw_t.xyz);
-    let proj_len2 = dot(proj, proj);
-    let valid_t = proj_len2 > 1.0e-20;
-    let t_dir = select(fallback, proj * inverseSqrt(proj_len2), valid_t);
-    let t_w = select(1.0, raw_t.w, valid_t || has_authored_t);
-    let tangent_neg = select(t_w, -t_w, flip_n) < 0.0;
-    var flags8 = ${MICRO_VIS_ATTR_FLAG_VALID}u;
-    if ((inst_flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_RECEIVES_SHADOW}u; }
-    if ((inst_flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_MOTION_VALID}u; }
-    if (tangent_neg) { flags8 |= ${MICRO_VIS_ATTR_FLAG_TANGENT_NEG}u; }
-    if ((inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_DOUBLE_SIDED}u; }
-    if ((inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_WIND_ANIMATED}u; }
-    if ((inst_flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_HAS_IMPOSTOR}u; }
-    if ((inst_flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) { flags8 |= ${MICRO_VIS_ATTR_FLAG_ALPHA_TESTED}u; }
-    micro_attrs[local_idx].v1.z = micro_vis_oct_encode(t_dir);
-    micro_attrs[local_idx].v0.w = (inst_slot & 0x00ffffffu) | (flags8 << 24u);
-  }
-
-  // Phase 4: optional UV1 + vertexColor -> flush v3.
-  {
-    let cluster = hot_raster_cluster_read(&source_heap, desc_slot);
-    let t0 = tri_packed & 0xffu;
-    let t1 = (tri_packed >> 8u) & 0xffu;
-    let t2 = (tri_packed >> 16u) & 0xffu;
-    let wz = 1.0 - w_xy.x - w_xy.y;
-    let dxz = -dx_xy.x - dx_xy.y;
-    let dyz = -dy_xy.x - dy_xy.y;
-    var uv1_p = 0u;
-    var uv1_dx_p = 0u;
-    var uv1_dy_p = 0u;
+  // Optional UV1 + vertexColor (0 cluster/bank reads when absent).
+  var uv1_p = 0u;
+  var uv1_dx_p = 0u;
+  var uv1_dy_p = 0u;
+  var vc_p = 0xffffffffu;
+  if ((attr_mask & 48u) != 0u) {
     if ((attr_mask & 16u) != 0u) {
-      let u0 = resident_uv(cluster, t0, 1u);
-      let u1 = resident_uv(cluster, t1, 1u);
-      let u2 = resident_uv(cluster, t2, 1u);
-      uv1_p = micro_vis_pack_half2(u0 * w_xy.x + u1 * w_xy.y + u2 * wz);
-      uv1_dx_p = micro_vis_pack_half2(u0 * dx_xy.x + u1 * dx_xy.y + u2 * dxz);
-      uv1_dy_p = micro_vis_pack_half2(u0 * dy_xy.x + u1 * dy_xy.y + u2 * dyz);
+      let u1_0 = resident_uv(cluster, t0, 1u);
+      let u1_1 = resident_uv(cluster, t1, 1u);
+      let u1_2 = resident_uv(cluster, t2, 1u);
+      uv1_p = micro_vis_pack_half2(u1_0 * w.x + u1_1 * w.y + u1_2 * w.z);
+      uv1_dx_p = micro_vis_pack_half2(u1_0 * dx.x + u1_1 * dx.y + u1_2 * dx.z);
+      uv1_dy_p = micro_vis_pack_half2(u1_0 * dy.x + u1_1 * dy.y + u1_2 * dy.z);
     }
-    var vc_p = 0xffffffffu;
     if ((attr_mask & 32u) != 0u) {
       let c0 = resident_color(cluster, t0);
       let c1 = resident_color(cluster, t1);
       let c2 = resident_color(cluster, t2);
-      vc_p = pack4x8unorm(clamp(c0 * w_xy.x + c1 * w_xy.y + c2 * wz, vec4f(0.0), vec4f(1.0)));
+      vc_p = pack4x8unorm(clamp(c0 * w.x + c1 * w.y + c2 * w.z, vec4f(0.0), vec4f(1.0)));
     }
-    micro_attrs[local_idx].v3 = vec4u(uv1_p, uv1_dx_p, uv1_dy_p, vc_p);
   }
+
+  // Single coalesced 64-byte store (replaces 9 scattered 32-bit partial writes).
+  micro_attrs[local_idx] = MicroVisAttrRecord(
+    vec4u(bitcast<u32>(world_pos.x), bitcast<u32>(world_pos.y), bitcast<u32>(world_pos.z), (inst_slot & 0x00ffffffu) | (flags8 << 24u)),
+    vec4u(micro_vis_oct_encode(normal), geom_oct, micro_vis_oct_encode(t_dir), (hot_instance_material(inst) & 0xffffu) | ext_flags | (spec_aa_u8 << 24u)),
+    out_v2,
+    vec4u(uv1_p, uv1_dx_p, uv1_dy_p, vc_p)
+  );
 }
 `;
 

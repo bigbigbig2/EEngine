@@ -40,6 +40,7 @@ export function executionLayouts(_device: GPUDevice, _finalPixel: boolean) {
       { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
     ],
   };
   const scatterDescriptor: GPUBindGroupLayoutDescriptor = {
@@ -47,6 +48,7 @@ export function executionLayouts(_device: GPUDevice, _finalPixel: boolean) {
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
     ],
   };
 
@@ -103,6 +105,8 @@ export interface NativeExecutionBinsPlan {
   readonly microChunkCapacity: number;
   readonly microChunkCount: number;
   readonly microChunkTableOffset: number;
+  readonly scatterIndirectOffset: number;
+  readonly activeTilesOffset: number;
 }
 
 function uint(value: number, name: string, nonzero = false): void {
@@ -191,6 +195,8 @@ export function planNativeExecutionBins(
       microChunkCapacity: 0,
       microChunkCount: 0,
       microChunkTableOffset: 0,
+      scatterIndirectOffset: 0,
+      activeTilesOffset: 0,
     });
   }
   if (
@@ -213,9 +219,11 @@ export function planNativeExecutionBins(
   const microChunkTableOffset = metadataWords + pixels + binMapWords;
   const microChunkTableWords =
     microChunkCount > 0 ? microChunkCount * 4 + microChunkCount * bins * 8 : 0;
-  const queueWords = microChunkTableOffset + microChunkTableWords;
+  const scatterIndirectOffset = microChunkTableOffset + microChunkTableWords;
+  const activeTilesOffset = scatterIndirectOffset + 4;
+  const queueWords = activeTilesOffset + tileCapacity;
   uint(queueWords, "Queue word count", true);
-  const words = 4 + bins * 4;
+  const words = 4 + bins * 4 + 1;
   nativeExecutionDispatch(Math.ceil(pixels / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
   const maximum = Math.min(Number(limits.maxBufferSize), Number(limits.maxStorageBufferBindingSize));
   if (queueWords * 4 > maximum || words * 4 > maximum || bins * 8 > maximum) {
@@ -234,6 +242,8 @@ export function planNativeExecutionBins(
     microChunkCapacity,
     microChunkCount,
     microChunkTableOffset,
+    scatterIndirectOffset,
+    activeTilesOffset,
   });
 }
 
@@ -299,6 +309,7 @@ export class NativeExecutionBins {
   private finalizeGroup: GPUBindGroup | null = null;
   private scatterPipeline: GPUComputePipeline | null = null;
   private scatterGroup: GPUBindGroup | null = null;
+  private scatterIndirectBuf: GPUBuffer | null = null;
   private knownBins: GPUBuffer | null = null;
   private state: "preparing" | "ready" | "retiring" | "destroyed" = "preparing";
   private readonly width: number;
@@ -327,6 +338,11 @@ export class NativeExecutionBins {
     try {
       this.queue = this.buffer("queue", this.plan.queueBytes, storage | GPUBufferUsage.INDIRECT);
       this.scratch = this.buffer("scratch", this.plan.scratchBytes, storage);
+      this.scatterIndirectBuf = this.buffer(
+        "scatter indirect",
+        16,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.UNIFORM
+      );
       const known = new Uint32Array(this.bins.length * 2);
       this.bins.forEach((bin, index) => known.set([bin.programIndex, bin.bindingSet], index * 2));
       this.knownBins = this.buffer("known bins", known.byteLength, GPUBufferUsage.STORAGE, known);
@@ -343,7 +359,7 @@ export class NativeExecutionBins {
       const microMaskHi = this.bins.length > 64 ? 0xffffffff : (options.microBinMaskHi ?? 0) >>> 0;
       const settings = this.buffer(
         "finalize settings",
-        48,
+        64,
         GPUBufferUsage.UNIFORM,
         new Uint32Array([
           this.bins.length,
@@ -358,6 +374,10 @@ export class NativeExecutionBins {
           this.plan.microChunkTableOffset,
           microMaskLo,
           microMaskHi,
+          this.plan.scatterIndirectOffset,
+          this.plan.activeTilesOffset,
+          0,
+          0,
         ]),
       );
       this.finalizeGroup = this.bindGroups.create(device, {
@@ -367,6 +387,7 @@ export class NativeExecutionBins {
           { binding: 1, resource: { buffer: this.scratch } },
           { binding: 2, resource: { buffer: this.knownBins } },
           { binding: 3, resource: { buffer: this.queue } },
+          { binding: 4, resource: { buffer: this.scatterIndirectBuf } },
         ],
       });
       this.scatterGroup = this.bindGroups.create(device, {
@@ -375,6 +396,7 @@ export class NativeExecutionBins {
           { binding: 0, resource: { buffer: settings } },
           { binding: 1, resource: { buffer: this.scratch } },
           { binding: 2, resource: { buffer: this.queue } },
+          { binding: 3, resource: { buffer: this.scatterIndirectBuf } },
         ],
       });
       if (options.graphics !== undefined) {
@@ -542,7 +564,7 @@ export class NativeExecutionBins {
         metadataWords + this.plan.pixels,
         this.plan.pixels,
         this.plan.maxGroups,
-        0xffffffff,
+        this.plan.activeTilesOffset,
         instanceGeneration,
       ]);
       settings.unmap();
@@ -640,11 +662,7 @@ export class NativeExecutionBins {
     compactPass.dispatchWorkgroups(1, 1);
     compactPass.setPipeline(this.scatterPipeline!);
     compactPass.setBindGroup(0, this.scatterGroup!);
-    if (microDispatch !== undefined) {
-      compactPass.dispatchWorkgroupsIndirect(microDispatch.buffer, microDispatch.tilesOffset);
-    } else {
-      compactPass.dispatchWorkgroups(...this.plan.tiles);
-    }
+    compactPass.dispatchWorkgroupsIndirect(this.scatterIndirectBuf!, 0);
     compactPass.end();
   }
 

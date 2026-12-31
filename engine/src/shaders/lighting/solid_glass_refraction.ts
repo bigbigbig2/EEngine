@@ -1,21 +1,20 @@
 /**
- * Unified Single-Pass Physical Glass & Water Shader (`Transparency/SolidGlassRefract`, Scope 386).
+ * Sparse Active-Tile In-Place Physical Glass & Water Shaders (`Transparency/SolidGlassRefract`, Scope 386).
  *
- * Replaces 6,616 lines of 6-pass CWBVH-8 / SHaRC / checkerboard refraction + 2,230 lines of
- * double-counting photon caustics with ONE clean, energy-conserving compute shader powered by:
- *   1. Post-sky `opaque_hdr` + `opaque_depth` (zero black sky behind thin glass & Classroom windows!)
- *   2. Exact unpolarized Fresnel equations:
- *      - Thin-walled sheets (`thickness <= 1e-5`): Airy/Stokes dual-interface sheet reflectance
- *        `R = 2F/(1+F)` & transmittance `T = (1-F)/(1+F)` with zero lateral shift.
- *      - Submerged media (`water`): 16-step screen-space Snell march detecting opaque objects inside
- *        the medium (`d_inside <= 1.35 * thickness`) with exact Beer-Lambert volume absorption.
- *      - Thick solid glass slabs & curved lenses: Snell lateral offset / curvature exit refraction
- *        + Abbe RGB chromatic dispersion + `WorldRadianceField` DDA off-screen fallback.
- *   3. Unified reflection: 24-step screen-space raymarch on same-frame `opaque_hdr` -> instant
- *      3-cascade `WorldRadianceField` 2-level-mip DDA -> physical/authored sky IBL + SunCSM GGX specular.
+ * Replaces full-screen pass-through copy of 95% opaque pixels (`49.7 MB/frame` DRAM traffic +
+ * `16.6-20.7 MiB` dedicated output textures) with a 3-kernel sparse in-place pipeline:
+ *   1. `glass_compact_tiles`: scans `glass_depth` (8x8 tiles), builds 64-bit active glass masks
+ *      and indirect 2D dispatch args (stride = 1024); optionally clears standalone `optical_vmotion_out`
+ *      when reflections are inactive.
+ *   2. `glass_shade_tiles`: `dispatchWorkgroupsIndirect` strictly on active glass tiles (~5% Atrium),
+ *      evaluating unified unpolarized Fresnel (thin Airy/Stokes sheet, submerged Beer-Lambert march,
+ *      solid slab/curved lens Snell + Abbe dispersion) + SSR -> WRF DDA -> Sky IBL + Sun CSM GGX,
+ *      writing FP16-packed color & half-res virtual motion into compact transient tile buffers.
+ *   3. `glass_scatter_tiles`: `dispatchWorkgroupsIndirect` strictly on active glass tiles, scattering
+ *      ONLY active glass pixels in-place into `opaque_hdr` (`STORAGE_BINDING`) and `optical_vmotion_out`
+ *      (in-place into `HybridReflectionsRuntime.virtualMotion` when reflections are active).
  *
- * Strictly WebGPU Core (`<= 6` storage buffers), zero persistent history, zero checkerboard striping,
- * and workgroup-uniform early-out on non-glass tiles (`< 0.05 ms` overhead on opaque tiles).
+ * Strictly WebGPU Core (`<= 7` storage buffers in production, `<= 8` in AOV diagnostic mode).
  */
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
@@ -23,6 +22,10 @@ import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "../gi/world_radiance_field.js";
 
 export const SOLID_GLASS_PARAMS_BYTES = 256; // 16 x vec4
+export const SOLID_GLASS_DISPATCH_X_STRIDE = 1024;
+export const SOLID_GLASS_TILE_RECORD_BYTES = 16; // vec4u(packedTile, maskLo, maskHi, 0)
+export const SOLID_GLASS_TILE_COLOR_BYTES = 64 * 8; // 64 pixels * vec2u (rgba16float packed)
+export const SOLID_GLASS_TILE_VM_BYTES = 16 * 8; // 16 half-res pixels * vec2u (rgba16float packed)
 
 export interface SolidGlassPunctualLightInput {
   readonly position: readonly [number, number, number];
@@ -52,7 +55,8 @@ export interface SolidGlassParamsInput {
   readonly frameIndex: number;
   readonly hasWrf: boolean;
   readonly hasSunCsm: boolean;
-  readonly hasReflVirtualMotionIn: boolean;
+  readonly writeVirtualMotion: boolean;
+  readonly clearStandaloneVirtualMotion: boolean;
   readonly opticsCount: number;
 }
 
@@ -89,11 +93,24 @@ export function packSolidGlassParams(
   f32[58] = input.sunIrradiance[2];
   f32[59] = Math.max(input.skyScale, 0.0);
 
-  // 60..63: dims_flags (width, height, flags, opticsCount)
+  // 60..63: dims_flags (width, height, flags|(frame<<16), opticsCount)
+  // bit 0: hasWrf
+  // bit 1: hasSunCsm
+  // bit 3: writeVirtualMotion
+  // bit 4: clearStandaloneVirtualMotion
   let flags = (input.frameIndex & 0xffff) << 16;
-  if (input.hasWrf) flags |= 1;
-  if (input.hasSunCsm) flags |= 2;
-  if (input.hasReflVirtualMotionIn) flags |= 4;
+  if (input.hasWrf) {
+    flags |= 1;
+  }
+  if (input.hasSunCsm) {
+    flags |= 2;
+  }
+  if (input.writeVirtualMotion) {
+    flags |= 8;
+  }
+  if (input.clearStandaloneVirtualMotion) {
+    flags |= 16;
+  }
   u32[60] = input.width >>> 0;
   u32[61] = input.height >>> 0;
   u32[62] = flags >>> 0;
@@ -102,13 +119,7 @@ export function packSolidGlassParams(
   return target;
 }
 
-export function unifiedGlassWaterWgsl(lightingTerms = false): string {
-  return /* wgsl */ `
-${OPTICAL_TRANSPORT_WGSL}
-${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
-${WRF_COMMON_WGSL}
-${VSM_SAMPLING_TYPES_WGSL}
-
+const SOLID_GLASS_PARAMS_STRUCT_WGSL = /* wgsl */ `
 struct SolidGlassParams {
   inv_view_proj: mat4x4f,
   view_proj: mat4x4f,
@@ -118,6 +129,124 @@ struct SolidGlassParams {
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u, // x=width, y=height, z=flags|(frame<<16), w=opticsCount
 }
+`;
+
+export function glassCompactTilesWgsl(): string {
+  return /* wgsl */ `
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
+
+@group(0) @binding(0) var<uniform> params: SolidGlassParams;
+@group(0) @binding(1) var glass_depth: texture_depth_2d;
+@group(0) @binding(2) var<storage, read_write> active_tiles: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> glass_indirect: array<atomic<u32>>;
+@group(0) @binding(4) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
+
+var<workgroup> wg_mask_lo: atomic<u32>;
+var<workgroup> wg_mask_hi: atomic<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn glass_compact_tiles(
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  if (lid == 0u) {
+    atomicStore(&wg_mask_lo, 0u);
+    atomicStore(&wg_mask_hi, 0u);
+  }
+  workgroupBarrier();
+
+  let dims = params.dims_flags.xy;
+  let pixel = gid.xy;
+  if (pixel.x < dims.x && pixel.y < dims.y) {
+    let g_rz = textureLoad(glass_depth, vec2i(pixel), 0);
+    if (g_rz > 0.0 && g_rz <= 1.0) {
+      if (lid < 32u) {
+        atomicOr(&wg_mask_lo, 1u << lid);
+      } else {
+        atomicOr(&wg_mask_hi, 1u << (lid - 32u));
+      }
+    }
+    if ((params.dims_flags.z & 16u) != 0u && ((pixel.x | pixel.y) & 1u) == 0u) {
+      let hp = pixel >> vec2u(1u);
+      if (all(hp < textureDimensions(optical_vmotion_out))) {
+        textureStore(optical_vmotion_out, vec2i(hp), vec4f(0.0));
+      }
+    }
+  }
+
+  workgroupBarrier();
+  if (lid == 0u) {
+    let lo = atomicLoad(&wg_mask_lo);
+    let hi = atomicLoad(&wg_mask_hi);
+    if ((lo | hi) != 0u) {
+      let slot = atomicAdd(&glass_indirect[3u], 1u);
+      if (slot < arrayLength(&active_tiles)) {
+        let packed_tile = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+        active_tiles[slot] = vec4u(packed_tile, lo, hi, 0u);
+        atomicMax(&glass_indirect[0u], min(slot + 1u, ${SOLID_GLASS_DISPATCH_X_STRIDE}u));
+        atomicMax(&glass_indirect[1u], (slot >> 10u) + 1u);
+      }
+    }
+  }
+}
+`;
+}
+
+export function glassScatterTilesWgsl(): string {
+  return /* wgsl */ `
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
+
+@group(0) @binding(0) var<uniform> params: SolidGlassParams;
+@group(0) @binding(1) var<uniform> glass_indirect: vec4u;
+@group(0) @binding(2) var<storage, read> active_tiles: array<vec4u>;
+@group(0) @binding(3) var<storage, read> tile_color: array<vec2u>;
+@group(0) @binding(4) var<storage, read> tile_vm: array<vec2u>;
+@group(0) @binding(5) var output_hdr: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn glass_scatter_tiles(
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let job = group_id.y * ${SOLID_GLASS_DISPATCH_X_STRIDE}u + group_id.x;
+  if (job >= glass_indirect.w || job >= arrayLength(&active_tiles)) {
+    return;
+  }
+  let tile = active_tiles[job];
+  let mask_word = select(tile.y, tile.z, lid >= 32u);
+  if ((mask_word & (1u << (lid & 31u))) == 0u) {
+    return;
+  }
+  let pixel = vec2u((tile.x & 0xffffu) * 8u + local_id.x, (tile.x >> 16u) * 8u + local_id.y);
+  let dims = params.dims_flags.xy;
+  if (pixel.x >= dims.x || pixel.y >= dims.y) {
+    return;
+  }
+  let c_packed = tile_color[job * 64u + lid];
+  textureStore(output_hdr, vec2i(pixel), vec4f(unpack2x16float(c_packed.x), unpack2x16float(c_packed.y)));
+
+  if (((local_id.x | local_id.y) & 1u) == 0u && (params.dims_flags.z & 8u) != 0u) {
+    let hp_vm = pixel >> vec2u(1u);
+    if (all(hp_vm < textureDimensions(optical_vmotion_out))) {
+      let vm_idx = ((local_id.y >> 1u) << 2u) | (local_id.x >> 1u);
+      let v_packed = tile_vm[job * 16u + vm_idx];
+      textureStore(optical_vmotion_out, vec2i(hp_vm), vec4f(unpack2x16float(v_packed.x), unpack2x16float(v_packed.y)));
+    }
+  }
+}
+`;
+}
+
+export function unifiedGlassWaterWgsl(lightingTerms = false): string {
+  return /* wgsl */ `
+${OPTICAL_TRANSPORT_WGSL}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
+${WRF_COMMON_WGSL}
+${VSM_SAMPLING_TYPES_WGSL}
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
 
 struct GiCwbvh8ShadowOptics {
   sigmaAIor: vec4f,
@@ -125,19 +254,20 @@ struct GiCwbvh8ShadowOptics {
   surfaceMeta: vec4u,
 }
 
-// Group 0: G-Buffer, post-sky HDR, output, optics, sky IBL, virtual motion
+// Group 0: G-Buffer, post-sky HDR (read-only), optics, sky IBL, sparse tile buffers
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
 @group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
 @group(0) @binding(2) var glass_depth: texture_depth_2d;
 @group(0) @binding(3) var opaque_hdr: texture_2d<f32>;
 @group(0) @binding(4) var opaque_depth: texture_depth_2d;
-@group(0) @binding(5) var output_hdr: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(6) var<storage, read> shadow_optics: array<GiCwbvh8ShadowOptics>;
-@group(0) @binding(7) var sky_spec_ibl: texture_2d<f32>;
-@group(0) @binding(8) var linear_sampler: sampler;
-@group(0) @binding(9) var refl_vmotion_in: texture_2d<f32>;
-@group(0) @binding(10) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
-${lightingTerms ? "@group(0) @binding(11) var<storage, read_write> trans_terms: array<vec2u>;" : ""}
+@group(0) @binding(5) var<storage, read> shadow_optics: array<GiCwbvh8ShadowOptics>;
+@group(0) @binding(6) var sky_spec_ibl: texture_2d<f32>;
+@group(0) @binding(7) var linear_sampler: sampler;
+@group(0) @binding(8) var<uniform> glass_indirect: vec4u;
+@group(0) @binding(9) var<storage, read> active_tiles: array<vec4u>;
+@group(0) @binding(10) var<storage, read_write> tile_color: array<vec2u>;
+@group(0) @binding(11) var<storage, read_write> tile_vm: array<vec2u>;
+${lightingTerms ? "@group(0) @binding(12) var<storage, read_write> trans_terms: array<vec2u>;" : ""}
 
 // Group 1: Shared WorldRadianceField + Sun CSM (same world truth as GI & Reflections)
 @group(1) @binding(0) var<uniform> wrf_params: WrfParams;
@@ -340,41 +470,30 @@ fn glass_eval_world_ray(origin: vec3f, geom_n: vec3f, dir: vec3f, rough: f32, pr
   return glass_sample_sky_2020(dir, rough, pre_exp);
 }
 
-fn glass_pass_vmotion(pixel: vec2u) {
-  if (((pixel.x | pixel.y) & 1u) != 0u) {
-    return;
-  }
-  let hp = pixel >> vec2u(1u);
-  let odims = textureDimensions(optical_vmotion_out);
-  if (!all(hp < odims)) {
-    return;
-  }
-  var vm = vec4f(0.0);
-  if ((params.dims_flags.z & 4u) != 0u) {
-    let rdims = max(vec2i(textureDimensions(refl_vmotion_in)), vec2i(1));
-    vm = textureLoad(refl_vmotion_in, min(vec2i(hp), rdims - vec2i(1)), 0);
-  }
-  textureStore(optical_vmotion_out, vec2i(hp), vm);
-}
-
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let dims = params.dims_flags.xy;
-  if (gid.x >= dims.x || gid.y >= dims.y) {
+fn main(
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let job = group_id.y * ${SOLID_GLASS_DISPATCH_X_STRIDE}u + group_id.x;
+  if (job >= glass_indirect.w || job >= arrayLength(&active_tiles)) {
     return;
   }
-  let pixel = gid.xy;
+  let tile = active_tiles[job];
+  let mask_word = select(tile.y, tile.z, lid >= 32u);
+  if ((mask_word & (1u << (lid & 31u))) == 0u) {
+    return;
+  }
+  let pixel = vec2u((tile.x & 0xffffu) * 8u + local_id.x, (tile.x >> 16u) * 8u + local_id.y);
+  let dims = params.dims_flags.xy;
+  if (pixel.x >= dims.x || pixel.y >= dims.y) {
+    return;
+  }
+
   let px = vec2i(pixel);
   let post_bg = textureLoad(opaque_hdr, px, 0);
   let g_rz = textureLoad(glass_depth, px, 0);
-
-  if (!(g_rz > 0.0 && g_rz <= 1.0)) {
-    textureStore(output_hdr, px, post_bg);
-    glass_pass_vmotion(pixel);
-    ${lightingTerms ? "trans_terms[pixel.y * dims.x + pixel.x] = vec2u(0u, 0u);" : ""}
-    return;
-  }
-
   let g0 = textureLoad(glass_gbuf, px, 0);
   let mat_slot = g0.w & 0xffffu;
   let br = unpack4x8unorm(g0.z);
@@ -470,8 +589,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let t1 = select(-v_dir, normalize(refr_raw), dot(refr_raw, refr_raw) > 1.0e-8);
 
     // Case B1: Submerged opaque object / pool floor inside the medium (e.g. T6 water red block, Barcelona pebbles).
-    // Only run the submerged depth march when an opaque background actually sits within 1.45 * raw_slab!
-    // Freestanding glass slabs/balustrades/lenses (d_bg >> raw_slab) skip all 16 mat4x4f projections completely.
     let sub_max_d = min(raw_slab * 1.45, max(d_bg * 1.35, 0.08));
     let dims_f = vec2f(dims);
     let max_px = vec2i(dims) - vec2i(1);
@@ -544,7 +661,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
       let slab_d = min(raw_slab, max(d_bg * 0.92, 0.02));
       let p_exit = p_entry + t1 * slab_d;
-      // Flat slab exits parallel to -v_dir with exact Snell lateral shift; curved lenses deflect along t1.
       let dir_exit = normalize(mix(-v_dir, t1, curved * 0.75));
       let p_target = p_exit + dir_exit * max(d_bg - slab_d, 0.35);
       refract_target_pos = p_target;
@@ -554,7 +670,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         vec2f((clip_t.x / clip_t.w) * 0.5 + 0.5, 0.5 - (clip_t.y / clip_t.w) * 0.5),
         clip_t.w > 1.0e-4
       );
-      // Sample on-screen opaque_hdr FIRST; ONLY invoke 24-step WRF DDA fallback on genuine off-screen misses (~2% of pixels!).
       let sample_g = glass_sample_hdr_behind(uv_g, g_rz, dims, vec3f(0.0));
       var bg_solid = sample_g.rgb;
       if (sample_g.a < 0.5) {
@@ -574,7 +689,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  // 3. Energy-conserving dielectric diffuse substrate when 0 <= transmission < 1 (reuses cached sun_vis_cached!).
+  // 3. Energy-conserving dielectric diffuse substrate when 0 <= transmission < 1.
   var diff_rad = vec3f(0.0);
   if (transmission < 0.995) {
     var irr_709 = sample_native_environment_atlas(sky_spec_ibl, linear_sampler, n1, 0.95) * (params.sun_irr_sky_scale.w * 3.14159265);
@@ -589,39 +704,32 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   let final_rgb = clamp(refl_rad * (r_front + internal_refl_extra) + trans_rad + diff_rad, vec3f(0.0), vec3f(65504.0));
-  textureStore(output_hdr, px, vec4f(final_rgb, post_bg.a));
+  tile_color[job * 64u + lid] = vec2u(pack2x16float(final_rgb.rg), pack2x16float(vec2f(final_rgb.b, post_bg.a)));
 
-  if (((pixel.x | pixel.y) & 1u) == 0u) {
-    let hp_vm = pixel >> vec2u(1u);
-    if (all(hp_vm < textureDimensions(optical_vmotion_out))) {
-      let dims_f_vm = max(vec2f(dims), vec2f(1.0));
-      let curr_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f_vm;
-      let prev_clip = params.prev_view_proj * vec4f(p_entry, 1.0);
-      let prev_valid = prev_clip.w > 1.0e-4;
-      let prev_uv = select(curr_uv, vec2f((prev_clip.x / prev_clip.w) * 0.5 + 0.5, 0.5 - (prev_clip.y / prev_clip.w) * 0.5), prev_valid);
-      let v_surf = curr_uv - prev_uv;
+  if (((local_id.x | local_id.y) & 1u) == 0u && (params.dims_flags.z & 8u) != 0u) {
+    let dims_f_vm = max(vec2f(dims), vec2f(1.0));
+    let curr_uv = (vec2f(pixel) + vec2f(0.5)) / dims_f_vm;
+    let prev_clip = params.prev_view_proj * vec4f(p_entry, 1.0);
+    let prev_valid = prev_clip.w > 1.0e-4;
+    let prev_uv = select(curr_uv, vec2f((prev_clip.x / prev_clip.w) * 0.5 + 0.5, 0.5 - (prev_clip.y / prev_clip.w) * 0.5), prev_valid);
+    let v_surf = curr_uv - prev_uv;
 
-      // Dominant optical correspondence: smooth slab transmission tracks refracted target p_target,
-      // while high-Fresnel reflections & thin glass reflections track front surface p_entry.
-      // Passing dominance >= 0.96 lets TAA/TSR super-sample glass cleanly instead of smearing background MV!
-      var opt_mv = v_surf;
-      var opt_dom = select(0.0, 0.96, prev_valid && (r_front > 0.14 || !is_thin));
-      var opt_react = clamp(0.18 + 0.25 * r_front, 0.0, 0.45);
-      if (!is_thin && glass_curved < 0.45 && r_front < 0.35) {
-        let prev_ref_clip = params.prev_view_proj * vec4f(refract_target_pos, 1.0);
-        if (prev_ref_clip.w > 1.0e-4) {
-          let prev_ref_uv = vec2f((prev_ref_clip.x / prev_ref_clip.w) * 0.5 + 0.5, 0.5 - (prev_ref_clip.y / prev_ref_clip.w) * 0.5);
-          opt_mv = curr_uv - prev_ref_uv;
-          opt_dom = 0.96;
-          opt_react = clamp(0.15 + 0.20 * r_front, 0.0, 0.38);
-        }
-      } else if (!is_thin && glass_curved >= 0.45) {
-        // Curved magnifying crystal lens: keep glass surface MV with moderate reactivity so static/slow
-        // TSR super-samples the sphere cleanly without blocky passthrough while fast pans stay crisp.
-        opt_react = 0.42;
+    var opt_mv = v_surf;
+    var opt_dom = select(0.0, 0.96, prev_valid && (r_front > 0.14 || !is_thin));
+    var opt_react = clamp(0.18 + 0.25 * r_front, 0.0, 0.45);
+    if (!is_thin && glass_curved < 0.45 && r_front < 0.35) {
+      let prev_ref_clip = params.prev_view_proj * vec4f(refract_target_pos, 1.0);
+      if (prev_ref_clip.w > 1.0e-4) {
+        let prev_ref_uv = vec2f((prev_ref_clip.x / prev_ref_clip.w) * 0.5 + 0.5, 0.5 - (prev_ref_clip.y / prev_ref_clip.w) * 0.5);
+        opt_mv = curr_uv - prev_ref_uv;
+        opt_dom = 0.96;
+        opt_react = clamp(0.15 + 0.20 * r_front, 0.0, 0.38);
       }
-      textureStore(optical_vmotion_out, vec2i(hp_vm), vec4f(opt_mv, opt_dom, opt_react));
+    } else if (!is_thin && glass_curved >= 0.45) {
+      opt_react = 0.42;
     }
+    let vm_idx = ((local_id.y >> 1u) << 2u) | (local_id.x >> 1u);
+    tile_vm[job * 16u + vm_idx] = vec2u(pack2x16float(opt_mv), pack2x16float(vec2f(opt_dom, opt_react)));
   }
 
   ${

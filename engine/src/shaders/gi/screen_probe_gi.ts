@@ -220,35 +220,44 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
     vec2u(4u, 12u),
     vec2u(12u, 12u)
   );
-  var cands: array<ScreenProbeGeometry, 5>;
+  // Scalar depth median selection: inspect ONLY the 5 scalar reverse-Z depths first (0 spills,
+  // 5x fewer mat4 unprojects & G-Buffer loads), then reconstruct surface geometry once for the winner.
+  var candZ: array<f32, 5>;
+  var zSum = 0.0;
   var validCnt = 0u;
+  var singleIdx = 0u;
   for (var k = 0u; k < 5u; k++) {
     let candPx = min(basePx + offs[k], dims - vec2u(1u));
-    let surf = sp_read_surface_pixel(candPx, dims);
-    if (surf.normalValid.w > 0.5) {
-      cands[validCnt] = surf;
+    let z = textureLoad(sp_depth, vec2i(candPx), 0);
+    if (z > 0.0 && z <= 1.0) {
+      candZ[k] = z;
+      zSum += z;
       validCnt += 1u;
+      singleIdx = k;
+    } else {
+      candZ[k] = -1.0;
     }
   }
   var chosen: ScreenProbeGeometry;
   if (validCnt == 1u) {
-    chosen = cands[0];
+    let winPx = min(basePx + offs[singleIdx], dims - vec2u(1u));
+    chosen = sp_read_surface_pixel(winPx, dims);
   } else if (validCnt > 1u) {
-    var dSum = 0.0;
-    for (var k = 0u; k < validCnt; k++) {
-      dSum += cands[k].positionDepth.w;
-    }
-    let dMean = dSum / f32(validCnt);
-    var bestIdx = 0u;
+    let zMean = zSum / f32(validCnt);
+    var bestIdx = singleIdx;
     var bestErr = 1.0e30;
-    for (var k = 0u; k < validCnt; k++) {
-      let err = abs(cands[k].positionDepth.w - dMean);
-      if (err < bestErr) {
-        bestErr = err;
-        bestIdx = k;
+    for (var k = 0u; k < 5u; k++) {
+      let z = candZ[k];
+      if (z > 0.0) {
+        let err = abs(z - zMean);
+        if (err < bestErr) {
+          bestErr = err;
+          bestIdx = k;
+        }
       }
     }
-    chosen = cands[bestIdx];
+    let winPx = min(basePx + offs[bestIdx], dims - vec2u(1u));
+    chosen = sp_read_surface_pixel(winPx, dims);
   }
   let pIdx = gid.y * probeDims.x + gid.x;
   out_probes[pIdx] = chosen;

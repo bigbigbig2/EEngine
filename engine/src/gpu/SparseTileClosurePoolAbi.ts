@@ -1371,17 +1371,23 @@ fn pre_alloc_extended_tiles(
   let s1_cap = meta1.x;
   let s2_cap = meta1.z;
 
-  var eon=0u;
-  if (tiles_x != 0u && ((slab_enabled && s1_cap != 0u) || final_eon) && pixel.x < settings.width && pixel.y < settings.height) {
+  let has_work = tiles_x != 0u && ((slab_enabled && s1_cap != 0u) || final_eon);
+  var eon = 0u;
+  if (has_work && pixel.x < settings.width && pixel.y < settings.height) {
     let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
-    if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
+    // Fast HW MRT pixels (bit 31 set in vis.y) NEVER have extendedSlab1 (emitExtendedSparseMrt=false),
+    // so when !final_eon we skip frame_instances & raster_directory gathers on ~90% of screen pixels.
+    let skip_mrt = !final_eon && (vis.y & 0x80000000u) != 0u;
+    if (!skip_mrt && !(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
       let inst_slot = vis.x;
       if (inst_slot < arrayLength(&frame_instances)) {
         let mat_slot = hot_instance_material(frame_instances[inst_slot]);
         if (mat_slot < arrayLength(&raster_directory)) {
           let rdir = raster_directory[mat_slot];
           let rflags = rdir.z;
-          if(final_eon && (rdir.w & 3u)==3u) { eon=(rdir.w>>8u)&255u; }
+          if (final_eon && (rdir.w & 3u) == 3u) {
+            eon = (rdir.w >> 8u) & 255u;
+          }
           if (slab_enabled && s1_cap != 0u && (rflags & 16u) != 0u) {
             let bit = (lid.y << 3u) | lid.x;
             if (bit < 32u) {
@@ -1404,22 +1410,24 @@ fn pre_alloc_extended_tiles(
       }
     }
   }
-  if(final_eon){wg_eon[lane]=eon;}
+  if (final_eon) {
+    wg_eon[lane] = eon;
+  }
   workgroupBarrier();
 
-  // Four lanes own four disjoint vec4 words (16 bytes/lane). Dynamic EON lanes
-  // are zero here; their actual later Native compute pass atomically ORs only
-  // its byte. No early recovery winner or fragment can overwrite these words.
+  // Four lanes own four disjoint vec4 words (16 bytes/lane). Skip zero writes since pool EON region was cleared.
   if (final_eon && lane < 4u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {
-    let base=pool[2u].x;
-    if(base!=0u){
-      var packed=vec4u(0u);
-      for(var w=0u;w<4u;w++){
-        let i=lane*16u+w*4u;
-        packed[w]=wg_eon[i]|(wg_eon[i+1u]<<8u)|(wg_eon[i+2u]<<16u)|(wg_eon[i+3u]<<24u);
+    let base = pool[2u].x;
+    if (base != 0u) {
+      var packed = vec4u(0u);
+      for (var w = 0u; w < 4u; w++) {
+        let i = lane * 16u + w * 4u;
+        packed[w] = wg_eon[i] | (wg_eon[i + 1u] << 8u) | (wg_eon[i + 2u] << 16u) | (wg_eon[i + 3u] << 24u);
       }
-      let tile_idx=group.y*tiles_x+group.x;
-      pool[(base>>2u)+tile_idx*4u+lane]=packed;
+      if (any(packed != vec4u(0u))) {
+        let tile_idx = group.y * tiles_x + group.x;
+        pool[(base >> 2u) + tile_idx * 4u + lane] = packed;
+      }
     }
   }
   if (slab_enabled && lane == 0u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {

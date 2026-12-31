@@ -5862,9 +5862,14 @@ export class Renderer {
           });
         }
       }
+      // Only bump static casterRevision when static geometry, materials, or visibility change.
+      // Rigid dynamic transform motion (patchResult.transformCount > 0, e.g. Atrium pendulum)
+      // already publishes movingWorldBounds to UnifiedShadowSystem so static cascades/spotlights
+      // outside the moving AABB remain cached instead of re-rasterizing every frame.
       if (
         coverageChanged ||
-        (patchResult !== null && patchResult.dirtyInstanceCount > 0)
+        (patchResult !== null &&
+          (patchResult.staticCount > 0 || patchResult.materialCount > 0 || patchResult.visibilityCount > 0))
       ) {
         const previousCasterRevision = world.casterRevision;
         if (previousCasterRevision >= 0xfffffffe) {

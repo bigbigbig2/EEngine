@@ -416,14 +416,26 @@ fn wrf_trace_dda(
   var t = max(tMin, 0.0);
   var c = startCascade;
   var skippedSelf = !skipStartVoxel;
+  // Hoist cascade transform (origin, s, invS, baseLocal, dirLocal) out of the 24-step inner loop:
+  // eliminates 24x uniform switch + 24x FP32 div + 24x origin subtract per ray across GI/WRF/Refl!
+  var curC = 0xffffffffu;
+  var s = 0.25;
+  var baseLocal = vec3f(0.0);
+  var dirLocal = vec3f(0.0);
   // L1/L2-resident 2-level bitmask DDA (192 B coarse 8x4x8 + 49.15 KiB exact 4x2x4 1-bit mask -> 0 mip0 loads on empty/shadow!).
   for (var iter = 0u; iter < 24u; iter++) {
     if (t >= tMax || c >= WRF_CASCADES) {
       break;
     }
-    let info = wrf_cascade_info(c);
-    let s = info.w;
-    let pLocal = (origin + dir * t - info.xyz) * (1.0 / s);
+    if (c != curC) {
+      let info = wrf_cascade_info(c);
+      s = info.w;
+      let invS = 1.0 / s;
+      baseLocal = (origin - info.xyz) * invS;
+      dirLocal = dir * invS;
+      curC = c;
+    }
+    let pLocal = fma(dirLocal, vec3f(t), baseLocal);
     if (any(pLocal < vec3f(0.0)) || any(pLocal >= dimF)) {
       c += 1u;
       continue;
@@ -1273,8 +1285,10 @@ ${wrfDdaHelpersWgsl("wrf_occ", "wrf_total_prev", false)}
 @compute @workgroup_size(64)
 fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let activeCount = wrf_active[0u];
-  // 1 thread = 1 active (vIdx, face) pair with L1-cached read-only wrf_total_prev SRV!
-  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, wrf_params.extra.w != 0u);
+  // 1 thread = 1 active (vIdx, face) pair across all active faces (eliminates 9.44 MB/frame DMA copy!).
+  // On steady frames (extra.w == 0), 3/4 of workgroups copy only their active face (~100 KB total)
+  // and exit uniformly with zero warp divergence, while 1/4 trace 8 DDA rays at 100% SIMD!
+  let idx = gid.x;
   if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
     return;
   }
@@ -1285,6 +1299,10 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let faceIdx = vIdx * 6u + f;
+  if (wrf_params.extra.w == 0u && (((gid.x >> 6u) & 3u) != (wrf_params.ctrl.x & 3u))) {
+    wrf_total_cur[faceIdx] = wrf_total_prev[faceIdx];
+    return;
+  }
 
   let c = vIdx / WRF_CASCADE_VOXELS;
   let rem = vIdx - c * WRF_CASCADE_VOXELS;

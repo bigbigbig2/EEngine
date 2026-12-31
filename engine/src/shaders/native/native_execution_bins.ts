@@ -205,17 +205,21 @@ fn classify(
   }
   let is_uniform = workgroupUniformLoad(&uniform_mixed) == 0u;
   if (is_uniform) {
-    // 4-byte uniform/empty tile header (bit 31 = 1, bit 30 = 0): skips 124B bin_map write & 256-word LDS clear on 85-99% of tiles!
+    // 4-byte uniform tile header (bit 31 = 1, bit 30 = 0): empty/MRT tiles skip bin_map write & scatter dispatch!
     if (lane == 0u) {
       let u_bin = min(result.x, 0x7fffu);
-      let u_prim = select(0u, 0x8000u, u_bin != 0x7fffu && atomicLoad(&primitive_mixed) == 0u);
-      queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u] =
-        0x80000000u | u_prim | u_bin;
       if (u_bin != 0x7fffu) {
+        let u_prim = select(0u, 0x8000u, atomicLoad(&primitive_mixed) == 0u);
+        queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u] =
+          0x80000000u | u_prim | u_bin;
         atomicAdd(&scratch[4u + u_bin], 1u);
         atomicAdd(&scratch[2u], 1u);
         if (u_prim != 0u) {
           atomicAdd(&scratch[3u], 1u);
+        }
+        let active_slot = atomicAdd(&scratch[4u + settings.bins * 4u], 1u);
+        if (active_slot < settings.tile_capacity) {
+          queue[settings.reserved0 + active_slot] = tile;
         }
       }
     }
@@ -233,11 +237,21 @@ fn classify(
       queue[base + 2u] = atomicLoad(&partial_mask_hi);
       atomicAdd(&scratch[4u + u_bin], 1u);
       atomicAdd(&scratch[2u], 1u);
+      let active_slot = atomicAdd(&scratch[4u + settings.bins * 4u], 1u);
+      if (active_slot < settings.tile_capacity) {
+        queue[settings.reserved0 + active_slot] = tile;
+      }
     }
     return;
   }
 
   // Mixed tile only: write full 128B u16 per-lane bin_map (bit 31 of word 0 is always 0 since b1 <= 0x7fff) & zero hash LDS.
+  if (lane == 0u) {
+    let active_slot = atomicAdd(&scratch[4u + settings.bins * 4u], 1u);
+    if (active_slot < settings.tile_capacity) {
+      queue[settings.reserved0 + active_slot] = tile;
+    }
+  }
   if ((lane & 1u) == 0u) {
     let b0 = min(tile_keys[lane], 0x7fffu);
     let b1 = min(tile_keys[lane + 1u], 0x7fffu);
@@ -297,11 +311,16 @@ struct FinalizeSettings {
   chunk_table_offset: u32,
   micro_mask_lo: u32,
   micro_mask_hi: u32,
+  scatter_indirect_offset: u32,
+  active_tiles_offset: u32,
+  reserved_fin0: u32,
+  reserved_fin1: u32,
 }
 @group(0) @binding(0) var<uniform> settings: FinalizeSettings;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;
 @group(0) @binding(2) var<storage, read> known_bins: array<vec2u>;
 @group(0) @binding(3) var<storage, read_write> queue: array<u32>;
+@group(0) @binding(4) var<storage, read_write> scatter_indirect: array<u32>;
 var<workgroup> scan: array<u32, 64>;
 var<workgroup> running_total: u32;
 var<workgroup> micro_total: u32;
@@ -427,6 +446,15 @@ fn finalize(@builtin(local_invocation_index) lane: u32) {
       queue[base + 3u] = c_count;
     }
   }
+  if (lane == 0u) {
+    let active_tiles = min(scratch[4u + settings.bins * 4u], settings.tile_capacity);
+    let sx = min(active_tiles, settings.max_groups);
+    let sy = select(0u, (active_tiles + max(sx, 1u) - 1u) / max(sx, 1u), active_tiles != 0u);
+    scatter_indirect[0u] = sx;
+    scatter_indirect[1u] = sy;
+    scatter_indirect[2u] = select(0u, 1u, active_tiles != 0u);
+    scatter_indirect[3u] = active_tiles;
+  }
 }
 `;
 
@@ -444,10 +472,16 @@ struct ScatterSettings {
   chunk_table_offset: u32,
   reserved0: u32,
   reserved1: u32,
+  scatter_indirect_offset: u32,
+  active_tiles_offset: u32,
+  reserved_sc0: u32,
+  reserved_sc1: u32,
 }
 @group(0) @binding(0) var<uniform> settings: ScatterSettings;
 @group(0) @binding(1) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> queue: array<u32>;
+@group(0) @binding(3) var<uniform> scatter_indirect: vec4u;
+var<workgroup> wg_tile: u32;
 var<workgroup> wg_word0: u32;
 var<workgroup> wg_mask_lo: u32;
 var<workgroup> wg_mask_hi: u32;
@@ -462,22 +496,32 @@ fn scatter(
   @builtin(num_workgroups) groups: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let tile = group.y * groups.x + group.x;
-  if (tile >= settings.tile_capacity) {
+  let job = group.y * groups.x + group.x;
+  if (job >= scatter_indirect.w) {
     return;
   }
-  let tile_map_base = settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u;
   if (lane == 0u) {
-    wg_word0 = queue[tile_map_base];
-    if ((wg_word0 & 0xc0000000u) == 0xc0000000u) {
-      wg_mask_lo = queue[tile_map_base + 1u];
-      wg_mask_hi = queue[tile_map_base + 2u];
-    } else {
-      wg_mask_lo = 0xffffffffu;
-      wg_mask_hi = 0xffffffffu;
+    var tile_id = 0xffffffffu;
+    var w0_val = 0x80007fffu;
+    let t = queue[settings.active_tiles_offset + job];
+    if (t < settings.tile_capacity) {
+      tile_id = t;
+      let tbase = settings.bin_map_offset + t * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u;
+      w0_val = queue[tbase];
+      if ((w0_val & 0xc0000000u) == 0xc0000000u) {
+        wg_mask_lo = queue[tbase + 1u];
+        wg_mask_hi = queue[tbase + 2u];
+      } else {
+        wg_mask_lo = 0xffffffffu;
+        wg_mask_hi = 0xffffffffu;
+      }
     }
+    wg_tile = tile_id;
+    wg_word0 = w0_val;
   }
   let w0 = workgroupUniformLoad(&wg_word0);
+  let tile = wg_tile;
+  let tile_map_base = settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u;
   if ((w0 & 0x80000000u) != 0u) {
     let u_bin = w0 & 0x7fffu;
     if (u_bin == 0x7fffu) {

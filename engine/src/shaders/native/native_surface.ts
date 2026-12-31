@@ -2335,7 +2335,21 @@ export function nativeSurfaceWgsl(
           throw new Error(`MicroVisAttr does not support Native Surface geometry kind ${kind}`);
       }
     });
-    const microSource = /* wgsl */ `
+    const surfaceWeather = profile.surfaceWeather !== false;
+    const hasStaticClosureOutputs =
+      program.outputs._eeClosureDistribution !== undefined ||
+      foliageOptics ||
+      surfaceWeather ||
+      profile.reflectionF90 === true ||
+      program.outputs.emissive !== undefined ||
+      program.outputs.coatWeight !== undefined ||
+      program.outputs.translucencyWeight !== undefined ||
+      program.outputs.thinFilmWeight !== undefined ||
+      program.outputs.fuzzWeight !== undefined ||
+      program.outputs.anisotropyStrength !== undefined ||
+      program.outputs.f82Tint !== undefined ||
+      program.outputs.diffuseRoughness !== undefined;
+  const microSource = /* wgsl */ `
 // Card G.2: Decoupled MicroVisAttr Material Shading Kernel (0 V5 geometry frontend, 0 LDS).
 ${foliageOptics ? `${GPU_INSTANCE_RECORD_WGSL}\n${GPU_FRAME_INSTANCE_WGSL}` : ""}
 ${MICRO_VIS_ATTR_READ_WGSL}
@@ -2366,7 +2380,7 @@ struct MicroWorkProxy {
   instance_slot: u32,
 }
 ${microLighting}
-${SPARSE_CLOSURE_POOL_WRITE_WGSL}
+${hasStaticClosureOutputs ? SPARSE_CLOSURE_POOL_WRITE_WGSL : ""}
 ${FINAL_PIXEL_DIRECTORY_WGSL}
 struct NativeSurfaceSettings {
   source: vec4u,
@@ -2384,8 +2398,12 @@ ${foliageOptics ? "@group(0) @binding(4) var<storage, read> frame_instances: arr
 @group(0) @binding(${OPAQUE_DEFERRED_RT0_BINDING}) var deferred_rt0: texture_storage_2d<${OPAQUE_DEFERRED_RT0_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT1_BINDING}) var deferred_rt1: texture_storage_2d<${OPAQUE_DEFERRED_RT1_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
-@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
-@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
+${
+  hasStaticClosureOutputs
+    ? `@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
+@group(0) @binding(${OPAQUE_DEFERRED_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;`
+    : ""
+}
 ${foliageOptics ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 @group(0) @binding(18) var mip_safety: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> native_publication: array<u32>;
@@ -2396,7 +2414,7 @@ ${nativePublicationCachedConstantAccessors("native_publication")}
 ${program.virtualTextures ? VIRTUAL_TEXTURE_TILE_FEEDBACK_WGSL : ""}
 ${evaluatorSource}
 
-var<workgroup> wg_cl_uniform_tile: u32;
+${hasStaticClosureOutputs ? "var<workgroup> wg_cl_uniform_tile: u32;" : ""}
 
 @compute @workgroup_size(64)
 fn main(
@@ -2414,10 +2432,14 @@ fn main(
   let packed_xy = select(0x4000u, native_tiles[queue_start + work_index], in_work);
   let lane_empty = (packed_xy & 0x4000u) != 0u;
   let pixel = vec2u(packed_xy & 0x3fffu, (packed_xy >> 16u) & 0x3fffu);
-  if (lane == 0u) {
+  ${
+    hasStaticClosureOutputs
+      ? `if (lane == 0u) {
     wg_cl_uniform_tile = select(0u, 1u, (packed_xy & 0x8000u) != 0u && (wg_base + 64u) <= ov_count);
   }
-  let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;
+  let cl_uniform_tile = workgroupUniformLoad(&wg_cl_uniform_tile) != 0u;`
+      : ""
+  }
   var cl_eon=0u;
   var cl_f90_tail=0u;
   var cl_has1 = false;
@@ -2468,7 +2490,11 @@ ${microMaterial}
       }
     }
   }
-  closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u,cl_f90_tail);
+  ${
+    hasStaticClosureOutputs
+      ? "closure_pool_emit_workgroup(lane, cl_uniform_tile, pixel, cl_has1, cl_has2, cl_tflags, cl_s1, cl_s2, cl_eon, route.w==0u,cl_f90_tail);"
+      : ""
+  }
 }
 `;
     return nativeSurfaceVtProbeWgsl(microSource, profile.vtProbe);

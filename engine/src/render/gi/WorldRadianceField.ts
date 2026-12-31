@@ -828,10 +828,6 @@ export class WorldRadianceField {
     for (let sweep = 0; sweep < sweeps; sweep++) {
       const prevSlot: 0 | 1 = this.ping;
       const curSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;
-      if (!fullDirectBounce) {
-        // Fast DMA preserve of unchanged 3/4 faces so wrf_propagate_bounce only dispatches 1/4 active faces with L1-cached SRV!
-        command.copyBufferToBuffer(this.totalBufs[prevSlot], 0, this.totalBufs[curSlot], 0, this.directBuf.size);
-      }
       const alpha = doBootstrap ? 1.0 : 0.30;
       this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
       const propG0 = this.bindGroups.create(this.device, {
@@ -850,7 +846,8 @@ export class WorldRadianceField {
       pass.setPipeline(propEntry.pipeline);
       pass.setBindGroup(0, propG0);
       pass.setBindGroup(GI_WORLD_ENVIRONMENT_BINDINGS.group, envG2);
-      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
+      // Always dispatch full active-face list (0-byte DMA copy; 3/4 workgroups copy active faces only & exit uniformly).
+      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, 0);
       pass.end();
       this.ping = curSlot;
     }
