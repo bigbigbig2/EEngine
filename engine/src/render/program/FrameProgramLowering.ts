@@ -1904,25 +1904,7 @@ function compileSceneGraph(
             : null;
         const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
         const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
-        const giWf = f.gi?.owner.reflectionWorldFallback ?? null;
-        const fogSpatial=f.fog.froxelEnabled?f.gi?.owner.currentFogSpatialField(command)??null:null;
-        const giCoupling =
-          fogSpatial!==null&&giWf !== null && f.environment.ibl !== null
-            ? {
-                coarseTable: fogSpatial.tracingResources.coarseTable,
-                coarseAtlasView: fogSpatial.tracingResources.coarseAtlasView,
-                window: fogSpatial.tracingResources.window,
-                sharcKeys: giWf.surfaceCache.lookupResources.keys,
-                sharcLife: giWf.surfaceCache.lookupResources.life,
-                sharcGeometry: giWf.surfaceCache.lookupResources.geometry,
-                sharcMaterial: giWf.surfaceCache.lookupResources.material,
-                sharcIndirect: giWf.surfaceCache.lookupResources.indirect,
-                sharcLocal: giWf.surfaceCache.lookupResources.local,
-                sharcSun: giWf.surfaceCache.lookupResources.sun,
-                sharcWorldUniform: giWf.surfaceCache.lookupResources.worldUniform,
-                skyCloudShBuffer: f.environment.ibl.shBuffer
-              }
-            : undefined;
+        const giCoupling = undefined;
         let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
         let fogAlphaResolve:
           | {
@@ -2377,14 +2359,7 @@ function compileSceneGraph(
                   ? {
                       octFiltered: texture(giOctFiltered),
                       probeGeometry: resources.get(giProbeGeom) as GPUBuffer,
-                      worldFallback: frame.gi.owner.reflectionWorldFallback
-                        ? {
-                            ...frame.gi.owner.reflectionWorldFallback,
-                            shadowQuery: resolveInlineQuery(frame),
-                            physical: frame.gi.input.physical,
-                            authoredEnvironment: frame.gi.input.authoredEnvironment
-                          }
-                        : null
+                      worldFallback: null
                     }
                   : null,
               worldQuery: (() => {
@@ -3501,17 +3476,7 @@ function compileSceneGraph(
                 analyticOnly: f.fog.pureAnalyticHeight
               }
             : null;
-        const sharcLookup = f.gi?.owner.reflectionWorldFallback?.surfaceCache.lookupResources ?? null;
-        const sharcInputs =
-          sharcLookup !== null
-            ? {
-                keys: sharcLookup.keys,
-                life: sharcLookup.life,
-                geometry: sharcLookup.geometry,
-                indirect: sharcLookup.indirect,
-                worldUniform: sharcLookup.worldUniform
-              }
-            : null;
+        const sharcInputs = null;
         const encoded =
           f.solidGlassRefractionOwner?.encode({
             command,

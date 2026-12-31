@@ -16,8 +16,26 @@ import {
   giCompactDirtyBoxesLinear,
   type GiDirtyBox, type GiDirtyShadowSource,
 } from "./GiDynamicClassifier.js";
-import { giWorldSdfPageCoord, giWorldSdfRingSlot, type GiWorldSdfPageCoord } from "./GiWorldSdf.js";
 import { captureAmortizationOff, captureOverrideState } from "../../devtools/CaptureOverrides.js";
+
+type GiWorldSdfPageCoord = readonly [number, number, number];
+
+function giWorldSdfPageCoord(
+  worldPosition: readonly [number, number, number],
+  _level: number
+): GiWorldSdfPageCoord {
+  const span = Math.fround(0.5 * 7);
+  return [
+    Math.floor(worldPosition[0] / span),
+    Math.floor(worldPosition[1] / span),
+    Math.floor(worldPosition[2] / span),
+  ];
+}
+
+function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): number {
+  const wrap = (v: number) => ((v % dim) + dim) % dim;
+  return (wrap(coord[2]) * dim + wrap(coord[1])) * dim + wrap(coord[0]);
+}
 
 /** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.5 m = 3.5 m). */
 export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.5 * 7);

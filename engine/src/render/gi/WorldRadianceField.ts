@@ -1,0 +1,747 @@
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import {
+  PipelineCompilationPriority,
+  PipelineCompilationQueue,
+  lazyPipelineShaderModule,
+} from "../../gpu/PipelineCompilationQueue.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
+import {
+  WRF_CASCADES,
+  WRF_DIM_X,
+  WRF_DIM_Y,
+  WRF_DIM_Z,
+  WRF_FACES,
+  WRF_MAX_ACTIVE_VOXELS,
+  WRF_OCC_ARENA_WORDS,
+  WRF_PARAMS_BYTES,
+  WRF_TOTAL_MIP1,
+  WRF_TOTAL_MIP2,
+  WRF_TOTAL_VOXELS,
+  WRF_VOXEL_SIZES,
+  wrfBuildMipsAndCompactWgsl,
+  wrfInjectDirectWgsl,
+  wrfInjectGbufWgsl,
+  wrfPropagateBounceWgsl,
+  wrfVoxelizeWgsl,
+} from "../../shaders/gi/world_radiance_field.js";
+import type { GiLightGridResources } from "./GiLightGrid.js";
+import type { GiSceneQuery } from "./GiSceneQuery.js";
+
+export interface WrfStepInput {
+  readonly query: GiSceneQuery;
+  readonly referenceCamera: readonly [number, number, number];
+  readonly referenceForward?: readonly [number, number, number];
+  readonly sunDirection: readonly [number, number, number];
+  readonly sunIrradiance: readonly [number, number, number];
+  readonly physical: PhysicalEnvironmentView | null;
+  readonly authoredEnvironment: GPUTextureView | null;
+  readonly lightGrid: GiLightGridResources;
+  readonly lightCount: number;
+  readonly frameIndex: number;
+  readonly forceRevoxelize: boolean;
+  readonly revoxelizeNearOnly?: boolean;
+  readonly forceBootstrap: boolean;
+  readonly gbuf?: {
+    readonly camera: GPUBuffer;
+    readonly depth: GPUTexture;
+    readonly rt0: GPUTexture;
+    readonly rt2: GPUTexture;
+    readonly width: number;
+    readonly height: number;
+    readonly frameIndex: number;
+  };
+}
+
+export interface WrfReadResources {
+  readonly params: GPUBuffer;
+  readonly occArena: GPUBuffer;
+  readonly totalRadiance: GPUBuffer;
+}
+
+interface WrfSharedPipelines {
+  readonly voxelize: GPUComputePipeline;
+  readonly voxelizeG0: GPUBindGroupLayout;
+  readonly voxelizeG1: GPUBindGroupLayout;
+  readonly buildMip1: GPUComputePipeline;
+  readonly buildMip2: GPUComputePipeline;
+  readonly compactActive: GPUComputePipeline;
+  readonly finalizeArgs: GPUComputePipeline;
+  readonly mipCompactG0: GPUBindGroupLayout;
+  readonly injectGbuf: GPUComputePipeline;
+  readonly injectGbufG0: GPUBindGroupLayout;
+  readonly injectDirect: GPUComputePipeline;
+  readonly injectDirectG0: GPUBindGroupLayout;
+  readonly injectDirectG1: GPUBindGroupLayout;
+}
+
+interface WrfVoxelizeEntry {
+  readonly pipeline: GPUComputePipeline;
+  readonly g0: GPUBindGroupLayout;
+  readonly g1: GPUBindGroupLayout;
+}
+
+interface WrfPropagateEntry {
+  readonly pipeline: GPUComputePipeline;
+  readonly g0: GPUBindGroupLayout;
+  readonly g2: GPUBindGroupLayout;
+}
+
+const sharedPipelinesCache = new WeakMap<GPUDevice, Promise<WrfSharedPipelines>>();
+const voxelizeWpoCache = new WeakMap<GPUDevice, Promise<WrfVoxelizeEntry>>();
+const propagateCache = new WeakMap<GPUDevice, Map<boolean, Promise<WrfPropagateEntry>>>();
+
+function compileSharedPipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<WrfSharedPipelines> {
+  let pending = sharedPipelinesCache.get(device);
+  if (pending === undefined) {
+    const queue = PipelineCompilationQueue.forDevice(device);
+    const voxMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/voxelize",
+      code: wrfVoxelizeWgsl(false),
+    }));
+    const mipMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/mips-compact",
+      code: wrfBuildMipsAndCompactWgsl(),
+    }));
+    const gbufMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/inject-gbuf",
+      code: wrfInjectGbufWgsl(),
+    }));
+    const dirMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/inject-direct",
+      code: wrfInjectDirectWgsl(),
+    }));
+    const mipCompactG0 = device.createBindGroupLayout({
+      label: "WRF/mipCompactG0",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      ],
+    });
+    const mipCompactLayout = device.createPipelineLayout({
+      label: "WRF/mipCompactLayout",
+      bindGroupLayouts: [mipCompactG0],
+    });
+    const run = (
+      label: string,
+      mod: () => GPUShaderModule,
+      entryPoint: string,
+      layout: "auto" | GPUPipelineLayout = "auto"
+    ) =>
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label,
+            layout,
+            compute: { module: mod(), entryPoint },
+          }),
+        label,
+        priority
+      );
+    pending = Promise.all([
+      run("WRF/voxelize", voxMod, "wrf_voxelize"),
+      run("WRF/buildMip1", mipMod, "wrf_build_mip1", mipCompactLayout),
+      run("WRF/buildMip2", mipMod, "wrf_build_mip2", mipCompactLayout),
+      run("WRF/compactActive", mipMod, "wrf_compact_active", mipCompactLayout),
+      run("WRF/finalizeArgs", mipMod, "wrf_finalize_active_args", mipCompactLayout),
+      run("WRF/injectGbuf", gbufMod, "wrf_inject_gbuf"),
+      run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
+    ]).then(([voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
+      voxelize,
+      voxelizeG0: voxelize.getBindGroupLayout(0),
+      voxelizeG1: voxelize.getBindGroupLayout(1),
+      buildMip1,
+      buildMip2,
+      compactActive,
+      finalizeArgs,
+      mipCompactG0,
+      injectGbuf,
+      injectGbufG0: injectGbuf.getBindGroupLayout(0),
+      injectDirect,
+      injectDirectG0: injectDirect.getBindGroupLayout(0),
+      injectDirectG1: injectDirect.getBindGroupLayout(1),
+    }));
+    sharedPipelinesCache.set(device, pending);
+    void pending.catch(() => {
+      sharedPipelinesCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileVoxelizeWpoPipeline(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<WrfVoxelizeEntry> {
+  let pending = voxelizeWpoCache.get(device);
+  if (pending === undefined) {
+    const queue = PipelineCompilationQueue.forDevice(device);
+    const mod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/voxelize/wpo",
+      code: wrfVoxelizeWgsl(true),
+    }));
+    pending = queue
+      .run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "WRF/voxelize/wpo",
+            layout: "auto",
+            compute: { module: mod(), entryPoint: "wrf_voxelize" },
+          }),
+        "WRF/voxelize/wpo",
+        priority
+      )
+      .then((pipeline) => ({
+        pipeline,
+        g0: pipeline.getBindGroupLayout(0),
+        g1: pipeline.getBindGroupLayout(1),
+      }));
+    voxelizeWpoCache.set(device, pending);
+    void pending.catch(() => {
+      voxelizeWpoCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compilePropagatePipeline(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<WrfPropagateEntry> {
+  let byMode = propagateCache.get(device);
+  if (byMode === undefined) {
+    byMode = new Map();
+    propagateCache.set(device, byMode);
+  }
+  let pending = byMode.get(physical);
+  if (pending === undefined) {
+    const queue = PipelineCompilationQueue.forDevice(device);
+    const mod = lazyPipelineShaderModule(device, () => ({
+      label: `WRF/propagate/${physical ? "phys" : "auth"}`,
+      code: wrfPropagateBounceWgsl(physical),
+    }));
+    pending = queue
+      .run(
+        () =>
+          device.createComputePipelineAsync({
+            label: `WRF/propagate/${physical ? "phys" : "auth"}`,
+            layout: "auto",
+            compute: { module: mod(), entryPoint: "wrf_propagate_bounce" },
+          }),
+        `WRF/propagate/${physical ? "phys" : "auth"}`,
+        priority
+      )
+      .then((pipeline) => ({
+        pipeline,
+        g0: pipeline.getBindGroupLayout(0),
+        g2: pipeline.getBindGroupLayout(GI_WORLD_ENVIRONMENT_BINDINGS.group),
+      }));
+    byMode.set(physical, pending);
+    void pending.catch(() => {
+      byMode!.delete(physical);
+    });
+  }
+  return pending;
+}
+
+const ZERO_ACTIVE_ARGS = new Uint32Array([0, 1, 1, 0]);
+
+/**
+ * Unified 3-Cascade 6-Face World Radiance Field GPU owner.
+ * Consumed by ScreenProbeGi (Cutover 1) and shared with Reflections & Glass (Cutover 3).
+ */
+export class WorldRadianceField {
+  private readonly handles: ResourceHandle[] = [];
+  private readonly bindGroups = new GpuBindGroupCache(64);
+  private readonly paramsData = new ArrayBuffer(WRF_PARAMS_BYTES);
+  private readonly paramsF32 = new Float32Array(this.paramsData);
+  private readonly paramsU32 = new Uint32Array(this.paramsData);
+
+  private readonly paramsBuf: GPUBuffer;
+  private readonly occArenaBuf: GPUBuffer;
+  private readonly albedoBuf: GPUBuffer;
+  private readonly emissiveBuf: GPUBuffer;
+  private readonly directBuf: GPUBuffer;
+  private readonly totalBufs: readonly [GPUBuffer, GPUBuffer];
+  private readonly activeVoxelsBuf: GPUBuffer;
+  private readonly activeArgsBuf: GPUBuffer;
+  private readonly dummyEnvTex: GPUTexture;
+  private readonly dummyEnvView: GPUTextureView;
+
+  private shared: WrfSharedPipelines | null = null;
+  private voxelizeWpo: WrfVoxelizeEntry | null = null;
+  private voxelizeWpoPending = false;
+  private readonly propagate = new Map<boolean, WrfPropagateEntry>();
+  private readonly propagatePending = new Set<boolean>();
+
+  private readonly cascadeOriginVoxel: [number, number, number][] = [
+    [Number.NaN, Number.NaN, Number.NaN],
+    [Number.NaN, Number.NaN, Number.NaN],
+    [Number.NaN, Number.NaN, Number.NaN],
+  ];
+  private ping: 0 | 1 = 0;
+  private voxelizedOnce = false;
+  private bootstrapped = false;
+  private stepsCount = 0;
+  private stopped = false;
+
+  private constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+      const buf = device.createBuffer({ label, size, usage });
+      if (accounting) {
+        this.handles.push(
+          accounting.created({ kind: "buffer", category: "resident", owner: "GI/WRF", label, bytes: size }, buf)
+        );
+      }
+      return buf;
+    };
+
+    this.paramsBuf = alloc("WRF/params", WRF_PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.occArenaBuf = alloc("WRF/occArena", WRF_OCC_ARENA_WORDS * 4, rw);
+    this.albedoBuf = alloc("WRF/albedo", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.emissiveBuf = alloc("WRF/emissive", WRF_TOTAL_VOXELS * 4, rw);
+    this.directBuf = alloc("WRF/direct", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.totalBufs = [
+      alloc("WRF/totalA", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw),
+      alloc("WRF/totalB", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw),
+    ];
+    this.activeVoxelsBuf = alloc("WRF/activeVoxels", (WRF_MAX_ACTIVE_VOXELS + 1) * 4, rw);
+    this.activeArgsBuf = alloc(
+      "WRF/activeArgs",
+      16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    );
+
+    this.dummyEnvTex = device.createTexture({
+      label: "WRF/dummyEnv",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.dummyEnvView = this.dummyEnvTex.createView();
+    if (accounting) {
+      this.handles.push(
+        accounting.created(
+          { kind: "texture", category: "resident", owner: "GI/WRF", label: "WRF/dummyEnv", bytes: 8 },
+          this.dummyEnvTex
+        )
+      );
+    }
+  }
+
+  static prewarm(
+    device: GPUDevice,
+    physical: boolean,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return Promise.all([
+      compileSharedPipelines(device, priority),
+      compilePropagatePipeline(device, physical, priority),
+    ]).then(() => undefined);
+  }
+
+  static async create(
+    device: GPUDevice,
+    accounting: ResourceAccounting | undefined,
+    initialPhysical: boolean,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<WorldRadianceField> {
+    const owner = new WorldRadianceField(device, accounting);
+    const [shared, prop] = await Promise.all([
+      compileSharedPipelines(device, priority),
+      compilePropagatePipeline(device, initialPhysical, priority),
+    ]);
+    owner.shared = shared;
+    owner.propagate.set(initialPhysical, prop);
+    return owner;
+  }
+
+  ensureMode(physical: boolean): void {
+    if (this.stopped || this.propagate.has(physical) || this.propagatePending.has(physical)) {
+      return;
+    }
+    this.propagatePending.add(physical);
+    void compilePropagatePipeline(this.device, physical, PipelineCompilationPriority.Normal)
+      .then((entry) => {
+        if (!this.stopped) {
+          this.propagate.set(physical, entry);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.propagatePending.delete(physical);
+      });
+  }
+
+  isReadyFor(physical: boolean): boolean {
+    return !this.stopped && this.shared !== null && this.propagate.has(physical);
+  }
+
+  get ready(): boolean {
+    return !this.stopped && this.shared !== null;
+  }
+
+  get steps(): number {
+    return this.stepsCount;
+  }
+
+  get byteLength(): number {
+    return (
+      WRF_PARAMS_BYTES +
+      WRF_OCC_ARENA_WORDS * 4 +
+      WRF_TOTAL_VOXELS * WRF_FACES * 4 * 4 +
+      WRF_TOTAL_VOXELS * 4 +
+      (WRF_MAX_ACTIVE_VOXELS + 1) * 4 +
+      16
+    );
+  }
+
+  get readResources(): WrfReadResources {
+    return {
+      params: this.paramsBuf,
+      occArena: this.occArenaBuf,
+      totalRadiance: this.totalBufs[this.ping],
+    };
+  }
+
+  requestFullReset(): void {
+    this.voxelizedOnce = false;
+    this.bootstrapped = false;
+    for (let c = 0; c < WRF_CASCADES; c++) {
+      this.cascadeOriginVoxel[c] = [Number.NaN, Number.NaN, Number.NaN];
+    }
+  }
+
+  private writeParams(
+    command: GPUCommandContext,
+    input: WrfStepInput,
+    bounceAlpha: number,
+    bouncePassIdx: number,
+    activeCascade: number,
+    fullUpdate: boolean
+  ): void {
+    this.paramsF32.fill(0);
+    for (let c = 0; c < WRF_CASCADES; c++) {
+      const s = WRF_VOXEL_SIZES[c]!;
+      const orig = this.cascadeOriginVoxel[c]!;
+      this.paramsF32[c * 4 + 0] = orig[0] * s;
+      this.paramsF32[c * 4 + 1] = orig[1] * s;
+      this.paramsF32[c * 4 + 2] = orig[2] * s;
+      this.paramsF32[c * 4 + 3] = s;
+    }
+    const hasSun =
+      input.sunIrradiance[0] > 1e-5 || input.sunIrradiance[1] > 1e-5 || input.sunIrradiance[2] > 1e-5;
+    this.paramsF32[12] = input.sunDirection[0];
+    this.paramsF32[13] = input.sunDirection[1];
+    this.paramsF32[14] = input.sunDirection[2];
+    this.paramsF32[15] = hasSun ? 1.0 : 0.0;
+
+    this.paramsF32[16] = input.sunIrradiance[0];
+    this.paramsF32[17] = input.sunIrradiance[1];
+    this.paramsF32[18] = input.sunIrradiance[2];
+    this.paramsF32[19] = bounceAlpha;
+
+    this.paramsF32[20] = input.referenceCamera[0];
+    this.paramsF32[21] = input.referenceCamera[1];
+    this.paramsF32[22] = input.referenceCamera[2];
+    this.paramsF32[23] = 1.0;
+
+    this.paramsU32[24] = input.frameIndex >>> 0;
+    this.paramsU32[25] = bouncePassIdx >>> 0;
+    this.paramsU32[26] = activeCascade >>> 0;
+    this.paramsU32[27] = input.lightCount >>> 0;
+
+    this.paramsU32[28] = (input.gbuf?.width ?? 0) >>> 0;
+    this.paramsU32[29] = (input.gbuf?.height ?? 0) >>> 0;
+    this.paramsU32[30] = (input.gbuf?.frameIndex ?? 0) >>> 0;
+    this.paramsU32[31] = fullUpdate ? 1 : 0;
+
+    command.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, WRF_PARAMS_BYTES);
+  }
+
+  step(command: GPUCommandContext, input: WrfStepInput): boolean {
+    if (this.stopped || this.shared === null) {
+      return false;
+    }
+    const physical = input.physical !== null;
+    const propEntry = this.propagate.get(physical);
+    if (propEntry === undefined) {
+      this.ensureMode(physical);
+      return false;
+    }
+    const query = input.query;
+    if (!query.shadowInlineReady) {
+      return false;
+    }
+
+    // 1. Determine which cascades need voxelization.
+    // Cascade 0 (0.25 m, +-8 m) stays camera-centered (0 revoxelize on any 360 deg rotation).
+    // Cascade 1 (0.75 m, 48x24x48 m) shifts forward +12 m along horizontal view direction on a coarse
+    // 16-voxel (12 m) snap grid so distant hero buildings (e.g. Barcelona pavilion @ 25 m) stay inside
+    // crisp 0.75 m C1 instead of collapsing into 2.25 m C2, with 0 revoxelize on +-8 deg yaw motion!
+    const fwd = input.referenceForward;
+    const hLen = fwd !== undefined ? Math.hypot(fwd[0], fwd[2]) : 0;
+    const fx = hLen > 1e-4 ? fwd![0] / hLen : 0;
+    const fz = hLen > 1e-4 ? fwd![2] / hLen : 0;
+    const dirtyCascades: number[] = [];
+    for (let c = 0; c < WRF_CASCADES; c++) {
+      const s = WRF_VOXEL_SIZES[c]!;
+      const snap = c === 1 ? 12 : c === 2 ? 8 : 4;
+      const fwdBias = c === 1 ? 16.0 : 0.0;
+      const cx = input.referenceCamera[0] + fx * fwdBias;
+      const cy = input.referenceCamera[1];
+      const cz = input.referenceCamera[2] + fz * fwdBias;
+      const prev = this.cascadeOriginVoxel[c]!;
+      const hasPrev = this.voxelizedOnce && !input.forceRevoxelize && Number.isFinite(prev[0]);
+      // Schmitt-trigger hysteresis deadband: only shift cascade anchor when desired center moves
+      // more than 0.85 * snap * s from the current cascade center -> 0 boundary chatter during yaw/pan!
+      let needShift = !hasPrev;
+      if (hasPrev) {
+        const curCenterX = (prev[0] + (WRF_DIM_X >> 1)) * s;
+        const curCenterY = (prev[1] + (WRF_DIM_Y >> 1)) * s;
+        const curCenterZ = (prev[2] + (WRF_DIM_Z >> 1)) * s;
+        const deadband = 0.85 * snap * s;
+        needShift =
+          Math.abs(cx - curCenterX) > deadband ||
+          Math.abs(cy - curCenterY) > deadband ||
+          Math.abs(cz - curCenterZ) > deadband;
+      }
+      if (needShift || (c === 0 && input.revoxelizeNearOnly === true)) {
+        const nx = Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1);
+        const ny = Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1);
+        const nz = Math.round(cz / (snap * s)) * snap - (WRF_DIM_Z >> 1);
+        this.cascadeOriginVoxel[c] = [nx, ny, nz];
+        dirtyCascades.push(c);
+      }
+    }
+
+    const needRevoxelize = dirtyCascades.length > 0;
+    const doBootstrap = !this.bootstrapped || input.forceBootstrap || (!this.voxelizedOnce && needRevoxelize);
+    const fullDirectBounce = doBootstrap || needRevoxelize;
+
+    // 2. Voxelize dirty cascade(s) using coherent 6-axis Core8 triangle rays.
+    if (needRevoxelize) {
+      query.ensureTopLevelBuilt(command);
+      const wantWpo = query.hasWindGeometry === true;
+      if (wantWpo && this.voxelizeWpo === null && !this.voxelizeWpoPending) {
+        this.voxelizeWpoPending = true;
+        void compileVoxelizeWpoPipeline(this.device)
+          .then((entry) => {
+            if (!this.stopped) {
+              this.voxelizeWpo = entry;
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            this.voxelizeWpoPending = false;
+          });
+      }
+      const useWpo = wantWpo && this.voxelizeWpo !== null;
+      const voxPipeline = useWpo ? this.voxelizeWpo!.pipeline : this.shared.voxelize;
+      const voxG0Layout = useWpo ? this.voxelizeWpo!.g0 : this.shared.voxelizeG0;
+      const voxG1Layout = useWpo ? this.voxelizeWpo!.g1 : this.shared.voxelizeG1;
+      const voxG1 = query.encodeInlineCore8ShadowGroup(command, voxG1Layout, { smoothNormals: false });
+      if (voxG1 === null) {
+        return false;
+      }
+      const voxG0 = this.bindGroups.create(this.device, {
+        layout: voxG0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuf } },
+          { binding: 1, resource: { buffer: this.occArenaBuf } },
+          { binding: 2, resource: { buffer: this.albedoBuf } },
+          { binding: 3, resource: { buffer: this.emissiveBuf } },
+        ],
+      });
+      for (const c of dirtyCascades) {
+        const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
+        const occBytes = (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
+        const emBytes = occBytes;
+        command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
+        command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
+        this.writeParams(command, input, 1.0, 0, c, true);
+        const pass = beginNativeComputePass(command, 316, { label: `WRF/voxelize c${c}` });
+        pass.setPipeline(voxPipeline);
+        pass.setBindGroup(0, voxG0);
+        pass.setBindGroup(1, voxG1);
+        pass.dispatchWorkgroups(16384 / 64);
+        pass.end();
+      }
+
+      // Build occupancy mips + compact active voxels.
+      command.writeBuffer(
+        this.activeArgsBuf,
+        0,
+        ZERO_ACTIVE_ARGS.buffer,
+        ZERO_ACTIVE_ARGS.byteOffset,
+        ZERO_ACTIVE_ARGS.byteLength
+      );
+      const mipG0 = this.bindGroups.create(this.device, {
+        layout: this.shared.mipCompactG0,
+        entries: [
+          { binding: 0, resource: { buffer: this.occArenaBuf } },
+          { binding: 1, resource: { buffer: this.activeVoxelsBuf } },
+          { binding: 2, resource: { buffer: this.activeArgsBuf } },
+        ],
+      });
+      const mipPass = beginNativeComputePass(command, 316, { label: "WRF/mips & compact" });
+      mipPass.setBindGroup(0, mipG0);
+      mipPass.setPipeline(this.shared.buildMip1);
+      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MIP1 / 64));
+      mipPass.setPipeline(this.shared.buildMip2);
+      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MIP2 / 64));
+      mipPass.setPipeline(this.shared.compactActive);
+      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_VOXELS / 64));
+      mipPass.setPipeline(this.shared.finalizeArgs);
+      mipPass.dispatchWorkgroups(1);
+      mipPass.end();
+      this.voxelizedOnce = true;
+    }
+
+    // 3. Lightweight screen G-Buffer albedo refinement (exact textured albedo on visible surfaces).
+    if (input.gbuf !== undefined && input.gbuf.width > 0 && input.gbuf.height > 0) {
+      this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
+      const gbufG0 = this.bindGroups.create(this.device, {
+        layout: this.shared.injectGbufG0,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuf } },
+          { binding: 1, resource: { buffer: input.gbuf.camera } },
+          { binding: 2, resource: input.gbuf.depth.createView({ aspect: "depth-only" }) },
+          { binding: 3, resource: input.gbuf.rt0.createView() },
+          { binding: 4, resource: input.gbuf.rt2.createView() },
+          { binding: 5, resource: { buffer: this.occArenaBuf } },
+          { binding: 6, resource: { buffer: this.albedoBuf } },
+        ],
+      });
+      const pass = beginNativeComputePass(command, 318, { label: "WRF/inject gbuf albedo" });
+      pass.setPipeline(this.shared.injectGbuf);
+      pass.setBindGroup(0, gbufG0);
+      pass.dispatchWorkgroups(
+        Math.ceil(Math.ceil(input.gbuf.width / 4) / 8),
+        Math.ceil(Math.ceil(input.gbuf.height / 4) / 8)
+      );
+      pass.end();
+    }
+
+    // 4. Direct Sun + Local + Emissive injection (instant F0, zero PENDING deadlock!).
+    this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
+    const dirG0 = this.bindGroups.create(this.device, {
+      layout: this.shared.injectDirectG0,
+      entries: [
+        { binding: 0, resource: { buffer: this.paramsBuf } },
+        { binding: 1, resource: { buffer: this.occArenaBuf } },
+        { binding: 2, resource: { buffer: this.albedoBuf } },
+        { binding: 3, resource: { buffer: this.emissiveBuf } },
+        { binding: 4, resource: { buffer: this.activeVoxelsBuf } },
+        { binding: 5, resource: { buffer: this.directBuf } },
+      ],
+    });
+    const dirG1 = this.bindGroups.create(this.device, {
+      layout: this.shared.injectDirectG1,
+      entries: [
+        { binding: 0, resource: { buffer: input.lightGrid.uniform } },
+        { binding: 1, resource: { buffer: input.lightGrid.records } },
+        { binding: 2, resource: { buffer: input.lightGrid.gridData } },
+      ],
+    });
+    const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
+    dirPass.setPipeline(this.shared.injectDirect);
+    dirPass.setBindGroup(0, dirG0);
+    dirPass.setBindGroup(1, dirG1);
+    dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, 0);
+    dirPass.end();
+
+    if (doBootstrap) {
+      // Seed TotalPrev = Direct on Frame 0 so Bounce 1 immediately sees exact direct light everywhere!
+      command.copyBufferToBuffer(this.directBuf, 0, this.totalBufs[this.ping], 0, this.directBuf.size);
+    }
+
+    // 5. Multi-Bounce propagation (3 sweeps on F0/bootstrap -> instant 3-bounce GI; 1 sweep steady!).
+    const B = GI_WORLD_ENVIRONMENT_BINDINGS;
+    const envEntries: GPUBindGroupEntry[] =
+      physical && input.physical !== null
+        ? [
+            {
+              binding: B.environment,
+              resource:
+                input.physical.ibl !== null && input.physical.ibl.hasDynamicSkyContent
+                  ? input.physical.ibl.views.skyCloudField
+                  : this.dummyEnvView,
+            },
+            { binding: B.atmosphere, resource: { buffer: input.physical.parameters } },
+            { binding: B.transmittance, resource: input.physical.luts.views.transmittance },
+            { binding: B.skyView, resource: input.physical.luts.views.worldSkyView },
+            { binding: B.atmosphereSampler, resource: input.physical.luts.sampler },
+          ]
+        : [{ binding: B.environment, resource: input.authoredEnvironment ?? this.dummyEnvView }];
+    const envG2 = this.bindGroups.create(this.device, {
+      layout: propEntry.g2,
+      entries: envEntries,
+    });
+
+    const sweeps = doBootstrap ? 3 : 1;
+    for (let sweep = 0; sweep < sweeps; sweep++) {
+      const prevSlot: 0 | 1 = this.ping;
+      const curSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;
+      const alpha = doBootstrap ? 1.0 : 0.30;
+      this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
+      const propG0 = this.bindGroups.create(this.device, {
+        layout: propEntry.g0,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuf } },
+          { binding: 1, resource: { buffer: this.occArenaBuf } },
+          { binding: 2, resource: { buffer: this.albedoBuf } },
+          { binding: 3, resource: { buffer: this.activeVoxelsBuf } },
+          { binding: 4, resource: { buffer: this.directBuf } },
+          { binding: 5, resource: { buffer: this.totalBufs[prevSlot] } },
+          { binding: 6, resource: { buffer: this.totalBufs[curSlot] } },
+        ],
+      });
+      const pass = beginNativeComputePass(command, 318, { label: `WRF/propagate bounce ${sweep}` });
+      pass.setPipeline(propEntry.pipeline);
+      pass.setBindGroup(0, propG0);
+      pass.setBindGroup(GI_WORLD_ENVIRONMENT_BINDINGS.group, envG2);
+      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, 0);
+      pass.end();
+      this.ping = curSlot;
+    }
+
+    this.bootstrapped = true;
+    this.stepsCount++;
+    return true;
+  }
+
+  async retire(): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
+    this.stopped = true;
+    this.paramsBuf.destroy();
+    this.occArenaBuf.destroy();
+    this.albedoBuf.destroy();
+    this.emissiveBuf.destroy();
+    this.directBuf.destroy();
+    this.totalBufs[0].destroy();
+    this.totalBufs[1].destroy();
+    this.activeVoxelsBuf.destroy();
+    this.activeArgsBuf.destroy();
+    this.dummyEnvTex.destroy();
+    if (this.accounting) {
+      for (const h of this.handles) {
+        this.accounting.destroyed(h);
+      }
+    }
+  }
+}

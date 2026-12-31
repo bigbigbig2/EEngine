@@ -301,8 +301,85 @@ function nativeMaterialLightingRecord(
         f0:glossy as [number,number,number],roughness,independentKind:kind,exactConstant:true,
         ...(glossy.some(v=>v>0)?{independentTransport}: {})})};
     }
-    // Keep legacy coefficients only for explicitly unresolved later-card
-    // ray consumers; code 3 denies their use as a certified R3 source value.
+    // Evaluate mean linear diffuse/glossy reflectance from the compiled closure graph so world-space
+    // GI/reflection summaries (WRF) receive real albedo instead of [0, 0, 0] on bumped/textured Blender shaders.
+    const stdParams = standardAppearanceParameters(matObj);
+    const memo = new Map<number, number>();
+    const rangeMid = (r: { readonly low: number; readonly high: number } | undefined, fallback: number): number => {
+      if (r !== undefined && Number.isFinite(r.low) && Number.isFinite(r.high) && r.low >= -100 && r.high <= 100) {
+        return 0.5 * (r.low + r.high);
+      }
+      return fallback;
+    };
+    const evalInst = (idx: number, depth = 0): number => {
+      const cached = memo.get(idx);
+      if (cached !== undefined) return cached;
+      if (depth > 24) return 0.5;
+      const inst = source.graph.instructions[idx];
+      if (!inst) return 0;
+      let val = 0;
+      if (inst.kind === "constant") {
+        val = Number.isFinite(inst.value) ? inst.value! : 0;
+      } else if (inst.kind === "parameter") {
+        const pv =
+          (inst.parameter !== undefined ? matObj.appearance_inputs.get(inst.parameter)?.[inst.channel ?? 0] : undefined) ??
+          (inst.parameter !== undefined ? stdParams.get(inst.parameter) : undefined) ??
+          inst.value;
+        val = Number.isFinite(pv) ? pv! : 0;
+      } else if (inst.kind === "product" || inst.kind === "normal-product") {
+        const pr = inst.product !== undefined ? source.graph.productReads?.[inst.product] : undefined;
+        const cv = pr?.field.constant;
+        const numCv = typeof cv === "number" ? cv : Array.isArray(cv) ? cv[inst.channel ?? 0] : undefined;
+        val = numCv !== undefined && Number.isFinite(numCv) ? numCv : rangeMid(inst.range, 0.45);
+      } else if (inst.kind === "texture") {
+        val = rangeMid(inst.range, 0.45);
+      } else if (inst.kind === "input") {
+        val = rangeMid(inst.range, 0.5);
+      } else if (inst.kind === "operation") {
+        const a0 = inst.args[0] !== undefined ? evalInst(inst.args[0], depth + 1) : 0;
+        const a1 = inst.args[1] !== undefined ? evalInst(inst.args[1], depth + 1) : 0;
+        const a2 = inst.args[2] !== undefined ? evalInst(inst.args[2], depth + 1) : 0;
+        switch (inst.op) {
+          case "add": val = a0 + a1; break;
+          case "subtract": val = a0 - a1; break;
+          case "multiply": val = a0 * a1; break;
+          case "divide": val = Math.abs(a1) > 1e-6 ? a0 / a1 : 0; break;
+          case "mix": val = a0 + (a1 - a0) * Math.max(0, Math.min(1, a2)); break;
+          case "min": val = Math.min(a0, a1); break;
+          case "max": val = Math.max(a0, a1); break;
+          case "clamp": val = Math.max(a1, Math.min(a2, a0)); break;
+          case "pow": val = a0 > 0 ? Math.pow(a0, a1) : 0; break;
+          case "sqrt": val = a0 > 0 ? Math.sqrt(a0) : 0; break;
+          case "abs": val = Math.abs(a0); break;
+          case "source-srgb": val = a0 <= 0.04045 ? a0 / 12.92 : Math.pow((a0 + 0.055) / 1.055, 2.4); break;
+          default: val = rangeMid(inst.range, a0); break;
+        }
+      }
+      if (!Number.isFinite(val)) val = 0;
+      memo.set(idx, val);
+      return val;
+    };
+    const evalRgb = (key: string): [number, number, number] | null => {
+      const refs = source.graph.outputs[key];
+      if (!refs || refs.length < 3) return null;
+      return [
+        Math.max(0, Math.min(1, evalInst(refs[0]!))),
+        Math.max(0, Math.min(1, evalInst(refs[1]!))),
+        Math.max(0, Math.min(1, evalInst(refs[2]!))),
+      ];
+    };
+    const estDiff = evalRgb("_eeClosureDiffuse");
+    const estGloss = evalRgb("_eeClosureGlossy");
+    if (estDiff !== null) {
+      effAlbR = estDiff[0];
+      effAlbG = estDiff[1];
+      effAlbB = estDiff[2];
+    }
+    if (estGloss !== null && estDiff !== null) {
+      effAlbR = Math.min(1, effAlbR + estGloss[0] * 0.5);
+      effAlbG = Math.min(1, effAlbG + estGloss[1] * 0.5);
+      effAlbB = Math.min(1, effAlbB + estGloss[2] * 0.5);
+    }
   }
   const surfaceSummary = Object.freeze({
     albedo: [effAlbR, effAlbG, effAlbB] as const,

@@ -2167,9 +2167,6 @@ export class EngineAgentBridge {
             if (typeof giState.resetDiagnosticState === "function") {
               giState.resetDiagnosticState();
               giCacheCleared = true;
-            } else if (giState.surfaceCache) {
-              giState.surfaceCache.requestDiagnosticClear();
-              giCacheCleared = true;
             }
           }
         }

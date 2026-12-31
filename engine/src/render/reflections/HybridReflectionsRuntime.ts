@@ -47,7 +47,18 @@ import type { FogFrame } from "../environment/FogView.js";
 import type { GiLightGrid } from "../gi/GiLightGrid.js";
 import type { GiSceneMaterials } from "../gi/GiSceneMaterials.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
-import type { GiSurfaceCache } from "../gi/GiSurfaceCache.js";
+interface LegacySharcSurfaceCacheRef {
+  readonly lookupResources: {
+    readonly keys: GPUBuffer;
+    readonly life: GPUBuffer;
+    readonly geometry: GPUBuffer;
+    readonly material: GPUBuffer;
+    readonly indirect: GPUBuffer;
+    readonly local: GPUBuffer;
+    readonly sun: GPUBuffer;
+    readonly worldUniform: GPUBuffer;
+  };
+}
 import { loadSssrNoiseTables } from "./SssrNoiseData.js";
 import {
   planSssrCapacity,
@@ -149,7 +160,7 @@ export interface HybridReflectionsFrameInput {
     readonly octFiltered: GPUTexture;
     readonly probeGeometry: GPUBuffer;
     readonly worldFallback?: {
-      readonly surfaceCache: GiSurfaceCache;
+      readonly surfaceCache: LegacySharcSurfaceCacheRef;
       readonly materials?: GiSceneMaterials | null;
       readonly lightGrid?: GiLightGrid["resources"] | null;
       readonly lightCount?: number;
