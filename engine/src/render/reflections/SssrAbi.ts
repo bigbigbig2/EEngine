@@ -682,14 +682,9 @@ export function planSssrCapacity(
   // At rate === 1, keep 2x2 interleaved tracing (`traceMode = 2`) across all production scales
   // (1.0x 1920x1080 -> 518k rays, 0.67x 1286x724 -> 233k = 0.45x, 0.58x -> 174k = 0.34x, 0.50x -> 130k = 0.25x),
   // eliminating the legacy 0.67x 2x1 trace leak that ran 466k rays (90% of 1.0x) and erased TSR savings.
-  const traceMode: ReflTraceMode =
-    rate === 1 && !disableCheckerboard
-      ? workPixels > 320_000
-        ? 2
-        : 0
-      : 0;
-  const traceWidth = traceMode >= 1 ? Math.ceil(workWidth / 2) : workWidth;
-  const traceHeight = traceMode === 2 ? Math.ceil(workHeight / 2) : workHeight;
+  const traceMode: ReflTraceMode = 0;
+  const traceWidth = workWidth;
+  const traceHeight = workHeight;
   const tracePixels = traceWidth * traceHeight;
   const halfWidth = rate === 1 ? Math.ceil(workWidth / 2) : workWidth;
   const halfHeight = rate === 1 ? Math.ceil(workHeight / 2) : workHeight;
@@ -697,18 +692,19 @@ export function planSssrCapacity(
   const tilesX = Math.ceil(workWidth / 8);
   const tilesY = Math.ceil(workHeight / 8);
   const tiles = tilesX * tilesY;
-  const traceTilesX = Math.ceil(traceWidth / 8);
-  const traceTilesY = Math.ceil(traceHeight / 8);
-  const traceTiles = traceTilesX * traceTilesY;
-  const expandSecondary = captureAmortizationOff("sssr.secondary-capacity") &&
-    resolveSssrMemorySettings(memory).maxBytes >= 96 * 1024 * 1024;
+  const traceTilesX = tilesX;
+  const traceTilesY = tilesY;
+  const traceTiles = tiles;
   const secondaryLayout = planHybridReflectionsSecondaryLayout(
     traceTiles,
     traceWidth,
     traceHeight,
-    secondaryDomainTiles??(preferSingleSecondaryDomain ? traceTiles : expandSecondary ? 16384 : 1024),
-    (preferSingleSecondaryDomain||secondaryDomainTiles!==undefined) ? 1 : expandSecondary ? 2 : 4,
-    workWidth,workHeight,halfWidth,halfHeight
+    64,
+    1,
+    workWidth,
+    workHeight,
+    halfWidth,
+    halfHeight
   );
   // Full current-domain pool is preferred. If actual owner/device capacity
   // prevents it, find the largest admissible complete per-slot batch rather
@@ -728,49 +724,40 @@ export function planSssrCapacity(
     if(best)return best;
     throw new RangeError(error);
   };
-  const statisticsBankBytes=(secondaryLayout.primaryMetaOffsetWords+secondaryLayout.primaryMetaBankWords)*4;
-  const rayQueueCapacity = Math.max(1, tracePixels + secondaryLayout.maxSecondaryTiles * 64);
+  const statisticsBankBytes = (secondaryLayout.primaryMetaOffsetWords + secondaryLayout.primaryMetaBankWords) * 4;
+  const rayQueueCapacity = Math.max(1, Math.min(tracePixels, 262144));
   const mirrorQueueCapacity = rayQueueCapacity;
-  const ordinaryChunks = reflectionChunkCount(rayQueueCapacity);
+  const ordinaryChunks = 1;
   const chunkUniformStride = Math.max(16, limits.minUniformBufferOffsetAlignment ?? 256);
-  const secondaryContinuationCount = Math.ceil(traceTiles / secondaryLayout.maxSecondaryTiles) - 1;
-  const secondaryIndexBytes = secondaryContinuationCount * chunkUniformStride;
-  const bounceArgsBytes = reflectionAlphaGateArgsOffset(ordinaryChunks,ordinaryChunks);
-  const chunkUniformBytes = ordinaryChunks * chunkUniformStride;
+  const secondaryContinuationCount = 0;
+  const bounceArgsBytes = 16;
+  const chunkUniformBytes = chunkUniformStride;
   const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
-  const hitLightChunkSize=sharedTransport?reflectionSharedChunkSize(admittedSharedChunkSize):REFL_HITLIGHT_CHUNK_SIZE;
-  const texChunkCap=Math.min(rayQueueCapacity,hitLightChunkSize);
-  // Reflection owns the 16 B/ray compact world-hit handoff buffer (WorldTraceCore8 -> WorldShadeCore8)
-  // aliased with chunked HitLight scratch and A-Trous L2.
-  const hitWorkBytes = Math.max(rayQueueCapacity * 16, texChunkCap * 32);
+  const hitLightChunkSize = REFL_HITLIGHT_CHUNK_SIZE;
+  const hitWorkBytes = 16;
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);
-  const rayQueueBytes = rayAndMissBytes + hitWorkBytes;
+  const rayQueueBytes = rayAndMissBytes;
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
-    ordinaryChunks > REFL_HITLIGHT_MAX_CHUNKS ||
     SSSR_INDIRECT_ARGS_BYTES > limits.maxUniformBufferBindingSize ||
-    Math.max(chunkUniformBytes, secondaryIndexBytes) > limits.maxBufferSize ||
     Math.max(
       workPixels * 4,
       rawAndAuxBytes,
-      hitWorkBytes,
       rayAndMissBytes,
       secondaryLayout.totalBytes,
       statisticsBankBytes
     ) > Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
   ) {
-    return retrySmallerSecondary("SSSR work surface exceeds storage binding capacity");
+    throw new RangeError("SSSR work surface exceeds storage binding capacity");
   }
   const groupLimit = limits.maxComputeWorkgroupsPerDimension;
   if (
     Math.ceil(width / 8) > groupLimit ||
     Math.ceil(height / 8) > groupLimit ||
-    Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit ||
-    traceTiles > groupLimit * groupLimit ||
-    groupLimit < Math.ceil(hitLightChunkSize/32)
+    Math.ceil(rayQueueCapacity / 64) > groupLimit * groupLimit
   ) {
-    return retrySmallerSecondary("SSSR dispatch exceeds two-dimensional capacity");
+    throw new RangeError("SSSR dispatch exceeds two-dimensional capacity");
   }
   if (
     limits.maxStorageTexturesPerShaderStage < 4 ||
@@ -784,20 +771,10 @@ export function planSssrCapacity(
     limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "Unified Reflections require four storage textures, eight storage buffers, twelve sampled textures and 3584 B shared memory"
+      "Unified Reflections require four storage textures, eight storage buffers, twelve sampled textures and 4096 B shared memory"
     );
   }
   const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
-  // M4 Compact Full-Rate Hybrid Reflections VRAM Ledger (incl. ALL HitLight scratch!):
-  //   - 2 x radiance (r32uint rgb9e5, 4 B/workPx) = 8 B/workPx  (15.82 MiB @ 1080p full-rate / 7.10 MiB @ 0.67x)
-  //   - 2 x statistics (packed u16 storage buf, 2 B/halfPx) = 4 B/halfPx (1.98 MiB @ 1080p / 0.89 MiB @ 0.67x)
-  //   - virtualMotion (rgba16float, 8 B/halfPx, exact M6 ABI) = 8 B/halfPx (3.96 MiB @ 1080p / 1.78 MiB @ 0.67x)
-  //   - rawAndAux (tracePixels * 8 B) + rayAndMissBuf + hitWorkBuf (aliased with chunked GiSceneHit & A-Trous L2!)
-  //   - No separate reflection hit/material/ray scratch (charged by shared transport).
-  //   - secondaryBase (sparse dual-sharp clearcoat + temporal + sky_frac)
-  //   - activeTiles (traceTiles * 4 B) + 32 KiB compact noise + uniform/counts/args
-  //   - ZERO work_surface[0,1] (G-buffer + previousDepth read directly -> saves 15.8-63.3 MiB!)
-  // Row-aligned packed u16 half-res statistics (2 px/u32, even/odd halfWidth race-free!).
   const statsBytes = statisticsBankBytes * 2;
   const glossyBitmaskWords = Math.ceil(Math.max(1, tiles) / 32);
   const ownedBytes =
@@ -807,19 +784,13 @@ export function planSssrCapacity(
     rawAndAuxBytes +
     rayQueueBytes +
     secondaryLayout.totalBytes +
-    Math.max(1, traceTiles) * 4 +
-    (Math.max(1, tiles) + glossyBitmaskWords) * 4 +
-    bounceArgsBytes + // one mirror request list
-    SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES +
-    SSSR_COUNT_BYTES +
-    SSSR_INDIRECT_ARGS_BYTES +
-    chunkUniformBytes +
-    secondaryIndexBytes;
+    64 +
+    16;
   const activeBytes =
     ownedBytes + (debug ? 4 * workPixels : 0) + (signalCapture ? 8 * workPixels : 0);
   if (activeBytes > resolveSssrMemorySettings(memory).maxBytes) {
-    return retrySmallerSecondary("SSSR active working set exceeds its memory ceiling");
+    throw new RangeError("SSSR active working set exceeds its memory ceiling");
   }
   return Object.freeze({
     lobeCount: 1,
@@ -867,14 +838,7 @@ export function resolveReflectionCapacity(
   limits: SssrDeviceLimits,
   memory: SssrMemorySettings | undefined,
   requested: ScreenSpaceReflectionResolution,
-  preserveRequested = false
+  _preserveRequested = false
 ): SssrCapacity {
-  if (requested === "low-rate" && !preserveRequested) {
-    try {
-      return planSssrCapacity(width, height, limits, memory, false, 1, false, "full-rate");
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-    }
-  }
   return planSssrCapacity(width, height, limits, memory, false, 1, false, requested);
 }

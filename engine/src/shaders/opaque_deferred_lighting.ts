@@ -1,4 +1,4 @@
-import { SSSR_SURFACE_LOBES_WGSL } from "./sssr/sssr_surface_lobes.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "./reflections/refl_surface_lobes.js";
 /**
  * Wave 1 G-Buffer-First Compact Deferred Lighting Shaders.
  *

@@ -16,7 +16,7 @@
  * - When AO is disabled, the half-res pass and `rg32uint` texture release strictly to `0 Pass / 0 B`.
  */
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-import { SSSR_SURFACE_LOBES_WGSL } from "../sssr/sssr_surface_lobes.js";
+import { SSSR_SURFACE_LOBES_WGSL } from "../reflections/refl_surface_lobes.js";
 import {
   AO_PROFILES,
   type AmbientOcclusionMode

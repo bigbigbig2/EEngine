@@ -99,27 +99,7 @@ export type SceneFrameBindings = Readonly<{
   /** Intentional renderer visibility policy, not the readiness of any VSM/query. */
   forwardVisibilityEnabled?: boolean;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
-  unsupportedWorldCausticCasterCount?:number;
-  refractiveCausticsOwner?: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsPass;
-  refractiveCasterBounds?: import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds | null;
-  refractiveCasters?: readonly import("../lighting/RefractiveCausticsPass.js").RefractiveCasterWorldBounds[];
-  preCulledCausticCasterCount?: number;
-  preCulledCausticEmitterCount?: number;
   hasVisibleRefractiveSurface?: boolean;
-  maxVisibleRefractiveTilesHint?: number;
-  multiSlabRefractiveColsMask?: number;
-  hasMultipleRefractives?: boolean;
-  has3dRefractiveOverlap?: boolean;
-  overlap3dRefractiveMask16?: number;
-  refractiveSceneBoundsMin?: readonly [number, number, number] | null;
-  refractiveSceneBoundsMax?: readonly [number, number, number] | null;
-  refractiveBoxes?: readonly {
-    readonly min: readonly [number, number, number];
-    readonly max: readonly [number, number, number];
-  }[];
-  totalVisibleRefractiveBoxes?: number;
-  refractivePunctualLights?: readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[];
-  refractiveRectLights?:readonly import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[];
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;

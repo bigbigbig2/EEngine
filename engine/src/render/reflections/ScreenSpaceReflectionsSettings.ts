@@ -35,8 +35,8 @@ export const SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS: Readonly<ScreenSpaceRefl
     enabled: false,
     strength: 1,
     reflectionResolution: "low-rate",
-    maxRoughness: 0.35,
-    roughnessFadeEnd: 0.4,
+    maxRoughness: 0.45,
+    roughnessFadeEnd: 0.5,
     thicknessMeters: 0.025,
     metersPerWorldUnit: 1,
     temporalStability: 0.7

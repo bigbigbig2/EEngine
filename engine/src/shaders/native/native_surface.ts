@@ -5,7 +5,7 @@ import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthored
 import { sourceIndependentHasHeight, sourceIndependentNeedsInstanceScale, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
 import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
-import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../sssr/sssr_surface_lobes.js";
+import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../reflections/refl_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../../render/environment/CloudResources.js";

@@ -275,8 +275,8 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     enabled: true,
     strength: 1,
     reflectionResolution: "low-rate",
-    maxRoughness: 0.35,
-    roughnessFadeEnd: 0.4,
+    maxRoughness: 0.45,
+    roughnessFadeEnd: 0.5,
     thicknessMeters: 0.025,
     metersPerWorldUnit: 1,
     temporalStability: 0.72
@@ -286,7 +286,7 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     profile: "performance",
     contactOcclusion: 0.4,
     shortRangeAoRadiusMeters: 0.35,
-    sssrMaxRoughness: 0.35
+    sssrMaxRoughness: 0.45
   }),
   bloom: true,
   toneMapping: "engine",

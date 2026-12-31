@@ -26,7 +26,6 @@ import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.j
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { isSssrProfile } from "../reflections/SssrAbi.js";
-import {boundSecondaryReceivers,boundPrimaryReflectionReceivers,boundGlassReceiverPixels} from "../reflections/SecondaryReceiverBound.js";
 import { screenSpaceReflectionRate, screenSpaceReflectionsMaxAlpha } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import {
   isSssrDebug,
@@ -1985,21 +1984,14 @@ function compileSceneGraph(
           if (
             !owner.prepare({
               allowCoat: request.reflectionProfile === "base-coat",
-              // One production optical owner, even while current world publication is cold.
-              sharedTransport:true,
-              secondaryExact:true,
-              secondaryReceiverBound:capacity=>boundSecondaryReceivers(frame.runtime,
-                frame.job.prepared.execution.graphics.gpu_scene_if_created,
-                camera.viewProjectionMatrix,capacity,Boolean(request.hasGroundCover||request.hasImpostors||surfaceWeatherUniform!==undefined),frame.frameIndex,frame.instanceRevision),
-              primaryReceiverBound:(capacity,maxAlpha)=>boundPrimaryReflectionReceivers(frame.runtime,
-                frame.job.prepared.execution.graphics.gpu_scene_if_created,camera.viewProjectionMatrix,capacity,maxAlpha,
-                Boolean(request.hasGroundCover||request.hasImpostors||surfaceWeatherUniform!==undefined),frame.frameIndex,frame.instanceRevision),
+              sharedTransport: true,
+              secondaryExact: true,
               width: frame.view.width,
               height: frame.view.height,
               gbufRt0: mrt.rt0,
               gbufRt1: mrt.rt1,
-              primaryVisibilityKey:texture(result.frame.visibilityKey),
-              primaryDescriptorHeap:nativeWinnerGeometry(frame.job.prepared.execution,frame.runtime).residentClusters,
+              primaryVisibilityKey: texture(result.frame.visibilityKey),
+              primaryDescriptorHeap: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime).residentClusters,
               gbufRt2: mrt.rt2,
               gbufReflectionLobes: mrt.reflectionLobes,
               gbufFrameIndex: frame.frameIndex,
@@ -2007,12 +1999,25 @@ function compileSceneGraph(
               previousDepth: frame.previousDepth?.gpu_texture,
               previousHdr: frame.nativeTaa.lastOutputTexture ?? undefined,
               nearestDepth: texture(builtHzb!),
-              atmosphere:request.environmentSource==="physical"||frame.fog?.enabled===true?frame.environment:null,
+              atmosphere: request.environmentSource === "physical" || frame.fog?.enabled === true ? frame.environment : null,
               environmentSpecular:
                 frame.environment?.ibl?.views.specular ??
                 frame.view.environment.lights.authoredIbl.views.specular ??
                 null,
               fog: frame.fog ?? null,
+              wrf: frame.gi?.owner.worldRadianceField?.readResources ?? null,
+              sunCsm:
+                frame.unifiedShadows !== null &&
+                frame.unifiedShadowSun?.active === true &&
+                vsmAtlasDepth !== null &&
+                vsmSamplingConstants !== null
+                  ? {
+                      constants: resources.get(vsmSamplingConstants) as GPUBuffer,
+                      atlasView: resolveTextureView(resources.get(vsmAtlasDepth)),
+                      compareSampler: frame.unifiedShadows.compareSampler
+                    }
+                  : null,
+              preExposure: frame.preExposure.multiplier,
               gi:
                 frame.gi && frame.gi.active && giOctFiltered !== undefined && giProbeGeom !== undefined
                   ? {
@@ -2125,8 +2130,8 @@ function compileSceneGraph(
         reflectionPass.read(optical);
       }
     }
-    for (const giRes of [giField, giVisibility, giMeta, giOctFiltered, giProbeGeom]) {
-      if (giRes !== undefined) {
+    for (const giRes of [giField, giVisibility, giMeta, giOctFiltered, giProbeGeom, vsmAtlasDepth, vsmSamplingConstants]) {
+      if (giRes !== undefined && giRes !== null) {
         reflectionPass.read(giRes);
       }
     }
@@ -2520,164 +2525,6 @@ function compileSceneGraph(
   const hasRefractiveTransmission = frameHasRefractiveTransmission(request);
   const aoTemporalPreview = request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal;
   let reflectedHdr = nativeHdr;
-  if (
-    hasRefractiveCaustics &&
-    usesDeferred &&
-    (request.physicalEnvironment || request.hasLit) &&
-    !aoTemporalPreview
-  ) {
-    const causticsInputHdr = reflectedHdr;
-    let causticsOutputHdr = -1;
-    const causticsNode = graph.withStage("surface", "RefractiveCaustics", () =>
-      graph.add("Caustics/RefractivePhotonSplat+Resolve", nativeFrame, (data, resources, context) => {
-        const f = data.bindings;
-        const command = context.encoder as GPUCommandContext;
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        const hdrIn = texture(causticsInputHdr);
-        const hdrOut = texture(causticsOutputHdr);
-        const causticsOwner = f.refractiveCausticsOwner;
-        const bounds = f.refractiveCasterBounds;
-        const casters = f.refractiveCasters;
-        const punctualLights = f.refractivePunctualLights ?? [];
-        const rectLights=f.refractiveRectLights??[];
-        const rt0 = owners.surface.lastProducts?.deferredGbuf?.rt0 ?? null;
-        const rt2 = owners.surface.lastProducts?.deferredGbuf?.rt2 ?? null;
-        const shadowQuery = resolveInlineQuery(f);
-        const pe = f.view.environment.scene.physical_environment;
-        const disableCausticDemandCulling =
-          !captureAmortizationOff("revert.transport-caustic-demand-truncate") ||
-          captureAmortizationOff("transport.disable-caustic-demand-culling");
-        const sunPeakRaw = pe.solarEnabled
-          ? Math.max(pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!)
-          : 0;
-        const sunPhysicallyPositive =
-          Boolean(request.physicalEnvironment) &&
-          pe.solarEnabled &&
-          sunPeakRaw > 0 &&
-          pe.sunDirectionWorld[1]! > 0;
-        const sunActive =
-          Boolean(request.physicalEnvironment) &&
-          pe.solarEnabled &&
-          (disableCausticDemandCulling ? pe.sunDirectionWorld[1]! > 0 : pe.sunDirectionWorld[1]! > 0.01);
-        const grazingSunCulled = sunPhysicallyPositive && !sunActive;
-        const preCulledCasters = f.preCulledCausticCasterCount ?? 0;
-        const preCulledEmitters =
-          (f.preCulledCausticEmitterCount ?? 0) +
-          (grazingSunCulled ? Math.max(1, casters?.length ?? 1) : 0);
-        let encoded = false;
-        if (
-          causticsOwner &&
-          (bounds || (casters && casters.length > 0) || preCulledCasters > 0) &&
-          rt0 &&
-          shadowQuery &&
-          (sunActive || punctualLights.length > 0 || rectLights.length > 0 || preCulledEmitters > 0 || preCulledCasters > 0)
-        ) {
-          const sunDir = [
-            pe.sunDirectionWorld[0]!,
-            pe.sunDirectionWorld[1]!,
-            pe.sunDirectionWorld[2]!
-          ] as const;
-          const sunIrr = sunActive
-            ? pe.source === "physical"
-              ? physicalGroundSunIrradiance(pe.sunIrradiance, sunDir[1])
-              : ([pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!] as const)
-            : ([0, 0, 0] as const);
-          const causticResult = causticsOwner.encodeDetailed({
-            command,
-            width: request.internalWidth,
-            height: request.internalHeight,
-            viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
-            inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
-            cameraPosition: [
-              f.camera.worldMatrix[12]!,
-              f.camera.worldMatrix[13]!,
-              f.camera.worldMatrix[14]!
-            ],
-            sunDirectionToLight: sunDir,
-            sunIrradiance: sunIrr,
-            sunActive,
-            sunTanRadius: sceneSunTanAngularRadius(f),
-            punctualLights,
-            rectLights,
-            preExposure: f.preExposure.multiplier,
-            casterBounds: bounds,
-            casters,
-            deferredRt0: rt0,
-            deferredRt2: rt2,
-            sceneDepth: texture(sceneDepth),
-            hdrIn,
-            hdrOut,
-            shadowQuery,
-            coverageMaterials: resolveCoverageMaterials(f),
-            hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
-            revertSingleUnionGrid: captureAmortizationOff("revert.m5-caustics"),
-            disableDemandCulling: disableCausticDemandCulling,
-            preCulledCasterCount: preCulledCasters,
-            preCulledEmitterCount: preCulledEmitters,
-            sourceFog: f.fog ?? null,
-            sourceAir: f.environment ?? null,
-            sourceClouds: request.clouds === true,
-            sunSourceRevision: pe.celestialRevision,
-            receiverFrameIndex: f.frameIndex,
-            unsupportedWorldCasterCount: f.unsupportedWorldCausticCasterCount ?? 0,
-            staticCacheKey:
-              !f.hasMovingInstances &&
-              f.view.environment.scene.physical_environment.weather.snapshot().enabled !== true
-                ? `${f.sceneRevision}/${f.instanceRevision}/${f.runtime.shadingPublication.revision}/${f.camera.viewMatrix.join(",")}/${f.camera.projectionMatrix.join(",")}`
-                : undefined
-          });
-          encoded = causticResult.encoded;
-        }
-        if (!encoded) {
-          command.gpu_encoder.copyTextureToTexture(
-            { texture: hdrIn },
-            { texture: hdrOut },
-            [request.internalWidth, request.internalHeight, 1]
-          );
-        }
-      })
-    );
-    causticsNode.read(causticsInputHdr);
-    causticsNode.read(sceneDepth);
-    causticsNode.read(result.frame.visibilityKey);
-    causticsNode.read(instances);
-    if (deferredGbufToken !== undefined) {
-      causticsNode.read(deferredGbufToken);
-    }
-    causticsNode.read(cameraBuffer);
-    causticsNode.read(gpuPreviousExposure);
-    if (physicalEnvironmentSun !== undefined) {
-      causticsNode.read(physicalEnvironmentSun);
-    }
-    if (finalLighting !== undefined) {
-      causticsNode.read(finalLighting);
-    }
-    for (const id of vtResources) {
-      if (id !== undefined && id !== null) {
-        causticsNode.read(id);
-      }
-    }
-    if (vtFeedback !== undefined) {
-      vtFeedback = causticsNode.write(vtFeedback);
-    }
-    causticsOutputHdr = causticsNode.create("Caustics/resolved HDR", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "rgba16float",
-      domain: "internal-full",
-      usage:
-        GPUTextureUsage.STORAGE_BINDING |
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.RENDER_ATTACHMENT |
-        GPUTextureUsage.COPY_SRC |
-        GPUTextureUsage.COPY_DST
-    });
-    reflectedHdr = causticsOutputHdr;
-  }
   let oit:
     | {
         accumulation: ResourceId;
@@ -3135,7 +2982,6 @@ function compileSceneGraph(
                 analyticOnly: f.fog.pureAnalyticHeight
               }
             : null;
-        const sharcInputs = null;
         const encoded =
           f.solidGlassRefractionOwner?.encode({
             command,
@@ -3143,6 +2989,7 @@ function compileSceneGraph(
             height: request.internalHeight,
             inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
             viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
+            prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
             cameraPosition: [
               f.camera.worldMatrix[12]!,
               f.camera.worldMatrix[13]!,
@@ -3152,62 +2999,29 @@ function compileSceneGraph(
             sunDirection: sunDir,
             sunActive,
             sunIrradiance: sunIrr,
+            skyScale: 1.0,
             glassGbuf,
             glassDepth,
             opaqueHdr,
-            preFogOpaqueHdr,
             opaqueDepth,
             outputHdr,
             skySpecIbl:
               f.environment?.ibl?.views.specular ??
               f.view.environment.lights.authoredIbl.views.specular ??
               null,
-            skyDiffIbl:
-              f.environment?.ibl?.views.diffuse ??
-              f.view.environment.lights.authoredIbl.views.diffuse ??
-              null,
-            skyScale: 1.0,
-            sharedShadow:
-              shvView !== null && shvParams !== null ? { view: shvView, params: shvParams } : null,
-            shadowQuery: resolveInlineQuery(f),
             shadowOpticsBuffer: f.worldQuery?.shadowOpticsBuffer ?? f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ?? null,
-            coverageMaterials: resolveCoverageMaterials(f),
-            hasMaskedMaterials: f.runtime.nativeMaterials?.hasMask === true,
-            fog: fogInputs,
-            sharc: sharcInputs,
-            // The actual published per-kind identities/radiometry, not the old camera-ranked caustic shortlist.
-            lightCollection: f.view.environment.lights,
-            maxActiveTilesHint: f.maxVisibleRefractiveTilesHint,
-            maxReceiverPixelsHint:boundGlassReceiverPixels(f.runtime,f.job.prepared.execution.graphics.gpu_scene_if_created,f.view.gpu_camera_state.viewProjectionMatrix,request.internalWidth,request.internalHeight,Boolean(request.hasGroundCover||request.hasImpostors||surfaceWeatherUniform!==undefined))??undefined,
-            nestedColsMask: f.multiSlabRefractiveColsMask,
-            hasMultipleRefractives: f.hasMultipleRefractives,
-            has3dRefractiveOverlap: f.has3dRefractiveOverlap,
-            overlap3dMask16: f.overlap3dRefractiveMask16,
-            sceneBoundsMin: f.refractiveSceneBoundsMin ?? null,
-            sceneBoundsMax: f.refractiveSceneBoundsMax ?? null,
-            refractiveBoxes: f.refractiveBoxes,
-            totalVisibleRefractiveBoxes: f.totalVisibleRefractiveBoxes,
-            nearestDepth: builtHzb !== undefined ? texture(builtHzb) : null,
-            sunVsm:
-              vsmAtlasDepth !== null && vsmSamplingConstants !== null && finalLighting !== undefined && f.finalPixelLighting
+            wrf: f.gi?.owner.worldRadianceField?.readResources ?? null,
+            sunCsm:
+              f.unifiedShadows !== null && f.unifiedShadowSun?.active === true && vsmAtlasDepth !== null && vsmSamplingConstants !== null
                 ? {
                     constants: resources.get(vsmSamplingConstants) as GPUBuffer,
-                    descriptors: {
-                      buffer: resources.get(finalLighting) as GPUBuffer,
-                      offset: f.finalPixelLighting.plan.descriptorOffset,
-                      size: f.finalPixelLighting.plan.descriptorBytes
-                    },
-                    atlas: resolveTextureView(resources.get(vsmAtlasDepth))
+                    atlasView: resolveTextureView(resources.get(vsmAtlasDepth)),
+                    compareSampler: f.unifiedShadows.compareSampler
                   }
                 : null,
-            revertGlassImprovements: captureAmortizationOff("revert.m5-glass-refraction"),
             transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
-            prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
-            unjitteredViewProjection:f.unjitteredViewProj??f.view.gpu_camera_state.viewProjectionMatrix,
-            enableStaticOpticalHistory:captureAmortizationOff("transport.enable-static-optical-history"),
             reflectionVirtualMotion: reflVmotionTex,
             opticalVirtualMotionOut: opticalVmotionOutTex,
-            revertOpticalVmotion: captureAmortizationOff("revert.m6-optical-vmotion"),
             frameIndex: f.frameIndex
           }) ?? false;
         if (!encoded) {
@@ -3248,6 +3062,7 @@ function compileSceneGraph(
       ...(glassOpticalClosureId>=0?[glassOpticalClosureId]:[]),
       ...(currentDirectToken!==undefined?[currentDirectToken,result.frame.visibilityKey,deferredGbufToken!]:[]),
       glassOpaqueHdrInput,
+      ...(giField !== undefined ? [giField] : []),
       ...(preFogGlassHdrInput >= 0 && preFogGlassHdrInput !== glassOpaqueHdrInput ? [preFogGlassHdrInput] : []),
       ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),
       sceneDepth,

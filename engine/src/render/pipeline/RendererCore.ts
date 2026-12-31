@@ -615,23 +615,7 @@ export class Renderer {
             (this._vsmSettings.localShadowsEnabled&&rawLocalLightDemand.localSourceShadowCasters)));
       // LPT scheduling: enqueue the heaviest PSOs first so they never form a long tail at the end of the worker queue.
       if (hasRefractiveTransmission) {
-        jobs.push(
-          state.solidGlassRefraction.prepare(
-            {
-              withCwbvh: wantShadowCwbvh,
-              withWpo: native.hasWindAnimated,
-              withFog: world.physical !== null && fogEnabled,
-              analyticFog: fogPureAnalytic,
-              rgbExtinction: fogRgbExtinction,
-              directionalIncident: fogDirectionalIncident,
-              withSharc: wantShadowCwbvh
-            },
-            PipelineCompilationPriority.Material
-          )
-        );
-        if (wantShadowCwbvh) {
-          jobs.push(state.refractiveCaustics.prepare(undefined, native.hasWindAnimated, false, false));
-        }
+        jobs.push(state.solidGlassRefraction.prepare(undefined, PipelineCompilationPriority.Material));
       }
       jobs.push(
         this._visibilityFeature.preparePipelines(
@@ -1737,18 +1721,8 @@ export class Renderer {
                     prewarmSnap.height.extinction[0] !== prewarmSnap.height.extinction[1] ||
                     prewarmSnap.height.extinction[1] !== prewarmSnap.height.extinction[2]);
                 void this._defaultViewState.solidGlassRefraction
-                  .prepare(
-                    {
-                      withCwbvh: true,
-                      withFog: prewarmFog,
-                      rgbExtinction: prewarmRgb,
-                      directionalIncident: false,
-                      withSharc: true
-                    },
-                    PipelineCompilationPriority.Material
-                  )
+                  .prepare(undefined, PipelineCompilationPriority.Material)
                   .catch(() => undefined);
-                void this._defaultViewState.refractiveCaustics.prepare(undefined, false, false, false).catch(() => undefined);
               }
             );
           }
@@ -2051,7 +2025,7 @@ export class Renderer {
     readonly gpuQualified: boolean;
     readonly opticalComplete: boolean | null;
     readonly opticalReasons: readonly string[] | null;
-    readonly caustics: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsEncodeResult | null;
+    readonly caustics: null;
     readonly giGapStats: Readonly<{
       readonly commandId: number;
       readonly unresolvedGapPixels: number;
@@ -2831,7 +2805,7 @@ export class Renderer {
       cardIAllocations: {
         lightShaftsBytes: 0,
         solidGlassBytes: state.solidGlassRefraction.allocatedBytes,
-        refractiveCausticsBytes: state.refractiveCaustics.allocatedBytes
+        refractiveCausticsBytes: 0
       },
       exposureBuffer: state.exposure.lastExposureBuffer,
       aoSettings: this.ambientOcclusionSettings,
@@ -7079,9 +7053,8 @@ export class Renderer {
       })();
       const hasRefractiveTransmission =
         sceneHasRefractive && viewVisibility.hasVisibleRefractiveSurface;
-      const hasRefractiveCaustics =
-        sceneHasRefractive && viewVisibility.refractiveCasters.length > 0;
-      const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission || hasRefractiveCaustics;
+      const hasRefractiveCaustics = false;
+      const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
       if (!hasSeparateTranslucency) {
         state.transparency.releaseSeparateHistory(command.gpuDone);
       }
@@ -7415,107 +7388,6 @@ export class Renderer {
                   ? this._lensFlareSettings
                   : scenePost.lensFlare
             });
-      const refractivePunctualSelection = (() => {
-        if (!hasRefractiveCaustics && viewVisibility.preCulledCausticCasterCount === 0) {
-          return {
-            lights: undefined as
-              | readonly import("../../shaders/lighting/solid_glass_refraction.js").SolidGlassPunctualLightInput[]
-              | undefined,
-            rectLights:undefined as readonly import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[]|undefined,
-            preCulledEmitterCount: 0,
-            hasPositivePunctual: false
-          };
-        }
-        const disableCausticDemandCulling = true;
-        const camX = camera.worldMatrix[12]!;
-        const camY = camera.worldMatrix[13]!;
-        const camZ = camera.worldMatrix[14]!;
-        const candidates: Array<{
-          readonly score: number;
-          readonly spec: import("../lighting/RefractiveCausticsPass.js").CausticPunctualLightInput;
-        }> = [];
-        const rectLights:import("../lighting/RefractiveCausticsPass.js").CausticRectLightInput[]=[];
-        const actualRange=(value:number)=>Number.isFinite(value)&&value>0&&value<1e18?value:3.402823466e38;
-        let preCulledEmitterCount = 0;
-        let hasPositivePunctual = false;
-        const overlapsAnyCausticCaster = (px: number, py: number, pz: number, range: number): boolean => {
-          const r2 = range * range;
-          for (const c of viewVisibility.refractiveCasters) {
-            const cx = Math.max(c.min[0], Math.min(px, c.max[0]));
-            const cy = Math.max(c.min[1], Math.min(py, c.max[1]));
-            const cz = Math.max(c.min[2], Math.min(pz, c.max[2]));
-            const d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2;
-            if (d2 <= r2) {
-              return true;
-            }
-          }
-          for (const c of viewVisibility.preCulledCausticCasterBoxes) {
-            const cx = Math.max(c.min[0], Math.min(px, c.max[0]));
-            const cy = Math.max(c.min[1], Math.min(py, c.max[1]));
-            const cz = Math.max(c.min[2], Math.min(pz, c.max[2]));
-            const d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2;
-            if (d2 <= r2) {
-              return true;
-            }
-          }
-          return false;
-        };
-        for (const light of scene.lights.elements) {
-          const area=light as import("../../light/RectAreaLight.js").RectAreaLight;
-          if(area.isRectAreaLight){
-            // Same authoritative physical source already used by direct/GI.
-            // Scratch record arrays are copied before the next light packs.
-            const r=packRectAreaLightRecord(area);
-            const rgb=[r.color[0]!,r.color[1]!,r.color[2]!] as const;
-            const authoredDirectional=(r.flags&LIGHT_FLAG_AUTHORED_DIRECTIONAL)!==0;
-            if(!rgb.some(v=>v>0)&&!authoredDirectional)continue;
-            const pos=[r.position[0]!,r.position[1]!,r.position[2]!] as const;
-            const right=[r.right_half[0]!,r.right_half[1]!,r.right_half[2]!] as const;
-            const up=[r.up_half[0]!,r.up_half[1]!,r.up_half[2]!] as const;
-            const range=actualRange(r.distance);
-            // Receiver attenuation is applied after actual photon transport.
-            // A caster-center range cut is only the explicit old capture,
-            // never a physical positive-support exclusion.
-            if(!disableCausticDemandCulling&&!overlapsAnyCausticCaster(...pos,range+Math.hypot(...right,...up)))continue;
-            hasPositivePunctual=true;
-            rectLights.push({position:pos,direction:[r.direction[0]!,r.direction[1]!,r.direction[2]!],rightHalf:right,upHalf:up,radiance:rgb,range,twoSided:(r.flags&LIGHT_FLAG_TWO_SIDED)!==0,smoothM2:r.quadratic_smooth,authoredDirectional,sourceId:light.id,sourceGeneration:scene.lights.version});
-            continue;
-          }
-          const spot=light as import("../../light/SpotLight.js").SpotLight;
-          const point=light as import("../../light/PointLight.js").PointLight;
-          if(!spot.isSpotLight&&!point.isPointLight)continue;
-          const sr=spot.isSpotLight?packSpotLightRecord(spot):null;
-          const r=sr??packPointLightRecord(point);
-          const cr=r.color[0]!,cg=r.color[1]!,cb=r.color[2]!;
-          const peak=Math.max(cr,cg,cb);
-          if(!(peak>0))continue;
-          const px=r.position[0]!,py=r.position[1]!,pz=r.position[2]!;
-          const smoothM2=r.quadratic_smooth;
-          const effRange=actualRange(r.distance);
-          if(!disableCausticDemandCulling&&!overlapsAnyCausticCaster(px,py,pz,effRange+Math.max(0,r.radius)))continue;
-          hasPositivePunctual=true;
-          if(!disableCausticDemandCulling&&peak<=1e-4){preCulledEmitterCount++;continue;}
-          const distSq=(px-camX)**2+(py-camY)**2+(pz-camZ)**2;
-          if(!disableCausticDemandCulling&&distSq>48*48){preCulledEmitterCount++;continue;}
-          candidates.push({score:peak/Math.max(distSq,1),spec:{
-            position:[px,py,pz],range:effRange,colorIntensity:[cr,cg,cb],isSpot:sr!==null,sourceId:light.id,sourceGeneration:scene.lights.version,
-            direction:sr?[sr.direction[0]!,sr.direction[1]!,sr.direction[2]!]:[0,-1,0],
-            cosOuter:sr?.coneCos??-1,invCosRange:sr?1/Math.max(sr.penumbraCos-sr.coneCos,1e-4):1,
-            castsShadow:(r.flags&LIGHT_FLAG_SOURCE_SHADOW)!==0,radius:Math.max(0,r.radius),smoothM2
-          }});
-        }
-        candidates.sort((a, b) => b.score - a.score);
-        const maxLights = disableCausticDemandCulling ? candidates.length : 3;
-        if (candidates.length > maxLights) {
-          preCulledEmitterCount += candidates.length - maxLights;
-        }
-        return {
-          lights: hasRefractiveCaustics ? candidates.slice(0, maxLights).map((c) => c.spec) : undefined,
-          rectLights:hasRefractiveCaustics?rectLights:undefined,
-          preCulledEmitterCount,
-          hasPositivePunctual
-        };
-      })();
       let graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
@@ -7602,26 +7474,7 @@ export class Renderer {
         forwardVisibilityEnabled:this._shadowVisibilityEnabled,
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
-        refractiveCausticsOwner: state.refractiveCaustics,
         hasVisibleRefractiveSurface: viewVisibility.hasVisibleRefractiveSurface,
-        maxVisibleRefractiveTilesHint: viewVisibility.maxVisibleRefractiveTilesHint,
-        multiSlabRefractiveColsMask: viewVisibility.multiSlabRefractiveColsMask,
-        hasMultipleRefractives: viewVisibility.hasMultipleRefractives,
-        has3dRefractiveOverlap: viewVisibility.has3dRefractiveOverlap,
-        overlap3dRefractiveMask16: viewVisibility.overlap3dRefractiveMask16,
-        refractiveSceneBoundsMin: viewVisibility.refractiveSceneBoundsMin,
-        refractiveSceneBoundsMax: viewVisibility.refractiveSceneBoundsMax,
-        refractiveBoxes: viewVisibility.refractiveBoxes,
-        totalVisibleRefractiveBoxes: viewVisibility.totalVisibleRefractiveBoxes,
-        refractiveCasterBounds: hasRefractiveCaustics ? viewVisibility.refractiveCasterBounds : null,
-        refractiveCasters: hasRefractiveCaustics ? viewVisibility.refractiveCasters : undefined,
-        preCulledCausticCasterCount: viewVisibility.preCulledCausticCasterCount,
-        unsupportedWorldCausticCasterCount:viewVisibility.unsupportedWorldCausticCasterCount,
-        preCulledCausticEmitterCount: refractivePunctualSelection.preCulledEmitterCount,
-        // Existing bounded caustic-emitter algorithm only (R6). Solid Glass now consumes
-        // the complete actual LightDatabase publication, never this ranked shortlist.
-        refractivePunctualLights: refractivePunctualSelection.lights,
-        refractiveRectLights:refractivePunctualSelection.rectLights,
         transparentCasterBounds: viewVisibility.transparentCasterBounds,
         localLightsOverlapTransparentCasters: viewVisibility.localLightsOverlapTransparentCasters,
         maxVisibleReceiverDistM: viewVisibility.maxVisibleReceiverDistM,
@@ -7724,9 +7577,6 @@ export class Renderer {
           if (!viewVisibility.hasVisibleRefractiveSurface) {
             state.solidGlassRefraction.releaseResources();
           }
-          if (viewVisibility.refractiveCasters.length === 0) {
-            state.refractiveCaustics.releaseResources();
-          }
           return active;
         })(),
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
@@ -7762,40 +7612,6 @@ export class Renderer {
         motionBlurEnabled: effectivePostProcess.motionBlur.enabled,
         debugView: this._render_debug_view
       });
-      const preCulledCausticsResult: import("../lighting/RefractiveCausticsPass.js").RefractiveCausticsEncodeResult | null =
-        !hasRefractiveCaustics && viewVisibility.preCulledCausticCasterCount > 0
-          ? (() => {
-              const pe = scene.physical_environment;
-              const sunPeak = pe.solarEnabled
-                ? Math.max(pe.sunIrradiance[0]!, pe.sunIrradiance[1]!, pe.sunIrradiance[2]!)
-                : 0;
-              const sunSupport =
-                world.physical !== null && pe.solarEnabled && sunPeak > 0 && pe.sunDirectionWorld[1]! > 0;
-              const hasLightSupport =
-                sunSupport ||
-                refractivePunctualSelection.hasPositivePunctual ||
-                refractivePunctualSelection.preCulledEmitterCount > 0;
-              return Object.freeze({
-                encoded: false,
-                outcome: hasLightSupport ? ("demand-culled" as const) : ("known-zero" as const),
-                qualification: hasLightSupport
-                  ? ("provisional-approx" as const)
-                  : ("known-zero" as const),
-                emitterCount: 0,
-                casterCount: 0,
-                totalCasterCount: viewVisibility.preCulledCausticCasterCount,
-                rangeCulledCasterCount: viewVisibility.preCulledCausticCasterCount,
-                thresholdCulledEmitterCount: refractivePunctualSelection.preCulledEmitterCount,
-                capTruncatedEmitterCount: 0,
-                commandId: command.id,
-                gpuVerified: !hasLightSupport,
-                gpuPendingCount: hasLightSupport ? null : 0,
-                reason: hasLightSupport
-                  ? "physically illuminated refractive caustic casters culled by camera distance heuristic"
-                  : "no active solar or punctual illumination for refractive casters"
-              });
-            })()
-          : null;
       const isStartupOpticalAttempt =
         batch.observations[0] === observation &&
         this.startup.firstFullOpticalCompletedAtMs === null;
@@ -7852,9 +7668,7 @@ export class Renderer {
         gpuQualified: true,
         opticalComplete: opticalFrameComplete,
         opticalReasons: opticalFrameComplete ? ([] as readonly string[]) : (["material/publication pending"] as readonly string[]),
-        caustics: hasRefractiveCaustics
-          ? state.refractiveCaustics.lastEncodeResult
-          : preCulledCausticsResult,
+        caustics: null,
         giGapStats:
           state.surface.deferredLighting?.lastGiGapStats?.commandId === command.id
             ? state.surface.deferredLighting.lastGiGapStats

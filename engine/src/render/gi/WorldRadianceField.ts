@@ -66,6 +66,7 @@ export interface WrfReadResources {
   readonly params: GPUBuffer;
   readonly occArena: GPUBuffer;
   readonly totalRadiance: GPUBuffer;
+  readonly directRadiance: GPUBuffer;
 }
 
 interface WrfSharedPipelines {
@@ -445,6 +446,7 @@ export class WorldRadianceField {
       params: this.paramsBuf,
       occArena: this.occArenaBuf,
       totalRadiance: this.totalBufs[this.ping],
+      directRadiance: this.directBuf,
     };
   }
 
