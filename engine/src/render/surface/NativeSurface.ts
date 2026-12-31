@@ -177,6 +177,7 @@ export interface NativeSurfaceFrame {
   readonly publishReflectionLobes?: boolean;
   /** When false, skip allocating Slab 2 inside the Sparse Closure Pool (0 B Slab 2 when no translucency/fuzz/aniso). */
   readonly hasDeferredSlab2?: boolean;
+  readonly hasDeferredThinFilm?: boolean;
   /** When false, specialize Pass 2B without clearcoat BRDF/IBL/reflection VGPRs. Defaults to true. */
   readonly hasDeferredCoat?: boolean;
   /** When false, specialize Pass 2B without subsurface/translucency BRDF/IBL VGPRs. Defaults to true. */
@@ -242,6 +243,10 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly giEnvVisibility?: GPUTexture;
   readonly disableProvisionalGiGapFill?: boolean;
   readonly vbaoParams?: InlineVbaoParamsInput;
+  readonly inlineAerial?: Readonly<{
+    readonly transmittance: GPUTextureView;
+    readonly aerialPerspective: GPUTextureView;
+  }>;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -394,6 +399,7 @@ export class NativeSurface {
   private currentHasActiveSunShadows = false;
   private currentHasDeferredCoat = true;
   private currentHasDeferredTranslucency = true;
+  private currentHasDeferredSlab2OrFilm = true;
   private currentHasAmbientFill = false;
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
@@ -472,6 +478,9 @@ export class NativeSurface {
 
   get megaLightsV2HistoryBytes(): number {
     return this.deferredLighting.megaLightsV2HistoryBytes;
+  }
+  get lastDeferredAppliedInlineAerial(): boolean {
+    return this.deferredLighting.lastAppliedInlineAerial;
   }
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
   /** Activation bits actually packed into the current prepared settings upload. */
@@ -2278,6 +2287,9 @@ export class NativeSurface {
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
       this.currentHasDeferredCoat = frame.hasDeferredCoat ?? true;
       this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
+      this.currentHasDeferredSlab2OrFilm =
+        (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true) ||
+        frame.hasDeferredThinFilm === true;
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentVbaoParams = frame.vbaoParams;
@@ -3614,6 +3626,7 @@ export class NativeSurface {
         command: resolve?.command,
         hasCoat: this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,
+        hasSlab2: state.deferredGbuf.closurePool !== null && this.currentHasDeferredSlab2OrFilm,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
@@ -3627,6 +3640,10 @@ export class NativeSurface {
         giWorldCandidate: this.currentGiWorldCandidate,
         giFade: this.currentGiFade,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
+        inlineAerial:
+          resolve?.inlineAerial !== undefined && !state.routes.some((route) => route.unlit)
+            ? resolve.inlineAerial
+            : undefined,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
           : undefined

@@ -346,6 +346,20 @@ fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
   return LtcSample(inv_m, norm);
 }
 
+fn ltc_sample_inv_m_only(roughness: f32, no_v: f32) -> vec4f {
+  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
+  let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
+  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+  return textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
+}
+
+fn ltc_sample_norm_only(roughness: f32, no_v: f32) -> vec2f {
+  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
+  let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
+  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+  return textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
+}
+
 // Single-tap TMU horizon-clipped sphere-cap form factor baked into ltc_ggx_lut layer 1 .z
 // (eliminates 2 acos + 3 divisions + 5 SFU ops per clipped quad; 0.015% RMSE vs exact Snyder/Hill).
 fn ltc_sphere_cap_form_factor_z(len2: f32, vz_in: f32, behind: bool) -> f32 {
@@ -418,6 +432,14 @@ fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
     fv
   );
   return LtcSample(inv_m, norm);
+}
+
+fn ltc_sample_inv_m_only(roughness: f32, no_v: f32) -> vec4f {
+  return ltc_sample_ggx(roughness, no_v).inv_m;
+}
+
+fn ltc_sample_norm_only(roughness: f32, no_v: f32) -> vec2f {
+  return ltc_sample_ggx(roughness, no_v).norm;
 }
 
 // Fast branchless Abramowitz & Stegun minimax acos approximation (max error < 7e-5 on [-1, 1]).
@@ -531,10 +553,7 @@ fn ltc_base_spec_fresnel(ctx: LtcBaseCtx) -> vec3f {
 
 fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32) -> LtcBaseCtx {
   let no_v = clamp(dot(n, v), 0.001, 1.0);
-  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
-  let v01 = clamp(sqrt(max(0.0, 1.0 - no_v)), 0.0, 1.0);
-  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
-  let norm = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
+  let norm = ltc_sample_norm_only(roughness, no_v);
   let ltc_e = max(norm.x + norm.y, 1.0e-4);
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
   let spec_f = (f0 * norm.x + vec3f(f90 * norm.y)) * ltc_ms;
@@ -543,7 +562,7 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   // Skip Layer-0 inv_m texture fetch completely on matte pixels (saves 50% TMU traffic on concrete/plaster walls).
   var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
   if (need_spec) {
-    inv_m = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
+    inv_m = ltc_sample_inv_m_only(roughness, no_v);
   }
   let b_lo = pack2x16float(vec2f(spec_f.b, 0.0)) & 0xffffu;
   let bits = 0x10000u | select(0u, 0x20000u, need_spec);
@@ -552,6 +571,26 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
     pack2x16float(inv_m.zw),
     pack2x16float(spec_f.rg),
     b_lo | bits
+  );
+}
+
+// No-Fresnel independent glossy LTC context (legacy-diffuse-glossy): spec_f is algebraically
+// identically vec3f(1.0) so Layer-1 LUT is skipped completely, and Layer-0 LUT is skipped on matte/rough pixels.
+fn ltc_prepare_ind_fast(n: vec3f, v: vec3f, roughness: f32, f0_gloss: vec3f) -> LtcBaseCtx {
+  let gloss_max = max(f0_gloss.x, max(f0_gloss.y, f0_gloss.z));
+  let need_spec = roughness < 0.52 || gloss_max > 0.06;
+  var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
+  if (need_spec) {
+    let no_v = clamp(dot(n, v), 0.001, 1.0);
+    inv_m = ltc_sample_inv_m_only(roughness, no_v);
+  }
+  let one_lo = pack2x16float(vec2f(1.0, 0.0)) & 0xffffu;
+  let bits = 0x10000u | select(0u, 0x20000u, need_spec);
+  return LtcBaseCtx(
+    pack2x16float(inv_m.xy),
+    pack2x16float(inv_m.zw),
+    pack2x16float(vec2f(1.0, 1.0)),
+    one_lo | bits
   );
 }
 

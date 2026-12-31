@@ -2127,8 +2127,9 @@ fn main(
         let qm = q_motions[qi];
         let q_speed = length(qm * vec2f(params.output_resolution));
         let prev_l_uv = qp_uv - qm;
+        let instab_static_w = 1.0 - smoothstep(0.02, 0.20, q_speed);
         var lres = InstabilityLogResult(vec4f(encode_log_luma_u8(q_vals[qi]), 0.0, 0.0, 0.0), 0.0);
-        if (params.history_valid != 0u && inside_unit_uv(prev_l_uv) && block_shading < 0.25) {
+        if (q_speed < 0.20 && params.history_valid != 0u && inside_unit_uv(prev_l_uv) && block_shading < 0.25) {
           let conv_c = textureSampleLevel(
             prev_convergence,
             linear_clamp,
@@ -2145,7 +2146,6 @@ fn main(
             lres = compute_luma_instability_log(ph, q_vals[qi]);
           }
         }
-        let instab_static_w = 1.0 - smoothstep(0.02, 0.20, q_speed);
         let filtered_instab = clamp(lres.raw_flag * instab_static_w * (1.0 - block_shading), 0.0, 1.0);
         textureStore(next_luma_history_out, qp, lres.history_u8);
         textureStore(
@@ -2836,6 +2836,7 @@ fn main(
 // via `dispatchWorkgroupsIndirect` inside the same Scope 304 compute pass.
 // ============================================================================
 export const NATIVE_TSR_1X_STATIC_FAST_WGSL = /* wgsl */ `
+override IS_STATIC_CAMERA: u32 = 0u;
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -3036,11 +3037,10 @@ fn main(
     var motion_px = 0.0;
     if (fast_ok) {
       let curr_id = textureLoad(current_identity, pixel, 0).x;
-      let cam_static = (params.flags & FLAG_CAMERA_STATIC) != 0u;
       let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
       if (is_sky) {
         if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat) {
-          if (!cam_static) {
+          if (IS_STATIC_CAMERA == 0u) {
             let point = seed_view.current_inverse_projection * vec4f(ndc, 1.0, 1.0);
             let sky_dir = normalize(point.xyz / max(abs(point.w), 1e-6));
             let sky_world = seed_view.current_inverse_view * vec4f(sky_dir, 0.0);
@@ -3058,7 +3058,7 @@ fn main(
             let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
             let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
             let same_px = all(id_round == pixel);
-            if (motion_px <= 0.08) {
+            if (IS_STATIC_CAMERA != 0u || motion_px <= 0.08) {
               fast_ok = prev_id_near == curr_id &&
                 (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
             } else {
@@ -3094,7 +3094,7 @@ fn main(
           if (rev_ok) {
             var expected_view_z = 1.0;
             var reproj_ok = true;
-            if (!cam_static) {
+            if (IS_STATIC_CAMERA == 0u) {
               let ndc4 = vec4f(ndc, center_depth, 1.0);
               let w_cv = dot(seed_view.curr_inv_proj_row3, ndc4);
               let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
@@ -3117,7 +3117,7 @@ fn main(
                 let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
                 let id_round = sf_clamp_render_pixel(vec2i(round(id_coord)));
                 let prev_id_near = textureLoad(previous_identity, id_round, 0).x;
-                if (motion_px <= 0.08) {
+                if (IS_STATIC_CAMERA != 0u || motion_px <= 0.08) {
                   let same_px = all(id_round == pixel);
                   fast_ok = prev_id_near == curr_id &&
                     (same_px || textureLoad(previous_identity, pixel, 0).x == curr_id);
@@ -3223,7 +3223,7 @@ fn main(
       let delta_pre_exposure = wg_sf_delta_exp;
       let history_uv = uv - unjittered_motion;
       var hist_sample: vec4f;
-      if (motion_px < 0.015) {
+      if (IS_STATIC_CAMERA != 0u || motion_px < 0.015) {
         let raw_h = textureLoad(previous_history, pixel, 0);
         hist_sample = vec4f(sanitize_hdr(raw_h.rgb * delta_pre_exposure), clamp(raw_h.a, 0.0, 2.0));
       } else {
@@ -3231,11 +3231,12 @@ fn main(
       }
       let history_ycocg = rgb_to_ycocg(hist_sample.rgb);
       var lock = hist_sample.a;
-      let conv_rg = select(
-        textureSampleLevel(prev_convergence, linear_clamp, history_uv, 0.0).rg,
-        textureLoad(prev_convergence, pixel, 0).rg,
-        motion_px < 0.02
-      );
+      var conv_rg: vec2f;
+      if (IS_STATIC_CAMERA != 0u || motion_px < 0.02) {
+        conv_rg = textureLoad(prev_convergence, pixel, 0).rg;
+      } else {
+        conv_rg = textureSampleLevel(prev_convergence, linear_clamp, history_uv, 0.0).rg;
+      }
       let prev_ct = clamp(conv_rg.x, 0.0, 1.0);
       let prev_st = clamp(conv_rg.y, 0.0, 1.0);
 
@@ -3672,6 +3673,7 @@ export class NativeTaaRuntime {
   private readonly tsr1xFusedPipeline: PreparedComputePipeline;
   private readonly tsr1xStaticFastLayout: GPUBindGroupLayout;
   private readonly tsr1xStaticFastPipeline: PreparedComputePipeline;
+  private readonly tsr1xStaticFastMotionPipeline: PreparedComputePipeline;
   private readonly tsr1xFusedExtLayout: GPUBindGroupLayout;
   private readonly tsr1xFusedExtPipeline: PreparedComputePipeline;
   private readonly resurrectSnapshotLayout: GPUBindGroupLayout;
@@ -3712,6 +3714,7 @@ export class NativeTaaRuntime {
     readonly inlineClassify: boolean;
     readonly upscale: boolean;
     readonly useStaticFast1x: boolean;
+    readonly cameraStatic: boolean;
     readonly currViewProj: Float32Array | null;
     readonly captureSnapshot: boolean;
     readonly snapSlot: number;
@@ -4088,20 +4091,40 @@ export class NativeTaaRuntime {
           { binding: 21, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } }
         ]
       });
+    const tsr1xStaticFastPipelineLayout =
+      programs !== undefined
+        ? null
+        : device.createPipelineLayout({
+            label: "Temporal/NativeTaa 1x static fast pipeline layout",
+            bindGroupLayouts: [this.tsr1xStaticFastLayout]
+          });
+    const tsr1xStaticFastModule =
+      programs !== undefined
+        ? null
+        : device.createShaderModule({
+            label: "Temporal/NativeTaa 1x static fast shader",
+            code: NATIVE_TSR_1X_STATIC_FAST_WGSL
+          });
     this.tsr1xStaticFastPipeline =
       programs?.tsr1xStaticFastPipeline ??
       new PreparedComputePipeline(device, {
-        label: "Temporal/NativeTaa reconstruct static fast",
-        layout: device.createPipelineLayout({
-          label: "Temporal/NativeTaa 1x static fast pipeline layout",
-          bindGroupLayouts: [this.tsr1xStaticFastLayout]
-        }),
+        label: "Temporal/NativeTaa reconstruct static fast (static cam)",
+        layout: tsr1xStaticFastPipelineLayout!,
         compute: {
-          module: device.createShaderModule({
-            label: "Temporal/NativeTaa 1x static fast shader",
-            code: NATIVE_TSR_1X_STATIC_FAST_WGSL
-          }),
-          entryPoint: "main"
+          module: tsr1xStaticFastModule!,
+          entryPoint: "main",
+          constants: { IS_STATIC_CAMERA: 1 }
+        }
+      });
+    this.tsr1xStaticFastMotionPipeline =
+      programs?.tsr1xStaticFastMotionPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/NativeTaa reconstruct static fast (motion cam)",
+        layout: tsr1xStaticFastPipelineLayout!,
+        compute: {
+          module: tsr1xStaticFastModule!,
+          entryPoint: "main",
+          constants: { IS_STATIC_CAMERA: 0 }
         }
       });
 
@@ -4346,6 +4369,7 @@ export class NativeTaaRuntime {
       this.tsrAccumulatePipeline.prepare(),
       this.tsr1xFusedPipeline.prepare(),
       this.tsr1xStaticFastPipeline.prepare(),
+      this.tsr1xStaticFastMotionPipeline.prepare(),
       this.tsr1xFusedExtPipeline.prepare(),
       this.resurrectSnapshotPipeline.prepare(),
       this.edgeRcasPipeline.prepare()
@@ -4738,6 +4762,7 @@ export class NativeTaaRuntime {
       inlineClassify: frame.inlineClassify,
       upscale,
       useStaticFast1x,
+      cameraStatic,
       currViewProj,
       captureSnapshot,
       snapSlot: nextWriteSlot,
@@ -5210,10 +5235,14 @@ export class NativeTaaRuntime {
 
           const groupsX = Math.ceil(outputWidth / 8);
           const groupsY = Math.ceil(outputHeight / 8);
+          const fastPipe =
+            runtime.pending?.cameraStatic === true
+              ? runtime.tsr1xStaticFastPipeline
+              : runtime.tsr1xStaticFastMotionPipeline;
           const useStaticFast =
             extJobsId >= 0 &&
             runtime.pending?.useStaticFast1x === true &&
-            runtime.tsr1xStaticFastPipeline.isPrepared &&
+            fastPipe.isPrepared &&
             runtime.tsr1xFusedExtPipeline.isPrepared;
           if (useStaticFast) {
             const extBuf = resources.get(extJobsId) as GPUBuffer;
@@ -5320,7 +5349,7 @@ export class NativeTaaRuntime {
             const compute = beginNativeComputePass(command, 304, {
               label: "Temporal/NativeTaa reconstruct"
             });
-            compute.setPipeline(runtime.tsr1xStaticFastPipeline.requirePrepared());
+            compute.setPipeline(fastPipe.requirePrepared());
             compute.setBindGroup(0, fastGroup);
             compute.dispatchWorkgroups(groupsX, groupsY);
             compute.setPipeline(runtime.tsr1xFusedExtPipeline.requirePrepared());

@@ -51,11 +51,11 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(1) @binding(6) var<storage, read_write> debug_values: array<f32>;
 @group(1) @binding(7) var capture_out: texture_storage_2d<r32uint, write>;
 
-// 12x12 LDS tile for zero-extra-fetch 3x3 / 5x5 roughness-adaptive spatial filter (144 * 16 B = 2.3 KiB).
+// 12x12 LDS tile for zero-extra-fetch 3x3 / 5x5 roughness-adaptive spatial filter (3.97 KiB <= 4 KiB -> 100% TU117 occupancy).
 var<workgroup> wg_rad: array<u32, 144>;
 var<workgroup> wg_aux: array<u32, 144>;
 var<workgroup> wg_z: array<f32, 144>;
-var<workgroup> wg_n: array<u32, 144>;
+var<workgroup> wg_n_xyz: array<vec3f, 144>;
 var<workgroup> wg_sky_u8: array<u32, 64>;
 var<workgroup> wg_stat16: array<u32, 64>;
 var<workgroup> wg_any_valid: atomic<u32>;
@@ -110,10 +110,11 @@ fn refl_temporal_spatial(
       }
       let fpx = refl_work_to_full_pixel(c, refl_raw_aux_sub(aux));
       wg_z[slot] = textureLoad(final_depth, vec2i(fpx), 0);
-      wg_n[slot] = textureLoad(gbuf_rt2, vec2i(fpx), 0).x;
+      let n_oct = textureLoad(gbuf_rt2, vec2i(fpx), 0).x;
+      wg_n_xyz[slot] = deferred_oct_decode(unpack2x16snorm(n_oct));
     } else {
       wg_z[slot] = 0.0;
-      wg_n[slot] = 0u;
+      wg_n_xyz[slot] = vec3f(0.0, 1.0, 0.0);
     }
   }
   let any_valid_tile = workgroupUniformLoad(&wg_any_valid) != 0u;
@@ -177,12 +178,12 @@ fn refl_temporal_spatial(
 
       let c_rgb = deferred_unpack_rgb9e5(c_rad_p);
       let c_z = wg_z[c_slot];
-      let c_n = deferred_oct_decode(unpack2x16snorm(wg_n[c_slot]));
+      let c_n = wg_n_xyz[c_slot];
 
       // 1. LDS 3x3 / 5x5 roughness-adaptive edge-stopping spatial filter (bypassed for mirrors!) + variance bounds.
-      var m1 = vec3f(0.0);
-      var m2 = vec3f(0.0);
-      var m_cnt = 0.0;
+      var m1 = c_rgb;
+      var m2 = c_rgb * c_rgb;
+      var m_cnt = 1.0;
       let do_spatial = !c_mirror && c_rough >= 0.08;
       let rad_lim = select(1, 2, do_spatial && c_rough >= 0.16);
       let k_rough_scale = smoothstep(0.06, 0.16, c_rough);
@@ -196,6 +197,9 @@ fn refl_temporal_spatial(
 
       for (var oy = -rad_lim; oy <= rad_lim; oy++) {
         for (var ox = -rad_lim; ox <= rad_lim; ox++) {
+          if (ox == 0 && oy == 0) {
+            continue;
+          }
           let ns = u32(i32(local_id.y) + 2 + oy) * 12u + u32(i32(local_id.x) + 2 + ox);
           let np = wg_rad[ns];
           let na = wg_aux[ns];
@@ -207,8 +211,7 @@ fn refl_temporal_spatial(
           if (rel_z > 0.12) {
             continue;
           }
-          let nn = deferred_oct_decode(unpack2x16snorm(wg_n[ns]));
-          let nd = dot(nn, c_n);
+          let nd = dot(wg_n_xyz[ns], c_n);
           if (nd < 0.72) {
             continue;
           }
@@ -219,7 +222,7 @@ fn refl_temporal_spatial(
             m_cnt += 1.0;
           }
 
-          if (do_spatial && (ox != 0 || oy != 0)) {
+          if (do_spatial) {
             let nr = refl_raw_aux_rough(na);
             let w_r = 1.0 / (1.0 + abs(nr - c_rough) * 10.0);
             let w_z = 1.0 / (1.0 + rel_z * 40.0);
@@ -245,7 +248,7 @@ fn refl_temporal_spatial(
       let full_px = refl_work_to_full_pixel(work_xy, c_sub);
       let uv = sssr_uv(vec2i(full_px));
       let world_pos = sssr_unproject(vec3f(uv, c_z), frame.inv_view_projection);
-      let cam_pos = (frame.inv_view * vec4f(0.0, 0.0, 0.0, 1.0)).xyz;
+      let cam_pos = frame.inv_view[3].xyz;
       let cam_to_surf = world_pos - cam_pos;
       let d_surf = max(length(cam_to_surf), 1.0e-4);
 
@@ -264,7 +267,7 @@ fn refl_temporal_spatial(
           use_virtual = true;
         }
       } else if (c_rough < 0.12 && c_sky) {
-        let p_sky = cam_pos + normalize(cam_to_surf) * 512.0;
+        let p_sky = cam_pos + cam_to_surf * (512.0 / d_surf);
         let prev_sky = sssr_project(p_sky, frame.previous_view_projection);
         if (prev_sky.z > 0.0 && sssr_inside(prev_sky.xy)) {
           virt_mv = uv - prev_sky.xy;
@@ -378,7 +381,8 @@ fn refl_temporal_spatial(
       let packed_out = refl_pack_rad_u32_dither(exposed_out, true, dither);
       let alpha_hi = pack2x16float(vec2f(0.0, c_rough * c_rough)) & 0xffff0000u;
       let guide_flags = alpha_hi | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u;
-      textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, wg_n[c_slot], bitcast<u32>(c_z), guide_flags));
+      let c_n_oct = pack2x16snorm(deferred_oct_encode(c_n));
+      textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, c_n_oct, bitcast<u32>(c_z), guide_flags));
 
       let meta_w = refl_primary_history_meta_word(work_xy, work_dims, arrayLength(&out_stats));
       if (meta_w < arrayLength(&out_stats)) {

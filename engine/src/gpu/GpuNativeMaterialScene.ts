@@ -1522,6 +1522,7 @@ export class GpuNativeMaterialScene {
   }
   get hasDeferredCoat():boolean {return Boolean((this.prepared??this.candidate??this.active)?.surfaceWeather)||this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&2)!==0);}
   get hasDeferredTranslucency():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&4)!==0);}
+  get hasDeferredThinFilm():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&16)!==0);}
 
   get routes(): readonly NativeSurfaceRoute[] {
     const snapshot = this.prepared ?? this.candidate ?? this.active;

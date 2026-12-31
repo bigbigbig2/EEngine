@@ -29,7 +29,9 @@ import {
 import { WRF_PARAMS_BYTES } from "../../shaders/gi/world_radiance_field.js";
 import {
   REFL_LIGHTING_PARAMS_BYTES,
-  reflUnifiedMirrorExactWgsl,
+  REFL_MIRROR_HIT_BYTES,
+  reflUnifiedMirrorShadeWgsl,
+  reflUnifiedMirrorTraceWgsl,
   reflUnifiedTraceHizWrfWgsl
 } from "../../shaders/reflections/refl_intersect.js";
 import { reflUnifiedTemporalSpatialWgsl } from "../../shaders/reflections/refl_temporal.js";
@@ -177,7 +179,8 @@ interface CompiledPipe {
 interface UnifiedReflPrograms {
   readonly traceHizWrf: CompiledPipe;
   readonly temporalSpatial: CompiledPipe;
-  readonly mirrorPlain: CompiledPipe;
+  readonly mirrorTracePlain: CompiledPipe;
+  readonly mirrorShade: CompiledPipe;
 }
 
 interface Workset {
@@ -191,6 +194,7 @@ interface Workset {
   readonly rawRad: GPUTexture;
   readonly rawAux: GPUTexture;
   readonly mirrorQueue: GPUBuffer;
+  readonly mirrorHits: GPUBuffer;
   readonly mirrorArgs: GPUBuffer;
   readonly statistics: readonly [GPUBuffer, GPUBuffer];
   readonly virtualMotion: GPUTexture;
@@ -241,11 +245,13 @@ function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms>
     pending = Promise.all([
       compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(), "refl_trace_hiz_wrf"),
       compile("UnifiedRefl/TemporalSpatial", reflUnifiedTemporalSpatialWgsl(), "refl_temporal_spatial"),
-      compile("UnifiedRefl/MirrorExact", reflUnifiedMirrorExactWgsl(false), "refl_mirror_exact", true)
-    ]).then(([traceHizWrf, temporalSpatial, mirrorPlain]) => ({
+      compile("UnifiedRefl/MirrorTrace", reflUnifiedMirrorTraceWgsl(false), "refl_mirror_trace"),
+      compile("UnifiedRefl/MirrorShade", reflUnifiedMirrorShadeWgsl(), "refl_mirror_shade")
+    ]).then(([traceHizWrf, temporalSpatial, mirrorTracePlain, mirrorShade]) => ({
       traceHizWrf,
       temporalSpatial,
-      mirrorPlain
+      mirrorTracePlain,
+      mirrorShade
     }));
     void pending.catch(() => sharedProgramsCache.delete(device));
     sharedProgramsCache.set(device, pending);
@@ -261,24 +267,23 @@ function compileMirrorWpoProgram(device: GPUDevice): Promise<CompiledPipe> {
       .run(
         () =>
           device.createComputePipelineAsync({
-            label: "UnifiedRefl/MirrorExactWpo",
+            label: "UnifiedRefl/MirrorTraceWpo",
             layout: "auto",
             compute: {
               module: device.createShaderModule({
-                label: "UnifiedRefl/MirrorExactWpo",
-                code: reflUnifiedMirrorExactWgsl(true)
+                label: "UnifiedRefl/MirrorTraceWpo",
+                code: reflUnifiedMirrorTraceWgsl(true)
               }),
-              entryPoint: "refl_mirror_exact"
+              entryPoint: "refl_mirror_trace"
             }
           }),
-        "UnifiedRefl/MirrorExactWpo",
+        "UnifiedRefl/MirrorTraceWpo",
         PipelineCompilationPriority.Normal
       )
       .then((pipeline) => ({
         pipeline,
         g0: pipeline.getBindGroupLayout(0),
-        g1: pipeline.getBindGroupLayout(1),
-        g2: pipeline.getBindGroupLayout(2)
+        g1: pipeline.getBindGroupLayout(1)
       }));
     void pending.catch(() => mirrorWpoCache.delete(device));
     mirrorWpoCache.set(device, pending);
@@ -621,6 +626,11 @@ export class HybridReflectionsRuntime {
     const rawRad = makeTex("rawRad", capacity.workWidth, capacity.workHeight, "r32uint");
     const rawAux = makeTex("rawAux", capacity.workWidth, capacity.workHeight, "r32uint");
     const mirrorQueue = makeBuf("mirrorQueue", capacity.mirrorQueueCapacity * 8, GPUBufferUsage.STORAGE);
+    const mirrorHits = makeBuf(
+      "mirrorHits",
+      capacity.mirrorQueueCapacity * REFL_MIRROR_HIT_BYTES,
+      GPUBufferUsage.STORAGE
+    );
     const mirrorArgs = makeBuf(
       "mirrorArgs",
       16,
@@ -658,6 +668,7 @@ export class HybridReflectionsRuntime {
       rawRad,
       rawAux,
       mirrorQueue,
+      mirrorHits,
       mirrorArgs,
       statistics,
       virtualMotion,
@@ -862,7 +873,7 @@ export class HybridReflectionsRuntime {
       if (wantWpo && this.mirrorWpoPipe === null && !this.mirrorWpoPending) {
         void this.prepareOpticalProfile(undefined, { withWpo: true });
       }
-      mirrorPipe = wantWpo && this.mirrorWpoPipe !== null ? this.mirrorWpoPipe : this.programs.mirrorPlain;
+      mirrorPipe = wantWpo && this.mirrorWpoPipe !== null ? this.mirrorWpoPipe : this.programs.mirrorTracePlain;
       mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1!, {
         smoothNormals: false
       });
@@ -943,9 +954,9 @@ export class HybridReflectionsRuntime {
     pass1.dispatchWorkgroups(groupsX, groupsY);
     pass1.end();
 
-    // 4. Pass R1b: Sparse Indirect Core8 Exact Mirror Trace (0 workgroups when mirrorCount == 0).
+    // 4. Pass R1b: Decoupled Sparse Indirect Core8 Mirror Trace -> Lean Mirror Shade (0 workgroups when mirrorCount == 0).
     if (mirrorActive && mirrorPipe !== null && mirrorG1 !== null) {
-      const mG0 = this.bindGroups.create(this.device, {
+      const mTraceG0 = this.bindGroups.create(this.device, {
         layout: mirrorPipe.g0,
         entries: [
           { binding: 0, resource: { buffer: set.uniform } },
@@ -954,14 +965,25 @@ export class HybridReflectionsRuntime {
           { binding: 3, resource: { buffer: set.mirrorQueue } },
           { binding: 4, resource: depthView },
           { binding: 5, resource: rt2View },
-          { binding: 6, resource: rawRadView },
-          { binding: 7, resource: rawAuxView },
-          { binding: 8, resource: envSpecView },
-          { binding: 9, resource: this.linearSampler }
+          { binding: 6, resource: { buffer: set.mirrorHits } }
         ]
       });
-      const mG2 = this.bindGroups.create(this.device, {
-        layout: mirrorPipe.g2!,
+      const mShadeG0 = this.bindGroups.create(this.device, {
+        layout: this.programs.mirrorShade.g0,
+        entries: [
+          { binding: 0, resource: { buffer: set.uniform } },
+          { binding: 1, resource: { buffer: set.lightingUniform } },
+          { binding: 2, resource: { buffer: set.mirrorArgs } },
+          { binding: 3, resource: { buffer: set.mirrorQueue } },
+          { binding: 4, resource: { buffer: set.mirrorHits } },
+          { binding: 5, resource: rawRadView },
+          { binding: 6, resource: rawAuxView },
+          { binding: 7, resource: envSpecView },
+          { binding: 8, resource: this.linearSampler }
+        ]
+      });
+      const mShadeG1 = this.bindGroups.create(this.device, {
+        layout: this.programs.mirrorShade.g1,
         entries: [
           { binding: 0, resource: { buffer: wrfParamsBuf } },
           { binding: 1, resource: { buffer: wrfOccBuf } },
@@ -974,9 +996,12 @@ export class HybridReflectionsRuntime {
       });
       const pass1b = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });
       pass1b.setPipeline(mirrorPipe.pipeline);
-      pass1b.setBindGroup(0, mG0);
+      pass1b.setBindGroup(0, mTraceG0);
       pass1b.setBindGroup(1, mirrorG1);
-      pass1b.setBindGroup(2, mG2);
+      pass1b.dispatchWorkgroupsIndirect(set.mirrorArgs, 0);
+      pass1b.setPipeline(this.programs.mirrorShade.pipeline);
+      pass1b.setBindGroup(0, mShadeG0);
+      pass1b.setBindGroup(1, mShadeG1);
       pass1b.dispatchWorkgroupsIndirect(set.mirrorArgs, 0);
       pass1b.end();
     }

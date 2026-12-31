@@ -1307,6 +1307,7 @@ function compileSceneGraph(
       reflectionF90:material.hasReflectionF90Lobes,
       publishReflectionLobes: needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
       hasDeferredSlab2: material.hasDeferredSlab2,
+      hasDeferredThinFilm: material.hasDeferredThinFilm,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
       hasAmbientFill: frame.view.environment.lights.hasAmbientFill,
@@ -1864,13 +1865,26 @@ function compileSceneGraph(
     });
   }
 
+  const envInlineAerialCandidate =
+    usesDeferred &&
+    plan.stages.includes("environment-resolve") &&
+    !frameHasOit(request) &&
+    !cloudProducts &&
+    !request.fog &&
+    !request.hasGroundCover &&
+    !request.hasImpostors &&
+    request.physicalEnvironment === true &&
+    request.aerialPerspective !== false &&
+    request.debugView === undefined;
   const deferredLightingReads=()=>[
     deferredGbufToken,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
     surfaceEnvironment?.diffuse,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,
     sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,vsmContentVersion,finalLighting,lightingRanges,
     giField,giVisibility,giMeta,giOctFiltered,giProbeGeom,giEnvDiffuse,giEnvVisibility,
-    physicalEnvironmentSun,atmosphereEnvironment,cloudProducts?.parameters,seedView,identity
+    physicalEnvironmentSun,atmosphereEnvironment,
+    envInlineAerialCandidate ? ensureOpticalAerial() : undefined,
+    cloudProducts?.parameters,seedView,identity
   ];
   const declareDeferredLightingReads=(pass:{read(id:ResourceId):unknown})=>{
     for(const id of deferredLightingReads())if(id!==undefined&&id!==null)pass.read(id);
@@ -1956,7 +1970,15 @@ function compileSceneGraph(
                   ),
                   giActive: request.globalIllumination !== undefined,
                   mode: frame.ambientOcclusion.mode
+                },
+          inlineAerial:
+            envInlineAerialCandidate &&
+            frame.environment?.atmosphereView != null
+              ? {
+                  transmittance: frame.environment.luts.views.transmittance,
+                  aerialPerspective: frame.environment.atmosphereView.aerialPerspective
                 }
+              : undefined
         };
   };
   let currentDirectToken:ResourceId|undefined;
@@ -2825,7 +2847,10 @@ function compileSceneGraph(
             )
           })),
           skyOnlyInPlace: envSkyOnlyInPlace,
-          inPlaceAerial: envInPlaceAerial
+          inPlaceAerial: envInPlaceAerial,
+          skipOpaqueAerial: envInlineAerialCandidate
+            ? () => owners.surface.lastDeferredAppliedInlineAerial
+            : undefined
         });
       });
   let opticalVirtualMotionId: ResourceId | null = null;

@@ -2481,6 +2481,8 @@ export class EnvironmentResolvePass {
       skyOnlyInPlace?: boolean;
       /** Wave 4.8E: Single-RenderPass hardware-blend Opaque Aerial + Sky-Only Early-Z in-place on `scene` (0 FinalHDR VRAM). */
       inPlaceAerial?: boolean;
+      /** Wave 4.8H-3: When true at encode time, Pass 2B already applied opaque aerial perspective inline -> draw Sky-Only Early-Z. */
+      skipOpaqueAerial?: () => boolean;
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
@@ -2508,78 +2510,83 @@ export class EnvironmentResolvePass {
           settings.timeSeconds ?? 0
         ]);
         const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
-        const useAnalyticFog =
-          hasFog &&
-          data.fog !== undefined &&
-          data.analyticFastFog?.enabled === true &&
-          aerialAnalyticPipe !== null &&
-          fogPrePipe !== null &&
-          aerialAnalyticPipe.isPrepared &&
-          fogPrePipe.isPrepared;
-        let fogFrameRes: ReturnType<EnvironmentResolvePass["ensureFogFrameResources"]> | null = null;
-        if (useAnalyticFog && data.fog && fogPrePipe !== null) {
-          fogFrameRes = this.ensureFogFrameResources();
-          const fogPreGpu = fogPrePipe.requirePrepared();
-          const fogPreGroup = this.groups.create(this.device, {
-            label: "Environment/FogFramePrecompute",
-            layout: fogPreGpu.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
-              { binding: 1, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
-              { binding: 2, resource: resolveTextureView(resources.get(data.transmittance!)) },
-              { binding: 3, resource: resolveTextureView(resources.get(data.skyView!)) },
-              { binding: 4, resource: this.sampler },
-              { binding: 5, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
-              { binding: 6, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) },
-              { binding: 7, resource: { buffer: fogFrameRes.buffer } },
-              { binding: 8, resource: fogFrameRes.inscatterView },
-              { binding: 9, resource: fogFrameRes.horizonView }
-            ]
+        const skipAerial = !hasFog && data.skipOpaqueAerial?.() === true;
+        let aerialGpu: GPURenderPipeline | null = null;
+        let aerialGroup: GPUBindGroup | null = null;
+        if (!skipAerial) {
+          const useAnalyticFog =
+            hasFog &&
+            data.fog !== undefined &&
+            data.analyticFastFog?.enabled === true &&
+            aerialAnalyticPipe !== null &&
+            fogPrePipe !== null &&
+            aerialAnalyticPipe.isPrepared &&
+            fogPrePipe.isPrepared;
+          let fogFrameRes: ReturnType<EnvironmentResolvePass["ensureFogFrameResources"]> | null = null;
+          if (useAnalyticFog && data.fog && fogPrePipe !== null) {
+            fogFrameRes = this.ensureFogFrameResources();
+            const fogPreGpu = fogPrePipe.requirePrepared();
+            const fogPreGroup = this.groups.create(this.device, {
+              label: "Environment/FogFramePrecompute",
+              layout: fogPreGpu.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+                { binding: 1, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+                { binding: 2, resource: resolveTextureView(resources.get(data.transmittance!)) },
+                { binding: 3, resource: resolveTextureView(resources.get(data.skyView!)) },
+                { binding: 4, resource: this.sampler },
+                { binding: 5, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+                { binding: 6, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) },
+                { binding: 7, resource: { buffer: fogFrameRes.buffer } },
+                { binding: 8, resource: fogFrameRes.inscatterView },
+                { binding: 9, resource: fogFrameRes.horizonView }
+              ]
+            });
+            const prePass = beginNativeComputePass(command, 164, { label: "Environment/FogFramePrecompute" });
+            prePass.setPipeline(fogPreGpu);
+            prePass.setBindGroup(0, fogPreGroup);
+            prePass.dispatchWorkgroups(1, 1, 1);
+            prePass.end();
+          } else if (hasFog && data.analyticFastFog?.enabled === true) {
+            if (aerialAnalyticPipe !== null && !aerialAnalyticPipe.isPrepared) {
+              void aerialAnalyticPipe.prepare().catch(() => undefined);
+            }
+            if (fogPrePipe !== null && !fogPrePipe.isPrepared) {
+              void fogPrePipe.prepare().catch(() => undefined);
+            }
+          }
+          const activeAerialPipe = useAnalyticFog ? aerialAnalyticPipe! : aerialFullPipe;
+          aerialGpu = activeAerialPipe.requirePrepared();
+          const aerialEntries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: resolveTextureView(resources.get(data.depth)) },
+            { binding: 1, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+            { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+            { binding: 3, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+            { binding: 4, resource: resolveTextureView(resources.get(data.transmittance!)) },
+            { binding: 5, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
+            { binding: 6, resource: this.sampler }
+          ];
+          if (useAnalyticFog && data.fog && fogFrameRes !== null) {
+            aerialEntries.push(
+              { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+              { binding: 8, resource: { buffer: fogFrameRes.buffer } },
+              { binding: 9, resource: fogFrameRes.inscatterView },
+              { binding: 10, resource: fogFrameRes.horizonView }
+            );
+          } else if (hasFog && data.fog) {
+            aerialEntries.push(
+              { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+              { binding: 8, resource: resolveTextureView(resources.get(data.skyView!)) },
+              { binding: 9, resource: resolveTextureView(resources.get(data.fog.integrated)) },
+              { binding: 10, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
+            );
+          }
+          aerialGroup = this.groups.create(this.device, {
+            label: "Environment/Opaque Aerial In-Place",
+            layout: aerialGpu.getBindGroupLayout(0),
+            entries: aerialEntries
           });
-          const prePass = beginNativeComputePass(command, 164, { label: "Environment/FogFramePrecompute" });
-          prePass.setPipeline(fogPreGpu);
-          prePass.setBindGroup(0, fogPreGroup);
-          prePass.dispatchWorkgroups(1, 1, 1);
-          prePass.end();
-        } else if (hasFog && data.analyticFastFog?.enabled === true) {
-          if (aerialAnalyticPipe !== null && !aerialAnalyticPipe.isPrepared) {
-            void aerialAnalyticPipe.prepare().catch(() => undefined);
-          }
-          if (fogPrePipe !== null && !fogPrePipe.isPrepared) {
-            void fogPrePipe.prepare().catch(() => undefined);
-          }
         }
-        const activeAerialPipe = useAnalyticFog ? aerialAnalyticPipe! : aerialFullPipe;
-        const aerialGpu = activeAerialPipe.requirePrepared();
-        const aerialEntries: GPUBindGroupEntry[] = [
-          { binding: 0, resource: resolveTextureView(resources.get(data.depth)) },
-          { binding: 1, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
-          { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
-          { binding: 3, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
-          { binding: 4, resource: resolveTextureView(resources.get(data.transmittance!)) },
-          { binding: 5, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
-          { binding: 6, resource: this.sampler }
-        ];
-        if (useAnalyticFog && data.fog && fogFrameRes !== null) {
-          aerialEntries.push(
-            { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
-            { binding: 8, resource: { buffer: fogFrameRes.buffer } },
-            { binding: 9, resource: fogFrameRes.inscatterView },
-            { binding: 10, resource: fogFrameRes.horizonView }
-          );
-        } else if (hasFog && data.fog) {
-          aerialEntries.push(
-            { binding: 7, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
-            { binding: 8, resource: resolveTextureView(resources.get(data.skyView!)) },
-            { binding: 9, resource: resolveTextureView(resources.get(data.fog.integrated)) },
-            { binding: 10, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
-          );
-        }
-        const aerialGroup = this.groups.create(this.device, {
-          label: "Environment/Opaque Aerial In-Place",
-          layout: aerialGpu.getBindGroupLayout(0),
-          entries: aerialEntries
-        });
         const skyGpu = skyPipe.requirePrepared();
         const skyEntries: GPUBindGroupEntry[] = [
           { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
@@ -2608,7 +2615,7 @@ export class EnvironmentResolvePass {
           entries: skyEntries
         });
         const pass = beginNativeRenderPass(command, 373, {
-          label: "Environment/In-Place Aerial & Sky",
+          label: skipAerial ? "Environment/Sky-Only Early-Z" : "Environment/In-Place Aerial & Sky",
           colorAttachments: [
             {
               view: resolveTextureView(resources.get(data.scene)),
@@ -2621,9 +2628,11 @@ export class EnvironmentResolvePass {
             depthReadOnly: true
           }
         });
-        pass.setPipeline(aerialGpu);
-        pass.setBindGroup(0, aerialGroup);
-        pass.draw(3);
+        if (aerialGpu !== null && aerialGroup !== null) {
+          pass.setPipeline(aerialGpu);
+          pass.setBindGroup(0, aerialGroup);
+          pass.draw(3);
+        }
         pass.setPipeline(skyGpu);
         pass.setBindGroup(0, skyGroup);
         pass.draw(3);

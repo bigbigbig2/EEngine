@@ -7710,9 +7710,9 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         }
         remainingTop -= 1u;
         var descend = false;
-        let topN = shi_load_top(tlasNode);
-        if ((topN.occupied & 1u) != 0u) {
-          if (tlasNode >= leafLimit) {
+        if (tlasNode >= leafLimit) {
+          let topN = shi_load_top(tlasNode);
+          if ((topN.occupied & 1u) != 0u) {
             let ordinal = topN.instance;
             let worldBox = mrr_box_span(worldOriginInv, worldInvDir, topN.low, topN.high, tMin, bestT);
             if (worldBox.x <= worldBox.y) {
@@ -7768,7 +7768,10 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
                 }
               }
             }
-          } else {
+          }
+        } else {
+          let topOcc = shi_core_meta[shi_core_cfg.offsets0.x + tlasNode * 8u + 7u];
+          if ((topOcc & 1u) != 0u) {
             let li = tlasNode * 2u;
             let ri = li + 1u;
             let ls = mrr_top_span(worldOriginInv, worldInvDir, tMin, bestT, li);

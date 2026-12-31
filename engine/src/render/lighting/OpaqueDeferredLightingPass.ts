@@ -25,6 +25,8 @@ import {
 } from "../../shaders/native/native_surface.js";
 import {
   DEFERRED_SUN_SHADOW_MASK_BINDING,
+  OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
+  OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
   OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING,
@@ -45,10 +47,12 @@ import {
   opaqueDeferredLocalIndirectFinalizeWgsl,
   opaqueDeferredLocalRectOnlyFastWgsl,
   opaqueDeferredLocalPunctualFastWgsl,
+  opaqueDeferredLocalPunctualIndFastWgsl,
   opaqueDeferredLocalLightExtWgsl,
   type LocalLightTileCullOptions,
   type LocalRectOnlyFastOptions,
   type LocalPunctualFastOptions,
+  type LocalPunctualIndFastOptions,
   type LocalLightExtOptions
 } from "../../shaders/opaque_deferred_lighting.js";
 import {
@@ -171,6 +175,10 @@ interface EnvPipelineEntry {
 
 const COMPUTE = GPUShaderStage.COMPUTE;
 const ENV_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+const LOCAL_EXT_AND_IND_INDIRECT_RESET = new Uint32Array([
+  0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 1, 0
+]);
 
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
@@ -193,8 +201,16 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const clouds = profile.physicalSun && profile.clouds === true;
   const hasCoat = profile.hasCoat !== false;
   const hasTranslucency = profile.hasTranslucency !== false;
+  const hasSlab2 = profile.hasSlab2 !== false;
   const debugView = profile.debugView === true;
   const lightingTerms = profile.lightingTerms === true && !debugView;
+  const inlineAerial =
+    profile.physicalSun &&
+    profile.inlineAerial === true &&
+    profile.ambientOcclusion === "off" &&
+    !clouds &&
+    !debugView &&
+    !lightingTerms;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -205,7 +221,9 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(profile.reflections !== "off" && profile.reflHalfRate === true),
     Number(hasCoat),
     Number(hasTranslucency),
+    Number(hasSlab2),
     Number(profile.hasIndependentSourceClosures === true),
+    Number(inlineAerial),
     Number(debugView),
     Number(lightingTerms)
   ].join("/");
@@ -222,13 +240,15 @@ export class OpaqueDeferredLightingPass {
   private localIndirectFinalizePipeline: LocalPipelineEntry | null = null;
   private readonly localRectFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localPunctualFastPipelines = new Map<string, LocalPipelineEntry>();
+  private readonly localPunctualIndFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localExtPipelines = new Map<string, LocalPipelineEntry>();
   private localExtTilesBuffer: GPUBuffer | null = null;
   private localExtIndirectBuffer: GPUBuffer | null = null;
   private localExtOnlyIndirectBuffer: GPUBuffer | null = null;
   private localTileActiveBuffer: GPUBuffer | null = null;
   private dummyTileActiveBuffer: GPUBuffer | null = null;
-  private localExtSize: [number, number] = [0, 0];
+  private localExtSize: [number, number, boolean] = [0, 0, false];
+  private appliedInlineAerial = false;
   private dummyClosureCtrlBuffer: GPUBuffer | null = null;
   private dummyDepthPyramidTexture: GPUTexture | null = null;
   private dummyDepthPyramidView: GPUTextureView | null = null;
@@ -413,6 +433,7 @@ export class OpaqueDeferredLightingPass {
       this.localPipelines,
       this.localRectFastPipelines,
       this.localPunctualFastPipelines,
+      this.localPunctualIndFastPipelines,
       this.localExtPipelines
     ]) {
       for (const entry of entries.values()) {
@@ -422,6 +443,11 @@ export class OpaqueDeferredLightingPass {
     if (jobs.length > 0) {
       await Promise.allSettled(jobs);
     }
+  }
+
+  /** True when the most recent encode() fused opaque aerial perspective into Pass 2B env-gi. */
+  get lastAppliedInlineAerial(): boolean {
+    return this.appliedInlineAerial;
   }
 
   /** Retired ReSTIR Mode B reservoir memory in bytes (always strictly 0 B in Card H2 V2-H2-Ultra). */
@@ -543,6 +569,21 @@ export class OpaqueDeferredLightingPass {
             PipelineCompilationPriority.Material
           )
         );
+        if (profile.physicalSun && !profile.clouds && !profile.debugView && !profile.lightingTerms) {
+          jobs.push(
+            this.prepareEnv(
+              { ...primaryEnvProfile, ambientOcclusion: "off", inlineAerial: true },
+              PipelineCompilationPriority.Material
+            )
+          );
+        }
+      } else if (profile.physicalSun && !profile.clouds && !profile.debugView && !profile.lightingTerms) {
+        jobs.push(
+          this.prepareEnv(
+            { ...primaryEnvProfile, inlineAerial: true },
+            PipelineCompilationPriority.Material
+          )
+        );
       }
       // Prewarm the non-GI env variant so GI warmup frames never miss.
       jobs.push(
@@ -614,7 +655,19 @@ export class OpaqueDeferredLightingPass {
                   hasPrevRectHdr: runSplitBoth
                 },
                 PipelineCompilationPriority.Material
-              )
+              ),
+              ...(hasInd
+                ? [
+                    this.prepareLocalPunctualIndFast(
+                      {
+                        localShadows: hasLocalShadows,
+                        localContactShadows: false,
+                        hasPrevRectHdr: runSplitBoth
+                      },
+                      PipelineCompilationPriority.Material
+                    )
+                  ]
+                : [])
             ]
           : []),
         this.prepareLocalExt(
@@ -663,7 +716,19 @@ export class OpaqueDeferredLightingPass {
                     hasPrevRectHdr: runSplitBoth
                   },
                   PipelineCompilationPriority.Material
-                )
+                ),
+                ...(hasInd
+                  ? [
+                      this.prepareLocalPunctualIndFast(
+                        {
+                          localShadows: true,
+                          localContactShadows: true,
+                          hasPrevRectHdr: runSplitBoth
+                        },
+                        PipelineCompilationPriority.Material
+                      )
+                    ]
+                  : [])
               ]
             : []),
           this.prepareLocalExt(
@@ -700,7 +765,7 @@ export class OpaqueDeferredLightingPass {
     return this.dummyTileActiveBuffer;
   }
 
-  private ensureLocalExtResources(width: number, height: number): {
+  private ensureLocalExtResources(width: number, height: number, hasInd = false): {
     readonly tilesBuffer: GPUBuffer;
     readonly indirectBuffer: GPUBuffer;
     readonly extIndirectBuffer: GPUBuffer;
@@ -712,7 +777,8 @@ export class OpaqueDeferredLightingPass {
       this.localExtOnlyIndirectBuffer !== null &&
       this.localTileActiveBuffer !== null &&
       this.localExtSize[0] === width &&
-      this.localExtSize[1] === height
+      this.localExtSize[1] === height &&
+      this.localExtSize[2] === hasInd
     ) {
       return {
         tilesBuffer: this.localExtTilesBuffer,
@@ -723,8 +789,9 @@ export class OpaqueDeferredLightingPass {
     }
     this.destroyLocalExtResources();
     const tileCount = Math.max(2, Math.ceil(width / 8) * Math.ceil(height / 8));
-    // 3 compact indirect tile job queues (rect, punctual, ext), 16 B per tile per queue.
-    const tilesBytes = Math.max(48, tileCount * 16 * 3);
+    // 3 compact indirect tile job queues (rect, punctual, ext) + optional 4th queue (ind), 16 B per tile per queue.
+    const queueCount = hasInd ? 4 : 3;
+    const tilesBytes = Math.max(64, tileCount * 16 * queueCount);
     this.localExtTilesBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local sparse tile jobs",
@@ -748,15 +815,15 @@ export class OpaqueDeferredLightingPass {
       "LocalLights",
       "work-cache"
     );
-    // Separate 16 B Ext indirect header (disjoint from Rect/Punctual INDIRECT buffer per WebGPU sync rules).
+    // 2 x 64 B cache-line-isolated indirect headers (offset 0 = Ext, offset 64 = Ind when hasInd).
     this.localExtOnlyIndirectBuffer = this.trackBuffer(
       this.device.createBuffer({
-        label: "Opaque deferred/local ext sparse indirect",
-        size: 16,
+        label: "Opaque deferred/local ext+ind sparse indirect",
+        size: 128,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       }),
-      16,
-      "Opaque deferred/local ext sparse indirect",
+      128,
+      "Opaque deferred/local ext+ind sparse indirect",
       "LocalLights",
       "work-cache"
     );
@@ -773,7 +840,7 @@ export class OpaqueDeferredLightingPass {
       "LocalLights",
       "work-cache"
     );
-    this.localExtSize = [width, height];
+    this.localExtSize = [width, height, hasInd];
     this.bindGroups.clear();
     return {
       tilesBuffer: this.localExtTilesBuffer,
@@ -798,7 +865,7 @@ export class OpaqueDeferredLightingPass {
       this.localExtIndirectBuffer = null;
       this.localExtOnlyIndirectBuffer = null;
       this.localTileActiveBuffer = null;
-      this.localExtSize = [0, 0];
+      this.localExtSize = [0, 0, false];
       this.bindGroups.clear();
     }
   }
@@ -1165,6 +1232,81 @@ export class OpaqueDeferredLightingPass {
       return existing;
     }
     void this.prepareLocalPunctualFast(opts, PipelineCompilationPriority.Material).catch(() => undefined);
+    return null;
+  }
+
+  private localPunctualIndFastKey(opts: LocalPunctualIndFastOptions): string {
+    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasPrevRectHdr)}`;
+  }
+
+  private prepareLocalPunctualIndFast(
+    opts: LocalPunctualIndFastOptions,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    const key = this.localPunctualIndFastKey(opts);
+    const existing = this.localPunctualIndFastPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const needRanges = opts.localShadows || opts.localContactShadows;
+    const g0Layout = this.device.createBindGroupLayout({
+      entries: [
+        uniform(0),
+        texture(1, "unfilterable-float"),
+        texture(2, "depth"),
+        { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+        texture(4, "unfilterable-float"),
+        texture(5, "uint"),
+        read(6),
+        ...(opts.hasPrevRectHdr ? [texture(8, "unfilterable-float")] : []),
+        read(9),
+        read(10)
+      ]
+    });
+    const g1Layout = this.device.createBindGroupLayout({
+      entries: [
+        read(0),
+        read(3),
+        uniform(4),
+        ...(needRanges ? [uniform(9)] : []),
+        ...(opts.localShadows ? [texture(10, "uint")] : []),
+        ...(opts.localContactShadows
+          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
+          : [])
+      ]
+    });
+    const layouts = [g0Layout, g1Layout];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      `Opaque deferred local-punc-ind-fast/${key}`,
+      layouts,
+      opaqueDeferredLocalPunctualIndFastWgsl(opts),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.localPunctualIndFastPipelines.get(key) === entry) {
+          this.localPunctualIndFastPipelines.delete(key);
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.localPunctualIndFastPipelines.set(key, entry);
+    return ready;
+  }
+
+  private getReadyLocalPunctualIndFastOrKickAsync(opts: LocalPunctualIndFastOptions): LocalPipelineEntry | null {
+    const key = this.localPunctualIndFastKey(opts);
+    const existing = this.localPunctualIndFastPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
+      return existing;
+    }
+    void this.prepareLocalPunctualIndFast(opts, PipelineCompilationPriority.Material).catch(() => undefined);
     return null;
   }
 
@@ -1828,6 +1970,13 @@ export class OpaqueDeferredLightingPass {
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING)
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
+    const inlineAerial =
+      profile.physicalSun &&
+      profile.inlineAerial === true &&
+      !hasAo &&
+      !clouds &&
+      profile.debugView !== true &&
+      !envTerms;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
       texture(5, "float"),
@@ -1837,7 +1986,17 @@ export class OpaqueDeferredLightingPass {
         ? [
             uniform(12),
             ...(clouds ? cloudLayoutEntries(21, COMPUTE, true) : []),
-            ...(sunShadows ? [texture(DEFERRED_SUN_SHADOW_MASK_BINDING, "unfilterable-float")] : [])
+            ...(sunShadows ? [texture(DEFERRED_SUN_SHADOW_MASK_BINDING, "unfilterable-float")] : []),
+            ...(inlineAerial
+              ? [
+                  texture(OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING, "float"),
+                  {
+                    binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
+                    visibility: COMPUTE,
+                    texture: { sampleType: "float" as const, viewDimension: "3d" as const }
+                  }
+                ]
+              : [])
           ]
         : []),
       { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
@@ -1855,6 +2014,7 @@ export class OpaqueDeferredLightingPass {
     ];
     const allowCoat = profile.hasCoat !== false;
     const allowTranslucency = profile.hasTranslucency !== false;
+    const allowSlab2 = profile.hasSlab2 !== false;
     const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
     const useSplit = profile.lightingTerms !== true && profile.debugView !== true;
     const g1Layout = this.device.createBindGroupLayout({ entries: envG1 });
@@ -1893,6 +2053,7 @@ export class OpaqueDeferredLightingPass {
       constants: {
         HAS_COAT: allowCoat ? 1 : 0,
         HAS_TRANSLUCENCY: allowTranslucency ? 1 : 0,
+        HAS_SLAB2: allowSlab2 ? 1 : 0,
         ...(profile.reflections !== "off" ? { HAS_COAT_SSSR: hasCoatSssr ? 1 : 0 } : {})
       } as Record<string, GPUPipelineConstantValue>
     };
@@ -1933,16 +2094,18 @@ export class OpaqueDeferredLightingPass {
           ? ["base-coat", "base"]
           : ["base", "base-coat"];
     for (const r of reflFallbacks) {
-      for (const [hc, ht] of [
-        [true, true],
-        [true, false],
-        [false, true],
-        [false, false]
-      ] as const) {
-        const candKey = envProfileKey({ ...profile, reflections: r, hasCoat: hc, hasTranslucency: ht });
-        const cand = this.envPipelines.get(candKey);
-        if (cand !== undefined && cand.pipeline !== undefined) {
-          return cand;
+      for (const hs of [true, false] as const) {
+        for (const [hc, ht] of [
+          [true, true],
+          [true, false],
+          [false, true],
+          [false, false]
+        ] as const) {
+          const candKey = envProfileKey({ ...profile, reflections: r, hasCoat: hc, hasTranslucency: ht, hasSlab2: hs });
+          const cand = this.envPipelines.get(candKey);
+          if (cand !== undefined && cand.pipeline !== undefined) {
+            return cand;
+          }
         }
       }
     }
@@ -2249,6 +2412,7 @@ export class OpaqueDeferredLightingPass {
       readonly command?: GPUCommandContext;
       readonly hasCoat?: boolean;
       readonly hasTranslucency?: boolean;
+      readonly hasSlab2?: boolean;
       readonly hasAmbientFill?: boolean;
       readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
@@ -2261,10 +2425,15 @@ export class OpaqueDeferredLightingPass {
       readonly giWorldCandidate?: boolean;
       readonly giFade?: number;
       readonly vbaoParams?: InlineVbaoParamsInput;
+      readonly inlineAerial?: Readonly<{
+        readonly transmittance: GPUTextureView;
+        readonly aerialPerspective: GPUTextureView;
+      }>;
     }
   ): OpaqueDeferredWaveSpillContext | null {
     // A failed/partial encode must not advertise the preceding capture.
     this.lightingTermsInfo = null;
+    this.appliedInlineAerial = false;
     this.directDemandReceipt.active=false;this.directDemandReceipt.buffer=null;this.directDemandReceipt.detProducer=false;
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
@@ -2356,6 +2525,14 @@ export class OpaqueDeferredLightingPass {
               hasPrevRectHdr: runSplitBoth
             })
           : null;
+      const compiledPuncIndFast =
+        useFastDirect && hasPunctualOrDir && hasIndLocal
+          ? this.getReadyLocalPunctualIndFastOrKickAsync({
+              localShadows: localProfile.localShadows,
+              localContactShadows: localProfile.localContactShadows,
+              hasPrevRectHdr: runSplitBoth
+            })
+          : null;
       const compiledLocalExt = useFastDirect
         ? this.getReadyLocalExtOrKickAsync({
             localShadows: localProfile.localShadows,
@@ -2371,6 +2548,7 @@ export class OpaqueDeferredLightingPass {
         compiledFinalize !== null &&
         (!hasRectLights || compiledRectFast !== null) &&
         (!hasPunctualOrDir || compiledPuncFast !== null) &&
+        (!hasPunctualOrDir || !hasIndLocal || compiledPuncIndFast !== null) &&
         compiledLocalExt !== null;
       const genericDirect =
         needsLocalWave || !fastReady ? this.getReadyLocalOrKickAsync(localProfile) : null;
@@ -2428,10 +2606,10 @@ export class OpaqueDeferredLightingPass {
       if ((!canRunFast && compiledLocal === null) || (localProfile.localShadows && localShadowMaskView === null)) {
         ranLocalPass = false;
       } else {
-        const extRes = canRunFast ? this.ensureLocalExtResources(frame.width, frame.height) : null;
+        const extRes = canRunFast ? this.ensureLocalExtResources(frame.width, frame.height, hasIndLocal) : null;
         if (extRes !== null) {
           encoder.clearBuffer(extRes.indirectBuffer, 0, 128);
-          this.device.queue.writeBuffer(extRes.extIndirectBuffer, 0, ENV_EXT_INDIRECT_RESET);
+          this.device.queue.writeBuffer(extRes.extIndirectBuffer, 0, LOCAL_EXT_AND_IND_INDIRECT_RESET);
         }
         const localShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
         if (localProfile.localContactShadows) {
@@ -2567,6 +2745,40 @@ export class OpaqueDeferredLightingPass {
             puncPass.setBindGroup(1, puncG1);
             puncPass.dispatchWorkgroupsIndirect(extRes.indirectBuffer, 64);
             puncPass.end();
+
+            if (hasIndLocal && compiledPuncIndFast !== null) {
+              const indG0 = this.bindGroups.create(this.device, {
+                layout: compiledPuncIndFast.layouts[0]!,
+                entries: [
+                  { binding: 0, resource: { buffer: frame.settings } },
+                  { binding: 1, resource: frame.deferredGbuf.rt0View },
+                  { binding: 2, resource: depthView },
+                  { binding: 3, resource: localDirectOutView },
+                  { binding: 4, resource: frame.deferredGbuf.rt1View },
+                  { binding: 5, resource: frame.deferredGbuf.rt2View },
+                  { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
+                  ...(scratchHdrView !== null ? [{ binding: 8, resource: scratchHdrView }] : []),
+                  { binding: 9, resource: { buffer: extRes.tilesBuffer } },
+                  { binding: 10, resource: { buffer: extRes.extIndirectBuffer } }
+                ]
+              });
+              const indG1 = this.bindGroups.create(this.device, {
+                layout: compiledPuncIndFast.layouts[1]!,
+                entries: buildG1Entries(
+                  false,
+                  localProfile.localShadows,
+                  puncNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
+                )
+              });
+              const indPass = beginNativeComputePass(encoder, 406, {
+                label: "Opaque deferred/LocalPunctualIndFast"
+              });
+              indPass.setPipeline(compiledPuncIndFast.pipeline!);
+              indPass.setBindGroup(0, indG0);
+              indPass.setBindGroup(1, indG1);
+              indPass.dispatchWorkgroupsIndirect(extRes.extIndirectBuffer, 64);
+              indPass.end();
+            }
           }
 
           // Pass 2A-3: Indirect active-light-filtered extended-closure kernel.
@@ -2741,6 +2953,7 @@ export class OpaqueDeferredLightingPass {
         : ("off" as const);
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
+    const hasSlab2 = debugView || (frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true);
     const giFadeBits =
       frame.giWorldCandidate === true
         ? Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535)))
@@ -2757,7 +2970,14 @@ export class OpaqueDeferredLightingPass {
         captureAmortizationOff("revert.half-gi-plane-upsample-f6"));
     const effectiveAo = vbaoConsumedByEnv ? frame.profile.ambientOcclusion : ("off" as const);
     const reflHalfRate = effectiveReflections !== "off" && frame.reflectionResolved?.rate === 2;
-    const envProfile: OpaqueDeferredLightingDescriptorProfile =
+    const wantInlineAerial =
+      frame.profile.physicalSun &&
+      frame.inlineAerial !== undefined &&
+      effectiveAo === "off" &&
+      !clouds &&
+      !debugView &&
+      !lightingTerms;
+    const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       effectiveGi === frame.profile.globalIllumination &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
@@ -2766,7 +2986,9 @@ export class OpaqueDeferredLightingPass {
       reflHalfRate === (frame.profile.reflHalfRate === true) &&
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
+      hasSlab2 === (frame.profile.hasSlab2 !== false) &&
       (frame.hasIndependentSourceClosures === true) === (frame.profile.hasIndependentSourceClosures === true) &&
+      wantInlineAerial === (frame.profile.inlineAerial === true) &&
       debugView === (frame.profile.debugView === true) &&
       lightingTerms === (frame.profile.lightingTerms === true)
         ? frame.profile
@@ -2780,8 +3002,10 @@ export class OpaqueDeferredLightingPass {
             reflHalfRate,
             hasCoat,
             hasTranslucency,
+            hasSlab2,
             ambientFill: false,
             hasIndependentSourceClosures: frame.hasIndependentSourceClosures === true,
+            inlineAerial: wantInlineAerial,
             debugView,
             lightingTerms
           };
@@ -2790,11 +3014,29 @@ export class OpaqueDeferredLightingPass {
       this.destroyHalfGiTargets();
       this.destroyGiGapStatsBuffer();
     }
+    // Seamless inlineAerial fallback: if the inlineAerial=true PSO is still compiling asynchronously,
+    // fall back to inlineAerial=false (so EnvironmentResolvePass runs fs_aerial on this frame with 0 glitch).
+    let envProfile = envProfileBase;
     if (this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile)) === null) {
-      if (frame.profile.ambientOcclusion === "off") {
-        this.destroyVbaoHalfResources();
+      if (wantInlineAerial) {
+        const nonAerialProfile: OpaqueDeferredLightingDescriptorProfile = {
+          ...envProfileBase,
+          inlineAerial: false
+        };
+        if (this.getReadyEnvOrKickAsync(nonAerialProfile, envProfileKey(nonAerialProfile)) !== null) {
+          envProfile = nonAerialProfile;
+        } else {
+          if (frame.profile.ambientOcclusion === "off") {
+            this.destroyVbaoHalfResources();
+          }
+          return null;
+        }
+      } else {
+        if (frame.profile.ambientOcclusion === "off") {
+          this.destroyVbaoHalfResources();
+        }
+        return null;
       }
-      return null;
     }
     const hasAo = envProfile.ambientOcclusion !== "off";
     if (frame.profile.ambientOcclusion === "off") {
@@ -3022,6 +3264,7 @@ export class OpaqueDeferredLightingPass {
     const actualEnvKey=envProfileKey(lateProfile);
     const compiledEnv=this.getReadyEnvOrKickAsync(lateProfile,actualEnvKey);
     if(compiledEnv===null)return null;
+    const effectiveInlineAerial = lateProfile.inlineAerial === true && frame.inlineAerial !== undefined;
     if (reflections) {
       const refl = resolved!;
       const paramsBuf = this.ensureParamsBuffer();
@@ -3080,6 +3323,12 @@ export class OpaqueDeferredLightingPass {
         : []),
       ...(sunShadowMaskView !== null
         ? [{ binding: DEFERRED_SUN_SHADOW_MASK_BINDING, resource: sunShadowMaskView }]
+        : []),
+      ...(effectiveInlineAerial
+        ? [
+            { binding: OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING, resource: frame.inlineAerial!.transmittance },
+            { binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING, resource: frame.inlineAerial!.aerialPerspective }
+          ]
         : [])
     ];
     const envG0 = this.bindGroups.create(this.device, {
@@ -3149,6 +3398,7 @@ export class OpaqueDeferredLightingPass {
     if (lightingTerms) {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
     }
+    this.appliedInlineAerial = effectiveInlineAerial;
     if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
       frame.command.observeSubmission({
         submitted: () => {
@@ -3244,6 +3494,7 @@ export class OpaqueDeferredLightingPass {
     this.localIndirectFinalizePipeline = null;
     this.localRectFastPipelines.clear();
     this.localPunctualFastPipelines.clear();
+    this.localPunctualIndFastPipelines.clear();
     this.localExtPipelines.clear();
     this.destroyLocalExtResources(true);
     this.releaseTracked(this.dummyTileActiveBuffer, true);

@@ -94,6 +94,191 @@ fn atmosphere_sun_irradiance_uniform(
 `;
 }
 
+/**
+ * Minimal opaque aerial-perspective LUT lookup helpers designed to pair directly with
+ * `atmosphereUniformSunWgsl()` inside `opaqueDeferredEnvGiWgsl` without duplicating structs or constants.
+ */
+export function atmosphereAerialLookupWgsl(): string {
+  return /* wgsl */ `
+const ATMOSPHERE_TRANSMITTANCE_WIDTH: f32 = 256.0;
+const ATMOSPHERE_TRANSMITTANCE_HEIGHT: f32 = 64.0;
+const ATMOSPHERE_AERIAL_SLICE_COUNT: f32 = 32.0;
+
+struct AtmosphereMediumSample {
+  scattering_ray: vec3f,
+  scattering_mie: vec3f,
+  scattering: vec3f,
+  extinction: vec3f,
+};
+
+struct AtmosphereTransport {
+  transmittance: vec3f,
+  inscattering: vec3f,
+};
+
+fn atmosphere_sqrt_safe(v: f32) -> f32 {
+  return sqrt(max(v, 0.0));
+}
+
+fn atmosphere_from_unit_to_sub_uv(u: f32, resolution: f32) -> f32 {
+  return 0.5 / resolution + clamp(u, 0.0, 1.0) * (1.0 - 1.0 / resolution);
+}
+
+fn atmosphere_distance_to_top(r: f32, mu: f32, top_radius: f32) -> f32 {
+  return max(
+    -r * mu + atmosphere_sqrt_safe(r * r * (mu * mu - 1.0) + top_radius * top_radius),
+    0.0
+  );
+}
+
+fn atmosphere_clamp_radius(r: f32, bottom_radius: f32, top_radius: f32) -> f32 {
+  return clamp(r, bottom_radius + 0.0001, top_radius);
+}
+
+fn atmosphere_ground(r: f32, mu: f32, bottom_radius: f32) -> bool {
+  let radial = (r - bottom_radius) * (r + bottom_radius);
+  return mu < 0.0 && (r * mu) * (r * mu) - radial >= 0.0;
+}
+
+fn atmosphere_sample_medium(
+  altitude_km: f32,
+  env: PhysicalEnvironmentParameters
+) -> AtmosphereMediumSample {
+  let h = max(altitude_km, 0.0);
+  let density_ray = exp(-h * env.rayleigh_density_exp_scale);
+  let density_mie = exp(-h * env.mie_density_exp_scale);
+  let density_ozo = clamp(1.0 - abs(h - 25.0) / 15.0, 0.0, 1.0);
+
+  let s_ray = density_ray * env.rayleigh_scattering;
+  let s_mie = density_mie * env.mie_scattering;
+  let e_mie = density_mie * env.mie_extinction;
+  let a_ozo = density_ozo * env.absorption_extinction;
+
+  var result: AtmosphereMediumSample;
+  result.scattering_ray = s_ray;
+  result.scattering_mie = s_mie;
+  result.scattering = s_ray + s_mie;
+  result.extinction = max(s_ray + e_mie + a_ozo, vec3f(1e-7));
+  return result;
+}
+
+fn atmosphere_transmittance_uv_radii(
+  r: f32,
+  mu: f32,
+  bottom_radius: f32,
+  top_radius: f32
+) -> vec2f {
+  let h = atmosphere_sqrt_safe(top_radius * top_radius - bottom_radius * bottom_radius);
+  let rho = atmosphere_sqrt_safe(r * r - bottom_radius * bottom_radius);
+  let d = atmosphere_distance_to_top(r, mu, top_radius);
+  let d_min = top_radius - r;
+  let d_max = rho + h;
+  let x_mu = (d - d_min) / max(d_max - d_min, 1e-6);
+  let x_r = rho / max(h, 1e-6);
+  return vec2f(
+    atmosphere_from_unit_to_sub_uv(x_mu, ATMOSPHERE_TRANSMITTANCE_WIDTH),
+    atmosphere_from_unit_to_sub_uv(x_r, ATMOSPHERE_TRANSMITTANCE_HEIGHT)
+  );
+}
+
+fn atmosphere_transmittance_between(
+  start_km: vec3f,
+  end_km: vec3f,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  s: sampler
+) -> vec3f {
+  let delta = end_km - start_km;
+  let dist = length(delta);
+  if (dist <= 1e-5) {
+    return vec3f(1.0);
+  }
+  if (dist < 0.25) {
+    let h_mid = length(0.5 * (start_km + end_km)) - environment.bottom_radius;
+    return clamp(exp(-atmosphere_sample_medium(h_mid, environment).extinction * dist), vec3f(0.0), vec3f(1.0));
+  }
+  let direction = delta / dist;
+  let r0 = atmosphere_clamp_radius(length(start_km), environment.bottom_radius, environment.top_radius);
+  let r1 = atmosphere_clamp_radius(length(end_km), environment.bottom_radius, environment.top_radius);
+  let mu0 = clamp(dot(start_km, direction) / max(r0, 1e-5), -1.0, 1.0);
+  let mu1 = clamp(dot(end_km, direction) / max(r1, 1e-5), -1.0, 1.0);
+  let ground = atmosphere_ground(r0, mu0, environment.bottom_radius);
+  let t0 = textureSampleLevel(
+    trans,
+    s,
+    atmosphere_transmittance_uv_radii(r0, select(mu0, -mu0, ground), environment.bottom_radius, environment.top_radius),
+    0.0
+  ).rgb;
+  let t1 = textureSampleLevel(
+    trans,
+    s,
+    atmosphere_transmittance_uv_radii(r1, select(mu1, -mu1, ground), environment.bottom_radius, environment.top_radius),
+    0.0
+  ).rgb;
+  let numerator = select(t0, t1, ground);
+  let denominator = select(t1, t0, ground);
+  var ratio = min(numerator / max(denominator, vec3f(1e-20)), vec3f(1.0));
+  let unresolved = min(t0, t1) < vec3f(1e-4);
+  if (any(unresolved)) {
+    let steps = 8u;
+    let ds = dist / f32(steps);
+    var tau = vec3f(0.0);
+    for (var i = 0u; i < steps; i++) {
+      let p = start_km + direction * ((f32(i) + 0.5) * ds);
+      let h = length(p) - environment.bottom_radius;
+      tau += atmosphere_sample_medium(h, environment).extinction * ds;
+    }
+    ratio = select(ratio, exp(-tau), unresolved);
+  }
+  return clamp(ratio, vec3f(0.0), vec3f(1.0));
+}
+
+fn atmosphere_aerial_lookup_offset(
+  screen_uv: vec2f,
+  start_km: vec3f,
+  end_km: vec3f,
+  start_offset: f32,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  aerial_lut: texture_3d<f32>,
+  s: sampler
+) -> AtmosphereTransport {
+  let delta = end_km - start_km;
+  let dist_km = length(delta);
+  if (dist_km <= start_offset + 1e-5) {
+    return AtmosphereTransport(vec3f(1.0), vec3f(0.0));
+  }
+  let range_km = max(environment.aerial_max_distance_km - start_offset, 1e-3);
+  let effective_km = min(dist_km - start_offset, range_km);
+  let normalized = clamp(effective_km / range_km, 0.0, 1.0);
+
+  let n_max = ATMOSPHERE_AERIAL_SLICE_COUNT - 0.5;
+  let first_unit = 0.5 / n_max;
+  let first_norm = first_unit * first_unit;
+  var w = 0.5 / ATMOSPHERE_AERIAL_SLICE_COUNT;
+  var weight = 1.0;
+  if (normalized <= first_norm) {
+    weight = clamp(normalized / max(first_norm, 1e-12), 0.0, 1.0);
+    w = 0.5 / ATMOSPHERE_AERIAL_SLICE_COUNT;
+  } else {
+    let slice_f = sqrt(normalized) * n_max;
+    let z = min(floor(slice_f - 0.5), ATMOSPHERE_AERIAL_SLICE_COUNT - 2.0);
+    let s0 = (z + 0.5) / n_max;
+    let s1 = (z + 1.5) / n_max;
+    let n0 = s0 * s0;
+    let n1 = s1 * s1;
+    let alpha = clamp((normalized - n0) / max(n1 - n0, 1e-12), 0.0, 1.0);
+    w = (z + 0.5 + alpha) / ATMOSPHERE_AERIAL_SLICE_COUNT;
+  }
+
+  let ap = weight * textureSampleLevel(aerial_lut, s, vec3f(screen_uv, w), 0.0);
+  let seg_start = select(start_km, start_km + (delta / dist_km) * start_offset, start_offset > 0.0);
+  let transmittance = atmosphere_transmittance_between(seg_start, end_km, environment, trans, s);
+  return AtmosphereTransport(transmittance, max(ap.rgb, vec3f(0.0)));
+}
+`;
+}
+
 export function atmosphereRuntimeWgsl(): string {
   return /* wgsl */ `
 ${ATMOSPHERE_WORLD_COORDINATES_WGSL}
