@@ -1,0 +1,17 @@
+{
+  "name": "T1-eave",
+  "note": "Barcelona-like overhang: sunlit ground in front, roof underside receives only bounce (diffuse indirect) + sky.",
+  "camera": { "position": [0, 1.6, 9], "target": [0, 2.2, 0], "fovDegrees": 50, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.25, 0.3, 0.4] },
+  "sun": { "irradiance": [6.0, 5.6, 5.0], "elevationDeg": 35, "azimuthDeg": 20, "angularDiameterDeg": 0.53 },
+  "materials": {
+    "ground": { "baseColor": [0.6, 0.55, 0.5], "roughness": 1.0, "lambert": true },
+    "roof": { "baseColor": [0.7, 0.7, 0.7], "roughness": 1.0, "lambert": true },
+    "wall": { "baseColor": [0.5, 0.5, 0.5], "roughness": 1.0, "lambert": true }
+  },
+  "objects": [
+    { "type": "plane", "center": [0, 0, 0], "size": [80, 80], "normalAxis": "+y", "material": "ground" },
+    { "type": "box", "center": [0, 3.1, -1.0], "size": [10, 0.2, 6], "material": "roof" },
+    { "type": "box", "center": [0, 1.5, -3.9], "size": [10, 3.0, 0.2], "material": "wall" }
+  ]
+}

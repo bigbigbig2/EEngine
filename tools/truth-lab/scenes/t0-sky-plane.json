@@ -1,0 +1,8 @@
+{
+  "name": "T0-sky-plane",
+  "camera": { "position": [0, 4, 6], "target": [0, 0, 0], "fovDegrees": 40, "width": 320, "height": 240 },
+  "sky": { "radiance": [1.0, 1.0, 1.0] },
+  "materials": { "ground": { "baseColor": [0.5, 0.5, 0.5], "roughness": 1.0, "lambert": true } },
+  "objects": [ { "type": "plane", "center": [0, 0, 0], "size": [2000, 2000], "normalAxis": "+y", "material": "ground" } ],
+  "expect": { "note": "infinite plane under uniform sky: L = albedo * Lsky", "value": 0.5 }
+}

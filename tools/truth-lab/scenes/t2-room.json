@@ -1,0 +1,24 @@
+{
+  "name": "T2-room",
+  "note": "Lone-Monk-like enclosed room lit only through one window by sun + sky; interior lighting is dominated by multi-bounce GI.",
+  "camera": { "position": [0, 1.5, 3.6], "target": [0, 1.4, -2], "fovDegrees": 60, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.3, 0.35, 0.45] },
+  "sun": { "irradiance": [6.0, 5.6, 5.0], "elevationDeg": 40, "azimuthDeg": 90, "angularDiameterDeg": 0.53 },
+  "materials": {
+    "white": { "baseColor": [0.7, 0.7, 0.7], "roughness": 1.0, "lambert": true },
+    "red": { "baseColor": [0.7, 0.15, 0.1], "roughness": 1.0, "lambert": true },
+    "floor": { "baseColor": [0.5, 0.45, 0.4], "roughness": 1.0, "lambert": true }
+  },
+  "objects": [
+    { "type": "box", "center": [0, -0.1, 0], "size": [8.4, 0.2, 8.4], "material": "floor" },
+    { "type": "box", "center": [0, 3.1, 0], "size": [8.4, 0.2, 8.4], "material": "white" },
+    { "type": "box", "center": [-4.1, 1.5, 0], "size": [0.2, 3.0, 8.4], "material": "red" },
+    { "type": "box", "center": [0, 1.5, -4.1], "size": [8.4, 3.0, 0.2], "material": "white" },
+    { "type": "box", "center": [0, 1.5, 4.1], "size": [8.4, 3.0, 0.2], "material": "white" },
+    { "type": "box", "center": [4.1, 0.5, 0], "size": [0.2, 1.0, 8.4], "material": "white" },
+    { "type": "box", "center": [4.1, 2.75, 0], "size": [0.2, 0.5, 8.4], "material": "white" },
+    { "type": "box", "center": [4.1, 1.75, -2.6], "size": [0.2, 1.5, 3.2], "material": "white" },
+    { "type": "box", "center": [4.1, 1.75, 2.6], "size": [0.2, 1.5, 3.2], "material": "white" },
+    { "type": "box", "center": [0.5, 0.5, -1.0], "size": [1.0, 1.0, 1.0], "material": "white" }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "T4-local-lights",
+  "note": "Classroom-like local direct lighting audit: zero sun/sky; one shadowed PointLight + one shadowed RectAreaLight over matte & glossy surfaces.",
+  "camera": { "position": [0, 1.7, 3.6], "target": [0, 1.1, -1.5], "fovDegrees": 55, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.0, 0.0, 0.0] },
+  "points": [
+    { "position": [-2.0, 2.3, -0.5], "power_w": 180.0, "color": [1.0, 0.88, 0.72], "radius": 0.12 }
+  ],
+  "rects": [
+    {
+      "position": [1.6, 2.75, -0.6],
+      "direction": [0.0, -1.0, 0.0],
+      "right": [1.0, 0.0, 0.0],
+      "width": 1.8,
+      "height": 1.0,
+      "power_w": 260.0,
+      "color": [0.92, 0.96, 1.0]
+    }
+  ],
+  "materials": {
+    "white": { "baseColor": [0.7, 0.7, 0.7], "roughness": 1.0, "lambert": true },
+    "floor": { "baseColor": [0.45, 0.42, 0.38], "roughness": 0.7 },
+    "desk": { "baseColor": [0.45, 0.28, 0.16], "roughness": 0.25, "metallic": 0.0 },
+    "blocker": { "baseColor": [0.5, 0.52, 0.55], "roughness": 0.6 }
+  },
+  "objects": [
+    { "type": "box", "center": [0, -0.1, 0], "size": [8.4, 0.2, 8.4], "material": "floor" },
+    { "type": "box", "center": [0, 3.1, 0], "size": [8.4, 0.2, 8.4], "material": "white" },
+    { "type": "box", "center": [-4.1, 1.5, 0], "size": [0.2, 3.0, 8.4], "material": "white" },
+    { "type": "box", "center": [4.1, 1.5, 0], "size": [0.2, 3.0, 8.4], "material": "white" },
+    { "type": "box", "center": [0, 1.5, -4.1], "size": [8.4, 3.0, 0.2], "material": "white" },
+    { "type": "box", "center": [0, 1.5, 4.1], "size": [8.4, 3.0, 0.2], "material": "white" },
+    { "type": "box", "center": [-1.8, 0.5, -1.2], "size": [0.7, 1.0, 0.7], "material": "blocker" },
+    { "type": "box", "center": [1.5, 0.75, -0.8], "size": [1.8, 0.12, 1.0], "material": "desk" },
+    { "type": "box", "center": [0.8, 0.35, -0.8], "size": [0.1, 0.7, 0.8], "material": "blocker" },
+    { "type": "box", "center": [2.2, 0.35, -0.8], "size": [0.1, 0.7, 0.8], "material": "blocker" }
+  ]
+}

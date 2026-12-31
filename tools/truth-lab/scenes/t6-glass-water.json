@@ -1,0 +1,24 @@
+{
+  "name": "T6-glass-water",
+  "note": "Glass & water audit: thin glass pane, thick solid glass block, and shallow water slab over sunlit floor & colored blocks (checks sun transmission behind glass & refraction/reflection energy).",
+  "camera": { "position": [0, 2.0, 6.2], "target": [0, 0.9, -0.8], "fovDegrees": 48, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.3, 0.38, 0.52] },
+  "sun": { "irradiance": [5.5, 5.1, 4.5], "elevationDeg": 40, "azimuthDeg": 25, "angularDiameterDeg": 0.53 },
+  "materials": {
+    "ground": { "baseColor": [0.65, 0.6, 0.52], "roughness": 0.9, "lambert": true },
+    "red": { "baseColor": [0.75, 0.14, 0.12], "roughness": 0.8, "lambert": true },
+    "blue": { "baseColor": [0.14, 0.25, 0.75], "roughness": 0.8, "lambert": true },
+    "thin_glass": { "baseColor": [0.98, 0.99, 0.98], "roughness": 0.02, "metallic": 0.0, "transmission": 1.0, "ior": 1.5, "thickness": 0.0, "doubleSided": true },
+    "solid_glass": { "baseColor": [0.95, 0.99, 0.97], "roughness": 0.02, "metallic": 0.0, "transmission": 1.0, "ior": 1.5, "thickness": 0.35 },
+    "water": { "baseColor": [0.92, 0.98, 0.98], "roughness": 0.01, "metallic": 0.0, "transmission": 1.0, "ior": 1.333, "thickness": 0.4 }
+  },
+  "objects": [
+    { "type": "plane", "center": [0, 0, 0], "size": [40, 40], "normalAxis": "+y", "material": "ground" },
+    { "type": "box", "center": [-2.0, 0.6, -1.8], "size": [1.0, 1.2, 0.6], "material": "red" },
+    { "type": "plane", "center": [-2.0, 1.0, -0.3], "size": [2.0, 2.0], "normalAxis": "+z", "material": "thin_glass" },
+    { "type": "box", "center": [0.3, 0.6, -1.8], "size": [1.0, 1.2, 0.6], "material": "blue" },
+    { "type": "box", "center": [0.3, 1.0, -0.3], "size": [1.6, 2.0, 0.35], "material": "solid_glass" },
+    { "type": "box", "center": [2.4, 0.15, -0.6], "size": [2.2, 0.3, 3.0], "material": "water" },
+    { "type": "box", "center": [2.4, 0.08, -0.8], "size": [0.6, 0.16, 0.6], "material": "red" }
+  ]
+}

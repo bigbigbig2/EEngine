@@ -1,0 +1,27 @@
+{
+  "name": "T5-reflections",
+  "note": "Barcelona/Atrium reflections audit: mirror pool-like dielectric floor, smooth mirror metal, rough metal, glossy dielectric, plus bright colored wall BEHIND camera for off-screen reflection verification.",
+  "camera": { "position": [0, 1.5, 6.0], "target": [0, 1.0, -1.5], "fovDegrees": 50, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.35, 0.45, 0.65] },
+  "sun": { "irradiance": [5.0, 4.7, 4.2], "elevationDeg": 42, "azimuthDeg": 35, "angularDiameterDeg": 0.53 },
+  "materials": {
+    "pool": { "baseColor": [0.04, 0.06, 0.06], "roughness": 0.02, "metallic": 0.0 },
+    "mirror": { "baseColor": [0.92, 0.92, 0.92], "roughness": 0.02, "metallic": 1.0 },
+    "rough_metal": { "baseColor": [0.85, 0.72, 0.45], "roughness": 0.32, "metallic": 1.0 },
+    "glossy_dielec": { "baseColor": [0.15, 0.25, 0.55], "roughness": 0.14, "metallic": 0.0 },
+    "red_pillar": { "baseColor": [0.75, 0.14, 0.12], "roughness": 0.8, "lambert": true },
+    "yellow_back": { "baseColor": [0.85, 0.72, 0.12], "roughness": 0.8, "lambert": true },
+    "green_pillar": { "baseColor": [0.15, 0.65, 0.22], "roughness": 0.8, "lambert": true },
+    "white_wall": { "baseColor": [0.75, 0.73, 0.7], "roughness": 0.9, "lambert": true }
+  },
+  "objects": [
+    { "type": "plane", "center": [0, 0, 0], "size": [40, 40], "normalAxis": "+y", "material": "pool" },
+    { "type": "box", "center": [-2.2, 1.5, -2.5], "size": [1.8, 3.0, 0.2], "material": "mirror" },
+    { "type": "box", "center": [0.0, 1.5, -2.5], "size": [1.8, 3.0, 0.2], "material": "rough_metal" },
+    { "type": "box", "center": [2.2, 1.5, -2.5], "size": [1.8, 3.0, 0.2], "material": "glossy_dielec" },
+    { "type": "box", "center": [-3.6, 1.8, 0.5], "size": [0.6, 3.6, 0.6], "material": "red_pillar" },
+    { "type": "box", "center": [3.6, 1.8, 0.5], "size": [0.6, 3.6, 0.6], "material": "green_pillar" },
+    { "type": "box", "center": [0, 2.2, 9.0], "size": [10.0, 4.4, 0.3], "material": "yellow_back" },
+    { "type": "sphere", "center": [-1.2, 0.7, 0.6], "size": [1, 1, 1], "radius": 0.7, "material": "white_wall" }
+  ]
+}

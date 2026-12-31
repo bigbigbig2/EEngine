@@ -1,0 +1,23 @@
+{
+  "name": "T3-sun-shadow",
+  "note": "Sun shadow audit: thin louvers, thin vertical post, and alpha-cutout canopy casting shadows onto ground & back wall.",
+  "camera": { "position": [0, 2.2, 7.5], "target": [0, 1.3, -1.0], "fovDegrees": 48, "width": 640, "height": 360 },
+  "sky": { "radiance": [0.15, 0.18, 0.24] },
+  "sun": { "irradiance": [6.0, 5.6, 5.0], "elevationDeg": 38, "azimuthDeg": 25, "angularDiameterDeg": 1.8 },
+  "materials": {
+    "ground": { "baseColor": [0.6, 0.58, 0.55], "roughness": 1.0, "lambert": true },
+    "wall": { "baseColor": [0.65, 0.62, 0.58], "roughness": 1.0, "lambert": true },
+    "post": { "baseColor": [0.3, 0.28, 0.26], "roughness": 0.9, "lambert": true },
+    "foliage": { "baseColor": [0.18, 0.42, 0.15], "roughness": 0.9, "lambert": true, "alphaCheckerCells": 16, "doubleSided": true }
+  },
+  "objects": [
+    { "type": "plane", "center": [0, 0, 0], "size": [60, 60], "normalAxis": "+y", "material": "ground" },
+    { "type": "box", "center": [0, 2.0, -3.0], "size": [10.0, 4.0, 0.2], "material": "wall" },
+    { "type": "box", "center": [-2.0, 1.8, 0.5], "size": [0.14, 3.6, 0.14], "material": "post" },
+    { "type": "box", "center": [-1.2, 2.8, 0.2], "size": [1.8, 0.08, 0.08], "material": "post" },
+    { "type": "box", "center": [-1.2, 2.4, 0.2], "size": [1.8, 0.08, 0.08], "material": "post" },
+    { "type": "box", "center": [-1.2, 2.0, 0.2], "size": [1.8, 0.08, 0.08], "material": "post" },
+    { "type": "plane", "center": [1.6, 2.6, 0.4], "size": [2.4, 2.4], "normalAxis": "+y", "material": "foliage" },
+    { "type": "plane", "center": [1.8, 2.1, 0.0], "size": [2.0, 2.0], "normalAxis": "+z", "material": "foliage" }
+  ]
+}
