@@ -77,11 +77,10 @@ export async function captureClassroomRightOpeningTerms(session,captureChannels,
         for(let y=0;y<fullYS.length;y++)outBytes.set(inBytes.subarray(y*c.pitch,y*c.pitch+gw*c.bpp),y*gw*c.bpp);
         c.stage.unmap();c.stage.destroy();geometry[c.name]={format:c.format,x0:gx,width:gw,rows:fullYS,words:Array.from(new Uint32Array(outBytes.buffer))};
        }
-       const {buffer,...route}=owner().lastAuditProducts.directDemand;
-       return {viewFrame:audit.frameIndex,lightingSerial:terms.frame,renderedFrameCount:after,params,sourceIdentity,start,shadow,geometry,route,submission:r.frameSubmissionEvidence(),actualGraph:r.mainFrameGraphEvidence()?.dump};
+       return {viewFrame:audit.frameIndex,lightingSerial:terms.frame,renderedFrameCount:after,params,sourceIdentity,start,shadow,geometry,submission:r.frameSubmissionEvidence(),actualGraph:r.mainFrameGraphEvidence()?.dump};
      }
      if(prep){prep.stage.destroy();prep=null;}if(vis){vis.stage.destroy();vis=null;}
-     if(performance.now()>deadline)throw Error("no actual Classroom term+MegaLights same-frame publication");
+     if(performance.now()>deadline)throw Error("no actual Classroom lighting-term same-frame publication");
      attemptIndex++;
      await r.waitForPendingPipelines();
      await new Promise(x=>setTimeout(x,50));

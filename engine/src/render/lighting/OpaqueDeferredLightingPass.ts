@@ -30,6 +30,7 @@ import {
   OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,
   OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,
   OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
@@ -104,18 +105,18 @@ export interface OpaqueDeferredPrepareDemand {
   /** Whether any active local light currently casts shadows; omitted follows profile.localShadows. */
   readonly localShadowCasters?: boolean;
   /** Whether screen-space local contact shadows are actually active (false in current production SceneFrameGraph). */
-  /** Whether any active RectAreaLight casts shadows (always routed to MegaLightsV2 VNDF split-lobe). */
+  /** Whether any active RectAreaLight requires real source visibility. */
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasShadowedSpotCoverageRisk?: boolean;
-  /** Whether any active RectAreaLight does NOT cast shadows (requires LTC inside MegaLightsV2 DetDirect). */
+  /** Whether any active RectAreaLight does NOT cast shadows (actual rect direct evaluation). */
   readonly hasUnshadowedRectAreaLights?: boolean;
-  /** Whether any active punctual (point/spot) local light exists (gates MegaLightsV2 ShadeLitStoch punctual branch). */
+  /** Whether any active punctual (point/spot) local light exists. */
   readonly hasPunctualLocalLights?: boolean;
   /** A real admitted independent source closure needs the existing sampled local product. */
   readonly hasIndependentSourceClosures?: boolean;
   readonly hasAuthoredSourceRadiometry?: boolean;
   readonly authoredSourceShadowsRequired?: boolean;
-  /** Count of active shadow-casting RectAreaLights (aligns MegaLightsV2 DetDirect demand with runtime encode). */
+  /** Count of active shadow-casting RectAreaLights. */
   readonly activeShadowedRectAreaLightCount?: number;
   /** Whether any authored DirectionalLight is active (evaluated by Pass 2A Direct when localLightCount === 0). */
   readonly hasDirectionalLights?: boolean;
@@ -287,10 +288,6 @@ export class OpaqueDeferredLightingPass {
    * devtools capture can re-evaluate the same frame's visibility decomposition. Reused object; `active` is
    * false when the last frame did not run the pass.
    */
-  private readonly directDemandReceipt = {active:false,commandId:null as number|null,frameIndex:-1,
-    hybrid:false,allStoch:false,revertDemandSkip:false,detProducer:false,width:0,height:0,
-    demandOffsetBytes:0,demandWords:0,buffer:null as GPUBuffer|null};
-  get lastDirectDemandReceipt():Readonly<typeof this.directDemandReceipt> {return this.directDemandReceipt;}
   private readonly lastSunShadowInputs: SunShadowProbeInputs = {
     active: false,
     vsmFilter: "stable-pcf",
@@ -424,24 +421,12 @@ export class OpaqueDeferredLightingPass {
     return this.appliedInlineAerial;
   }
 
-  /** Retired ReSTIR Mode B reservoir memory in bytes (always strictly 0 B in Card H2 V2-H2-Ultra). */
-  get restirReservoirBytes(): number {
-    return 0;
-  }
-
-  /** Persistent demodulated RGB9E5 spatio-temporal history bytes for MegaLightsV2 (<= 16 B/px when active, 0 B when off). */
-  get megaLightsV2HistoryBytes(): number {
-    return 0;
-  }
-
   /** Cold diagnostic access to actual sun-shadow and lighting products (0 B when uncalled). */
   get lastAuditProducts(): Readonly<{
     sunShadowMask: GPUTexture | null;
     sunShadowMaskUnaliased: boolean;
     sunShadowInputs: Readonly<SunShadowProbeInputs>;
     lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
-    megaLightsV2RayReq: GPUBuffer | null;
-    directDemand:Readonly<{active:boolean;commandId:number|null;frameIndex:number;hybrid:boolean;allStoch:boolean;revertDemandSkip:boolean;detProducer:boolean;width:number;height:number;demandOffsetBytes:number;demandWords:number;buffer:GPUBuffer|null}>;
   }> {
     const hasUnaliasedCopy = this.auditSunShadowMaskTexture !== null && this.auditSunShadowMaskFrame >= 0;
     return {
@@ -451,9 +436,7 @@ export class OpaqueDeferredLightingPass {
       lightingTerms:
         this.lightingTermsBuffer !== null && this.lightingTermsInfo !== null
           ? { buffer: this.lightingTermsBuffer, extBuffer: this.lightingTermsExtBuffer, ...this.lightingTermsInfo }
-          : null,
-      megaLightsV2RayReq: null,
-      directDemand:this.directDemandReceipt
+          : null
     };
   }
 
@@ -1679,7 +1662,7 @@ export class OpaqueDeferredLightingPass {
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
       ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),
         read(OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING),read(OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING),
-        read(OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING),read(OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING)]:[]),
+        read(OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING),read(OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING),read(OPAQUE_DEFERRED_INCIDENT_PDF_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
@@ -1978,7 +1961,6 @@ export class OpaqueDeferredLightingPass {
       readonly cameraUnjitteredViewProj?: ArrayLike<number>;
       readonly lightRevision?: number;
       readonly lightTopologyRevision?: number;
-      readonly restirReset?: boolean;
       readonly frameIndex?: number;
       readonly preExposure?: number;
       readonly preExposureBuffer?: GPUBuffer;
@@ -2008,7 +1990,6 @@ export class OpaqueDeferredLightingPass {
     // A failed/partial encode must not advertise the preceding capture.
     this.lightingTermsInfo = null;
     this.appliedInlineAerial = false;
-    this.directDemandReceipt.active=false;this.directDemandReceipt.buffer=null;this.directDemandReceipt.detProducer=false;
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
@@ -2038,7 +2019,7 @@ export class OpaqueDeferredLightingPass {
     }else if(this.primaryVisibilityBuffer){this.releaseTracked(this.primaryVisibilityBuffer);this.primaryVisibilityBuffer=null;}
     let ranLocalPass = false;
 
-    // Pass 2A: Deterministic ClusteredLocalDirect + Cached Local Shadow Atlas (MegaLightsV2 & LocalVsmMask retired).
+    // Pass 2A: Current clustered local direct and atlas/selected exact visibility.
     if (
       frame.profile.localLights &&
       frame.hasActiveLocalPassWork !== false &&
@@ -2670,7 +2651,8 @@ export class OpaqueDeferredLightingPass {
         {binding:OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,resource:{buffer:frame.incidentSamples.rays}},
         {binding:OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,resource:{buffer:frame.incidentSamples.receiver}},
         {binding:OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,resource:{buffer:frame.incidentSamples.summary}}
+        {binding:OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,resource:{buffer:frame.incidentSamples.summary}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,resource:{buffer:frame.incidentSamples.proposalPdf}}
       ]:[]),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },

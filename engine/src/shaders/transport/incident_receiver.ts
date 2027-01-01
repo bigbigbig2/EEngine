@@ -1,5 +1,6 @@
 import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
+import { LIGHTING_GGX_WGSL } from "../lighting_brdf.js";
 
 export const INCIDENT_RECEIVER_TILE_SIZE = 16;
 export const INCIDENT_RECEIVER_DIRECTIONS = 4;
@@ -7,6 +8,7 @@ export const INCIDENT_RECEIVER_SETTINGS_BYTES = 96;
 export const INCIDENT_RECEIVER_TILE_BYTES = 64;
 export const INCIDENT_RECEIVER_LANE_BYTES = INCIDENT_RECEIVER_TILE_BYTES; // actual receiver metadata is per tile
 export const INCIDENT_RECEIVER_RESULT_BYTES = 16;
+export const INCIDENT_RECEIVER_PDF_BYTES = 4;
 
 /** A single actual visible receiver per 16x16 tile and four current-frame
  * stratified directions. No previous HDR, no field, no recursive source birth.
@@ -15,6 +17,8 @@ export const INCIDENT_RECEIVER_RESULT_BYTES = 16;
  * shading normal/valid, raw current visibility key/receiver pixel.
  * Received radiance is vec4f: RGB incident radiance, a=1 resolved; anything
  * else is unresolved for an active lane. A known black sample has a=1.
+ * Actual proposal density is one separate f32 per direction; negative means
+ * geometric rejection (direction retained, no trace), zero inactive/unknown.
  */
 const INCIDENT_RECEIVER_COMMON_WGSL = /* wgsl */ `
 ${DEFERRED_OCT_CODEC_WGSL}
@@ -105,7 +109,7 @@ fn ir_random(seed: u32) -> f32 {
   return (f32(ir_hash(seed) >> 9u) + 0.5) * (1.0 / 8388608.0);
 }
 
-fn ir_direction(n: vec3f, seed: u32, stratum: u32) -> vec3f {
+fn ir_direction(n: vec3f, seed: u32, stratum: u32, strata: u32) -> vec3f {
   // Importance sample the actual diffuse integration measure while keeping
   // every open direction of the geometric outward hemisphere in support.
   // The per-direction density is reconstructed from Ng and wi, not guessed
@@ -113,7 +117,7 @@ fn ir_direction(n: vec3f, seed: u32, stratum: u32) -> vec3f {
   // even with one direction; additional directions estimate variation in Li.
   let z = sqrt(ir_random(seed ^ (0x9e3779b9u * (stratum * 2u + 1u))));
   let u = ir_random(seed ^ (0x85ebca6bu * (stratum * 2u + 2u)));
-  let phi = 2.0 * IR_PI * ((f32(stratum) + u) / f32(IR_DIRECTIONS) + ir_random(seed ^ 0xa341316cu));
+  let phi = 2.0 * IR_PI * ((f32(stratum) + u) / f32(strata) + ir_random(seed ^ 0xa341316cu));
   let tangent = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z) > 0.9), n));
   let bitangent = cross(n, tangent);
   let xy = sqrt(max(0.0, 1.0 - z * z));
@@ -131,6 +135,56 @@ ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(4) var<storage, read_write> receiverRays: array<GiSceneRay>;
 @group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
 
+
+@group(0) @binding(6) var receiverRT1: texture_2d<f32>;
+@group(0) @binding(7) var<storage, read_write> proposalPdf: array<f32>;
+
+const PI: f32 = IR_PI;
+const EPSILON: f32 = 1.0e-20;
+${LIGHTING_GGX_WGSL}
+
+// Heitz, "Sampling the GGX Distribution of Visible Normals", JCGT 7(4),
+// 2018, sections 3-4. Implemented from the ellipsoid/hemisphere map and
+// projected-area disk parameterization. https://jcgt.org/published/0007/04/01/
+fn ir_vndf_direction(n: vec3f, v: vec3f, alpha: f32, seed: u32, stratum: u32) -> vec3f {
+  let tangent = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z) > 0.9), n));
+  let bitangent = cross(n, tangent);
+  let viewLocal = vec3f(dot(v, tangent), dot(v, bitangent), dot(v, n));
+  let vh = normalize(vec3f(alpha * viewLocal.xy, viewLocal.z));
+  let horizontal2 = dot(vh.xy, vh.xy);
+  var basis1 = vec3f(1.0, 0.0, 0.0);
+  if horizontal2 > 0.0 {
+    basis1 = vec3f(-vh.y, vh.x, 0.0) * inverseSqrt(horizontal2);
+  }
+  let basis2 = cross(vh, basis1);
+  let r = sqrt(ir_random(seed ^ (0x9e3779b9u * (stratum * 2u + 1u))));
+  let u = ir_random(seed ^ (0x85ebca6bu * (stratum * 2u + 2u)));
+  let phi = 2.0 * IR_PI * ((f32(stratum) + u) * 0.5 + ir_random(seed ^ 0xc2b2ae35u));
+  let dx = r * cos(phi);
+  let dy = r * sin(phi);
+  let chord = sqrt(max(0.0, 1.0 - dx * dx));
+  let projectedY = mix(chord, dy, 0.5 * (1.0 + vh.z));
+  let nh = basis1 * dx + basis2 * projectedY + vh * sqrt(max(0.0, 1.0 - dx * dx - projectedY * projectedY));
+  let localH = normalize(vec3f(alpha * nh.xy, max(0.0, nh.z)));
+  let h = normalize(tangent * localH.x + bitangent * localH.y + n * localH.z);
+  return normalize(reflect(-v, h));
+}
+
+// VNDF half-vector density D(h) G1(v) (v.h)/NoV divided by the
+// reflection Jacobian 4*v.h. Algebraic G1/NoV avoids grazing division.
+fn ir_vndf_pdf(n: vec3f, v: vec3f, wi: vec3f, alpha: f32) -> f32 {
+  let noV = dot(n, v);
+  let hv = v + wi;
+  let h2 = dot(hv, hv);
+  if !(noV > 0.0 && h2 > 0.0) { return 0.0; }
+  let h = hv * inverseSqrt(h2);
+  let noH = dot(n, h);
+  let voH = dot(v, h);
+  if !(noH > 0.0 && voH > 0.0) { return 0.0; }
+  let alpha2 = alpha * alpha;
+  let root = sqrt(fma(noV * noV, 1.0 - alpha2, alpha2));
+  return D_GGX_Projected(alpha2, n, h, noH) / (2.0 * (noV + root));
+}
 @compute @workgroup_size(64)
 fn generate(@builtin(global_invocation_id) id: vec3u) {
   let tileWidth = settings.dimensions.w;
@@ -138,7 +192,7 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
   let globalTile = settings.tileBase + id.x;
   if tileWidth == 0u || globalTile >= tileWidth * tileHeight || (settings.tileCount != 0u && id.x >= settings.tileCount) { return; }
   let baseLane = id.x * IR_DIRECTIONS;
-  if baseLane + IR_DIRECTIONS > arrayLength(&receiverRays) || id.x >= arrayLength(&receiverLanes) { return; }
+  if baseLane + IR_DIRECTIONS > arrayLength(&receiverRays) || baseLane + IR_DIRECTIONS > arrayLength(&proposalPdf) || id.x >= arrayLength(&receiverLanes) { return; }
   let tile = vec2u(globalTile % tileWidth, globalTile / tileWidth);
   let origin = tile * IR_TILE;
   let end = min(origin + vec2u(IR_TILE), settings.dimensions.xy);
@@ -166,23 +220,63 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
   var source: IncidentReceiverLane;
   if valid { source = rep; }
   receiverLanes[id.x] = source;
+  var mixed = false;
+  var alpha = 1.0;
+  var wo = vec3f(0.0);
+  if valid {
+    let pixel = rep.identityPixel.zw;
+    let rt1 = textureLoad(receiverRT1, vec2i(pixel), 0);
+    let depth = textureLoad(receiverDepth, vec2i(pixel), 0);
+    let viewDelta = rep.pointPdf.xyz - ir_unproject(pixel, depth * 0.5);
+    let v2 = dot(viewDelta, viewDelta);
+    if ir_finite3(viewDelta) && v2 > 0.0 {
+      wo = viewDelta * inverseSqrt(v2);
+      // RT1 alpha zero is the actual authored zero base-specular code.
+      // F0 may be zero while F90 remains positive: never gate on RGB F0.
+      mixed = deferred_base_f90(rt1.a) > 0.0 && dot(rep.shadingValid.xyz, wo) > 0.0;
+      let roughness = deferred_decode_base_roughness(rt1.a);
+      alpha = roughness * roughness;
+    }
+  }
   for (var d = 0u; d < IR_DIRECTIONS; d++) {
     let lane = baseLane + d;
     var ray: GiSceneRay;
+    var pdf = 0.0;
     if valid {
       let p = rep.pointPdf.xyz;
       let n = rep.geometricSupport.xyz;
-      let wi = ir_direction(n, seed, d);
+      let ns = rep.shadingValid.xyz;
+      var wi: vec3f;
+      if mixed {
+        if d < 2u { wi = ir_direction(n, seed, d, 2u); }
+        else { wi = ir_vndf_direction(ns, wo, alpha, seed ^ 0x68bc21ebu, d - 2u); }
+      } else {
+        wi = ir_direction(n, seed, d, IR_DIRECTIONS);
+      }
+      let geomCos = dot(n, wi);
+      let cosinePdf = max(geomCos, 0.0) * IR_PDF_NORMALIZATION;
+      var density = cosinePdf;
+      if mixed { density = 0.5 * (cosinePdf + ir_vndf_pdf(ns, wo, wi, alpha)); }
       // Offset only the ray origin, never the stored actual receiver point.
       let magnitude = max(max(abs(p.x), abs(p.y)), abs(p.z));
       let epsilon = max(1.0e-5, magnitude * 4.76837158203125e-7);
-      ray = GiSceneRay(vec4f(p + epsilon * n, 0.0),
-        vec4f(wi, settings.rayMax),
-        // no previous ignored primitive; full attributes, distant, optical
-        // closest. Negative footprint denotes an actual point sample.
-        vec4u(0u, 11u, bitcast<u32>(-1.0), 0u));
+      if ir_finite3(wi) && dot(wi, wi) >= 0.99 && density > 0.0 && density <= 3.402823466e38 {
+        if geomCos > 0.0 {
+          pdf = density;
+          ray = GiSceneRay(vec4f(p + epsilon * n, 0.0), vec4f(wi, settings.rayMax),
+            // Full attributes, distant, optical closest, actual point.
+            vec4u(0u, 11u, bitcast<u32>(-1.0), 0u));
+        } else {
+          // True zero for the representative's outward geometric hemisphere.
+          // Keep direction for the receiving geometry's support check; invalid
+          // interval and no escape flags ensure no geometry traversal.
+          pdf = -density;
+          ray = GiSceneRay(vec4f(p, 0.0), vec4f(wi, -1.0), vec4u(0u));
+        }
+      }
     }
     receiverRays[lane] = ray;
+    proposalPdf[lane] = pdf;
   }
 }
 `;
@@ -199,13 +293,14 @@ ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(6) var<storage, read> received: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> summaries: array<vec4f>;
+@group(0) @binding(8) var<storage, read> proposalPdf: array<f32>;
 
 @compute @workgroup_size(64)
 fn reduce(@builtin(global_invocation_id) id: vec3u) {
   let tileCount = settings.dimensions.w * ((settings.dimensions.y + IR_TILE - 1u) / IR_TILE);
   if id.x >= tileCount || id.x >= arrayLength(&summaries) { return; }
   let laneBase = id.x * IR_DIRECTIONS;
-  if id.x >= arrayLength(&receiverLanes) || laneBase + IR_DIRECTIONS > arrayLength(&receiverRays) || laneBase + IR_DIRECTIONS > arrayLength(&received) {
+  if id.x >= arrayLength(&receiverLanes) || laneBase + IR_DIRECTIONS > arrayLength(&receiverRays) || laneBase + IR_DIRECTIONS > arrayLength(&received) || laneBase + IR_DIRECTIONS > arrayLength(&proposalPdf) {
     summaries[id.x] = vec4f(0.0, 0.0, 0.0, -1.0);
     return;
   }
@@ -220,12 +315,18 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
     let li = received[laneBase + d];
     let wi = receiverRays[laneBase + d].directionFar.xyz;
     let geomCos = dot(rep.geometricSupport.xyz, wi);
-    let pdf = max(geomCos,0.0)*rep.pointPdf.w;
-    if li.w != 1.0 || !ir_finite3(li.xyz) || any(li.xyz < vec3f(0.0)) || !(pdf > 0.0) || !ir_finite3(wi) || dot(wi, wi) < 0.99 { continue; }
+    let pdf = proposalPdf[laneBase + d];
+    if !ir_finite3(wi) || dot(wi, wi) < 0.99 || !(abs(pdf) > 0.0 && abs(pdf) <= 3.402823466e38) { continue; }
+    if pdf < 0.0 {
+      if geomCos <= 0.0 { known++; }
+      continue;
+    }
+    if !(geomCos > 0.0) || li.w != 1.0 || !ir_finite3(li.xyz) || any(li.xyz < vec3f(0.0)) { continue; }
     known++;
     let cosine = max(dot(rep.shadingValid.xyz, wi), 0.0);
     let projected = select(0.0, cosine, geomCos > 0.0);
-    // Each stratum represents one quarter of the hemisphere integral.
+    // Balance MIS includes the two proposal fractions; each positive sample
+    // uses the same 1/(4*p_mix), with no renormalization after rejection.
     integral += li.xyz * (projected / (f32(IR_DIRECTIONS) * pdf));
   }
   if known != IR_DIRECTIONS || !ir_finite3(integral) {

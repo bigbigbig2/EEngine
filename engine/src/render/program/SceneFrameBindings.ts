@@ -54,8 +54,8 @@ export type SceneFrameBindings = Readonly<{
   displayExposure?: number;
   lightingEnvironmentRevision: number;
   transport: SceneTransportFrame;
-  /** Reset ReSTIR DI temporal reservoirs on camera cut / history invalidation. */
-  restirReset?: boolean;
+  /** Reset actual media/translucency temporal histories on camera cut / history invalidation. */
+  temporalReset?: boolean;
   /** Current frame sub-pixel jitter in internal pixels (used for < 1.00x Separate Translucency composite). */
   frameJitter?: readonly [number, number];
   /** Unjittered projection * view (column-major mat4x4f) for 1.00x Post-TSR Separate Translucency alignment. */

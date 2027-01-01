@@ -5077,7 +5077,7 @@ export class Renderer {
       command.diagnostics?.add(RendererMetric.VsmSourceRevision, vsmSourceRevision);
       command.diagnostics?.add(RendererMetric.VsmCasterRevision, world.casterRevision);
       // V2-W1: VSM fullInvalidate (e.g. moving sun) invalidates shadow pages only;
-      // never wipe NativeTemporalSeed (which would also reset TAA, SSSR, and ReSTIR histories every frame).
+      // never wipe NativeTemporalSeed (which would also reset the actual temporal histories every frame).
       state.exposure.prepareFrame(timeDeltaSeconds, precipFlags.exposureHold, command);
       const seedCamera = view.gpu_camera_state;
       const hasImpostorsDynamic =
@@ -5487,7 +5487,7 @@ export class Renderer {
           environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
             : (environmentGeneration ?? world.physical?.state.active?.snapshot.generation ?? 0),
-        restirReset: cameraCut || cameraChanged || !state.seed.frame.previousValid,
+        temporalReset: cameraCut || cameraChanged || !state.seed.frame.previousValid,
         frameJitter,
         unjitteredViewProj: (() => {
           const p = camera.projectionMatrix;

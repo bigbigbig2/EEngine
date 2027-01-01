@@ -226,7 +226,6 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly cameraUnjitteredViewProj?: ArrayLike<number>;
   readonly lightRevision?: number;
   readonly lightTopologyRevision?: number;
-  readonly restirReset?: boolean;
   readonly frameIndex?: number;
   readonly preExposure?: number;
   readonly temporalSeedView?: GPUBuffer;
@@ -490,13 +489,6 @@ export class NativeSurface {
     return this.deferredLighting.solarSampler;
   }
 
-  get restirReservoirBytes(): number {
-    return this.deferredLighting.restirReservoirBytes;
-  }
-
-  get megaLightsV2HistoryBytes(): number {
-    return this.deferredLighting.megaLightsV2HistoryBytes;
-  }
   get lastDeferredAppliedInlineAerial(): boolean {
     return this.deferredLighting.lastAppliedInlineAerial;
   }
@@ -2068,7 +2060,6 @@ export class NativeSurface {
       sunShadowMaskUnaliased: boolean;
       sunShadowInputs: Readonly<SunShadowProbeInputs>;
       lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
-      megaLightsV2RayReq: GPUBuffer | null;
     }>;
   }> | null {
     const current = this.state ?? this.preparedState;
@@ -3748,7 +3739,6 @@ export class NativeSurface {
         cameraUnjitteredViewProj: resolve?.cameraUnjitteredViewProj,
         lightRevision: resolve?.lightRevision,
         lightTopologyRevision: resolve?.lightTopologyRevision,
-        restirReset: resolve?.restirReset,
         frameIndex: resolve?.frameIndex,
         preExposure: resolve?.preExposure,
         preExposureBuffer: state.preExposure,

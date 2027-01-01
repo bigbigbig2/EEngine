@@ -14,7 +14,7 @@ import {decodeFloat16} from '../../.test-dist/core/Float16.js';
 import {IncidentTransportPass} from '../../.test-dist/render/transport/IncidentTransportPass.js';
 import {INCIDENT_RECEIVER_DIRECTIONS,INCIDENT_RECEIVER_TILE_SIZE} from '../../.test-dist/shaders/transport/incident_receiver.js';
 import {evaluationImageKernels} from './texture-fixture.mjs';
-export async function runTransportIncidentActualGpu(){
+async function runEnclosure(mode){
  const W=96,H=64,Le=[.25,.5,.75],scene=new Scene(),errors=[],readiness=[];
  const renderer=new Renderer({enablePhysicalEnvironment:true,enableVsm:false,autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},imageTextureKernels:await evaluationImageKernels()});
  let device,target,capture=null,armed=false;
@@ -23,20 +23,20 @@ export async function runTransportIncidentActualGpu(){
  try{
   await renderer.initialize({context:new OffscreenCanvas(W,H).getContext('webgpu')});device=renderer.device;device.addEventListener('uncapturederror',e=>errors.push(e.error.message));renderer.resize(W,H);renderer.fsr3_enabled=false;renderer.bloom_enabled=false;renderer.temporal_jitter_enabled=false;
   target=device.createTexture({size:[W,H],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
-  scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.weather.configure({enabled:false});
-  const receiverMat=new StandardMaterial();receiverMat.diffuse_color.set(.8,.8,.8,1);receiverMat.roughness_factor=1;receiverMat.specular_factor=0;
+  scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic("all",false);scene.physical_environment.weather.configure({enabled:false});
+  const receiverMat=new StandardMaterial();receiverMat.diffuse_color.set(.8,.8,.8,1);receiverMat.roughness_factor=mode==="glossy"?.45:1;receiverMat.specular_factor=mode==="glossy"?1:0;receiverMat.metallic_factor=mode==="glossy"?1:0;receiverMat.diffuse_roughness_factor=mode==="eon"?.65:0;
   scene.add(Mesh.from(new BoxGeometry(1.1,1.1,.1),receiverMat));
   const terminal=new StandardMaterial();terminal.diffuse_color.set(...Le,1);terminal.is_unlit=true;terminal.draw_side=DrawSide.Double;
   scene.add(Mesh.from(new BoxGeometry(10,10,10),terminal));
-  const camera=new PerspectiveCamera({aspect:W/H,fov:55,near:.05,far:16});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
+  const camera=new PerspectiveCamera({aspect:W/H,near:.05,far:16});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
   proto.encode=function(input){encode.call(this,input);if(!armed)return;drop();const arena=this.current,tiles=Math.ceil(input.width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(input.height/INCIDENT_RECEIVER_TILE_SIZE),lanes=tiles*INCIDENT_RECEIVER_DIRECTIONS;
    if((input.width!==W||input.height!==H)||!arena)throw new Error('Actual incident domain unavailable');
    const c=(src,size)=>{const dst=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});input.command.gpu_encoder.copyBufferToBuffer(src,0,dst,0,size);return dst;};
-   capture={rays:c(arena.rays,lanes*48),representatives:c(arena.receiver,tiles*64),received:c(arena.radiance,lanes*16),summary:c(arena.summary,tiles*16),tiles,lanes,geometry:input.snapshot.support,serial:input.snapshot.generation?.serial??null};
+   capture={rays:c(arena.rays,lanes*48),representatives:c(arena.receiver,tiles*64),received:c(arena.radiance,lanes*16),proposalPdf:c(arena.proposalPdf,lanes*4),summary:c(arena.summary,tiles*16),tiles,lanes,geometry:input.snapshot.support,serial:input.snapshot.generation?.serial??null};
   };
   envProto.encode=function(encoder,frame){const result=envEncode.call(this,encoder,frame);if(capture&&frame.incidentSamples&&result){
    const origin=[W/2-2,H/2-2],copy=texture=>{const dst=device.createBuffer({size:4*256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});encoder.copyTextureToBuffer({texture,origin},{buffer:dst,bytesPerRow:256},[4,4]);return dst;};
-   capture.hdr=copy(frame.hdr);capture.representativeMap=copy(frame.incidentSamples.representativeMap);capture.preExposure=frame.preExposure??1;
+   capture.hdr=copy(frame.hdr);capture.representativeMap=copy(frame.incidentSamples.representativeMap);capture.rt0=copy(frame.deferredGbuf.rt0);capture.rt1=copy(frame.deferredGbuf.rt1);capture.preExposure=frame.preExposure??1;
   }return result;};
   await renderer.prepare(scene);armed=true;
   const tx=Math.ceil(W/INCIDENT_RECEIVER_TILE_SIZE),ty=Math.ceil(H/INCIDENT_RECEIVER_TILE_SIZE),centerTiles=[(ty/2-1)*tx+tx/2-1,(ty/2-1)*tx+tx/2,ty/2*tx+tx/2-1,ty/2*tx+tx/2];
@@ -46,38 +46,69 @@ export async function runTransportIncidentActualGpu(){
    // Only current actual endpoint readiness, not scene-wide completeness or
    // measured source energy, is permitted to decide which frame is qualified.
    await capture.received.mapAsync(GPUMapMode.READ);const current=new Float32Array(capture.received.getMappedRange());
-   const statuses=centerTiles.flatMap(tile=>Array.from({length:INCIDENT_RECEIVER_DIRECTIONS},(_,d)=>current[(tile*INCIDENT_RECEIVER_DIRECTIONS+d)*4+3]));capture.received.unmap();readiness[readiness.length-1].statuses=statuses;
-   if(statuses.every(x=>x===1))break;
+   const statuses=centerTiles.flatMap(tile=>Array.from({length:INCIDENT_RECEIVER_DIRECTIONS},(_,d)=>current[(tile*INCIDENT_RECEIVER_DIRECTIONS+d)*4+3]));capture.received.unmap();
+   await capture.proposalPdf.mapAsync(GPUMapMode.READ);const pdfs=new Float32Array(capture.proposalPdf.getMappedRange());const known=centerTiles.flatMap(tile=>Array.from({length:INCIDENT_RECEIVER_DIRECTIONS},(_,d)=>pdfs[tile*INCIDENT_RECEIVER_DIRECTIONS+d]<0));capture.proposalPdf.unmap();readiness[readiness.length-1].statuses=statuses.map((status,i)=>known[i]?"outside-geometry":status);
+   if(statuses.every((x,i)=>x===1||known[i]))break;
    if(frames>=12)break;drop();await new Promise(r=>setTimeout(r,150));
   }
   if(!capture)return{pass:false,reason:'actual representative source did not complete geometry precondition',readiness,errors};
   const floats=async buffer=>{await buffer.mapAsync(GPUMapMode.READ);const data=new Float32Array(buffer.getMappedRange().slice(0));buffer.unmap();return data;};
-  const rays=await floats(capture.rays),rep=await floats(capture.representatives),li=await floats(capture.received),sums=await floats(capture.summary);
+  const rays=await floats(capture.rays),rep=await floats(capture.representatives),li=await floats(capture.received),sums=await floats(capture.summary),proposal=await floats(capture.proposalPdf);
   // Interior central receiver tiles are unambiguously planar, one actual
   // surface, no arbitrary image selection by result. Each is completely
   // enclosed by the constant Le source. No analytic comparison is applied to
   // background/unlit shell representatives.
+  const dot=(a,b)=>a.reduce((sum,v,i)=>sum+v*b[i],0),normalize=a=>{const l=Math.hypot(...a);return a.map(v=>v/l);},woAt=(x,y)=>normalize([-(x+.5-W/2)/(H/2)*Math.tan(camera.fovRadians/2),(y+.5-H/2)/(H/2)*Math.tan(camera.fovRadians/2),1]);
+  const ggx=(n,wo,wi,alpha,F0)=>{const nl=Math.max(dot(n,wi),0),nv=Math.max(dot(n,wo),0),h=normalize(wo.map((x,i)=>x+wi[i])),nh=dot(n,h),vh=dot(wo,h),a2=alpha*alpha;
+   if(nv<=0||nh<=0||vh<=0)return{projected:0,pdf:0};const t=h.map((x,i)=>x-n[i]*nh),denom=dot(t,t)+a2*nh*nh,D=a2/(Math.PI*denom*denom),pdf=D/(2*(nv+Math.sqrt(nv*nv*(1-a2)+a2)));if(nl<=0)return{projected:0,pdf};const G=1/(2*(nl*Math.sqrt(nv*nv*(1-a2)+a2)+nv*Math.sqrt(nl*nl*(1-a2)+a2))),F=F0+(1-F0)*Math.pow(1-vh,5);return{projected:F*D*G*nl,pdf};};
+  const eon=(albedo,r,nl,nv,lv)=>{const g=mu=>{const x=1-Math.max(0,Math.min(1,mu));return x*(.0571085289+x*(.491881867+x*(-.332181442+x*.0714429953)));},a=1/(1+.2877934092*r),b=r*a,s=lv-nl*nv,t=s>0?Math.max(nl,nv,1e-5):1,el=a+b*g(nl),ev=a+b*g(nv),ea=a+b*.0725007729,rms=albedo*albedo*ea/Math.max(1-albedo*(1-ea),1e-4);return Math.max(0,albedo*(a+b*s/t)+rms*(1-el)*(1-ev)/Math.max(1-ea,1e-5));};
   const rows=[];
   for(const tile of centerTiles){
    const norm=Array.from(rep.slice(tile*16+8,tile*16+11)),pdf=rep[tile*16+3],valid=rep[tile*16+11],expected=[0,0,0],radiance=[];
    for(let d=0;d<INCIDENT_RECEIVER_DIRECTIONS;d++){
-    const lane=tile*INCIDENT_RECEIVER_DIRECTIONS+d,wi=Array.from(rays.slice(lane*12+4,lane*12+7)),sample=Array.from(li.slice(lane*4,lane*4+4));radiance.push({wi,sample});
-    const cos=Math.max(0,norm.reduce((v,n,i)=>v+n*wi[i],0)),geom=Array.from(rep.slice(tile*16+4,tile*16+7)),geomCos=Math.max(0,geom.reduce((v,n,i)=>v+n*wi[i],0)),density=geomCos/Math.PI;for(let c=0;c<3;c++)expected[c]+=Le[c]*cos/(INCIDENT_RECEIVER_DIRECTIONS*density);
+    const lane=tile*INCIDENT_RECEIVER_DIRECTIONS+d,wi=Array.from(rays.slice(lane*12+4,lane*12+7)),sample=Array.from(li.slice(lane*4,lane*4+4));radiance.push({wi,sample,actualPdf:proposal[lane]});
+    const cos=Math.max(0,dot(norm,wi)),geom=Array.from(rep.slice(tile*16+4,tile*16+7)),geomCos=dot(geom,wi),cosPdf=Math.max(geomCos,0)/Math.PI,words=new Uint32Array(rep.buffer),rp=tile*16+12,wo=woAt(words[rp+2],words[rp+3]),r=Math.pow(Math.round(Math.sqrt(.45)*255)/255,2),density=mode==="glossy"?.5*(cosPdf+ggx(norm,wo,wi,r*r,.8).pdf):cosPdf;
+    radiance[radiance.length-1].expectedPdf=geomCos<=0?-density:density;
+    if(geomCos>0&&density>0){for(let c=0;c<3;c++)expected[c]+=Le[c]*cos/(INCIDENT_RECEIVER_DIRECTIONS*density);}
    }
-   const actual=Array.from(sums.slice(tile*4,tile*4+4)),sourceOkay=radiance.every(r=>r.sample[3]===1&&Le.every((x,i)=>Math.abs(x-r.sample[i])<.002));
+   const actual=Array.from(sums.slice(tile*4,tile*4+4)),sourceOkay=radiance.every(r=>(r.actualPdf<0||(r.sample[3]===1&&Le.every((x,i)=>Math.abs(x-r.sample[i])<.002)))&&Math.abs(r.actualPdf-r.expectedPdf)<1e-5+.003*Math.abs(r.expectedPdf));
    rows.push({tile,valid,norm,pdfNormalization:pdf,actual,expected,sourceOkay,radiance,constantError:Math.max(...Le.map((x,i)=>Math.abs(x*Math.PI-actual[i]))),error:Math.max(...expected.map((x,i)=>Math.abs(x-actual[i])))});
   }
-  const hdrPixels=[],mapValues=[];
+  const hdrPixels=[],mapValues=[],rt0Pixels=[],rt1Pixels=[];
   if(capture.hdr&&capture.representativeMap){
    await capture.hdr.mapAsync(GPUMapMode.READ);const half=new Uint16Array(capture.hdr.getMappedRange());
    for(let y=0;y<4;y++)for(let x=0;x<4;x++)hdrPixels.push(Array.from(half.slice(y*128+x*4,y*128+x*4+3),decodeFloat16));capture.hdr.unmap();
    await capture.representativeMap.mapAsync(GPUMapMode.READ);const words=new Uint32Array(capture.representativeMap.getMappedRange());for(let y=0;y<4;y++)for(let x=0;x<4;x++)mapValues.push(words[y*64+x]);capture.representativeMap.unmap();
+   for(const [buffer,out] of [[capture.rt0,rt0Pixels],[capture.rt1,rt1Pixels]]){await buffer.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(buffer.getMappedRange());for(let y=0;y<4;y++)for(let x=0;x<4;x++)out.push(Array.from(bytes.slice(y*256+x*4,y*256+x*4+4),v=>v/255));buffer.unmap();}
   }
   // Independent linear Rec.709 -> linear Rec.2020 display-primary matrix.
   // NativeSurface HDR is wide-gamut before post/tonemap; compare like units.
-  const matrix=[[.627404,.329283,.043313],[.069097,.919540,.011362],[.016391,.088013,.895595]],expectedHdr=matrix.map(row=>row.reduce((v,m,i)=>v+m*.8*Le[i],0));
-  const materialConsumer=hdrPixels.length===16&&mapValues.length===16&&mapValues.every(x=>x>0&&x!==0xffffffff)&&hdrPixels.every(p=>expectedHdr.every((v,i)=>Math.abs(p[i]/capture.preExposure-v)<.004));
-  const pass=materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&r.constantError<.003);
-  return{pass,rows,readiness,errors,materialConsumer,hdrPixels,mapValues,expectedHdr,preExposure:capture.preExposure,scope:'actual production closest geometry+Native terminal Le+sampled receiver integration, one constant source scene; no ordinary performance or full-quality claim'};
+  const matrix=[[.627404,.329283,.043313],[.069097,.919540,.011362],[.016391,.088013,.895595]],color2020=rgb=>matrix.map(row=>dot(row,rgb));
+  const expectedHdr=[];let authoredDomain=true;
+  for(let p=0;p<16;p++){
+   if(!rt0Pixels[p]||!rt1Pixels[p]||!mapValues[p]||mapValues[p]===0xffffffff){authoredDomain=false;break;}
+   const base=rt0Pixels[p].slice(0,3).map(x=>x*x),f0=rt1Pixels[p].slice(0,3).map(x=>x*x),r=rt1Pixels[p][3]**2,wo=woAt(W/2-2+p%4,H/2-2+Math.floor(p/4)),norm=[0,0,1],tile=mapValues[p]-1,row=rows.find(x=>x.tile===tile),rgb=[0,0,0];
+   if(!row){authoredDomain=false;break;}
+   if(mode==="lambert"){authoredDomain&&=rt1Pixels[p][3]===0&&base.every(c=>Math.abs(c-.8)<.009);for(let c=0;c<3;c++)rgb[c]=Le[c]*.8;}
+   else if(mode==="eon"){
+    authoredDomain&&=rt1Pixels[p][3]===0&&base.every(c=>Math.abs(c-.8)<.009);for(const q of row.radiance){if(q.actualPdf<=0)continue;const nl=Math.max(dot(norm,q.wi),0),nv=Math.max(dot(norm,wo),0);for(let c=0;c<3;c++)rgb[c]+=Le[c]*eon(base[c],Math.round(.65*255)/255,nl,nv,dot(q.wi,wo))*nl/(4*Math.PI*q.actualPdf);}
+   }else{
+    authoredDomain&&=rt1Pixels[p][3]>0&&base.every(c=>c<.005)&&f0.every(c=>Math.abs(c-.8)<.009);
+    // Independent midpoint quadrature integrates unit-Fresnel single-scatter
+    // energy over the true hemisphere, rather than reading the engine DFG LUT.
+    // This is the matching multi-scatter compensation reference for this finite
+    // rough lobe, not an image-derived target or a fitted coefficient.
+    let E=0;const nz=80,np=96;for(let z=0;z<nz;z++)for(let a=0;a<np;a++){const mu=(z+.5)/nz,phi=(a+.5)*2*Math.PI/np,wi=[Math.sqrt(1-mu*mu)*Math.cos(phi),Math.sqrt(1-mu*mu)*Math.sin(phi),mu];E+=ggx(norm,wo,wi,r*r,1).projected;}E*=2*Math.PI/(nz*np);
+    for(const q of row.radiance){if(q.actualPdf<=0)continue;for(let c=0;c<3;c++)rgb[c]+=Le[c]*ggx(norm,wo,q.wi,r*r,f0[c]).projected*(1+f0[c]*(1/E-1))/(4*q.actualPdf);}
+   }
+   expectedHdr.push(color2020(rgb));
+  }
+  const materialConsumer=authoredDomain&&hdrPixels.length===16&&expectedHdr.length===16&&hdrPixels.every((p,at)=>expectedHdr[at].every((v,i)=>Math.abs(p[i]/capture.preExposure-v)<(mode==="glossy"?.015:mode==="eon"?.008:.004)));
+  const pass=materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&(mode==="glossy"||r.constantError<.003));
+  return{mode,pass,rows,readiness,errors,materialConsumer,hdrPixels,mapValues,expectedHdr,rt0Pixels,rt1Pixels,preExposure:capture.preExposure,scope:'actual production closest geometry+Native terminal Le+sampled receiver integration, one constant source scene; no ordinary performance or full-quality claim'};
  }finally{proto.encode=encode;envProto.encode=envEncode;drop();target?.destroy();renderer.destroy();}
 }
+
+export async function runTransportIncidentActualGpu(){return runEnclosure("lambert");}
+export async function runTransportIncidentEonActualGpu(){return runEnclosure("eon");}
+export async function runTransportIncidentGlossyActualGpu(){return runEnclosure("glossy");}

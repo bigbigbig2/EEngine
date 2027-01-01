@@ -57,11 +57,12 @@ class IncidentScratch extends GiGpuOwner {
   readonly visibilityRays:GPUBuffer;
   readonly state:GPUBuffer;
   readonly radiance:GPUBuffer;
+  readonly proposalPdf:GPUBuffer;
   readonly receiverParameters:GPUBuffer;
   readonly endpointParameters:GPUBuffer;
   readonly localTuples:GPUBuffer;
   static bytes(capacity:number,span:number,lights:number,extended:boolean,sourceHeight:boolean):number{
-    return capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES)+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+16)+
+    return capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES+4)+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+16)+
       (span<capacity?span*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES):0)+
       span*(GI_SCENE_RAY_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
       giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_RECEIVER_SETTINGS_BYTES+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4);
@@ -79,6 +80,7 @@ class IncidentScratch extends GiGpuOwner {
     this.visibilityRays=this.allocate("one finite sampled-light connection per endpoint",span*GI_SCENE_RAY_BYTES,s);
     this.state=this.allocate("outgoing contribution and visibility demand",span*INCIDENT_ENDPOINT_STATE_BYTES,s);
     this.radiance=this.allocate("directional incoming radiance samples",capacity*INCIDENT_RECEIVER_RESULT_BYTES,s);
+    this.proposalPdf=this.allocate("actual directional proposal densities",capacity*4,s);
     this.localRays=span===capacity?this.rays:this.allocate("active trace span",span*GI_SCENE_RAY_BYTES,s);
     this.localRadiance=span===capacity?this.radiance:this.allocate("active source span radiance",span*INCIDENT_RECEIVER_RESULT_BYTES,s);
     this.receiverParameters=this.allocate("receiver parameters",INCIDENT_RECEIVER_SETTINGS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
@@ -96,6 +98,7 @@ export interface IncidentDirectionalProduct {
   readonly receiver:GPUBuffer;
   readonly received:GPUBuffer;
   readonly summary:GPUBuffer;
+  readonly proposalPdf:GPUBuffer;
 }
 export interface IncidentTransportInput {
   readonly command:GPUCommandContext;
@@ -112,6 +115,7 @@ export interface IncidentTransportInput {
   readonly height:number;
   readonly depth:GPUTextureView;
   readonly rt2:GPUTextureView;
+  readonly rt1:GPUTextureView;
   readonly visibility:GPUTextureView;
   readonly representativeMap:GPUTextureView;
 }
@@ -196,7 +200,7 @@ export class IncidentTransportPass {
       const pass=command.beginComputePass({label},400);
       pass.setPipeline(pipeline);pass.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries}));pass.dispatchWorkgroups(x,y);pass.end();
     };
-    dispatch("Incident/actual receiver directions",psos.generate,[...common,b(4,scratch.rays),b(5,scratch.receiver)],Math.ceil(tiles/64));
+    dispatch("Incident/actual receiver directions",psos.generate,[...common,b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf)],Math.ceil(tiles/64));
     const feedback=full.acquireVtQueryFeedback(command);
     for(let first=0;first<count;first+=scratch.span){
     const n=Math.min(scratch.span,count-first);
@@ -213,13 +217,13 @@ export class IncidentTransportPass {
       throw new Error("Incident selected source visibility is not physically available");
     if(scratch.localRadiance!==scratch.radiance)command.copyBufferToBuffer(scratch.localRadiance,0,scratch.radiance,first*INCIDENT_RECEIVER_RESULT_BYTES,n*INCIDENT_RECEIVER_RESULT_BYTES);
     }
-    dispatch("Incident/reduce directional integral once per receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary)],Math.ceil(tiles/64));
+    dispatch("Incident/reduce directional integral once per receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary),b(8,scratch.proposalPdf)],Math.ceil(tiles/64));
     dispatch("Incident/select current actual representative",psos.reconstruct,[...common,b(5,scratch.receiver),b(6,scratch.summary),t(7,input.representativeMap)],Math.ceil(width/8),Math.ceil(height/8));
     command.diagnostics?.hostFact("transport.incidentRequestedDirections",count);
   }
   product(representativeMap:GPUTexture):IncidentDirectionalProduct{
     const current=this.current;if(!current?.valid)throw new Error("Current directional incident product unavailable");
-    return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary};
+    return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary,proposalPdf:current.proposalPdf};
   }
   retire():void{this.stopped=true;if(this.current){void this.current.retire();this.current=null;}this.readyPrograms=null;}
 }

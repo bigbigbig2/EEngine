@@ -148,6 +148,7 @@ export const OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING=23;
 export const OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING=24;
 export const OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING=25;
 export const OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING=26;
+export const OPAQUE_DEFERRED_INCIDENT_PDF_BINDING=27;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -3784,6 +3785,7 @@ struct CurrentIncidentReceiver {pointPdf:vec4f,geometricSupport:vec4f,shadingVal
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING}) var<storage,read> current_incident_receivers:array<CurrentIncidentReceiver>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING}) var<storage,read> current_incident_radiance:array<vec4f>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING}) var<storage,read> current_incident_summary:array<vec4f>;
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_PDF_BINDING}) var<storage,read> current_incident_pdf:array<f32>;
 `:""}
 ${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
@@ -4794,12 +4796,14 @@ fn main(
     incident_complete=(!wants_diffuse&&!wants_specular)||(key!=0u&&key!=0xffffffffu);
     if incident_complete&&(wants_diffuse||wants_specular){
       let index=key-1u;
-      if index>=arrayLength(&current_incident_receivers)||index>=arrayLength(&current_incident_summary)||index>=arrayLength(&current_incident_radiance)/4u||index>=arrayLength(&current_incident_rays)/4u {
+      if index>=arrayLength(&current_incident_receivers)||index>=arrayLength(&current_incident_summary)||index>=arrayLength(&current_incident_radiance)/4u||index>=arrayLength(&current_incident_rays)/4u||index>=arrayLength(&current_incident_pdf)/4u {
         incident_complete=false;
       }else{
         let rep=current_incident_receivers[index];
         let summary=current_incident_summary[index];
-        let need_directional_diffuse=wants_diffuse&&(cached_eon_rough>1.0e-4||dot(normal,rep.shadingValid.xyz)<0.999999);
+        var receiver_geom=deferred_unpack_oct8((flags>>8u)&0xffffu);
+        if dot(receiver_geom,direction)<0.0 {receiver_geom=-receiver_geom;}
+        let need_directional_diffuse=wants_diffuse&&(cached_eon_rough>1.0e-4||dot(normal,rep.shadingValid.xyz)<0.999999||dot(receiver_geom,rep.geometricSupport.xyz)<0.999999);
         // The ordinary Lambert consumer reuses its already integrated result
         // rather than loading and integrating the same four rays per pixel.
         if wants_diffuse&&!need_directional_diffuse {diffuse=summary.rgb*mat_diffuse*RECIPROCAL_PI;}
@@ -4814,14 +4818,20 @@ fn main(
           for(var d=0u;d<4u;d++){
             let lane=index*4u+d;
             let wi=current_incident_rays[lane].directionFar.xyz;
+            let density=current_incident_pdf[lane];
+            // A real VNDF direction outside the representative's geometric
+            // outward domain has exactly zero projected reflection. The
+            // generator marks this, distinct from unresolved source work.
+            if density<0.0 {
+              if dot(receiver_geom,wi)>0.0 {incident_complete=false;}
+              continue;
+            }
             let sample_li=current_incident_radiance[lane];
-            let geo_cos=dot(rep.geometricSupport.xyz,wi);
-            let density=geo_cos*rep.pointPdf.w;
             if sample_li.w!=1.0||!(density>0.0)||!all(sample_li.rgb>=vec3f(0.0))||!all(sample_li.rgb<=vec3f(3.402823466e38)){
               incident_complete=false;continue;
             }
             let no_l=max(dot(normal,wi),0.0);
-            if no_l<=0.0 {continue;}
+            if no_l<=0.0||dot(receiver_geom,wi)<=0.0 {continue;}
             let incoming=sample_li.rgb*(no_l/(4.0*density));
             if need_directional_diffuse {diffuse+=incoming*openpbr_eon_diffuse_brdf_pi(mat_diffuse,cached_eon_rough,no_l,n_dot_v,dot(wi,direction))*RECIPROCAL_PI;}
             if wants_specular&&${independentSource?"independent_kind==0u":"true"}&&n_dot_v>0.0 {
