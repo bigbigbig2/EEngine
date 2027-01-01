@@ -12,10 +12,10 @@ import type { GPUViewContext } from "../ViewContext.js";
 import type { ActiveCoverageMaterials, WorldSceneQuery, WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
-import { GiDynamicClassifier,giDirtyBoxEventMask,GI_DIRTY_EVENT_TRANSFORM,GI_DIRTY_EVENT_MATERIAL,type GiDirtyBox } from "./GiDynamicClassifier.js";
+import { GiDynamicClassifier } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
-import { ScreenProbeGi,type PrimaryIncidentEncodeInput } from "./ScreenProbeGi.js";
+import { ScreenProbeGi } from "./ScreenProbeGi.js";
 import { WorldRadianceField } from "./WorldRadianceField.js";
 import { SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/screen_probe_gi.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -86,11 +86,9 @@ export class GiRenderer {
   private worldField: WorldRadianceField | null = null;
   private worldFieldPending: Promise<void> | null = null;
   private screenProbes: ScreenProbeGi | null = null;
-  private readonly currentPrimaryIncidents=new WeakMap<GPUViewContext,{command:GPUCommandContext;texture:GPUTexture}>();
   private screenProbesPending: Promise<void> | null = null;
   private lightGrid: GiLightGrid | null = null;
   private dynamicClassifier: GiDynamicClassifier | null = null;
-  private probeDirty:{command:GPUCommandContext;full:boolean;boxes:readonly GiDirtyBox[];lightingChanged:boolean}|null=null;
   private broadRiskPublicationReason = "not-requested";
   private broadRiskPublication: GiBroadRiskResources | null = null;
   private lastSceneRevision = -1;
@@ -470,17 +468,6 @@ export class GiRenderer {
     }
   }
 
-  encodePrimaryIncident(frame:GiRendererFrame,resources:Omit<PrimaryIncidentEncodeInput,"view"|"width"|"height"|"sunDirection"|"sunIrradiance"|"physical">):boolean {
-    const input=frame.input;
-    this.currentPrimaryIncidents.delete(input.view);
-    const ok=this.screenProbes?.encodePrimaryIncident(frame.command,{...resources,view:input.view,width:input.width,height:input.height,
-      sunDirection:input.sunDirection,sunIrradiance:input.sunIrradiance,physical:input.physical})===true;
-    if(ok)this.currentPrimaryIncidents.set(input.view,{command:frame.command,texture:resources.output});
-    return ok;
-  }
-  currentPrimaryIncident(frame:GiRendererFrame):GPUTexture|undefined {
-    const it=this.currentPrimaryIncidents.get(frame.input.view);return it?.command===frame.command?it.texture:undefined;
-  }
   encode(
     frame: GiRendererFrame,
     resources: {
@@ -492,9 +479,9 @@ export class GiRenderer {
       readonly instanceId?: GPUTexture;
       readonly gbufRt0?: GPUTexture;
       readonly gbufRt1?: GPUTexture;
-      readonly gbufRt2?: GPUTexture;readonly closurePool?:GPUBuffer;
+      readonly gbufRt2?: GPUTexture;
       readonly gbufFrameIndex?: number;
-      readonly receiverRevisions?:{readonly buffer:GPUBuffer;readonly base:number;readonly capacity:number};
+      readonly previousReceiverIdentity?: unknown;
       readonly sunCsm?: {
         readonly constants: GPUBuffer;
         readonly atlasView: GPUTextureView;
@@ -598,10 +585,7 @@ export class GiRenderer {
           events.sunDirection ||
           events.sunIntensity ||
           lightSync.fullReset;
-        forceBootstrapProbe=forceRevoxelize;
-        const geometryBoxes=g3aStep.dirtyBoxes.filter(b=>(giDirtyBoxEventMask(b)&(GI_DIRTY_EVENT_TRANSFORM|GI_DIRTY_EVENT_MATERIAL))!==0);
-        this.probeDirty={command,full:forceRevoxelize||(events.materials&&geometryBoxes.length===0),boxes:geometryBoxes,
-          lightingChanged:forceBootstrap||events.localLights||events.materials||lightSync.changed};
+        forceBootstrapProbe = forceBootstrap;
 
         const hasSceneChange =
           forceBootstrap ||
@@ -621,10 +605,9 @@ export class GiRenderer {
           authoredEnvironment: input.authoredEnvironment,
           lightGrid: this.lightGrid.resources,
           lightCount: this.lightGrid.lightCount,
-          actualMaterials:activeMaterials?.materials,acquireMaterialFeedback:activeMaterials?.acquireVtQueryFeedback,materialContentEpoch:activeMaterials?.contentRevision,
           frameIndex: frame.sampleFrameIndex,
-          forceRevoxelize:forceRevoxelize||events.materials,
-          dirtyGeometryBounds,directLightDirtyBounds:lightSync.dirtyBoxes,forceDirectRefresh:forceBootstrap||lightSync.fullReset||events.sunDirection||events.sunIntensity||events.environment,forceMaterialRefresh:events.materials,
+          forceRevoxelize,
+          dirtyGeometryBounds,
           forceBootstrap,
           hasSceneChange,
           sunCsm: resources.sunCsm,
@@ -634,7 +617,7 @@ export class GiRenderer {
                   camera: resources.camera,
                   depth: resources.depth,
                   rt0: resources.gbufRt0,
-                  rt2: resources.gbufRt2,identity:resources.instanceId,primaryIncident:this.currentPrimaryIncident(frame),closurePool:resources.closurePool,
+                  rt2: resources.gbufRt2,
                   width: input.width,
                   height: input.height,
                   frameIndex: resources.gbufFrameIndex ?? 0,
@@ -653,7 +636,7 @@ export class GiRenderer {
       frame.computeReady &&
       this.oracleProbeOverride === null &&
       this.screenProbes !== null &&
-      this.worldField !== null &&wq.inlineQuery!==null&&
+      this.worldField !== null &&
       resources.nearest !== undefined
     ) {
       const camMat = input.view.camera.camera.worldMatrix;
@@ -663,16 +646,15 @@ export class GiRenderer {
         height: input.height,
         frameIndex: frame.sampleFrameIndex,
         resetHistory: frame.resetHistory || forceBootstrapProbe,
-        lightingResponse:this.probeDirty?.command===command&&this.probeDirty.lightingChanged?1:frame.lightingResponse,
-        geometryDirty:this.probeDirty?.command===command?this.probeDirty:undefined,receiverRevisions:resources.receiverRevisions,
+        lightingResponse: frame.lightingResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
         cameraPosition: [camMat[12]!, camMat[13]!, camMat[14]!],
         depth: resources.depth,
         nearest: resources.nearest,
         camera: resources.camera,
-        gbufRt2: resources.gbufRt2,gbufRt0:resources.gbufRt0,instanceId:resources.instanceId,closurePool:resources.closurePool,primaryIncident:this.currentPrimaryIncident(frame),
+        gbufRt2: resources.gbufRt2,
         gbufFrameIndex: resources.gbufFrameIndex,
-        worldField: this.worldField,query:wq.inlineQuery,
+        worldField: this.worldField,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
         preExposureBuffer: resources.preExposureBuffer,
@@ -771,7 +753,6 @@ export class GiRenderer {
     };
   }
 
-  async readActualAngularWork():Promise<unknown[]>{return this.screenProbes?.readActualAngularWork()??[];}
   get cost() {
     const wq = this.worldQuery();
     const generation = wq?.generation ?? null;

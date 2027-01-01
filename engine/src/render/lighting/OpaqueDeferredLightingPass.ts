@@ -260,35 +260,6 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   ].join("/");
 }
 
-/** Current-command receiver visibility; ready means that the actual Atlas-PCF
- * producer was encoded, not that every possible shadow source is represented by
- * the 16-channel mask. Callers may only consume admitted source channels. */
-export type CurrentLocalVisibility = Readonly<{
-  frameIndex: number | undefined;
-  width: number;
-  height: number;
-}> & (
-  | Readonly<{ status: "ready"; view: GPUTextureView; texture: GPUTexture; tileLitBuffer: GPUBuffer }>
-  | Readonly<{ status: "inactive" | "unavailable"; reason: string; view: null; texture: null; tileLitBuffer: null }>
-);
-
-interface LocalVisibilitySource {
-  readonly frameIndex?: number;
-  readonly width: number;
-  readonly height: number;
-  readonly settings: GPUBuffer;
-  readonly depth: GPUTexture;
-  readonly rt2View: GPUTextureView;
-  readonly lightingEntries: readonly GPUBindGroupEntry[];
-  readonly requested: boolean;
-}
-
-function sameLocalVisibilityBinding(a: GPUBindingResource | undefined, b: GPUBindingResource | undefined): boolean {
-  if (a === b) return true;
-  return !!a && !!b && "buffer" in a && "buffer" in b && a.buffer === b.buffer &&
-    (a.offset ?? 0) === (b.offset ?? 0) && a.size === b.size;
-}
-
 /**
  * Owns the decoupled Pass 2A (Clustered Local Lights + Local VSM) and Pass 2B
  * (Physical Sun Direct + conditional Hybrid Sun Shadow/Clouds + GI + IBL + 32-bit VBAO
@@ -411,11 +382,6 @@ export class OpaqueDeferredLightingPass {
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
   private localShadowResolvePipeline: LocalPipelineEntry | null = null;
-  private currentLocalVisibility: Readonly<{
-    encoder: GPUCommandEncoder;
-    source: LocalVisibilitySource;
-    publication: CurrentLocalVisibility;
-  }> | null = null;
   private localShadowMaskTexture: GPUTexture | null = null;
   private localShadowMaskView: GPUTextureView | null = null;
   private localShadowTileLitBuffer: GPUBuffer | null = null;
@@ -1041,86 +1007,6 @@ export class OpaqueDeferredLightingPass {
     Object.assign(entry, { ready });
     this.localShadowResolvePipeline = entry;
     return ready;
-  }
-
-  /** Encode the one actual current-view local-shadow resolve before any
-   * consumer. The opaque direct pass consumes this publication; non-GI paths
-   * call the same producer on demand. Cold/missing inputs never publish a
-   * previous texture as current visibility. */
-  encodeCurrentLocalVisibility(encoder: GPUCommandEncoder, source: LocalVisibilitySource): CurrentLocalVisibility {
-    const already = this.currentLocalVisibility;
-    if (already?.encoder === encoder) {
-      if (!this.sameLocalVisibilitySource(already.source, source)) {
-        throw new Error("OpaqueDeferredLighting: conflicting local visibility source in one command");
-      }
-      return already.publication;
-    }
-    const base = { frameIndex: source.frameIndex, width: source.width, height: source.height };
-    const publish = (publication: CurrentLocalVisibility): CurrentLocalVisibility => {
-      this.currentLocalVisibility = { encoder, source, publication };
-      return publication;
-    };
-    const absent = (status: "inactive" | "unavailable", reason: string) =>
-      publish({ ...base, status, reason, view: null, texture: null, tileLitBuffer: null });
-    if (!source.requested) {
-      this.destroyLocalShadowMask();
-      return absent("inactive", "no-local-shadow-demand");
-    }
-    const directory = source.lightingEntries.find(e => e.binding === 2);
-    const ranges = source.lightingEntries.find(e => e.binding === 9);
-    const atlas = source.lightingEntries.find(e => e.binding === 10);
-    if (!directory || !ranges || !atlas) return absent("unavailable", "current-shadow-input-missing");
-    if (this.localShadowResolvePipeline === null) {
-      void this.prepareLocalShadowResolve(PipelineCompilationPriority.Material).catch(() => undefined);
-    }
-    const entry = this.localShadowResolvePipeline;
-    if (entry?.pipeline === undefined) return absent("unavailable", "shadow-pipeline-not-ready");
-    const halfW = Math.max(1, (source.width + 1) >> 1);
-    const halfH = Math.max(1, (source.height + 1) >> 1);
-    const shadow = this.ensureLocalShadowMaskResources(halfW, halfH, source.width, source.height);
-    const g0 = this.bindGroups.create(this.device, {
-      label: "LocalShadow/Atlas-PCF-Resolve g0",
-      layout: entry.layouts[0]!,
-      entries: [
-        { binding: 0, resource: { buffer: source.settings } },
-        { binding: 1, resource: createNativeTextureView(source.depth) },
-        { binding: 2, resource: source.rt2View },
-        { binding: 3, resource: ranges.resource },
-        { binding: 4, resource: directory.resource },
-        { binding: 5, resource: atlas.resource },
-        { binding: 6, resource: this.ensureLocalVsmCompareEntry().resource },
-        { binding: 7, resource: shadow.view },
-        { binding: 8, resource: shadow.tileLitBuffer }
-      ]
-    });
-    const pass = beginNativeComputePass(encoder, 341, { label: "LocalShadow/Atlas-PCF-Resolve" });
-    pass.setPipeline(entry.pipeline);
-    pass.setBindGroup(0, g0);
-    pass.dispatchWorkgroups(Math.ceil(halfW / 8), Math.ceil(halfH / 8));
-    pass.end();
-    return publish({ ...base, status: "ready", view: shadow.view, texture: this.localShadowMaskTexture!, tileLitBuffer: shadow.tileLitBuffer });
-  }
-
-  private sameLocalVisibilitySource(a: LocalVisibilitySource, b: LocalVisibilitySource): boolean {
-    return a.frameIndex === b.frameIndex && a.requested === b.requested && a.width === b.width && a.height === b.height &&
-      a.settings === b.settings && a.depth === b.depth && a.rt2View === b.rt2View && [2, 9, 10].every(binding =>
-        sameLocalVisibilityBinding(a.lightingEntries.find(e => e.binding === binding)?.resource,
-          b.lightingEntries.find(e => e.binding === binding)?.resource));
-  }
-
-  private consumeLocalVisibility(encoder: GPUCommandEncoder, source: LocalVisibilitySource,
-    publication: CurrentLocalVisibility | undefined): CurrentLocalVisibility {
-    if (publication === undefined) return this.encodeCurrentLocalVisibility(encoder, source);
-    const current = this.currentLocalVisibility;
-    if (!current || current.publication !== publication || current.encoder !== encoder ||
-      !this.sameLocalVisibilitySource(current.source, source)) {
-      throw new Error("OpaqueDeferredLighting: current local visibility source/command mismatch");
-    }
-    if (publication.status === "ready" && (publication.texture !== this.localShadowMaskTexture ||
-      publication.view !== this.localShadowMaskView || publication.tileLitBuffer !== this.localShadowTileLitBuffer)) {
-      throw new Error("OpaqueDeferredLighting: current local visibility was retired before use");
-    }
-    return publication;
   }
 
   private ensureLocalShadowMaskResources(
@@ -3021,9 +2907,6 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveSunShadows?: boolean;
       readonly hasActiveLocalPassWork?: boolean;
       readonly hasActiveLocalShadows?: boolean;
-      readonly currentLocalVisibility?: CurrentLocalVisibility;
-      /** Native GBuffer frame, independent of lighting/AO jitter sequence. */
-      readonly localVisibilityFrameIndex?: number;
       readonly hasShadowedLocalSources?:boolean;
       readonly hasActiveLocalContactShadows?: boolean;
       readonly hasShadowedRectAreaLights?: boolean;
@@ -3112,7 +2995,10 @@ export class OpaqueDeferredLightingPass {
       frame.deferredLocalDirect !== undefined
     ) {
       ranLocalPass = true;
-      const localShadows = frame.profile.localShadows && frame.hasActiveLocalShadows !== false;
+      const localShadows =
+        frame.profile.localShadows &&
+        frame.hasActiveLocalShadows !== false &&
+        frame.lightingEntries.some((entry) => entry.binding === 10);
       const localContactShadows =
         frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
       const localTerms = lightingTerms;
@@ -3219,18 +3105,50 @@ export class OpaqueDeferredLightingPass {
         this.destroyLocalExtResources();
       }
 
-      const visibility = this.consumeLocalVisibility(encoder, {
-        frameIndex: frame.localVisibilityFrameIndex ?? frame.frameIndex,
-        width: frame.width,
-        height: frame.height,
-        settings: frame.settings,
-        depth: frame.depth,
-        rt2View: frame.deferredGbuf.rt2View,
-        lightingEntries: frame.lightingEntries,
-        requested: localProfile.localShadows
-      }, frame.currentLocalVisibility);
-      const localShadowMaskView = visibility.view;
-      const localShadowTileLitBuf = visibility.tileLitBuffer;
+      let localShadowMaskView: GPUTextureView | null = null;
+      let localShadowTileLitBuf: GPUBuffer | null = null;
+      if (localProfile.localShadows) {
+        if (this.localShadowResolvePipeline === null) {
+          void this.prepareLocalShadowResolve(PipelineCompilationPriority.Material).catch(() => undefined);
+        }
+        const resolveEntry = this.localShadowResolvePipeline;
+        if (resolveEntry?.pipeline !== undefined) {
+          const halfShW = Math.max(1, (frame.width + 1) >> 1);
+          const halfShH = Math.max(1, (frame.height + 1) >> 1);
+          const shRes = this.ensureLocalShadowMaskResources(halfShW, halfShH, frame.width, frame.height);
+          localShadowMaskView = shRes.view;
+          localShadowTileLitBuf = shRes.tileLitBuffer;
+          const dirEntry = frame.lightingEntries.find((e) => e.binding === 2);
+          const rangesEntry = frame.lightingEntries.find((e) => e.binding === 9);
+          const atlasEntry = frame.lightingEntries.find((e) => e.binding === 10);
+          if (dirEntry !== undefined && rangesEntry !== undefined && atlasEntry !== undefined) {
+            const resolveG0 = this.bindGroups.create(this.device, {
+              label: "LocalShadow/Atlas-PCF-Resolve g0",
+              layout: resolveEntry.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: frame.settings } },
+                { binding: 1, resource: depthView },
+                { binding: 2, resource: frame.deferredGbuf.rt2View },
+                { binding: 3, resource: rangesEntry.resource },
+                { binding: 4, resource: dirEntry.resource },
+                { binding: 5, resource: atlasEntry.resource },
+                { binding: 6, resource: this.ensureLocalVsmCompareEntry().resource },
+                { binding: 7, resource: localShadowMaskView },
+                { binding: 8, resource: { buffer: localShadowTileLitBuf } }
+              ]
+            });
+            const resolvePass = beginNativeComputePass(encoder, 341, {
+              label: "LocalShadow/Atlas-PCF-Resolve"
+            });
+            resolvePass.setPipeline(resolveEntry.pipeline);
+            resolvePass.setBindGroup(0, resolveG0);
+            resolvePass.dispatchWorkgroups(Math.ceil(halfShW / 8), Math.ceil(halfShH / 8));
+            resolvePass.end();
+          }
+        }
+      } else {
+        this.destroyLocalShadowMask();
+      }
 
       if ((!canRunFast && compiledLocal === null) || (localProfile.localShadows && localShadowMaskView === null)) {
         ranLocalPass = false;
@@ -4272,7 +4190,6 @@ export class OpaqueDeferredLightingPass {
     this.releaseTracked(this.dummyTileActiveBuffer, true);
     this.dummyTileActiveBuffer = null;
     this.destroyLocalShadowMask(true);
-    this.currentLocalVisibility = null;
     this.halfResGiPipeline = null;
     this.halfResGiReflPipeline = null;
     this.halfResGiTermsPipeline = null;

@@ -18,11 +18,10 @@ const { openSession } = await imp("tools/diagnostics/browser/session.mjs");
 const { acquireGpuLock } = await imp("tools/ecp/gpu-lock.mjs");
 
 function parseArgs(argv) {
-  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"], captureColor:false };
+  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"] };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--out") out.out = argv[++i];
     else if (argv[i] === "--scenes") out.scenes = argv[++i].split(",");
-    else if(argv[i]==="--capture-color")out.captureColor=true;
   }
   if (!out.out) throw new Error("Required: --out <dir>");
   return out;
@@ -158,9 +157,6 @@ try {
       // 1. STATIC SETTLED (settle 48 frames -> capture 16 frames)
       await waitFrames(session.page, 48);
       const staticCap = await session.ecp("perf", "capture", { frames: 16, warmup: 4, profile: "daily", timeoutMs: 90000 });
-      // Actual production canvas, on the same fixed camera after timing.
-      // A visual observation only, not an independent reference or quality gate.
-      if(args.captureColor)await session.page.locator("canvas").first().screenshot({path:join(outDir,"production-static.png")});
 
       // 2. CONTINUOUS CAMERA MOTION (smooth 0.6 deg/frame yaw oscillation, cut=false -> capture 20 frames)
       await session.page.evaluate((pose) => {
@@ -182,19 +178,6 @@ try {
         requestAnimationFrame(tick);
       }, basePose);
       const motionCap = await session.ecp("perf", "capture", { frames: 20, warmup: 4, profile: "daily", timeoutMs: 120000 });
-      // Read actual products only AFTER the timed motion interval. No diagnostic
-      // dispatch or readback is part of the 20 ordinary production timings.
-      const postMotionWork=await session.page.evaluate(async()=>{
-        const e=globalThis.__EENGINE_ECP__,r=e?.renderer,d=r.device,owner=r.worldStates?.get(e.scene)?.gi?.worldField;
-        const out={qualification:"separate-post-motion-timing-GPU-snapshot",frame:r.frame_count};
-        const copyWords=async(src,size)=>{const b=d.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{const enc=d.createCommandEncoder();enc.copyBufferToBuffer(src,0,b,0,size);d.queue.submit([enc.finish()]);await b.mapAsync(GPUMapMode.READ);return Array.from(new Uint32Array(b.getMappedRange()));}finally{if(b.mapState==="mapped")b.unmap();b.destroy();}};
-        try{out.angular=await r.globalIlluminationActualAngularWork?.(e.scene);}catch(err){out.angularError=String(err);}
-        try{const src=owner?.readResources?.surfaceArena;if(src){const w=await copyWords(src,64);out.source={bytes:src.size,highWater:w[0],free:w[1],generation:w[2],capacityOverflow:w[3],casDeferral:w[4],hashProbeOverflow:w[5],frame:w[6],actualScanSpan:w[7],environmentVersion:w[8],births:w[9],retires:w[10],dirtyDirect:w[11],actualDirectIntegrals:w[12],actualSourceWorldRays:w[13],actualSourceEscapes:w[14],currentPrimaryReuses:w[15]};}
-          const native=await owner?.nativeSourceEvidence?.();if(native?.buffer){out.nativeMaterial={status:native.status,capacity:native.capacity,words:await copyWords(native.buffer,native.buffer.size)};}else if(native)out.nativeMaterial=native;
-        }catch(err){out.sourceError=String(err);}
-        try{const a=r._defaultViewState?.solidGlassRefraction?.accelResource;if(a){const w=await copyWords(a.buffer,a.buffer.size),n=w[1],base=34+Math.ceil(w[0]/4)+Math.ceil(n/4);out.glass={instances:w[0],glassInstances:n,motionCount:w[4],motionUnknown:w[5],records:Array.from({length:n},(_,i)=>{const j=(base+i*6)*4;return {root:w[j],checked:w[j+1],overlapCount:w[j+2],ordinal:w[j+3],actualCap:w[j+15]===1};})};}}catch(err){out.glassError=String(err);}
-        return out;
-      });
       await session.page.evaluate((pose) => {
         window.__TRUTH_STOP_MOTION__?.();
         globalThis.eengineSceneHost.apply({ position: pose.pos, target: pose.target, fov: pose.fov, shift: pose.shift }, true);
@@ -207,7 +190,6 @@ try {
       const f0Cap = await session.ecp("perf", "capture", { frames: 8, warmup: 0, profile: "daily", timeoutMs: 120000 });
 
       const finalRuntime = await runtimeEvidence(session);
-      const actualAngularWork=await session.page.evaluate(async()=>{const r=globalThis.__EENGINE_ECP__?.renderer;try{return {qualification:"separate-post-timing-actual-GPU-snapshot",frame:r.frame_count,actual:await r.globalIlluminationActualAngularWork?.(globalThis.__EENGINE_ECP__?.scene)}}catch(e){return {qualification:"unavailable",error:String(e)}}});
       const errors = [...session.consoleErrors, ...fatalErrors];
       const captureFailures = {
         static: validatePerfCapture(staticCap, 16),
@@ -220,7 +202,7 @@ try {
         evidence,
         input,
         initialRuntime,
-        finalRuntime,actualAngularWork,postMotionWork,
+        finalRuntime,
         route,
         query: q.toString(),
         basePose,

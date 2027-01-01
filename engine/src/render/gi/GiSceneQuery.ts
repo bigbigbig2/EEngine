@@ -743,7 +743,6 @@ type CoreMetaOverrides = {
   readonly optics?: GPUBuffer;
   readonly smoothNormals?: boolean;
   readonly omitBanks?: boolean;
-  readonly metadataOnly?:boolean;
   readonly opticsEpoch?: number;
   readonly ommEpoch?: number;
 };
@@ -1431,23 +1430,21 @@ export class GiSceneQuery extends GiGpuOwner {
           }
         }
         const mapLen = Math.max(4, Math.ceil(maxPhys / 4) * 4);
-        // Both directions use one immutable, generation-owned address map.
-        // The existing physical address range remains exactly mapLen.
-        const mapWords = new Uint32Array(mapLen + Math.max(1, source.count));
+        const mapWords = new Uint32Array(mapLen);
         mapWords.fill(0xffffffff);
         if (ps !== undefined) {
           for (let ord = 0; ord < ps.length; ord++) {
             const s = ps[ord]!;
-            if (s < mapLen && ord < source.count) { mapWords[s] = ord >>> 0; mapWords[mapLen + ord] = s >>> 0; }
+            if (s < mapLen) mapWords[s] = ord >>> 0;
           }
         } else {
           for (let ord = 0; ord < source.count && ord < mapLen; ord++) {
-            mapWords[ord] = ord >>> 0; mapWords[mapLen + ord] = ord >>> 0;
+            mapWords[ord] = ord >>> 0;
           }
         }
         this.physToOrdinalCount = mapLen;
         this.physToOrdinal = this.allocate(
-          "physical-slot and ordinal identity map",
+          "physical-slot to ordinal map",
           mapWords.byteLength,
           storage | GPUBufferUsage.COPY_SRC
         );
@@ -2717,9 +2714,6 @@ export class GiSceneQuery extends GiGpuOwner {
     this.attributeDemandPending.set(sourceHeightContext,task);return task;
   }
 
-  /** Real post-hit attribute capability; does not imply any new ray traversal. */
-  get hitAttributesReady():boolean{return this.bankPipelines.resolveAttributes!==null;}
-
   /** Resolves hits against this query's retained directory and geometry, without tracing again. */
   encodeHitAttributes(
     command: GPUCommandContext,
@@ -3300,7 +3294,7 @@ export class GiSceneQuery extends GiGpuOwner {
       snapshot.configs.set(smooth, config);
     }
     const omitBanks = !shade && override?.omitBanks === true;
-    const entries: GPUBindGroupEntry[] = override?.metadataOnly===true ? [{binding:3,resource:{buffer:snapshot.arena}},{binding:4,resource:{buffer:config}}] : shade
+    const entries: GPUBindGroupEntry[] = shade
       ? [
           { binding: 0, resource: { buffer: bank0 } },
           { binding: 1, resource: { buffer: snapshot.arena } },
@@ -3315,7 +3309,7 @@ export class GiSceneQuery extends GiGpuOwner {
         ];
     const group = this.device.createBindGroup({
       layout,
-      entries: [...entries,...(override?.metadataOnly===true?[]:this.windEntries(command, 11))]
+      entries: [...entries, ...this.windEntries(command, 11)]
     });
     if (variants === undefined) {
       variants = new Map();
@@ -3333,12 +3327,6 @@ export class GiSceneQuery extends GiGpuOwner {
       this.hotTriangleCacheCapacity >= this.index.primitives &&
       (this.index.directoryBytes >>> 2) <= 0x00ffffff
     );
-  }
-
-  /** Actual current Core8 physical/ordinal/directory publication for sparse
-   * source material witnesses. No node, leaf, geometry bank or trace binding. */
-  encodeCore8SourceMetaGroup(command:GPUCommandContext,layout:GPUBindGroupLayout):GPUBindGroup|null{
-    return this.coreMetaGroup(command,layout,false,{smoothNormals:false,metadataOnly:true});
   }
 
   encodeInlineCore8ShadowGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {

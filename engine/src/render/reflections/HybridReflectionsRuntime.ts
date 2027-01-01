@@ -106,11 +106,6 @@ export interface HybridReflectionsFrameInput {
   readonly gbufRt2: GPUTexture;
   readonly gbufReflectionLobes: GPUTexture | null;
   readonly gbufFrameIndex: number;
-  /** Same command, current physical receiver direct incident (not view HDR). */
-  readonly primarySource?: Readonly<{
-    incident:GPUTexture; rt0:GPUTexture; rt2:GPUTexture; identity:GPUTexture;
-    closurePool:GPUBuffer; frameIndex:number;
-  }> | null;
   readonly depth: GPUTexture;
   readonly previousDepth?: GPUTexture;
   readonly previousHdr?: GPUTexture;
@@ -200,6 +195,7 @@ interface UnifiedReflPrograms {
   readonly traceHizWrf: CompiledPipe;
   readonly temporalSpatial: CompiledPipe;
   readonly mirrorTracePlain: CompiledPipe;
+  readonly mirrorTraceHot: CompiledPipe;
   readonly mirrorShade: CompiledPipe;
 }
 
@@ -267,11 +263,13 @@ function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms>
       compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(useSubgroups), "refl_trace_hiz_wrf"),
       compile("UnifiedRefl/TemporalSpatial", reflUnifiedTemporalSpatialWgsl(), "refl_temporal_spatial"),
       compile("UnifiedRefl/MirrorTrace", reflUnifiedMirrorTraceWgsl(false, false), "refl_mirror_trace"),
+      compile("UnifiedRefl/MirrorTraceHot", reflUnifiedMirrorTraceWgsl(false, true), "refl_mirror_trace"),
       compile("UnifiedRefl/MirrorShade", reflUnifiedMirrorShadeWgsl(), "refl_mirror_shade")
-    ]).then(([traceHizWrf, temporalSpatial, mirrorTracePlain, mirrorShade]) => ({
+    ]).then(([traceHizWrf, temporalSpatial, mirrorTracePlain, mirrorTraceHot, mirrorShade]) => ({
       traceHizWrf,
       temporalSpatial,
       mirrorTracePlain,
+      mirrorTraceHot,
       mirrorShade
     }));
     void pending.catch(() => sharedProgramsCache.delete(device));
@@ -893,12 +891,7 @@ export class HybridReflectionsRuntime {
     const hasSun = sunIrr[0] > 1e-5 || sunIrr[1] > 1e-5 || sunIrr[2] > 1e-5;
     const hasWrf = input.wrf !== null && input.wrf !== undefined;
     const hasSunCsm = input.sunCsm !== null && input.sunCsm !== undefined;
-    const candidateSource=input.primarySource;
-    const primarySource=candidateSource && candidateSource.frameIndex===input.gbufFrameIndex &&
-      candidateSource.rt2===input.gbufRt2 && candidateSource.rt0.width===input.width && candidateSource.rt0.height===input.height &&
-      candidateSource.identity.width===input.width && candidateSource.identity.height===input.height &&
-      candidateSource.incident.width===Math.ceil(input.width/2) && candidateSource.incident.height===Math.ceil(input.height/2)
-      ?candidateSource:null;
+    const hasPrevHdr = input.previousHdr !== undefined && input.previousDepth !== undefined;
 
     this.lightingF32[0] = sunDir[0];
     this.lightingF32[1] = sunDir[1];
@@ -924,19 +917,26 @@ export class HybridReflectionsRuntime {
       if (wantWpo && this.mirrorWpoPipe === null && !this.mirrorWpoPending) {
         void this.prepareOpticalProfile(undefined, { withWpo: true });
       }
-      // Wind geometry requires the same actual WPO variant; when cold,
-      // retain unresolved instead of tracing a false rest-pose geometry.
-      mirrorPipe = wantWpo ? this.mirrorWpoPipe : this.programs.mirrorTracePlain;
-      if(mirrorPipe!==null)mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1!, { smoothNormals: false });
+      const useHotOnly = !wantWpo && shadowQuery.allTrianglesHot === true;
+      mirrorPipe =
+        wantWpo && this.mirrorWpoPipe !== null
+          ? this.mirrorWpoPipe
+          : useHotOnly
+            ? this.programs.mirrorTraceHot
+            : this.programs.mirrorTracePlain;
+      mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1!, {
+        smoothNormals: false,
+        omitBanks: useHotOnly
+      });
     }
     const mirrorActive = mirrorPipe !== null && mirrorG1 !== null;
 
     let lightFlags = 0;
     if (hasSunCsm) lightFlags |= 1;
     if (mirrorActive) lightFlags |= 2;
+    if (hasPrevHdr) lightFlags |= 4;
     if (input.allowCoat) lightFlags |= 8;
     if (write === 1) lightFlags |= 16;
-    if (primarySource!==null)lightFlags|=32;
 
     this.lightingU32[12] = lightFlags >>> 0;
     this.lightingU32[13] = this.submittedPhase >>> 0;
@@ -1000,17 +1000,15 @@ export class HybridReflectionsRuntime {
     const lobesView = input.gbufReflectionLobes
       ? createNativeTextureView(input.gbufReflectionLobes)
       : this.dummyLobesView;
-    const primaryIncidentView=primarySource?createNativeTextureView(primarySource.incident):this.dummyHdrView;
-    const primaryRt0View=primarySource?createNativeTextureView(primarySource.rt0):this.dummyHdrView;
-    const primaryIdentityView=primarySource?createNativeTextureView(primarySource.identity):this.dummyLobesView;
-    const primaryClosurePool=primarySource?.closurePool??this.dummyWrfStorageBuf;
+    const prevHdrView = input.previousHdr ? createNativeTextureView(input.previousHdr) : this.dummyHdrView;
     const envSpecView = input.environmentSpecular ?? this.dummyHdrView;
     const rawRadView = createNativeTextureView(set.rawRad);
     const rawAuxView = createNativeTextureView(set.rawAux);
 
     const wrfParamsBuf = input.wrf?.params ?? this.dummyWrfParamsBuf;
     const wrfOccBuf = input.wrf?.occArena ?? this.dummyWrfStorageBuf;
-    const wrfSourceBuf = input.wrf?.surfaceArena ?? this.dummyWrfStorageBuf;
+    const wrfTotalBuf = input.wrf?.totalRadiance ?? this.dummyWrfStorageBuf;
+    const wrfDirectBuf = input.wrf?.directRadiance ?? this.dummyWrfStorageBuf;
 
     const groupsX = Math.ceil(cap.workWidth / 8);
     const groupsY = Math.ceil(cap.workHeight / 8);
@@ -1026,9 +1024,11 @@ export class HybridReflectionsRuntime {
         { binding: 4, resource: rt1View },
         { binding: 5, resource: rt2View },
         { binding: 6, resource: lobesView },
-        { binding: 7, resource: primaryIncidentView },
-        { binding: 8, resource: primaryRt0View },
-        { binding: 11, resource: primaryIdentityView },
+        { binding: 7, resource: prevHdrView },
+        { binding: 8, resource: prevDepthView },
+        { binding: 9, resource: envSpecView },
+        { binding: 10, resource: this.linearSampler },
+        { binding: 11, resource: { buffer: input.previousExposure } },
         { binding: 12, resource: rawRadView },
         { binding: 13, resource: rawAuxView },
         { binding: 14, resource: { buffer: set.mirrorQueue } },
@@ -1041,12 +1041,8 @@ export class HybridReflectionsRuntime {
       entries: [
         { binding: 0, resource: { buffer: wrfParamsBuf } },
         { binding: 1, resource: { buffer: wrfOccBuf } },
-        { binding: 2, resource: { buffer: wrfSourceBuf } },
-        { binding: 3, resource: { buffer: sparseTileListBuf } },
-        { binding: 5, resource: { buffer: primaryClosurePool } },
-        { binding: 6, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf } },
-        { binding: 7, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
-        { binding: 8, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler }
+        { binding: 2, resource: { buffer: wrfTotalBuf } },
+        { binding: 3, resource: { buffer: sparseTileListBuf } }
       ]
     });
 
@@ -1072,8 +1068,7 @@ export class HybridReflectionsRuntime {
           { binding: 3, resource: { buffer: set.mirrorQueue } },
           { binding: 4, resource: depthView },
           { binding: 5, resource: rt2View },
-          { binding: 6, resource: { buffer: set.mirrorHits } },
-          { binding: 7, resource: primaryIdentityView }
+          { binding: 6, resource: { buffer: set.mirrorHits } }
         ]
       });
       const mShadeG0 = this.bindGroups.create(this.device, {
@@ -1087,23 +1082,19 @@ export class HybridReflectionsRuntime {
           { binding: 5, resource: rawRadView },
           { binding: 6, resource: rawAuxView },
           { binding: 7, resource: envSpecView },
-          { binding: 8, resource: this.linearSampler },
-          { binding: 9, resource: primaryIncidentView },
-          { binding: 10, resource: primaryRt0View },
-          { binding: 11, resource: rt1View },
-          { binding: 12, resource: rt2View },
-          { binding: 13, resource: primaryIdentityView },
-          { binding: 14, resource: depthView }
+          { binding: 8, resource: this.linearSampler }
         ]
       });
       const mShadeG1 = this.bindGroups.create(this.device, {
         layout: this.programs.mirrorShade.g1,
         entries: [
-          { binding: 2, resource: { buffer: wrfSourceBuf } },
+          { binding: 0, resource: { buffer: wrfParamsBuf } },
+          { binding: 1, resource: { buffer: wrfOccBuf } },
+          { binding: 2, resource: { buffer: wrfTotalBuf } },
+          { binding: 3, resource: { buffer: wrfDirectBuf } },
           { binding: 4, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf } },
           { binding: 5, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
-          { binding: 6, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler },
-          { binding: 7, resource: { buffer: primaryClosurePool } }
+          { binding: 6, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler }
         ]
       });
       const pass1b = beginNativeComputePass(encoder, 390, { label: "Refl/TraceCwbvh8" });

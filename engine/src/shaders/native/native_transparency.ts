@@ -1090,7 +1090,7 @@ export function nativeTransparencyDescriptor(
     needsWorldPosition: profile.layers !== "insert",
     needsPrimitive: isRefractive || profile.layers === "shade" || (isSeparate && !profile.unlit),
     needsNormal: isRefractive,
-    sourceBoundary:isRefractive,
+    sourceBoundary:hasAuthoredDeltaGlass,
     needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
     lightingLayout: [
       ...layout,
@@ -1264,7 +1264,7 @@ ${
   }
   ${hasAuthoredDeltaGlass?`let source_wo=native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix);
   let n_sh=ee_authored_valid_specular_normal(geometric,source_wo,n_sh_source);
-  let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=select(-geometric,geometric,authored_front);`}
+  let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=geometric;`}
   let color=max(${vector("baseColor","vec3f(1.0)")},vec3f(0.0));
   let rough=clamp(${scalar("roughness","0.05")},${hasAuthoredDeltaGlass?"0.0":"0.002"},1.0);
   ${refractiveClosure?`
@@ -1295,7 +1295,7 @@ ${
     pack2x16snorm(refr_oct_encode(n_sh)),
     pack2x16snorm(refr_oct_encode(source_geom)),
     pack4x8unorm(vec4f(sqrt(clamp(color, vec3f(0.0), vec3f(1.0))), select(sqrt(rough), 0.0, is_delta_glass))),
-    select(0xffffffffu,fragment.identity.x,alpha==1.0)
+    (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
   );`}
 `
     : profile.layers === "temporal"
@@ -1539,7 +1539,7 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
     ...(isSeparate
       ? { cullModes: ["back", "front"] as const }
       : isRefractive
-        ? { cullModes: ["none", "none"] as const }
+        ? { cullModes: ["back", "back"] as const }
         : {}),
     targets:
       receiverCapture ? [] : isRefractive

@@ -20,13 +20,15 @@ test("sparse actual authored ray source only, exact material slot and optics han
  assert.equal(authoredMaterialProfileForOptics(other),null);
  assert.throws(()=>attachAuthoredMaterialProfile(optics,packed),/owner/);
 });
-test("Glass current source product removes private punctual ABI and preserves actual frame/source and finite solar radius",()=>{
+test("Glass authored punctual input retains true radius/cutoff and isolated nested mask within old 464B",()=>{
  const matrix=new Float32Array(16);
- const input={inverseViewProjection:matrix,viewProjection:matrix,cameraPosition:[1,2,3],preExposure:1.25,sunDirection:[0,1,0],sunActive:true,sunIrradiance:[2,3,4],skyScale:1,width:1920,height:1080,frameIndex:0xf1234567,hasWrf:true,hasSunCsm:true,writeVirtualMotion:true,clearStandaloneVirtualMotion:false,hasPrimarySource:true,solarRadius:.00465};
- const data=packSolidGlassParams(input);
- assert.equal(data.byteLength,SOLID_GLASS_PARAMS_BYTES);assert.equal(data.byteLength,256);
+ const common={inverseViewProjection:matrix,viewProjection:matrix,cameraPosition:[0,0,0],preExposure:1,sunDirection:[0,1,0],sunActive:false,sunIrradiance:[0,0,0],hasCwbvh:true,width:1,height:1,hasFog:false,hasSharedShadow:false,skyScale:0,nestedColsMask:0xf1234567};
+ const base={position:[1,2,3],range:0,colorIntensity:[1,1,1],isSpot:false,direction:[0,1,0],cosOuter:-1,invCosRange:1,castsShadow:true,radius:0};
+ const data=packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:1},{...base,smoothM2:.005,radius:.18},{...base}]});
+ assert.equal(data.byteLength,SOLID_GLASS_PARAMS_BYTES);assert.equal(data.byteLength,464);
  const f=new Float32Array(data),u=new Uint32Array(data);
- assert.deepEqual([...f.slice(48,52)],[1,2,3,1.25]);assert.deepEqual([...f.slice(56,60)],[2,3,4,1]);
- assert.equal(u[60],1920);assert.equal(u[61],1080);assert.equal(u[62],(((input.frameIndex&65535)<<16)|1|2|8|32)>>>0);assert.equal(f[63],Math.fround(.00465));
- const missing=new Uint32Array(packSolidGlassParams({...input,hasPrimarySource:false}));assert.equal(missing[62]&32,0);
+ assert.equal(f[51],0);assert.equal(f[62],1);assert.equal(f[63],0);
+ assert.equal(f[78],Math.fround(.005));assert.equal(f[79],Math.fround(.18));assert.equal(f[94],0);assert.equal(f[95],Math.fround(.01));
+ assert.equal(u[114],0xf1234567);
+ assert.throws(()=>packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:-1}]}),/smooth/);
 });
