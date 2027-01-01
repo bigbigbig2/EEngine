@@ -2,7 +2,6 @@ import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 import { PROBE_INCIDENT_PROPOSAL_WGSL } from "./probe_incident_proposal.js";
-import { worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
 import { PRIMARY_PROBE_RECORD_WGSL, PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 
 /** The current View's actual placed receiver probes own the independent
@@ -16,7 +15,6 @@ ${PRIMARY_PROBE_RECORD_WGSL}
 ${PRIMARY_PROBE_MAP_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PROBE_INCIDENT_PROPOSAL_WGSL}
-${worldSurfaceLookupWgsl(0,14)}
 alias Probe=PrimaryProbeRecord;
 struct ViewProbeParams { previousVP:mat4x4f, control:vec4u, history:vec4u, cameraPosition:vec4f }
 @group(0) @binding(0) var<uniform> p:ViewProbeParams;
@@ -32,9 +30,6 @@ struct ViewProbeParams { previousVP:mat4x4f, control:vec4u, history:vec4u, camer
 @group(0) @binding(11) var rt1:texture_2d<f32>;
 @group(0) @binding(12) var rt2:texture_2d<u32>;
 @group(0) @binding(13) var<storage,read_write> priority:array<u32>;
-@group(0) @binding(16) var<storage,read> worldField:array<ViewIncidentField>;
-@group(0) @binding(17) var<storage,read> previousSource:array<vec2u>;
-@group(0) @binding(18) var<storage,read_write> currentSource:array<vec2u>;
 fn pg_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
@@ -110,7 +105,7 @@ fn pg_previous(cur:Probe)->u32{
 @compute @workgroup_size(64)
 fn initialize(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
- let r=probes[i];var local:ViewIncidentField;currentSource[i]=vec2u(0u);
+ let r=probes[i];var local:ViewIncidentField;
  if r.identity.w==0u||r.identity.x==0u||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{field[i]=local;return;}
  let previous=pg_previous(r);
  if previous!=0xffffffffu{
@@ -132,7 +127,7 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
   // Lighting/moving geometry still invalidates physical completion; old
   // actual sampled information remains temporally provisional, never a new
   // draw or a world substitute. The same estimator receives fresh draws.
-  if p.history.y!=0u{local.field.coeff[1].w=2.0;}
+  if p.history.y!=0u{local.field.coeff[1].w=2.0;local.field.coeff[2].w=0.0;local.field.coeff[7].w=1.0;}
  }
  // A raw-bank 24-bit stable seed, exactly representable in f32.
  // Reprojected anchors inherit it; frame number never rerandomizes R2.
@@ -140,32 +135,10 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
   local.field.coeff[8].w=f32(pg_hash(r.identity.x^pg_hash(r.identity.y)^pg_hash(r.identity.z)^pg_hash(p.control.w))&0xffffffu);
  }
  field[i]=local;
- // Real screen receiver uses the same scene radiosity product when its
- // actual world surface is represented. A previous address is reusable
- // only on the current triangle support, not merely a matched instance.
- var address=0xffffffffu;let ordinal=r.identity.x-1u;let point=r.positionRadius.xyz;let ng=r.geometric.xyz;
- if previous!=0xffffffffu&&previous<arrayLength(&previousSource){
-  let candidate=previousSource[previous].x;
-  if candidate!=0u&&worldSurfaceRecordSupports(candidate-1u,ordinal,point,ng){address=candidate-1u;}
- }
- if address==0xffffffffu{
-  let actual=worldSurfaceExactLookup(ordinal,point,-ng,ng,0xffffffffu);
-  if actual.status==1u{address=actual.index;}
- }
- var worldAvailable=false;
- if address!=0xffffffffu {
-  let anchor=ws_incident_anchor(address);if anchor<arrayLength(&worldField){
-   currentSource[i]=vec2u(address+1u,anchor+1u);
-   worldAvailable=world_field_available(worldField[anchor].field);
-  }
- }
- // Only the genuinely missing scene product gets full local angular
- // demand. A represented screen receiver retains a smaller actual local
- // integration stream for high-frequency/near-field correction, not a
- // second independent low-frequency production requirement.
+ // Exactly one index per real receiver: prefix and suffix cannot overlap.
  let cap=min(p.control.z,arrayLength(&priority));
  if i>=cap{return;}
- if !worldAvailable {
+ if previous==0xffffffffu||p.history.y!=0u||local.field.coeff[0].w<=0.0 {
   let at=atomicAdd(&work[2],1u);if at<cap{priority[at]=i;}
  }else{
   let at=atomicAdd(&work[3],1u);if at<cap{priority[cap-1u-at]=i;}
@@ -183,7 +156,7 @@ fn pg_choose_member(j:u32,n:u32,q:u32,seed:u32)->u32{
 fn request(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;let cap=min(p.control.z,arrayLength(&priority));let budget=p.history.z;
  let fresh=min(cap,atomicLoad(&work[2]));let stable=min(cap-fresh,atomicLoad(&work[3]));
- let total=min(budget,fresh+(stable+15u)/16u);
+ let total=min(budget,fresh+stable);
  // 2:1 fresh/invalid-to-stable. Guarantee one per class when possible,
  // and redistribute quota that an undersubscribed class cannot use.
  var qFresh=min(fresh,(2u*total+2u)/3u);

@@ -45,8 +45,6 @@ struct ProbeSpatialParams{dims:vec4u,camera:vec4f}
 @group(0) @binding(9) var<storage,read> deferred_closure_pool:array<vec4u>;
 @group(0) @binding(10) var transfer:texture_2d_array<f32>;
 @group(0) @binding(11) var transferSampler:sampler;
-@group(0) @binding(12) var<storage,read> sourceAddress:array<vec2u>;
-@group(0) @binding(13) var<storage,read> worldField:array<ViewIncidentField>;
 
 fn ps_extent()->u32{
  return min(min(header[7],p.dims.z),min(arrayLength(&probes),min(arrayLength(&source),arrayLength(&display))));
@@ -222,40 +220,11 @@ fn ps_hash(x:u32)->u32{
 fn ps_random(index:u32,sequence:u32,draw:u32)->f32{
  return (f32(ps_hash(index^ps_hash(sequence^0x85ebca6bu)^ps_hash(draw^0x9e3779b9u))>>9u)+0.5)*(1.0/8388608.0);
 }
-fn ps_input_count(index:u32)->f32{
- let local=source[index].field.coeff[0].w;
- if index>=arrayLength(&sourceAddress){return local;}
- let adr=sourceAddress[index].y;if adr==0u||adr-1u>=arrayLength(&worldField){return local;}
- return max(local,worldField[adr-1u].field.coeff[0].w);
-}
-fn ps_input(index:u32)->ViewIncidentField{
- let local=source[index];if index>=arrayLength(&sourceAddress){return local;}
- let adr=sourceAddress[index].y;if adr==0u||adr-1u>=arrayLength(&worldField){return local;}
- var world=worldField[adr-1u];
- if !ps_field_valid(world.field){return local;}
- // Shared spatial radiosity is a real low-frequency prior, not a proof of
- // pixel-exact angular convergence. Actual local observations take over
- // at their actual receiver. The total weight remains exactly one.
- world.field.coeff[1].w=2.0;
- if !ps_field_valid(local.field){return world;}
- let nw=ps_count(world.field);let nl=ps_count(local.field);
- let w=nw/(nw+4.0*nl);
- var out=local;
- for(var j=0u;j<9u;j++){out.field.coeff[j]=vec4f(mix(local.field.coeff[j].rgb,world.field.coeff[j].rgb,w),local.field.coeff[j].w);}
- out.field.coeff[0].w=max(nw,nl);out.field.coeff[1].w=2.0;
- out.field.coeff[7].w=mix(local.field.coeff[7].w,world.field.coeff[7].w,w);
- for(var j=0u;j<4u;j++){
-  let a=local.samples[j];let b=world.samples[j];let ma=max(0.0,a.weightedLi.w)*(1.0-w);let mb=max(0.0,b.weightedLi.w)*w;let m=ma+mb;
-  if m>0.0&&ps_random(index,p.dims.w>>1u,j+31u)*m<mb{out.samples[j]=b;}
-  out.samples[j].weightedLi.w=m;
- }
- return out;
-}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;let extent=ps_extent();
  if i>=extent{return;}
- let a=probes[i];let center=ps_input(i);let centerField=center.field;
+ let a=probes[i];let center=source[i];let centerField=center.field;
  if !ps_probe_valid(a){display[i]=ps_display(center,false,a);return;}
  let centerValid=ps_field_valid(centerField);
  let dims=p.dims.xy;
@@ -291,12 +260,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    let geom=ps_geometry(a,probes[k]);if geom<=best{continue;}
    // A single scalar validity load is sufficient for selecting candidates;
    // full SH loads happen only for the chosen candidate.
-   let count=ps_input_count(k);
+   let count=source[k].field.coeff[0].w;
    if !(count>0.0&&count<=16777214.0){continue;}
    choice=k;best=geom;
   }
   if choice==0xffffffffu{continue;}
-  let record=ps_input(choice);let f=record.field;
+  let record=source[choice];let f=record.field;
   if !ps_field_valid(f){continue;}
   // One field per neighbouring tile prevents adaptive probes that happen
   // to pack densely from receiving extra weight solely because of count.

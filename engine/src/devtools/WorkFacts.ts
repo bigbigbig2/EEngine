@@ -84,10 +84,6 @@ const FACTS = [
   ["transport.sourcePhaseCapacity","WorldSourceLighting","count","Actual deterministic per-submitted-update source domain upper bound, not measured active rays"],
   ["transport.sourceAtlasBytes","WorldSurfaceAtlas","bytes","Current accounted source chart resources"],
   ["transport.sourceLightingBytes","WorldSourceLighting","bytes","Current accounted compact source lighting and directional field resources"],
-  ["transport.worldUnionStaticTriangles","WorldDistanceField","count","Actually admitted static retained source triangles"],
-  ["transport.worldUnionDynamicTriangles","WorldDistanceField","count","Actually admitted dynamic retained source triangles"],
-  ["transport.worldUnionBytes","WorldDistanceField","bytes","Scene sparse brick and true triangle field storage"],
-  ["transport.worldUnionUnsupportedOrdinals","WorldDistanceField","count","Actual active scene ordinals requiring exact residual support"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

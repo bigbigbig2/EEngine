@@ -1,4 +1,3 @@
-import { worldRadiosityWorkCapacity } from "./WorldSourceLighting.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GpuVramGovernor } from "../../gpu/GpuVramGovernor.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
@@ -243,7 +242,7 @@ export class IncidentTransportPass {
     // just to produce the ordinary low-frequency transport product.
     const sourceReady=!ordinary||this.source.prepare(snapshot,physical,csm,localCount);
     if(!sourceReady)return false;
-    const residualCapacity=ordinary?Math.max(worldRadiosityWorkCapacity(this.source.capacity),primaryPhaseCapacity):0;
+    const residualCapacity=ordinary?Math.max(Math.ceil(this.source.capacity/16),primaryPhaseCapacity):0;
     if(!mirror&&!glass&&!ordinary){
       if(this.current){void this.current.retire();this.current=null;this.readyPrograms=null;}
       return sourceReady;
@@ -359,7 +358,7 @@ export class IncidentTransportPass {
             const pass=command.beginComputePass({label:"World source/publish actual residual"},408);pass.setPipeline(program.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.scatter.getBindGroupLayout(0),entries:[b(0,scatterParams),b(1,work.work),b(2,residual.indices),b(3,scratch.localRadiance),b(4,scratch.hits),b(5,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
           },work.usageEpoch);
       };
-      const product=this.source.encode({...sourceInput,textureRevision:input.physicalEpoch.textureRevision,
+      const product=this.source.encode({...sourceInput,screenHistory:input.primaryGather?.screenHistory(input,this.source),textureRevision:input.physicalEpoch.textureRevision,
         resolveShadowUnknown:scratch.shadow?work=>{
           if(work.count>residual.capacity)throw new Error("Actual source visibility partition exceeds residual capacity");
           command.clearBuffer(residual.header);
