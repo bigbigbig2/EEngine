@@ -188,6 +188,7 @@ export class IncidentTransportPass {
   private current:IncidentScratch|null=null;
   private readonly sunCompareSampler:GPUSampler;
   private pending:Promise<void>|null=null;
+  private selectedGeometry:{query:NonNullable<WorldSceneQuerySnapshot["query"]>;pending:Promise<void>|null;failure:unknown}|null=null;
   private failure:unknown=null;
   private stopped=false;
   private readyPrograms:IncidentPipelines|null=null;
@@ -236,7 +237,7 @@ export class IncidentTransportPass {
       },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
     },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
   }
-  get pendingWork():Promise<void>|null{return this.pending??this.source.pendingWork;}
+  get pendingWork():Promise<void>|null{return this.pending??this.selectedGeometry?.pending??this.source.pendingWork;}
 
   prepare(snapshot:WorldSceneQuerySnapshot,width:number,height:number,localCount:number,physical:boolean,mirror=false,glassCount=0,ordinary=true,shadow=true,csm=false,primaryPhaseCapacity=0):boolean{
     if(this.stopped)return false;
@@ -253,6 +254,18 @@ export class IncidentTransportPass {
     }
     if(shadow&&!this.visibility.prepareEndpoint(snapshot))return false;
     const zeroAlpha=query.hasQualifiedZeroAlphaGeometry(snapshot.command);
+    if(!zeroAlpha&&materials.hasCoverage&&(!query.selectedRawTraceReady()||!query.selectedCoverageAttributesReady())){
+      let selected=this.selectedGeometry;
+      if(selected?.query!==query){selected={query,pending:null,failure:null};this.selectedGeometry=selected;}
+      if(selected.failure!==null)throw selected.failure;
+      if(!selected.pending){
+        const current=selected;
+        current.pending=Promise.all([query.prepareSelectedRawTrace(),query.prepareSelectedCoverageAttributes()]).then(([raw,attributes])=>{
+          if(query.valid&&(!raw||!attributes))current.failure=new Error("Actual selected canonical MASK geometry/coverage cannot be compiled with the current retained geometry and device");
+        },error=>{current.failure=error;}).finally(()=>{current.pending=null;if(this.selectedGeometry===current&&!this.stopped)this.wakeup?.();});
+      }
+      return false;
+    }
     const heightContext=materials.hasSourceHeight;
     if(heightContext&&!query.sourceHeightContextReady){void query.prepareSourceHeightContext();return false;}
     const extended=materials.secondaryExtended;

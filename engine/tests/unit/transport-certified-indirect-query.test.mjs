@@ -140,10 +140,10 @@ test("material demand is derived only from real Native inputs and retained sourc
 
 test("zero-Alpha exact owner allocates no MASK storage and fails closed when proof expires",()=>{
   assert.equal(GiExactTrace.allocationBytes(131072,true),0);
-  assert.equal(GiExactTrace.allocationBytes(131072,false),131072*(48+192+GI_SCENE_MATERIAL_BYTES)+144);
+  assert.equal(GiExactTrace.allocationBytes(131072,false),131072*(48+192+GI_SCENE_MATERIAL_BYTES)+2*(131072+16)*4);
   const device={lost:new Promise(()=>{}),createBuffer(){throw Error("unexpected MASK storage")}};
   const reset={getBindGroupLayout(){return{}}};
-  const exact=new GiExactTrace(device,[null,null,null,null,null,reset],131072,undefined,true);
+  const exact=new GiExactTrace(device,[null,null,null,reset],131072,undefined,true);
   assert.equal(exact.byteLength,0);assert.equal(exact.zeroAlphaOnly,true);
   const b={size:1024};const query={hasQualifiedZeroAlphaGeometry(){return false}};
   assert.throws(()=>exact.trace({},query,{},b,b,1),/lost current geometry proof/);
