@@ -1,6 +1,6 @@
 # Architecture Reconstruction：L4 生产链资格采集宿主
 
-现有示例 + DevTools + ResourceAccounting 的薄采集宿主：不创建第二个 Renderer，不改变资产、相机、SSE、效果或分辨率。独立 Chrome profile、1080p、DPR 1；所有实际配置写入 raw。用于 [VALIDATION](../../../docs/VALIDATION.md) 的 L4 Qualification（V6 收敛的同条件 ABBA 配对即由此产生）。
+现有示例 + DevTools + ResourceAccounting 的薄采集宿主：不创建第二个 Renderer，不改变资产、相机、SSE、效果或分辨率。独立 Chrome profile、1080p、DPR 1；所有实际配置写入 raw。用于 [按需验证](../../../README.md#按需验证) 的 L4 Qualification（V6 收敛的同条件 ABBA 配对即由此产生）。
 
 ## 运行
 
@@ -25,4 +25,4 @@ node validation/labs/architecture-reconstruction/run.mjs --scene=bistro --target
 | `--trace-vt-copies` | 冷流式 VT atlas copy 观察 |
 | `--gi=0\|1\|quality` | 追加示例 `?gi=`（Dungeon 示例默认开；Bistro 示例默认开，但本脚本不带 `--gi` 时传 `gi=0`，与历史基线一致；Sponza 不接受）；发布 `renderState` GI 证据的示例只在 GI 世界 live 后计 warmup。所有场景都追加 `renderScale=1`（Sponza / Bistro 交互默认 0.75 + FSR3） |
 
-Unknown（Worker self time、每资源 VRAM、DRAM 流量等）不补猜值。单元验证：`node --test engine/tests/unit/architecture-ledger.test.mjs validation/tests/architecture-reconstruction-summary.test.mjs`；真实 GPU 生命周期：`node tools/gpu-oracle.mjs framegraph-lifecycle`。V6 实测结论见 [V6 收敛记录](../../../docs/history/implementation/eengine-v6-overall-convergence-2026-11.md)。
+Unknown（Worker self time、每资源 VRAM、DRAM 流量等）不补猜值。单元验证：`node --test engine/tests/unit/architecture-ledger.test.mjs validation/tests/architecture-reconstruction-summary.test.mjs`；真实 GPU 生命周期：`node tools/gpu-oracle.mjs framegraph-lifecycle`。V6 实测结论见 V6 收敛记录（历史见 Git）。

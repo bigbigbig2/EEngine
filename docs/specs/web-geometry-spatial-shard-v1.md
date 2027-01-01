@@ -1,11 +1,3 @@
----
-id: specs/web-geometry-spatial-shard-v1
-state: current
-verifies:
-  files:
-    - engine/src/assets/web-cook/SpatialShardPlanner.ts
-    - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
----
 # Web Geometry Spatial Shard V1
 
 Status: draft

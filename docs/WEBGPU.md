@@ -1,10 +1,3 @@
----
-id: webgpu
-state: current
-verifies:
-  - docs/specs/README.md
-  - docs/porting/README.md
----
 # EEngine WebGPU 2026 能力合同
 
 状态：目标平台规范。审查快照：2026-12-07（核对 W3C GPUWeb/WGSL Editor's Drafts、Chrome 140–157 Dawn 发布说明、Chrome Platform Status 与 Safari 26 / Firefox 141–147 实况）。

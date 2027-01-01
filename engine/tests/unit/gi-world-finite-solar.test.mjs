@@ -1,10 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-
-const owner=readFileSync(new URL('../../src/shaders/gi/gi_surface_cache.ts',import.meta.url),'utf8');
-const split=readFileSync(new URL('../../src/shaders/gi/gi_surface_cache_cwbvh8.ts',import.meta.url),'utf8');
-const dirty=readFileSync(new URL('../../src/shaders/gi/gi_transport_dirty.ts',import.meta.url),'utf8');
 
 // Uniform tangent disk; integrate independently over area rings and azimuth.
 // Header E is the exact irradiance perpendicular to the source axis.
@@ -26,21 +21,4 @@ test('finite solar projected irradiance normalizes the true disk, not an arbitra
     assert.ok(solarMean(r,-r*.2,Math.sqrt(1-r*r*.04))>0);
     assert.equal(solarMean(r,-r,Math.sqrt(1-r*r)),0);
   }
-});
-test('broad and exact current world owners select the same finite source and preserve independent reference',()=>{
-  assert.match(owner,/gi_clf_solar_proposal\(cellKey,gi_surface_cache_frame_control\.frameIndex\)/);
-  assert.match(split,/gi_clf_solar_proposal\(cellKey,gi_sc_frame_control\.frameIndex\)/);
-  assert.match(split,/normalize\(sampledSolar\)/);
-  assert.match(split,/useExactCwbvhSun&&!finiteDisk/);
-  assert.match(owner,/projectedSolar\.xyz,spectral/);
-  assert.match(owner,/4096u,spectral/);
-  assert.match(owner,/gi_sc_broad_light_t\(geom\.position,source\.xyz,sourceDistance\)/);
-  assert.match(split,/let source=bitcast<vec4f>\(vec4u\(gi_sc_sorted_indices\[directAt\]/);
-});
-test('far lateral caster remains in dirty solar disk support',()=>{
-  const r=.00465,axial=200,centerLateral=.8;
-  assert.ok(centerLateral>.25);
-  assert.ok(centerLateral<.25+(axial+.25)*r);
-  assert.match(dirty,/maxAxial\+\.25,0\.0\)\*tanHalf/);
-  assert.match(owner,/gi_transport_dirty_sun_disk\(geometryNow\.position/);
 });

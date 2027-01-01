@@ -1,22 +1,6 @@
----
-id: porting/visibility
-state: current
-verifies:
-  files:
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/shaders/view_geometry_cull.ts
-    - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_route.ts
-    - engine/src/shaders/view_geometry_sw_raster.ts
-    - engine/src/shaders/subgroup_primitives.ts
-    - engine/src/shaders/native/native_packet_visibility.ts
-    - engine/src/geometry/GeometryHierarchy.ts
-    - engine/src/gpu/GpuVisibilityKeyAbi.ts
-    - engine/src/render/HierarchicalZBuffer.ts
----
 # Visibility
 
-当前生产 Owner 与职责以 [Visibility 领域文档](../domains/visibility.md) 为准；本页只记录来源、许可与适配边界。
+当前生产 Owner 与职责以 Visibility 领域文档（历史见 Git） 为准；本页只记录来源、许可与适配边界。
 
 ## VIS-VIEW-GEOMETRY · ViewGeometryExecution（V6 M3 `86350d9b` → Wave 4 Hybrid SW+HW）
 

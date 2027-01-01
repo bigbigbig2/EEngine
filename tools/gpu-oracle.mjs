@@ -23,7 +23,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { explainChromeLog, launchChrome } from "./gpu-oracle/browser.mjs";
-import { findOracle, oracles, historicalOracles } from "./gpu-oracle/registry.mjs";
+import { findOracle, oracles } from "./gpu-oracle/registry.mjs";
 import { defaultAllowPrefixes, startStaticServer } from "./gpu-oracle/server.mjs";
 
 const harnessRoot = dirname(fileURLToPath(import.meta.url));
@@ -214,7 +214,6 @@ if (options.list) {
       `${oracle.name}\n  file        ${oracle.file}\n  entry       ${oracle.entry}(device)\n  description ${oracle.description}\n${oracle.note ? `  note        ${oracle.note}\n` : ""}`
     );
   }
-  process.stdout.write(`\nHistorical/non-runnable (retired source or contract): ${historicalOracles.map(o => o.name).join(", ")}\n`);
   process.exit(0);
 }
 if (options.name === null) {
@@ -223,10 +222,6 @@ if (options.name === null) {
 }
 const oracle = findOracle(options.name);
 if (!oracle) {
-  if (historicalOracles.some(entry => entry.name === options.name)) {
-    process.stderr.write(`Historical oracle '${options.name}' requires retired source or contract; build a current independent fixture.\n`);
-    process.exit(2);
-  }
   process.stderr.write(
     `Unknown oracle '${options.name}'. Registered: ${oracles.map((entry) => entry.name).join(", ")}\n`
   );

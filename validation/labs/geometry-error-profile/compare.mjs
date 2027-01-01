@@ -3,7 +3,7 @@
 // Usage: node validation/labs/geometry-error-profile/compare.mjs <reference run> <run> [<run> ...]
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { decodePng, LINEAR } from "../gi-visual/png.mjs";
+import { decodePng, LINEAR } from "../host/png.mjs";
 
 const dirs = process.argv.slice(2).map((dir) => resolve(dir));
 if (dirs.length < 2) throw new Error("Usage: compare.mjs <reference run> <run> [<run> ...]");

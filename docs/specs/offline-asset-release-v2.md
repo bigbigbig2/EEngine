@@ -1,28 +1,3 @@
----
-id: specs/offline-asset-release-v2
-state: current
-verifies:
-  files:
-    - engine/tools/compile-asset-release.mjs
-    - engine/tools/compose-asset-releases.mjs
-    - engine/tools/asset-package-planner.mjs
-    - engine/tools/package-access-units.mjs
-    - engine/tools/repack-asset-release.mjs
-    - engine/tools/asset-release-accounting.mjs
-    - engine/tools/verify-offline-scene.mjs
-    - engine/src/assets/AssetRelease.ts
-    - engine/src/assets/ModelAsset.ts
-    - engine/src/assets/geometry-product/ReusableGeometryProducts.ts
-    - engine/src/assets/ReleaseLocator.ts
-    - engine/tools/exact-mask-transport.mjs
-    - engine/src/assets/ImageTextureProduct.ts
-    - engine/src/assets/ImageTexturePayload.ts
-    - engine/src/assets/MaterialProduct.ts
-    - engine/src/assets/InstanceProduct.ts
-    - engine/src/loaders/loadAssetRelease.ts
-    - engine/src/gpu/GpuModelResidency.ts
----
-
 # Offline Asset Release V2
 
 目标与阶段边界见统一设计（历史归档 `6c526446:docs/design/eengine-offline-asset-compiler-2026-11.md`），实际检查与限制见执行§18（历史归档 `6c526446:docs/implementation/eengine-offline-asset-compiler-execution-2026-11.md`）。本文只冻结当前生产合同；旧产物重新 Cook，不提供旧 Image 或 Scene 发布 reader。
@@ -41,7 +16,7 @@ Planner先闭合显式first-use dependencies，再按bootstrap/stream与dependen
 
 | 产品 | 当前合同 |
 | --- | --- |
-| Geometry Release | `eengine-geometry-release-v1`，保持既有ProductID，引用Native OEGPACK6 metadata prefix（版本现状见 [Virtual Assets](../domains/virtual-assets.md)）和每页geometry/query Blob。Native容器是编译中间结果；位置重排不重新LOD Cook。 |
+| Geometry Release | `eengine-geometry-release-v1`，保持既有ProductID，引用Native OEGPACK6 metadata prefix（版本现状见 Virtual Assets（历史见 Git））和每页geometry/query Blob。Native容器是编译中间结果；位置重排不重新LOD Cook。 |
 | Image | schemaVersion6（二进制 `OEIM`：16B header + UTF-8 元数据 + 52B/item 表）；content/recipe、logicalSemantic/channelMask/channelMap、完整mip/plane域。item只存SHA、codec、长度与域，不内联位置；source用独立locator绑定。普通 `resident` 保持 `image`(`avif`/`png`) + Spark GPU 编码与 `exact`(`raw`/`zstd`)；`virtual` 统一使用 `bc-page`（`144×144` RDO-BC7/BC5/BC4/R8 + Zstd/raw），R→BC4、RG→BC5、RGB/RGBA→BC7。 |
 | Exact Plane | 全域同UNORM8常量时零payload；否则raw或独立Zstd。Native levels9/15/19择实际最小值，windowLog19/checksum，压缩不小于raw则用raw；解码必须逐字节R8相同。单owner≤512²B，复用既有固定4MiB Zstd WASM。 |
 | Material | `eengine-material-product-v1`，Definition/参数/texture binding/sampler/transform分别intern。参数与图constant以F32 bit words保存；Standard恢复可变参数和typed slots，custom恢复原AppearanceGraph。Application实例保持独立。 |

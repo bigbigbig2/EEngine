@@ -1,15 +1,3 @@
----
-id: specs/virtual-geometry-runtime-v1
-state: current
-verifies:
-  files:
-    - engine/src/gpu/GeometryProductGpuAbiV1.ts
-    - engine/src/gpu/VirtualGeometryResidency.ts
-    - engine/src/gpu/GeometryProductMultiRuntime.ts
-    - engine/src/gpu/GeometryPageStreamingRuntime.ts
-    - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/ViewGeometryExecution.ts
----
 # Virtual Geometry Runtime V1
 
 Status: draft
@@ -178,7 +166,7 @@ GPU hierarchy traversal 是 producer，CPU residency scheduler 是延迟 consume
 
 实现可以在 GPU 侧使用 product-local bitset 去重，但 queue ABI 和 overflow 语义不变。bitset 必须按 frame/generation 清理，不能让旧 revision 抑制新 demand。CPU 读取后再次按完整 key 去重，并丢弃不存在、已 resident、旧 generation 和 cancelled product。
 
-readback 使用至少双缓冲的延迟 ring，不在生成该 feedback 的帧等待 `mapAsync()`。每帧 readback 总量默认不超过 [VALIDATION](../VALIDATION.md) 的 256 KiB；overflow 触发统计、保守 fallback 和下一轮优先级/容量调整，不触发 CPU 可见列表重建。
+readback 使用至少双缓冲的延迟 ring，不在生成该 feedback 的帧等待 `mapAsync()`。每帧 readback 总量默认不超过 [按需验证](../../README.md#按需验证) 的 256 KiB；overflow 触发统计、保守 fallback 和下一轮优先级/容量调整，不触发 CPU 可见列表重建。
 
 ### Scheduler 与联合背压
 

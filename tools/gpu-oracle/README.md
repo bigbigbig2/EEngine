@@ -1,7 +1,7 @@
 # GPU oracle harness (`tools/gpu-oracle.mjs`)
 
 Runs a registered oracle against a real `GPUAdapter` and `GPUDevice` in Chrome.
-Use the [validation entry point](../../docs/VALIDATION.md) to choose between CPU
+Use the [按需验证](../../README.md#按需验证) to choose between CPU
 tests, GPU oracles, and Renderer browser cases.
 
 ```bash
@@ -36,7 +36,7 @@ Exit codes: `0` oracle passed, `1` oracle failed or the run could not complete,
    hide exactly that.
 6. Chrome and the server are closed on every path, including failures.
 
-The registry separates historical fixtures that import retired production source (non-runnable) from currently registered fixtures. Registration alone does not imply a current semantic pass. Build a new fixture against the actual owner instead of substituting an old kernel.
+Registration does not imply a current semantic pass. Select a relevant fixture against the actual production owner rather than running everything by default.
 
 Engine oracles verify the build:test source/output manifest before and after execution; stale builds fail without rebuilding silently. The registry declares requiredFeatures/requiredLimits, which are negotiated before resources. Missing capability is explicit, and validation errors take precedence over downstream numeric failures. The negative control first checks a normal-depth production result, then must fail specifically on its wrong kernel; an unrelated boundary/environment failure does not validate its sensitivity.
 

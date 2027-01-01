@@ -1,6 +1,6 @@
 # M1 Surface / Geometry / VT Proving Ground · 表面着色与虚拟纹理靶场
 
-独立 M1 专治靶场页面（[M1 模块卡](../../../docs/modules/M1-surface-geometry-vt.md)），同时服务于自动化 Cycles 静态/动态对账、T3 OpenPBR 1.1 全族白炉校验、Roofline 审计与可选交互检视。
+独立 M1 专治靶场页面（M1 模块卡（历史见 Git）），同时服务于自动化 Cycles 静态/动态对账、T3 OpenPBR 1.1 全族白炉校验、Roofline 审计与可选交互检视。
 
 ## 6 个测试机位
 

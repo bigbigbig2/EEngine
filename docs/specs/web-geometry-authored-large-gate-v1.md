@@ -1,28 +1,3 @@
----
-id: web-geometry-authored-large-gate-v1
-kind: contract
-status: candidate
-owners:
-  - virtual-assets
-version: 1
-consumers:
-  - validation/workloads/web-authored-large-cook-k0-v1.yaml
-  - validation/workloads/web-authored-large-runtime-smoke-v1.yaml
-  - validation/workloads/web-authored-large-perf-v1.yaml
-invariants:
-  - the authored large source identity is frozen
-  - full catalog primitive coverage is required
-  - Product count is recorded but not equated to primitive count
-  - every Product partition has a stable non-colliding Product scope identity
-  - partial catalog coverage is terminal failure, never cook-complete
-validation:
-  - web-authored-large-cook-k0
-  - web-authored-large-perf
-state: current
-verifies:
-  - validation/cases/web-authored-large-cook-k0/case.yaml
-  - validation/src/authored-offline-scene.ts
----
 Status: candidate
 Owners: virtual-assets
 

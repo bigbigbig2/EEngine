@@ -1,14 +1,3 @@
----
-id: specs/web-geometry-demand-compaction-v1
-state: current
-verifies:
-  files:
-    - engine/src/gpu/GeometryDemandReadbackRing.ts
-    - engine/src/gpu/GeometryPageScheduler.ts
-    - engine/src/gpu/GeometryPageStreamingRuntime.ts
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/shaders/view_geometry_selection.ts
----
 # Web Geometry GPU Demand Dedup / Compaction V1
 
 Status: candidate

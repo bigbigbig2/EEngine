@@ -33,9 +33,6 @@ runRangeApp<M4ViewId, M4DynamicState>({
     { id: "dynamic-cross", label: "动态横穿镜面" },
     { id: "furnace", label: "T3 14球封闭白炉" }
   ],
-  extraCommands: [
-    { label: "M4 反射连续性与溢出专项门禁", command: "node tools/diagnostics/m4-reflection-stress.mjs" }
-  ],
   createDynamics: () => ({
     shutterAuto: false,
     movingBox: false,

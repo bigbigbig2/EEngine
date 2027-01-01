@@ -1,19 +1,10 @@
----
-id: porting/readme
-state: current
-verifies:
-  files:
-    - engine/src/index.ts
-    - engine/src/render/assets/atmosphere/source.json
----
-
 # EEngine 移植与来源账本
 
 按领域查当前有效第三方来源、固定 Revision、许可证与核心适配边界。第三方随包 `LICENSE` / `NOTICE` / `source.json` 保留在 `engine/src/` 与 `engine/tools/` 对应实现目录。
 
 | 领域 | 账本 |
 | :--- | :--- |
-| Renderer 历史移植与许可来源 | [Renderer（历史）](renderer.md)，现役消费见 [Shading](../domains/shading.md) 与 [Visibility](../domains/visibility.md) |
+| Renderer 历史移植与许可来源 | [Renderer（历史）](renderer.md)，现役消费见 Shading（历史见 Git） 与 Visibility（历史见 Git） |
 | PBR / IBL / Specular AO / Visibility 基础数学 | [Shading](shading.md) |
 | Cooker、Meshlet、Nyx 层次与函数映射 | [Geometry](geometry.md) · [函数映射 JSON](geometry-function-map.json) |
 | GPU Work、VisibilityKey 与剔除参考 | [Visibility](visibility.md) |

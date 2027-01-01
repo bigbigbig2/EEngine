@@ -1,106 +1,20 @@
----
-id: core-architecture
-state: current
-verifies:
-  files:
-    - engine/src/gpu/ScenePublication.ts
-    - engine/src/render/WorldSceneQuery.ts
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/surface/NativeSurface.ts
-    - engine/src/render/program/FrameProgramLowering.ts
-    - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/framegraph/GPUCommandContext.ts
----
-# EEngine Core Architecture Reset
+# EEngine 当前架构
 
-> 这是获准重构的**目标合同**，不是已上线证明。当前源码、真实消费者、已证支持域及原件为事实；旧设计册/Runbook 为历史证据，不再启动旧 R 条目。任务状态只见 [MASTER](MASTER.md)，机器计划 `core-reset/plan.json`，验收见 [VALIDATION](VALIDATION.md)，产品硬边界见 [PRODUCT](PRODUCT.md)。保留既有正确实现、稳定 ABI 和真实红证据；允许大胆替换被证伪的内部架构。
+此页仅记录现役生产职责及已知边界。下一轮完整目标架构由用户审定后更新。这里不派发任务、不规定算法、不签发产品。
 
-## 1. 一个场景、四个完整产品、一条生产链
+## 生产结构
 
-```text
-场景与源物理输入
-  → Scene facts / Geometry & Visibility evidence
-  → Surface / Light / Incident / Medium transport
-  → Signal reconstruction / Radiometry / Presentation
-        ↑ 实际需求与设备约束共同编译执行图 ↓
-```
+Scene/资产 → GPU 驻留与发布 → Geometry/Visibility → Surface/Light → Transport → Temporal/Presentation。
 
-产品是可验证的语义及资源所有权，不强制四个 pass、四份缓存。唯一生产链按消费者支持融合、局部物化与回退；禁止用增缓存、搬运、复制 owner 替代删真实冗余工作。FrameGraph 编译依赖，Renderer 组合，GPU owner 负责资源与身份。
+- ScenePublication、GpuScene、VirtualGeometry/Texture Residency、Native 材质场：真实几何、材质、实例、光源及资源事实。
+- ViewGeometryExecution、Visibility Buffer、NativeSurface：GPU-driven 虚拟几何、Meshlet/LOD/HZB、真实主表面。
+- LightDatabase、LocalLightWork、CSM/LocalVSM：直接光源和可见性。
+- WorldSceneQuery、CWBVH-8、Native hit material：软件精确世界几何和材质查询。
+- GiRenderer：现役 WRF 体素面辐射场及 ScreenProbeGi；HybridReflectionsRuntime、SolidGlassRefractionPass、Fog/Transparency 为各光学消费者。
+- FrameProgram/Lowering、FrameGraph、GPUCommandContext：依赖、编排、资源生命周期；NativeTaa/Radiometry/Presentation 为最终重建与显示。
 
-产品必须带有效身份、版本、物理单位、坐标/方向、时空支持域与未决状态；区分源事实、精确、有证近似、未决/不支持；已知零、遮挡零、未知与未发生工作不得混同。
+## 当前边界
 
-## 2. 产品 A：统一场景事实、真实查询与可见性证明
+现役 WRF 不能完整表达真实离屏表面、材质、方向性辐射和完整几何可见性；未命中不必然等于逃逸天空。部分反射、实体玻璃及介质路径仍存在不完整物理支持。整流量/缓存或局部正确性不等于全产品质量与性能。未来允许整体替换这些职责，避免叠加旧新链。
 
-**生产边界：** scene/asset publication 发布可寻址的几何、拓扑、材质身份、变换/逆变换、形变与有效代际；实际可见性、世界查询和阴影发布消费者可核验的证据。起点为 `ScenePublication`、`GpuScene`、`VirtualGeometryResidency`、`ViewGeometryExecution`、`WorldSceneQuery`、VSM；主要消费者是原生表面、直接光、GI、反射、介质及后续时域。
-
-- 同一几何身份的事实唯一：实例生命周期、原始 primitive、位置/拓扑、几何与着色法线、winding、镜像、形变、LOD、材质/Alpha/OMM、传输与遮挡参与域都不可串代。屏幕、世界与光空间不是三个场景。最近必须真最近，任意命中仅用于存在性；截断、缺页、未决 Alpha 不是 hit/miss。
-- Geometry/Visibility winner 提供可追溯原始 primitive、有效深度及真实材质属性。主视图、透明、阴影、世界可由不同合格路径生产，相同物理支持域下结果等价。保留可流式压缩几何、共享 BLAS/索引、稳定页身份、混合 HW/SW raster、原有精确 fallback；公开 ABI 与[资产格式](specs/oegpack-7.md)、[Native 不变量](architecture/native-shading.md)另案演进，不因 Reset 直接改变。
-- **世界 query ready 只是可用，不等于质量合格。** 依据真实请求足迹、可见性问题、距/角/面/粒度误差决定 LOD、精确命中或可证近似。粗几何仅在足够的支持域下作答；薄遮挡、玻璃、镜面及精确最近条件不能因预算而默默结束。大场景不能限定为全量展开三角缓存后才能精确查询。优先使用可寻址压缩页/局部结构、必要的解码和精确补查；只对实际需求与保留引用收费。
-- 结构稳定时保留静态加速结构；变换、形变、几何/材质变更按真实旧新扫掠、影响域和代际撤销证据。局部 refit/动态结构只处理改变的实例与祖先；新结构或证据不足才扩大工作。HZB 仅在其确切覆盖、姿态与时间域内可证明遮挡；固定相机绝不自动等于没有形变遮挡、覆盖变化或显露。多视图共享事实，分别或联合承诺真实空间/质量需求，不能由首视图悄悄决定其他视图资格。
-- 直接可见性由光源及其真实采样位置/方向、遮挡参与语义、接收点/足迹及完整代际决定。VSM 页、深度上下界、连续几何和三角证据各有不同支持域：离散 tap 不能证明任意连续射线，没有严格证书便补查。Sun/Local/World 使用一个物理契约；光源数不决定画质。页池受限必须有实际 requested/served/pending/overflow 闭合；稳定帧数不是页完成凭证。WPO/alpha/transparent 未经真实几何证明不得复用静态证书。普通路径不把未决阴影当作黑或亮从而签成完整。
-
-**选择原则：** 精确 fallback 是底线，不要求缓存所有查询。方向/距离/可见性共享必须有相交支持域、同版本和接收几何证明，且包含发布、查询、存储、失效及 fallback 全成本。若无证据或净亏，删除候选而非扩大缓存。
-
-## 3. 产品 B：统一 Surface / Light / Incident / Medium
-
-**生产边界：** NativeSurface/资产给真实表面，LightDatabase/authored 源给物理量与身份，GI/环境给有方向和支持域入射，介质给路径传输；真实积分产出有单位与归属的线性辐亮度。现有直接光、GI、Hybrid/反射及体积 owner 不强制保留名称。
-
-- **Surface：** 源材质闭包与各权重独立保存，纹理色域、尺度、微表面、IOR、厚度、吸收、发射方向、粗糙度和高度/导数真实；不可把混合闭包经验压成一个 PBR 参数。主视、直接光、玻璃、GI/反射真实命中共享同一物理语义；视向依赖不得固化为 cache birth 射线常量。只有真正跨阶段需要的属性被物化；普通闭包不承担复杂闭包的全量资源成本。源输入真实但缺积分支持须明确标记，并验证影响，不是源参考等价。
-- **Light：** 全部可能产生正贡献的光源有完整身份、稳定版本、真实发光方向/分布、强度单位、作用域和采样支持。光源槽位/排序/分组不能改变积分物理量；换灯/灭灯及形态变化按真实身份失效。确定性积分与概率估计使用相同源分布；选择概率、实际 PDF、重要性补偿及 MIS 必须一致，禁止抢占顺序、哈希碰撞、固定前缀、半精度下溢或权重钳制造成无支持正贡献。被遮挡的强灯不能裁掉唯一可见弱灯。
-- **Incident：** 共享的是带方向、空间支持与时间资格的入射信息，而不是任意视向的最终 BRDF/出射色。直接光、局部/世界 cache、环境、屏幕与反射各有明确路径分区及唯一计能归属。宽瓣在支持域内复用方向场，高频窄瓣、镜面和不确定方向由真实查询补足；未知不能填成有效方向均值，也不能以黑默认。采样、SH/方向积分需守真实立体角与方向矩，能量守恒/互易条件在实际闭包上验证，不用白炉专用参数。AO/材质遮挡/GI 近场不能重复消费同一物理遮挡。
-- **Medium：** 按真实介质段、边界、方向、距离、光源与采样域计算散射和 Beer-Lambert 透射；表面与体积贡献仅合成一次，区分玻璃透射、空气散射、雾、云、大气与最终显示。折射必须使用真实交点/闭包/方向，不能换成普通屏幕混合。世界和次级射线的源高度导数、纯 Glass、多闭包等缺口按真实能力闭合或保留明确未支持事实。复用入射需证明同一物理尺度、方向、遮挡与有效代际，不用相机中心或常量冒充。
-
-精确和近似不是模块名称。近似须先说明物理目标、完整支持和保证、失效/偏差方向、守恒与动态误差；使用独立真值和负控制证明，再比较同质量成本。间接高阶色溢允许有证渐进，但变化当帧必须撤旧资格并发布可追溯的当前响应，不能用无限延迟伪造收敛。
-
-**2027-01-01 现役实现（区别于目标合同）：** RendererCore 编排 ScenePublication、GpuScene、NativeSurface、WorldSceneQuery、FrameProgram/Lowering 和 FrameGraph。主光照 OpaqueDeferredLightingPass 使用源 LightDatabase/局部工作列表、SunShadowPass（CSM）及 LocalVsmDirector；GI 由 GiRenderer 组织 WorldRadianceField（三个固定尺寸体素级联的逐面辐射）与 ScreenProbeGi（屏幕近场/方向入射）。HybridReflectionsRuntime 消费屏幕、世界辐射与部分精确几何；SolidGlassRefractionPass 负责玻璃、透射及屏幕/世界查询，体积与合成由现役 fog/atmosphere/transparency owner 完成，NativeTaaRuntime 重建历史。
-
-**未证明的关键物理支持：** 粗体素几何与逐面辐射不能证明任意 Alpha、玻璃、镜面、非朗伯出射、远端/场外遮挡与离屏表面等价；GI 体素材质为有限分辨率近似、屏幕补充有观察依赖，非独立物理参考。当前无聚焦透射焦散生产者。性能显著改善的事实不允许转化为质量认可。后续优先恢复完整光学支持和真实动态一致性，而非增加旧架构层。
-
-**生产求解与参考分离：** 共享真实 Scene/Surface/Light/Incident/Medium、资格与贡献归属；普通密集路径紧凑融合，方向敏感路径保留真实光学支持，复杂稀有事件有界专用路径。不得因场景任一复杂闭包使普通路径都承担扩展记录或重核，不采用固定屏幕容量×固定多轮的完整通用求解链替代实际工作。真实精确补查是必要支持，不是每个接收点每帧独立全光路计算的强制算法；有证概率复用、合理误差与有效重建按完全相同的物理/视觉合同验证。参考模式与必要局部 fallback 保留，禁止重复全帧生产 owner。
-
-## 4. 产品 C：实际需求驱动执行与设备级预算
-
-**生产边界：** FrameProgram/FrameGraph、GPUCommandContext、连续 ResourceAccounting 与实际能力记录将 A/B/D 的消费需要编译成唯一依赖图、真实工作集和生命周期计划；异步资产、编译、驻留和 readback 也受同一设备级额度约束。
-
-- 先核实际正需求与证据，再选择成本最小且质量满足的路线；每项必要求解由唯一 producer 承诺。空产品/无续跳/没有复杂材质/没有 dirty 区时不得发重核；少量活跃 lane 不应让全 workgroup 无意义加载重资源。按真实 wave、tile、primitive、page、ray 和消费规模决定局部压紧或完整路线，不能把理论省射线直接换算为净胜。设备能力存在等价 specialization，遵守 [WEBGPU](WEBGPU.md)。
-- 优先消除固定全量 traversal、重建和分类，随后才比较 cache、压紧、发布是否净胜。低熵可证共享才走稀疏；异质密集域可直接走精确密集，保留真实溢出无损退路。几何、GBuffer、阴影、光传输、时域及最终合成的依赖必须以实际消费产品为准；融合或拆分需计入真实 DCC/带宽、寄存器、内存、空批和命令成本。
-- 预算来自设备能力、资源真实分配/退役、消费错误容限、实际工作及可验证收益。不得用固定队列、灯数、固定帧节拍、屏幕面积断点或硬件名决定物理质量；切换计迁移、temp 峰值、cache 失效、编译队列以及稳定驻留收益。对分区欠载与真需求使用现有额度内的合格补充工作而非扩大预算；不把未服务请求计作完成。实时帧由 GPU indirect 驱动，不依赖本帧 readback 或私有 frame submit；已提交/完成/消费凭证不可混同。
-- 全设备追踪 buffer/texture、外部实际压力、staging、pipeline、在途旧代与回收，不能把账本上限当真实硬件容量。必须可恢复未准入与 PSO 未就绪，明确首帧、当前可用帧与完整光学帧的区别；同命令、scene/view/session、实际需求、producer 及 consumer 和真实 fence 一起资格化。
-
-## 5. 产品 D：信号时域与唯一最终合成
-
-**生产边界：** 当前物理信号、真实几何/材质/光源/来源/历史身份，经必要采样与重建得到当前线性 HDR；`NativeTemporalSeed`、`NativeTaaRuntime` 及相关效果时域 owner、radiometry/post/presentation 是现有实现入口。禁止重复时域修复、重复曝光或通过最终显示掩盖错误的上游产品。
-
-- 每个信号携带单位、空间方向、footprint、运动、当前有效/未决、真实 identity/epoch 与置信。主瓣、副瓣、镜面虚像运动、表面运动、介质段、透明揭露不得错误共用历史。有效零保留，未知必须可辨；物理变化、灯身份/遮挡、源版本及当前/前帧相交资格决定历史更新，不能因静止相机或相同数量保留旧结果。
-- 对同一信号只做必要重建：现役空间滤波、时域缓存、最终超采样并非天然有净收益，删重复分类、放大、读写及完整链中间产物。置信与误差预算必须从真实信号决定，保护高频边缘、接触细节、稳定闪光及暗亮对称响应，不为稳定图像而钳掉真实能量；曝光/tonemap 不参与物理验收真值。
-- 最终线性合成以 A/B 的光传输归属为准，各光源、直接/间接、环境、反射、透射和介质贡献只计一次。显示可使用摄影和后处理，但不能修改源能量或隐藏错配。运动、首帧显露、瞬时灭灯、尾部恢复都需同身份真实对照。
-
-## 6. 重构依据：已证价值与必须反证的假设
-
-已证的页生命周期、同命令光学需求收据、真实 alpha/最近交点、闭包/源身份与双瓣数据语义可作为新合同基础；旧独立准出只在其实际支持域内有效。完整源场景视觉等价与最终硬件目标仍未证明。
-
-全引擎审查已暴露以下结构性风险：世界租约的 ready 与实际几何误差资格脱节；动态单对象触发大范围 AS/metadata 工作；固定相机 HZB/静态 VSM 用时间代替实际证据；局部灯数触发阴影 mip/边界变化；普通光源路由可能把未承诺 shadow 当默认可见。须以真实 producer→consumer 复核，而非视为全部实机已复现。
-
-已测反射可见性全局共享和续跳全局压紧增加净成本、切向证书缺实际净胜；1080p GI 接收侧 69–73% 精确 spill，故稀疏不是通用前提。原生反射分批整帧净省约 3.45 ms，另一网格未证明。白炉中几何切向查询误套 caster 过滤，修复后真实 world 求解达 2559/2560，墙 .961、球 .910，原物理门仍红。新局部/按需路线未完成实机验收。上述正负原件不因 Reset 改判；不能累加局部收益或沿失败缓存无界搜索。
-
-### 2027-01-01 第一阶段独立裁决（现役生产路径）
-
-**保留、有价值的骨架：** 一个场景发布、原生表面与准确世界查询、真实灯身份和直接光、主视与阴影的几何复用、局部几何驻留、独立精确参考和最终线性输出。当前普通 WRF/屏幕探针/混合反射主路径避免了旧全量波前精确输运的大部分工作；不能因此视为物理等价，也不应该回退到普通像素全路径精确积分。
-
-- `world_radiance_field.ts` 的粗体素面标记和材质写入不能表达薄物体、真实纹理 Alpha、透明以及任意方向出射；多个命中写同一材质面没有唯一物理所有者，屏幕 GBuffer 注入受观察依赖。传播改为分离上一轮和本轮，完整活跃面、灯链、有限 DDA、级联旧/新扫掠小区域刷新均已修复。几何/光照传播仍需真正的物理支持域，不是继续增加证书或缓存层。
-- `screen_probe_gi.ts`、`refl_intersect.ts`、`solid_glass_refraction.ts` 将粗场未命中当作天空的分支不能证明物理逃逸；`refl_intersect.ts` 粗瓣 GGX 采样范围修改缺少对应概率纠正，不应冒称完整方向积分。玻璃退出方向混合替代真实第二界面；焦散已经无生产者，未因本阶段清理删除有效焦散计算。
-- `FrameProgramLowering.ts` 的 `giCoupling=undefined` 使现役 FogView 不使用共享世界入射；旧 SDF/SHaRC fog 接口仍在条件分支。不能只删接口并声称完整介质；应以现役共同入射产品替代该未兑现职责。旧诊断参考与负例在历史记录中保留。
-- `RendererCore.ts` 之前将材质可读误记为 GPU 光学合格。本阶段撤销假资格，空需求/消费清单不再触发首个完整光学帧。动态风险标签过期不再假报几何变更；真实变换、材质与拓扑变更仍必须完整撤旧并刷新旧新空间影响范围。
-- 真正的下一阶段主攻：从原源和 canonical 输入分别确认表面、灯、环境事实；用真实表面/方向及覆盖事实替代把几何、材质和辐射混成一张低频近似的生产职责。共享低频入射/宽瓣积分；镜面、高频、透射及不能证明覆盖的空间保留必要精确求解。先证明完整候选的同品质净收益，再把过时生产者整体退役，不保留永久双路径。不要把窄瓣/玻璃/薄几何遗漏当性能成果。
-
-可借鉴 [Lumen 实现与软件追踪限制](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[Fortnite 实际 Lumen 辐射路线](https://www.unrealengine.com/tech-blog/lumen-brings-real-time-global-illumination-to-fortnite-battle-royale-chapter-4) 与 [AMD Brixelizer GI 的稀疏几何和辐射分工](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer-gi/)，但这些不证明 EEngine 同品质或 GTX1650Ti 可达目标。以实际独立参考和真实动态数据决定是否移植，而非预先选定整套技术。本阶段止于审计、已证整改、可信观察和复审入口。
-
-## 7. 依赖与准出
-
-- **P0 冻结：** 保存源码与可恢复工作树、原件及当前红门，锁定同真实物理输入/真值与设备能力的生产基线；只读架构审查与工程治理不冒充实现。
-- **P1 几何可见性：** 完整 A，保证各消费者真实空间/时间/精度资格；以真正减少的必要工作和端到端证据挑战几何、世界查询及直接可见性。
-- **P2 光运输：** 完整 B，证明源物理、闭包/采样和方向支持，直接、反射、GI/介质及唯一计能；必须依赖 P1 合格产品。P2/P3 的相交生产实现一次联合迁移；以下 P2→P3 顺序是正式准出/证据归属而非强制半链上线次序。
-- **P3 执行、时域、资源：** 完整 C/D；执行与采样/重建在同一真实候选共同设计和接线，T 准出后按原 E 边界独立裁决，证明实际需求、动态恢复、预算和同质量净胜，不以另一产品退化掩盖。
-- **P4 总装：** P2/P3 真实准出后，真实默认生产入口、多能力域、原始场景与代表性运动、完整源对照和端到端成本，在同一正式合同下签发；之前局部 PASS 不等于全局达标。
-
-每阶段交付完整产品；真实几何、物理、身份、输出与容量是必要条件。候选可被负证据否决，必要性能目标不能豁免。按 [VALIDATION](VALIDATION.md) 事前固定同质量实际对照，以 A/A 噪声及统计不确定性判普通整帧净收益、时空误差、峰值与消费工作；不以探索、降质或改签红替代验收。遵守 [AGENTS](../AGENTS.md)。
+既有有效几何、资产、材质、光源与基础设施应独立审判；实际物理贡献优先于历史模块或算法。唯一目标见 [PRODUCT](PRODUCT.md)。稳定 ABI 和平台规则见 [技术规范](specs/README.md)、[WEBGPU](WEBGPU.md)。

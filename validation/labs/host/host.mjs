@@ -137,7 +137,7 @@ async function serve() {
           idleExitMin: idleMs / 60000 });
       }
       if (url.pathname === "/server") {
-        const entry = await ensureServer(url.searchParams.get("folder") ?? "", url.searchParams.get("profile") ?? "gi-visual");
+        const entry = await ensureServer(url.searchParams.get("folder") ?? "", url.searchParams.get("profile") ?? "plain");
         return reply(200, { port: entry.port });
       }
       if (url.pathname === "/stop") { reply(200, { stopping: true }); return shutdown("request"); }

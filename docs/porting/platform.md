@@ -1,9 +1,3 @@
----
-id: porting/platform
-state: current
-verifies:
-  - engine/src/render/assets/atmosphere/source.json
----
 # Platform
 
 ## PLAT-TEXTURE-V3 · KTX/Basis production codec 与 Web integration reference

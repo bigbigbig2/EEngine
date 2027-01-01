@@ -1,6 +1,6 @@
 # M5 · 物理大气、体积云雾、表面天气与折射焦散专治靶场（`range-weather-glass`）
 
-对应模块书：[M5-atmosphere-media-glass-weather.md](../../../docs/modules/M5-atmosphere-media-glass-weather.md) · 自动化用例：`validation/labs/proving-ground/pg-range-weather-glass/`。
+对应模块书：M5-atmosphere-media-glass-weather.md（历史见 Git） · 自动化用例：`validation/labs/proving-ground/pg-range-weather-glass/`。
 
 ## 静态照妖镜机位与 60 FPS 动态序列
 

@@ -594,25 +594,6 @@ test("T1 cache: meta.json alone is not evidence; a deleted, edited or unlisted o
   }
 });
 
-test("dynamic coverage matrix: references exist, every open row has an owner, J and F events are all listed", () => {
-  const m = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/dynamic-coverage.json"), "utf8"));
-  const events = new Set(m.rows.map((r) => r.event));
-  for (const [group, list] of Object.entries(m.requiredEvents)) for (const e of list) assert.ok(events.has(e), `${group}: ${e} has a row`);
-  assert.equal(events.size, m.rows.length, "one row per event");
-  const cases = {};
-  for (const r of m.rows) {
-    assert.ok(m.truthLevels.includes(r.truth) && m.truthLevels.includes(r.need), r.event);
-    assert.ok(["PASS", "UNCOVERED", "PENDING"].includes(r.status), r.event);
-    if (r.status !== "PASS") assert.ok(r.owner && r.gap, `${r.event}: open rows need owner and gap`);
-    else assert.ok(r.evidence && m.truthLevels.indexOf(r.truth) >= m.truthLevels.indexOf(r.need), `${r.event}: PASS needs evidence at the required truth`);
-    for (const u of r.uses) {
-      cases[u.case] ??= JSON.parse(readFileSync(resolve(ROOT, "validation/labs/proving-ground", u.case, "pg.case.json"), "utf8"));
-      assert.ok(cases[u.case].poses.some((p) => p.id === u.pose), `${r.event}: ${u.case}/${u.pose}`);
-      if (u.tool) assert.ok(existsSync(resolve(ROOT, u.tool)), u.tool);
-    }
-  }
-});
-
 test("L1 budget: a deliberate timeout and an unresolvable difference are both UNDECIDED, never FAIL or PASS", async () => {
   const slow = new Promise((res) => setTimeout(() => res({ status: "PASS" }), 200));
   const r = await withBudget(slow, 20, "probe");

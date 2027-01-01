@@ -1,26 +1,3 @@
----
-id: validation-case
-kind: contract
-status: frozen
-owners: 
-  - platform
-version: 4
-consumers: 
-  - validation/src/runner
-  - validation/cases/*/case.yaml
-  - validation/labs/*/case.yaml
-invariants: 
-  - case owns its identity and scenario classification
-  - required artifacts are declared
-validation: 
-  - registry validation
-  - case protocol self-test
-state: current
-verifies:
-  - validation/src/shared/registry.mjs
-  - validation/src/runner/run-case.mjs
-  - validation/cases/geometry-scale-acceptance/case.yaml
----
 # Validation Case
 
 Each `validation/cases/<id>/case.yaml` owns its identity, decision, route, workload/profile, artifact kinds and classification. Observation labs use the same runtime shape under `validation/labs/<id>/` with lab=true and automatic=false.

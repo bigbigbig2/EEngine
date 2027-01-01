@@ -1,8 +1,8 @@
 // Sponza GI reference (W6 experiment 1, CPU half).
 //
-//   node validation/labs/gi-visual/sponza-reference.mjs [--paths=512] [--bounces=6]
+//   node tools/truth-lab/sponza-reference.mjs [--paths=512] [--bounces=6]
 //
-// Inputs (.local/audit/sponza-ref/, written by ref-export.mjs):
+// Inputs: preserved historical .local/audit/sponza-ref/ source data; former GPU exporter retired.
 //   materials.json  linear base colour x factor and MASK coverage (64x64 per material)
 //   engine.json     sample points (world position, depth normal), engine D at 96 and
 //                   400 frames, GI environment radiance table and sun irradiance
@@ -16,7 +16,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import os from "node:os";
 
-const root = resolve(import.meta.dirname, "../../..");
+const root = resolve(import.meta.dirname, "../..");
 const args = process.argv.slice(2);
 const option = (name, fallback) => args.find((x) => x.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 const SCENE = option("scene", "sponza");

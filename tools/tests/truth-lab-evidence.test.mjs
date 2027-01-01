@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claimFreshDirectory, inputFile, validatePerfCapture } from "../truth-lab/evidence.mjs";
-import { findOracle, oracles, historicalOracles } from "../gpu-oracle/registry.mjs";
+import { findOracle, oracles } from "../gpu-oracle/registry.mjs";
 
 test("truth-lab remembers missing sources and refuses replacing partial/raw evidence", () => {
   const dir = mkdtempSync(join(tmpdir(), "truth-lab-test-"));
@@ -25,10 +25,8 @@ test("partial or invalid timestamps cannot qualify as a production observation",
   assert.ok(validatePerfCapture({...a, frameSamples: { commandMs: [1,NaN] }}, 2).includes("command-samples"));
   assert.ok(validatePerfCapture({...a, hasTimestampQuery: false}, 2).includes("timestamp-query-required"));
 });
-test("historical deleted-owner oracles stay distinct from current registered mechanisms", () => {
-  assert.ok(historicalOracles.some(o => o.name === "transport-direct-estimator"));
-  assert.ok(historicalOracles.length > 0);
-  for (const o of historicalOracles) assert.equal(findOracle(o.name), null);
-  assert.equal(new Set([...oracles,...historicalOracles].map(o => o.name)).size, oracles.length+historicalOracles.length);
+test("current named oracles are unique; retired transport entry is not registered", () => {
+  assert.equal(findOracle("transport-direct-estimator"), null);
+  assert.equal(new Set(oracles.map(o => o.name)).size, oracles.length);
   assert.ok(findOracle("wrf-production-state"));
 });

@@ -1,6 +1,6 @@
 # M6 · 统一时域超分重建（1:1 TAA / Native TSR v2）、光学视差与独立透明靶场（`range-temporal-tsr`）
 
-对应模块书：[M6-temporal-tsr-translucency.md](../../../docs/modules/M6-temporal-tsr-translucency.md) · 自动化用例：`validation/labs/proving-ground/pg-range-temporal-tsr/`。
+对应模块书：M6-temporal-tsr-translucency.md（历史见 Git） · 自动化用例：`validation/labs/proving-ground/pg-range-temporal-tsr/`。
 
 ## 五大专区
 

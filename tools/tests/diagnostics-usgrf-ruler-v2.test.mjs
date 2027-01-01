@@ -42,7 +42,6 @@ import {
   detectVtMipSeamAndIndexSpill,
   verifyProvokingMeshlet8Bit
 } from "../diagnostics/detectors/surface-closure-pso.mjs";
-import { selectCases } from "../diagnostics/gate.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
@@ -360,19 +359,6 @@ test("Ruler-v2 closed-cavity T3 white-furnace detector: catches energy gain, AO 
   const dark = detectClosedCavityFurnace({ width, height, hdr: darkHdr, roughness, expectedRadiance: 2.5 });
   assert.equal(dark.status, "FAIL");
   assert.ok(dark.metrics.maxEnergyLossRel >= 0.119);
-});
-
-test("Ruler-v2 source-map: environment/weather shaders select pg-lighting-parity alongside white-furnace and gi-lab", () => {
-  const map = JSON.parse(readFileSync(resolve(ROOT, "tools/diagnostics/source-map.json"), "utf8"));
-  for (const file of [
-    "engine/src/shaders/clouds.ts",
-    "engine/src/shaders/atmosphere/volumetric_fog.ts",
-    "engine/src/shaders/native/native_surface_weather.ts"
-  ]) {
-    const sel = selectCases([file], map);
-    const ids = sel.cases.map((c) => c.id).sort();
-    assert.deepEqual(ids, ["pg-lighting-parity", "pg-seed-gi-lab", "pg-t3-white-furnace"], file);
-  }
 });
 
 test("Ruler-v2 occlusion & reflection detectors: catch thin-blocker horizon halos, double-AO, crevice specular leaks, dual-lobe crosstalk and curved R9 overshoot", () => {

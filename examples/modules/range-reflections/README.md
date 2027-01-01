@@ -1,6 +1,6 @@
 # M4 · 混合镜面反射与全粗糙度连续性专治靶场（`range-reflections`）
 
-对应模块书：[M4-reflections-and-roughness.md](../../../docs/modules/M4-reflections-and-roughness.md) · 自动化用例：`validation/labs/proving-ground/pg-range-reflections/`。
+对应模块书：M4-reflections-and-roughness.md（历史见 Git） · 自动化用例：`validation/labs/proving-ground/pg-range-reflections/`。
 
 ## 6 个无纹理照妖镜展区
 

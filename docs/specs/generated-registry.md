@@ -1,12 +1,3 @@
----
-id: generated-registry
-state: current
-verifies:
-  files:
-    - validation/tools/generate-registry.mjs
-    - validation/src/shared/registry.mjs
-    - validation/registry.generated.json
----
 # Browser Case Registry
 
 `validation/registry.generated.json` is a deterministic projection of validation cases, labs, profiles and workloads. It configures the browser runner; it is not a design authority, claim registry or changed-file coverage system.

@@ -1,14 +1,3 @@
----
-id: specs/web-geometry-residency-profile-v1
-state: current
-verifies:
-  files:
-    - engine/src/gpu/GeometryProductResidencyProfile.ts
-    - engine/src/gpu/GeometryProductGpuAbiV1.ts
-    - engine/src/gpu/GeometryProductBytePool.ts
-    - engine/src/gpu/GeometryProductGpuBudget.ts
-    - engine/src/gpu/VirtualGeometryResidency.ts
----
 # Web Geometry Adaptive GPU Residency Profile V1
 
 Status: candidate

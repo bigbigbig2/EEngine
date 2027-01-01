@@ -104,7 +104,6 @@ test("receipt: same HEAD with a different dirty tree, thresholds, tools or args 
     put("validation/labs/proving-ground/c/pg.case.json", "{}");
     put("validation/labs/proving-ground/c/thresholds.json", "{\"v\":1}");
     put("tools/diagnostics/t.mjs", "t");
-    put("tools/diagnostics/source-map.json", "{}");
     put("docs/x.md", "x");
     git("init", "-q");
     git("add", ".");

@@ -2,7 +2,7 @@
 // 用法：node validation/labs/pso-compile-attribution/image-diff.mjs <a.png> <b.png>
 
 import { readFile } from "node:fs/promises";
-import { decodePng, LINEAR } from "../gi-visual/png.mjs";
+import { decodePng, LINEAR } from "../host/png.mjs";
 
 const [pathA, pathB] = process.argv.slice(2);
 const a = decodePng(await readFile(pathA));

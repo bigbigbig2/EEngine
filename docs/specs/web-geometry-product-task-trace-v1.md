@@ -1,27 +1,3 @@
----
-id: web-geometry-product-task-trace-v1
-kind: contract
-status: candidate
-owners:
-  - virtual-assets
-version: 1
-consumers:
-  - engine/src/assets/web-cook
-  - validation/workloads/web-authored-large-cook-k0-v1.yaml
-  - validation/workloads/web-authored-large-perf-v1.yaml
-invariants:
-  - a long-running cook identifies its current Product and phase
-  - phase timing is monotonic and attributable to one Product task
-  - cancellation and failure leave an explicit terminal task record
-  - units never substitute for Product or shard progress
-validation:
-  - task-trace contract and oracle tests
-  - authored-large K0 trace artifact
-state: current
-verifies:
-  - engine/src/assets/web-cook/ProductTaskTrace.ts
-  - engine/src/assets/web-cook/WebCookCoordinator.ts
----
 Status: candidate
 Owners: virtual-assets
 

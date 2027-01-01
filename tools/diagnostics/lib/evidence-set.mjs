@@ -182,7 +182,6 @@ export function buildReceipt({ repoRoot, caseDir = null, thresholdsFile = null, 
     receiptPaths: src.paths,
     case: caseDir ? fileHash(join(caseDir, "pg.case.json")) : null,
     thresholds: thresholdsFile ? fileHash(thresholdsFile) : null,
-    sourceMap: fileHash(resolve(repoRoot, "tools/diagnostics/source-map.json")),
     tools: treeContentHash(repoRoot, ["tools/diagnostics"]).hash,
     args: canonical(args),
     ...extra

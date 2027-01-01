@@ -15,7 +15,7 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, sh
 - **硬性护栏**：
   1. **GPU 严格串行与锁尊重**：同一时刻只允许一个任务占用 GPU，绝不并行启动多个 ECP/Oracle 进程；已有外层相同真实锁时仅调用规定 raw oracle 避免双锁；他人持有效锁时不得强行删除他人锁文件或终止他人任务，应继续非交叠 CPU/源码工作。
   2. **任务结束必须释放**：收尾执行 `node tools/ecp.mjs stop`，确认 Chrome/Vite 退出且自身持有的 GPU 锁（默认 `~/.eengine/gpu-lock.json` 或 `EENGINE_GPU_LOCK` 解析路径）已释放。
-  3. **先看图与数据，禁止盲调**：每次大改动前保留检查点（`checkpoint_save`），每次修改后用 `capture` / `contact-sheet` / `pixel` / `scan-hdr` 验证，不靠猜测声称画面改善。
+  3. **先看图与数据，禁止盲调**：仅在用户请求现场 Lookdev 或完整候选验证时，按需使用 capture、contact-sheet、pixel、scan-hdr；普通架构施工不自动启动 GPU，不做新旧混链测试。
   4. **选对舞台**：做完整 PBR + 物理天空 + GI + VSM 影视级 Lookdev 时，优先基于启用了 `physical_environment` 的完整舞台（如 `sponza`、`bistro-texture-compression`）；`hello-cube` 默认关闭了物理天空与 IBL，仅适合最小回归或显式补齐正面主光/环境光后使用。
   5. **默认零重载 / 热替换优先**：调参数走 ECP 零重载（`20–90 ms`）；改第 1 层 WGSL 或第 2 层独立 Pass 走 `hotswap`（`0.48–1.32 s`，保留常驻场景显存）；仅改核心调度/GPU ABI/驻留层时走整页 `reload`（`hotswap` 会按 Vite 依赖图自动安全降级）。
 
@@ -41,7 +41,7 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, sh
 6. **画质与性能门禁 + 一键写回代码**：
    - 有参考图或基线图时运行 `diff baseline.png` 检查 SSIM / PSNR / MAE 与差异热力图；
    - 运行 `scan-hdr` 确认全帧 `0 NaN / 0 Inf / 0 负值`；
-   - 运行 `perf` / `abba` / `memory` 按[统一性能与画质度量账本](../../../docs/performance/README.md)核验逐 Pass Roofline 效率与显存工作集；
+   - 运行 `perf` / `abba` / `memory` 按[产品目标](../../../docs/PRODUCT.md)核验逐 Pass Roofline 效率与显存工作集；
    - 达标后导出版本化 JSON 与可直接嵌入源码的 TypeScript 代码：
      ```powershell
      node tools/ecp.mjs preset-export lookdev.preset.json

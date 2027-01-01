@@ -42,7 +42,6 @@ runRangeApp<M5ViewId, M5DynamicState>({
     { id: "zero-tax-off", label: "全关 Zero-Tax 基准" }
   ],
   extraCommands: [
-    { label: "运行 M5 物理不变量七大门禁 (G1–G7)", command: "node tools/diagnostics/m5-physical-gates.mjs" },
     {
       label: "运行 4-Seed T1_JUDGE 焦散真值对账",
       command: "node tools/diagnostics/compare-renderers.mjs --case pg-range-weather-glass --reference --seed-count 4"

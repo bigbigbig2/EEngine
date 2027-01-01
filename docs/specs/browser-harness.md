@@ -1,27 +1,3 @@
----
-id: browser-harness
-kind: contract
-status: frozen
-owners: 
-  - platform
-  - frame-runtime
-version: 3
-consumers: 
-  - validation/harness
-  - validation/src/runner
-invariants: 
-  - fresh identity
-  - explicit disposal
-  - aggregated browser and GPU errors
-validation: 
-  - protocol-self-test
-  - webgpu-component
-state: current
-verifies:
-  - validation/harness/browser.ts
-  - validation/src/runner/run-case.mjs
-  - validation/src/shared/artifact.mjs
----
 # Browser Harness
 
 The shared harness owns protocol identity, fresh run/nonce, state transitions, GPU/browser error aggregation, declared artifacts and disposal. Cases own scenario setup and independent assertions. New cases import `validation/harness/browser.ts`.

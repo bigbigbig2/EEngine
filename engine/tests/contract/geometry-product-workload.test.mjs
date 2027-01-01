@@ -5,7 +5,6 @@ import { triangleProductFixture, deepProductFixture } from "../helpers/geometry-
 import {
   geometryProductWorkload,
   geometryProductSceneWorkload,
-  geometryProductMeshletWorkCapacity,
   validateGeometryProductSceneWorkLimits,
 } from "../../.test-dist/assets/geometry-product/GeometryProductWorkload.js";
 import {
@@ -135,9 +134,4 @@ test("logical complete scene bounds remain exact beyond the frame-local key name
   const work = geometryProductSceneWorkload(descriptor, instances);
   assert.equal(work.hierarchyRasterWorkCapacity, 16_900_000);
   assert.equal(work.hierarchyVisibleClusterCapacity, 16_900_000);
-  assert.equal(geometryProductMeshletWorkCapacity(work.hierarchyRasterWorkCapacity), 4_194_304);
-  assert.equal(geometryProductMeshletWorkCapacity(work.hierarchyRasterWorkCapacity, 8_388_608), 8_388_608);
-  assert.equal(geometryProductMeshletWorkCapacity(2), 2);
-  assert.throws(() => geometryProductMeshletWorkCapacity(0), /namespace/);
-  assert.throws(() => geometryProductMeshletWorkCapacity(100, 16_777_217), /namespace/);
 });

@@ -1,47 +1,6 @@
----
-id: specs/oegpack-7
-state: current
-verifies:
-  files:
-    - engine/src/assets/OegPackV7.ts
-    - engine/src/assets/geometry-product/VegetationSections.ts
-    - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
-    - engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h
-    - engine/tools/asset-core/include/eengine_asset/GeometryCooker.h
-    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
-    - engine/tools/asset-core/src/package/OegPackWriter.cpp
-    - engine/tools/asset-core/src/import/GltfImporter.cpp
-    - engine/tools/generate-geometry-layout.mjs
-    - engine/tools/cook-offline-scene.mjs
-    - engine/tools/texture-codec/BcPageEncoder.cpp
-    - engine/src/assets/GeometryAbiV4.ts
-    - engine/src/assets/OegPackV6.ts
-    - engine/src/assets/geometry-product/GeometryProductV1.ts
-    - engine/src/assets/geometry-product/GeometryRootDirectory.ts
-    - engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
-    - engine/src/gpu/ViewGeometryAbi.ts
-    - engine/src/gpu/GpuInstanceAbi.ts
-    - engine/src/gpu/GpuFrameInstanceAbi.ts
-    - engine/src/gpu/GpuVisibilityKeyAbi.ts
-    - engine/src/gpu/GeometryGroupReadiness.ts
-    - engine/src/shaders/view_geometry_instances.ts
-    - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_route.ts
-    - engine/src/shaders/native/native_packet_visibility.ts
-    - engine/src/shaders/native/native_surface.ts
-    - engine/src/render/GeometryTraversalPlan.ts
-    - engine/src/render/GeometryTraversalPlanPages.ts
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/src/render/vsm/LocalVsmDirector.ts
-    - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/gpu/GeometryQueryDirectory.ts
----
-
 # OEGPACK 7 格式
 
-本页记录 V7 容器与页的字节合同。旧装配和植被段仍有读写和校验代码，但不是生产植被发布入口；相关准入和阶段叙述只解释历史格式设计，不是下一步施工计划。替换边界见[通用实时植被系统设计](../history/design/eengine-vegetation-system-2026-12.md)。
+本页记录 V7 容器与页的字节合同。旧装配和植被段仍有读写和校验代码，但不是生产植被发布入口；相关准入和阶段叙述只解释历史格式设计，不是下一步施工计划。替换边界见通用实时植被系统设计（历史见 Git）。
 
 
 所有多字节字段都是小端。下表里的"偏移"是相对记录起点的字节偏移。

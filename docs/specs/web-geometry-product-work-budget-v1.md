@@ -1,28 +1,3 @@
----
-id: web-geometry-product-work-budget-v1
-kind: contract
-status: candidate
-owners:
-  - virtual-assets
-version: 1
-consumers:
-  - engine/src/assets/web-cook
-  - validation/workloads/web-authored-large-cook-k0-v1.yaml
-  - validation/workloads/web-authored-large-perf-v1.yaml
-invariants:
-  - Product admission is bounded by work and memory together
-  - every accepted Product satisfies every declared limit
-  - an oversized primitive is spatially sharded before WASM cook
-  - ordinary windows use the same limits as spatial shards
-validation:
-  - planner contract and oracle tests
-  - authored-large K0 receipt
-state: current
-verifies:
-  - engine/src/assets/web-cook/ProductTaskTrace.ts
-  - engine/src/assets/web-cook/CanonicalWindowPlanner.ts
-  - engine/src/assets/web-cook/WebGeometryRuntimeCooker.ts
----
 Status: candidate
 Owners: virtual-assets
 

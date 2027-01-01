@@ -43,29 +43,15 @@ async function fixture(t, script) {
   return { root, write };
 }
 
-test("Node selection fails empty, deduplicates files and keeps skip rules isolated", async (t) => {
+test("named CPU checks reject a missing or broad selection and propagate failure", async (t) => {
   const { root, write } = await fixture(t, "test-node.mjs");
-  const ledger = {
-    failures: [
-      { file: "suite/skip.test.mjs", test: "same name", category: "timeout", skip: true },
-      { file: "suite/unloaded.test.mjs", test: "<file>", category: "stale:fixture" }
-    ]
-  };
-  await write("tools/test-node-known-failures.json", JSON.stringify(ledger));
-  await write("suite/skip.test.mjs", 'import test from "node:test"; test("same name", () => { throw Error("known"); });');
-  await write("suite/active.test.mjs", 'import test from "node:test"; test("same name", () => {});');
-  await write("suite/unloaded.test.mjs", 'throw Error("known load failure");');
-  await write("only-skipped.test.mjs", 'import test from "node:test"; test.skip("unavailable", () => {});');
-  await write("no-tests.test.mjs", "export {};");
+  await write("suite/ok.test.mjs", "import test from 'node:test'; test('ok',()=>{});");
+  await write("suite/bad.test.mjs", "import test from 'node:test'; test('bad',()=>{throw Error('bad')});");
   const node = (...args) => run(root, process.execPath, "tools/test-node.mjs", ...args);
-  expectStatus(node("missing/**/*.test.mjs"), 1, /No Node test files match/);
-  expectStatus(node("only-skipped.test.mjs"), 1, /skip\/todo are not evidence/);
-  expectStatus(node("no-tests.test.mjs"), 1, /No Node test cases/);
-  expectStatus(node("suite/*.test.mjs", "suite/active.test.mjs"), 0, /files 3\s+pass 1\s+fail 1 \(known 1, new 0\)\s+skipped 0\s+ledger exclusions 1/);
-  expectStatus(node("--strict", "suite/*.test.mjs"), 1, /Strict failures \(2\)/);
-  expectStatus(node("--update-known", "suite/*.test.mjs"), 1, /Unknown option/);
-  expectStatus(node("--json=tools/test-node-known-failures.json", "suite/*.test.mjs"), 1, /cannot overwrite/);
-  assert.equal(await readFile(join(root, "tools/test-node-known-failures.json"), "utf8"), JSON.stringify(ledger));
+  expectStatus(node(), 1, /Specify at least one concrete test file/);
+  expectStatus(node("suite/*.test.mjs"), 1, /Specify a concrete/);
+  expectStatus(node("suite/ok.test.mjs"), 0);
+  expectStatus(node("suite/bad.test.mjs"), 1);
 });
 
 test("published WASM requires a receipt covering the tracked artifact", async (t) => {
@@ -85,29 +71,15 @@ test("published WASM requires a receipt covering the tracked artifact", async (t
   expectStatus(check(), 1, /unreadable receipt/);
 });
 
-test("documentation checks references without treating historical version labels as current facts", async (t) => {
-  const { root, write } = await fixture(t);
-  const source = await readFile(join(repo, "tools/check-docs.mjs"), "utf8");
-  await write("tools/check-docs.mjs", source.replace('from "yaml"', `from ${JSON.stringify(import.meta.resolve("yaml"))}`));
+test("optional documentation checker reports broken local links only", async (t) => {
+  const { root, write } = await fixture(t, "check-docs.mjs");
   expectStatus(run(root, "git", "init", "-q"), 0);
-  await write("src/index.ts", "export const example = 1;");
-  await write("docs/design.md", "---\nstate: current\nverifies: [src/index.ts]\n---\nWebABI13 moved to WebABI14.\n");
-  await write("docs/history/old.md", "---\nstate: history\n---\n[old link](removed.md)\n");
+  await write("docs/design.md", "# Design\n");
+  await write("README.md", "[design](docs/design.md)\n");
   const check = () => run(root, process.execPath, "tools/check-docs.mjs");
-  expectStatus(check(), 0, /2 files.*1 verifies/);
-  await write("docs/README.md", "---\nstate: current\nresearchSources:\n  report.md: { state: current }\n---\n");
-  await write("docs/research/report.md", "[original](<D:/old tree/docs/design.md:3>)\n[local](../design.md)\n");
-  expectStatus(check(), 0, /4 files, 2 links, 1 verifies/);
-  await write("docs/research/report.md", "[missing](<D:/old tree/engine/src/missing.ts:21>)\n[local](missing.md)\n");
-  await write("docs/research/other.md", "missing header");
-  const invalid = check();
-  expectStatus(invalid, 1, /broken link: .*engine\/src\/missing.ts/);
-  assert.match(invalid.stdout, /broken link: missing.md/);
-  assert.match(invalid.stdout, /other.md: frontmatter must declare/);
-  await write(".agents/skills/eengine-example/SKILL.md", "[broken](missing.md)\n");
-  await write("docs/design.md", "---\nstate: current\nverifies: {files: src/index.ts}\n---\n");
-  expectStatus(check(), 1, /verifies\.files must be a list/);
-  expectStatus(check(), 1, /eengine-example\/SKILL\.md: broken link/);
+  expectStatus(check(), 0, /2 files, 1 local links/);
+  await write("README.md", "[missing](missing.md)\n");
+  expectStatus(check(), 1, /broken link: missing.md/);
 });
 
 test("WGSL verification does not write without explicit --write", async (t) => {

@@ -1,14 +1,3 @@
----
-id: porting/shading
-state: current
-verifies:
-  files:
-    - engine/src/shaders/native/native_environment_brdf.ts
-    - engine/src/shaders/specular_ambient_occlusion.ts
-    - engine/src/shaders/lighting_brdf.ts
-    - engine/src/shaders/winner_interpolation.ts
----
-
 # Shading 基础数学来源账本
 
 本页记录 `engine/src/shaders/` 中基础 PBR、IBL、Specular AO 与可见性插值所遵循的数学来源与许可依据。渲染管线与各效果的完整来源见 [Renderer 来源账本](renderer.md)；早期已退休路径（Surface V1、Sparse Shading Bin V1、CSM、MBOIT）的完整历史记录可追溯 `git show 6c526446:docs/porting/shading.md`。

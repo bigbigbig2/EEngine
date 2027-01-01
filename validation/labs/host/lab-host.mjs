@@ -36,34 +36,7 @@ export const CHROME_ARGS = Object.freeze([
   "--enable-webgpu-developer-features"
 ]);
 
-/** Sponza starts with GI unless ?gi=0 (the authored preset enables it unconditionally). */
-export function giStartupPlugin() {
-  return { name: "gi-visual-startup-gi", enforce: "pre", transform(code, id) {
-    if (!id.split("?")[0].endsWith("/integrated/sponza/preset.ts")) return;
-    const from = 'globalIlluminationSettings({ enabled: true, profile: "performance" })';
-    if (!code.includes(from)) throw new Error("GI preset changed; update giStartupPlugin in validation/labs/host/lab-host.mjs");
-    return code.replace(from, 'globalIlluminationSettings({ enabled: new URLSearchParams(location.search).get("gi") !== "0", profile: "performance" })');
-  } };
-}
-
-function giB0DisableUnconsumedCards() {
-  return { name: "gi-b0-no-card-capture", enforce: "pre", transform(code, id) {
-    if (!id.split("?")[0].endsWith("/render/gi/GiCardCapture.ts")) return;
-    const entry = "    const cards = planGiCardCapture(this.cache.cards);";
-    if (code.split(entry).length !== 2) throw new Error("GI card capture changed; revalidate the B0 isolation diagnostic");
-    return code.replace(entry, "    const cards = planGiCardCapture([]);");
-  } };
-}
-
-/**
- * Vite profiles. Vite hashes plugin names into its dependency cache, so each plugin
- * set keeps its own cacheDir; sharing one directory re-optimises on every switch.
- */
-export const PROFILES = Object.freeze({
-  "gi-visual": () => ({ plugins: [giStartupPlugin()], cacheDir: resolve(root, "examples/node_modules/.vite-gi-visual") }),
-  "gi-b0-no-cards": () => ({ plugins: [giStartupPlugin(), giB0DisableUnconsumedCards()], cacheDir: resolve(root, "examples/node_modules/.vite-gi-b0-no-cards") }),
-  plain: () => ({ plugins: [] })
-});
+export const PROFILES = Object.freeze({ plain: () => ({ plugins: [] }) });
 
 export function viteOptions(folder, profile, port, { watch = false } = {}) {
   const make = PROFILES[profile];
@@ -98,7 +71,7 @@ async function liveHost() {
 
 // headed: a visible Chrome window of its own (never the shared lab host, whose
 // Chrome is headless).
-export async function openLab({ folder, profile = "gi-visual", port = 4199, chrome = DEFAULT_CHROME, host, headed = false } = {}) {
+export async function openLab({ folder, profile = "plain", port = 4199, chrome = DEFAULT_CHROME, host, headed = false } = {}) {
   requireScopedAuthorization(authorizationFileURL(new URL("../../..",import.meta.url)));
   const mode = headed ? "off" : (host ?? process.env.EENGINE_LAB_HOST ?? "auto");
   if (!["auto", "off", "require"].includes(mode)) throw new Error(`EENGINE_LAB_HOST must be auto, off or require (got ${mode})`);

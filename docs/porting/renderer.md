@@ -1,50 +1,8 @@
----
-id: porting/renderer
-state: history
-verifies:
-  files:
-    - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/render/surface/NativeSurface.ts
-    - engine/src/render/surface/SurfacePresentPass.ts
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/vsm/VsmGeometryRaster.ts
-    - engine/src/gpu/VirtualTextureResidency.ts
-    - engine/src/render/reflections/HybridReflectionsRuntime.ts
-    - engine/tests/oracle/reference/prev-lit-history.mjs
-    - engine/src/render/HierarchicalZBuffer.ts
-    - engine/src/shaders/hzb_reduce.ts
-    - engine/src/shaders/ao/inline_vbao.ts
-    - engine/src/shaders/gi/gi_cwbvh8.ts
-    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
-    - engine/src/shaders/ambient_fill.ts
-    - engine/src/shaders/lighting/megalights_v2.ts
-    - engine/src/render/surface/NativeTransparency.ts
-    - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
-    - engine/src/render/environment/FogView.ts
-    - engine/src/render/assets/fog/source.json
-    - engine/src/render/environment/CloudResources.ts
-    - engine/src/render/environment/CloudView.ts
-    - engine/src/render/assets/clouds/source.json
-    - engine/src/render/gi/GiSceneQuery.ts
-    - engine/src/render/gi/GiWorldSdf.ts
-    - engine/src/render/gi/SrcGiRuntime.ts
-    - engine/tests/oracle/reference/gi-world-sdf-legacy-trace.mjs
-    - engine/src/shaders/gi/src_gi.ts
-    - engine/src/shaders/gi/gi_watertight.ts
-    - engine/tests/oracle/reference/retired-gi_probe_transport.mjs
-    - engine/src/gpu/SparseTileClosurePoolAbi.ts
-    - engine/src/shaders/native/micro_vis_attr.ts
-    - engine/src/shaders/foliage/sw_omm.ts
-    - engine/src/shaders/gpu_bc_encoder/fused_micro_ntc_guided_bc.ts
-    - engine/src/assets/codec/MicroNtcGuidedBc.ts
-    - engine/src/shaders/gi/gi_voxel-LICENSE.txt
----
-
 > The Wave 3 camera-radiance `PrevLitHistory` and separate reflection hit-light paths below describe their historical ports, not the current production owner. Current reflection and GI screen endpoints consume current world-source lighting or the shared precise residual. Historical camera capture reference now lives only under `engine/tests/oracle/reference/`.
 
 # Renderer 与效果：历史开源来源与许可账本
 
-> 2027-01-01：保留原移植及许可来源，不再宣称全部算法仍在生产。当前 owner 见 [Shading](../domains/shading.md)、[Visibility](../domains/visibility.md)；当前随包许可证与 source.json 以实际源为准。
+> 2027-01-01：保留原移植及许可来源，不再宣称全部算法仍在生产。当前 owner 见 Shading（历史见 Git）、Visibility（历史见 Git）；当前随包许可证与 source.json 以实际源为准。
 
 本页只保留**当前生产或活跃实验模块仍在消费**的第三方算法来源、固定 Revision、许可证与核心适配边界。随包分发的 `LICENSE*` / `NOTICE*` / `source.json` 保留在 `engine/src/` 对应目录内；历史上已退休方案（Signal-Rate、Surface Work V3、SCGI、旧研究笔记）可追溯 `git show 6c526446:docs/porting/renderer.md`。
 
@@ -125,7 +83,7 @@ verifies:
 
 ## 6. 全局光照
 
-随包许可：`engine/src/shaders/gi/gi_watertight-LICENSE.txt`（pmndrs/bvh 与 pmndrs/gi 的 MIT 声明）。现行 GI 架构与缺口见 [M3 模块书](../modules/M3-ao-and-diffuse-gi.md)（早期原设计已归档至 [GI 表面缓存设计](../history/design/eengine-gi-surface-cache-2026-11.md)）。
+随包许可：`engine/src/shaders/gi/gi_watertight-LICENSE.txt`（pmndrs/bvh 与 pmndrs/gi 的 MIT 声明）。现行 GI 架构与缺口见 M3 模块书（历史见 Git）（早期原设计已归档至 GI 表面缓存设计（历史见 Git））。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |

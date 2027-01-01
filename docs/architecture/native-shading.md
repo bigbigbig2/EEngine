@@ -1,53 +1,12 @@
----
-id: eengine-v4-native-shading-2026-10
-state: current
-verifies:
-  files:
-    - docs/README.md
-    - engine/src/render/pipeline/RendererCore.ts
-    - engine/src/render/program/FrameProgram.ts
-    - engine/src/render/program/FrameProgramBindings.ts
-    - engine/src/render/program/FrameProgramLowering.ts
-    - engine/src/material/AppearanceGraphCompiler.ts
-    - engine/src/shaders/native/native_material.ts
-    - engine/src/gpu/AppearanceProgramRegistry.ts
-    - engine/src/gpu/GpuNativeMaterialScene.ts
-    - engine/src/gpu/GpuNativeMaterialPublication.ts
-    - engine/src/gpu/NativeMaterialBindings.ts
-    - engine/src/gpu/NativeMaterialProducts.ts
-    - engine/src/shaders/native/native_surface.ts
-    - engine/src/render/surface/NativeSurface.ts
-    - engine/src/render/temporal/NativeTemporalSeed.ts
-    - engine/src/gpu/GpuRenderWorld.ts
-    - engine/src/gpu/GraphicsContext.ts
-    - engine/src/gpu/TextureResidency.ts
-    - engine/src/gpu/GpuVisibilityKeyAbi.ts
-    - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/src/render/surface/NativeExecutionBins.ts
-    - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/vsm/LocalVsmDirector.ts
-    - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/framegraph/FrameGraph.ts
-    - engine/src/framegraph/GPUCommandContext.ts
-    - engine/src/gpu/GeometryProductMultiRuntime.ts
-    - engine/src/gpu/VirtualGeometryResidency.ts
-    - engine/src/gpu/GeometryProductResidencyProfile.ts
-    - engine/src/gpu/GeometryProductGpuAbiV1.ts
-    - engine/src/gpu/GeometryPageStreamingRuntime.ts
-    - engine/src/assets/geometry-product/VirtualGeometrySceneSourceV1.ts
-    - engine/src/shaders/surface_geometry_completion.ts
-    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
----
-
 # EEngine Native Shading 架构不变量
 
-本文定义跨模块持续有效的架构约束。总体路线与各模块的设计和执行入口见 [文档导航](../README.md)。真实实现以源码和直接消费者为准，已实现事实见 [domains](../domains/README.md)。
+本文定义跨模块持续有效的架构约束。总体路线与各模块的设计和执行入口见 [当前架构](../ARCHITECTURE.md)。真实实现以源码和直接消费者为准，已实现事实见 domains（历史见 Git）。
 
-2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 恢复记录（历史归档 `6c526446:docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md`）。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 [Shading](../domains/shading.md) 及 [PerfV6 整合记录](../history/implementation/eengine-v6-overall-convergence-2026-11.md)。B++ 合同仅供追溯。
+2026-11-16 曾恢复 B++ 前的 `ceb18015` 生产链，见 恢复记录（历史归档 `6c526446:docs/implementation/EEngine_Bpp_Implementation_Plan_2026-11-16.md`）。现行 full-rate NativeSurface、紧凑 Temporal Seed、Native TAA 和效果 ABI 见 Shading（历史见 Git） 及 PerfV6 整合记录（历史见 Git）。B++ 合同仅供追溯。
 
 2026-11-16用户进一步终止实例Phase1及后续重构路线，按包含Phase0和森林遍历改进的`fa3879ee`恢复GpuScene source176B/identity16B、每执行域frame336B预计算及全部直接消费者。World/View拆分、QuerySource128和128B热行均不属于当前生产ABI；不得按已终止方案自动继续迁移。实际恢复范围与验证见终止记录（历史归档 `6c526446:docs/design/eengine-final-architecture-reconstruction-execution-plan-2026-11.md`）。
 
-全局目标与视觉边界见 [AGENTS.md](../../AGENTS.md) 和 [测量规约](../performance/README.md)。实际能力和场景工作集决定执行计划，不按名称设预算。保留已证可用的路径，不把旧任务状态当作准入条件。
+全局目标与视觉边界见 [AGENTS.md](../../AGENTS.md) 和 测量规约（历史见 Git）。实际能力和场景工作集决定执行计划，不按名称设预算。保留已证可用的路径，不把旧任务状态当作准入条件。
 
 ## 1. 唯一生产路径与职责
 
@@ -102,7 +61,7 @@ Depth、Visibility、HDR 是现有核心产品；跨 pass normal、roughness、r
 
 替换已有架构时先完整构建新 producer→产品→全部直接 consumers 及绑定/reset/capacity，再在一个架构单元原子切换并删除旧依赖。阶段内允许临时断链，稳定边界只留一套 production ownership；不保留旧/新 runtime selector、桥接 ABI、adapter 或 fallback VM。Git 与历史记录负责追溯。
 
-退休的是表示和 owner，存活的 material numeric、导数/LOD、normal、coverage、HDR、motion、publication atomicity、abort/retry、device loss、唯一 writer 与 fence 语义迁移给新 owner。必需验证和失败分类统一见 [VALIDATION](../VALIDATION.md)。
+退休的是表示和 owner，存活的 material numeric、导数/LOD、normal、coverage、HDR、motion、publication atomicity、abort/retry、device loss、唯一 writer 与 fence 语义迁移给新 owner。必需验证和失败分类统一见 [按需验证](../../README.md#按需验证)。
 
 ## 5. 成本与推进纪律
 
@@ -112,7 +71,7 @@ Depth、Visibility、HDR 是现有核心产品；跨 pass normal、roughness、r
 
 复杂、高风险或硬件执行敏感的模块优先研究成熟开源的真实 hot path、数据流、完整必要阶段、布局与边界，再决定移植、改写或自主设计。简单 glue/helper 可直接实现，不为参考数量寻找 donor。实际引用记录 revision、license、文件/函数和本地映射；来源核对、独立 oracle、真实 production 消费齐备前不提升 adoption，来源采用也不证明本项目更快。来源记录见 [porting](../porting/renderer.md)。
 
-实现、验证与交接使用 [总控](../MASTER.md) 指向的唯一任务；本页只维护跨系统不变量。
+实现、验证与交接使用 总控（历史见 Git） 指向的唯一任务；本页只维护跨系统不变量。
 
 ## 6. 历史资料的使用
 

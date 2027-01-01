@@ -10,14 +10,8 @@
     "gpu-oracle": "node tools/gpu-oracle-locked.mjs",
     "ecp": "node tools/ecp.mjs",
     "ecp:mcp": "node tools/eengine-mcp.mjs",
-    "core:check": "node tools/core-reset.mjs check",
-    "core:status": "node tools/core-reset.mjs status",
-    "core:plan": "node tools/core-reset.mjs plan",
     "check:docs": "node tools/check-docs.mjs",
-    "check:quick": "node tools/check-quick.mjs",
-    "diag:plan": "node tools/diagnostics/gate.mjs plan",
-    "diag:product": "node tools/diagnostics/gate.mjs product",
-    "bench": "node tools/diagnostics/bench.mjs"
+    "bench": "node tools/truth-lab/bench_3state.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"
