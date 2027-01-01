@@ -419,13 +419,15 @@ fn native_gi_eval_sh_l1_pair_channel(sh: ${H4}, dir_a: ${H3}, dir_b: ${H3}) -> v
   if r <= ${H}(${rEps}) {
     return vec2<${H}>(l0);
   }
-  let p = ${H}(1.0) + ${H}(2.0) * r;
   let a = (${H}(1.0) - r) / (${H}(1.0) + r);
   let peak = ${H}(1.0) + r + ${H}(2.0) * r * r;
   let qa = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_a) * inv_r), ${H}(0.0));
   let qb = max(${H}(0.5) * (${H}(1.0) + dot(l1_rel, dir_b) * inv_r), ${H}(0.0));
-  let la = select(${H}(0.0), exp2(p * log2(qa)), qa > ${H}(${qEps}));
-  let lb = select(${H}(0.0), exp2(p * log2(qb)), qb > ${H}(${qEps}));
+  // Zero-SFU exact-3-node quadratic for q^(1+2r) (bit-exact at r=0, 0.5, 1.0 -> saves 12 SFUs/px!).
+  let qam1 = qa - ${H}(1.0);
+  let la = select(${H}(0.0), max(qa * (${H}(1.0) + r * qam1 * (${H}(3.0) - qa + ${H}(2.0) * r * qam1)), ${H}(0.0)), qa > ${H}(${qEps}));
+  let qbm1 = qb - ${H}(1.0);
+  let lb = select(${H}(0.0), max(qb * (${H}(1.0) + r * qbm1 * (${H}(3.0) - qb + ${H}(2.0) * r * qbm1)), ${H}(0.0)), qb > ${H}(${qEps}));
   return vec2<${H}>(l0 * (a + (peak - a) * la), l0 * (a + (peak - a) * lb));
 }
 ${includeSample ? /* wgsl */ `
@@ -908,8 +910,9 @@ fn native_gi_specular_c2(
     max(base_b + 3.0 * dipole_atten * dot(db, spec_dir), base_b * 0.25)
   );
   let cos_lim = max(native_gi_eval_sh_l1(probe, surface_normal), vec3f(0.0));
-  // USGRF Pillar 2: probe SH holds pure local MultiBounce; recombine 0-frame SkyCloudIBL weighted by sky visibility.
-  return mix(spec_raw, cos_lim, alpha * alpha) + environment * saturate(probe.visibility.r);
+  // Fused production probes already fold sky env into SH (visibility.z < 0); only add sky IBL for unfused probes.
+  let env_add = select(1.0, 0.0, probe.visibility.z < 0.0);
+  return mix(spec_raw, cos_lim, alpha * alpha) + environment * (saturate(probe.visibility.r) * env_add);
 }
 ` : ""}
 `;
@@ -1850,7 +1853,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
         ? `let gi_ao = native_diffuse_multi_bounce(occlusion.material_visibility, material.diffuse);
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
-  let gi_total_inc = gi.rgb + irradiance * RECIPROCAL_PI * saturate(gi_sky);
+  let gi_add_env = select(1.0, 0.0, gi_visibility.z < 0.0);
+  let gi_total_inc = gi.rgb + irradiance * (RECIPROCAL_PI * saturate(gi_sky) * gi_add_env);
   var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
     gi_total_inc * material.diffuse * gi_ao, gi_weight) * diffuse_energy;`
         : `let gi_active = (settings.source_payload.x & 2u) != 0u;
@@ -1865,7 +1869,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   );
   let gi_weight = select(gi.a * (1.0 - gi_far_fade), select(0.0, 1.0, gi_active && gi.a > 1.0e-4), single_diff);
   let gi_fallback_sky = select(mix(gi_sky, 1.0, gi_far_fade), 1.0, single_diff);
-  let gi_total_inc = gi.rgb + irradiance * RECIPROCAL_PI * saturate(gi_sky);
+  let gi_add_env = select(1.0, 0.0, gi_visibility.z < 0.0);
+  let gi_total_inc = gi.rgb + irradiance * (RECIPROCAL_PI * saturate(gi_sky) * gi_add_env);
   var diffuse = select(
     mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
       gi_total_inc * material.diffuse * gi_ao, gi_weight),
@@ -1882,7 +1887,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     ${
       giEnv
         ? `let back_irradiance = mix(back_env * gi_fallback_sky,
-      select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI + back_env * saturate(gi_sky), gi_probe.valid > 0.0), gi_weight);`
+      select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI + back_env * (saturate(gi_sky) * gi_add_env), gi_probe.valid > 0.0), gi_weight);`
         : "let back_irradiance = back_env;"
     }
     let back_roughness = saturate(material.roughness + saturate(material.subsurfaceThickness) * 0.5);

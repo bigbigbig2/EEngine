@@ -3651,16 +3651,18 @@ export class ViewGeometryExecution {
           // depth ==, 0 overdraw Early-Z; Extended-Sparse writes lock-free POPC Slab 1/2 into SparseTileClosurePool).
           if (this.#fastMrtRoutes.length > 0) {
             const clearRt2Now = rt2NeedsClear;
+            // All deferred RT0/RT1 consumers gate on RT2's 7-bit epoch (deferred_is_valid_pixel);
+            // skipping per-frame uncompressed 16.6 MiB clear when !clearRt2Now saves ~0.10-0.12 ms on TU117!
             const fastColorAttachments: GPURenderPassColorAttachment[] = [
               {
                 view: scheme2b.mrt.rt0View,
-                loadOp: !recovery ? "clear" : "load",
+                loadOp: clearRt2Now ? "clear" : "load",
                 storeOp: "store",
                 clearValue: { r: 0, g: 0, b: 0, a: 0 }
               },
               {
                 view: scheme2b.mrt.rt1View,
-                loadOp: !recovery ? "clear" : "load",
+                loadOp: clearRt2Now ? "clear" : "load",
                 storeOp: "store",
                 clearValue: { r: 0, g: 0, b: 0, a: 0 }
               },

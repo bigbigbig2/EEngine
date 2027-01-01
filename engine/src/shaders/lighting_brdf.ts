@@ -594,8 +594,11 @@ fn F_Dielectric_Exact(ior: f32, cos_theta_in: f32) -> f32 {
     return 1.0;
   }
   let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
-  let rs = (c - eta * cos_t) / max(c + eta * cos_t, 1.0e-6);
-  let rp = (eta * c - cos_t) / max(eta * c + cos_t, 1.0e-6);
+  let d_s = max(c + eta * cos_t, 1.0e-6);
+  let d_p = max(eta * c + cos_t, 1.0e-6);
+  let inv_sp = 1.0 / (d_s * d_p);
+  let rs = (c - eta * cos_t) * (d_p * inv_sp);
+  let rp = (eta * c - cos_t) * (d_s * inv_sp);
   return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
@@ -617,10 +620,16 @@ fn F_OpenPBR_Direct(f0: vec3f, f82_tint: vec3f, f90: f32, vo_h: f32, revert_open
     return f_cond;
   }
   let f0_s = clamp(f0_max, 1.0e-5, 0.99);
-  let s = sqrt(f0_s);
-  let ior_eff = (1.0 + s) / max(1.0 - s, 1.0e-4);
+  var ior_eff = 1.5;
+  var inv_1m_f0 = 1.0416667;
+  if (abs(f0_s - 0.04) >= 1.0e-3) {
+    let s = sqrt(f0_s);
+    let inv_1ms = 1.0 / max(1.0 - s, 1.0e-4);
+    ior_eff = (1.0 + s) * inv_1ms;
+    inv_1m_f0 = inv_1ms / (1.0 + s);
+  }
   let f_exact = F_Dielectric_Exact(ior_eff, vo_h);
-  let curve = saturate((f_exact - f0_s) / max(1.0 - f0_s, 1.0e-4));
+  let curve = saturate((f_exact - f0_s) * inv_1m_f0);
   let f_diel = f0 + (vec3f(f90) - f0) * curve;
   return mix(f_cond, f_diel, diel_w);
 }

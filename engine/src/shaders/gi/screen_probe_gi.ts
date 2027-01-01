@@ -327,6 +327,7 @@ ${SCREEN_PROBE_COMMON_WGSL}
 
 var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
+var<workgroup> wg_hist_snap: u32;
 var<workgroup> wg_hist_any: u32;
 var<workgroup> wg_probe_valid: u32;
 var<workgroup> wg_any_trace: atomic<u32>;
@@ -354,6 +355,7 @@ fn screen_probe_reproject_compact(
     wg_hist_pc[lid] = 0u;
     if (lid == 0u) {
       wg_hist_any = 0u;
+      wg_hist_snap = 4u;
       wg_probe_valid = select(0u, 1u, probeValid);
       atomicStore(&wg_any_trace, 0u);
     }
@@ -364,9 +366,16 @@ fn screen_probe_reproject_compact(
         let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
         if (all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0))) {
           let prevMetaDims = vec2i(textureDimensions(prev_meta_tex, 0));
-          let prevGrid = prevUv * vec2f(prevMetaDims) - vec2f(0.5);
+          // Exact pixel-to-probe grid scale (fixes 68 vs 1080/16=67.5 vertical 8-px drift at 1080p!).
+          let prevGrid = prevUv * vec2f(sp_params.dims.xy) * (1.0 / 16.0) - vec2f(0.5);
           let pBase = vec2i(floor(prevGrid));
           let pFrac = prevGrid - floor(prevGrid);
+          if (lid == 0u) {
+            let rFrac = round(pFrac);
+            if (all(abs(pFrac - rFrac) < vec2f(0.08))) {
+              wg_hist_snap = (u32(rFrac.y) << 1u) | u32(rFrac.x);
+            }
+          }
           let dx = i32(lid & 1u);
           let dy = i32(lid >> 1u);
           let pc = clamp(pBase + vec2i(dx, dy), vec2i(0), prevMetaDims - vec2i(1));
@@ -389,8 +398,19 @@ fn screen_probe_reproject_compact(
   }
   workgroupBarrier();
   if (lid == 0u) {
-    let anyH = (wg_hist_w[0] + wg_hist_w[1] + wg_hist_w[2] + wg_hist_w[3]) > 1.0e-4;
-    wg_hist_any = select(0u, 1u, anyH);
+    let snapIdx = wg_hist_snap;
+    if (snapIdx < 4u && wg_hist_w[snapIdx] > 0.5) {
+      // Exact aligned static/rigid match: collapse to 1-tap lookup (-75% prev_oct_buf DRAM + zero static blur!).
+      for (var k = 0u; k < 4u; k++) {
+        if (k != snapIdx) {
+          wg_hist_w[k] = 0.0;
+        }
+      }
+      wg_hist_any = 1u;
+    } else {
+      let anyH = (wg_hist_w[0] + wg_hist_w[1] + wg_hist_w[2] + wg_hist_w[3]) > 1.0e-4;
+      wg_hist_any = select(0u, 1u, anyH);
+    }
   }
   workgroupBarrier();
 
@@ -491,6 +511,8 @@ ${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
 
 var<workgroup> wg_dda_base: vec4f;
 var<workgroup> wg_view_row2: vec3f;
+var<workgroup> wg_probe_t: vec3f;
+var<workgroup> wg_probe_b: vec3f;
 var<workgroup> wg_rad_sum: array<vec3f, ${useSubgroups ? 16 : 64}>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -520,6 +542,9 @@ fn screen_probe_trace_active(
   if (lid == 0u) {
     wg_dda_base = wrf_safe_dda_base(p0, n0);
     wg_view_row2 = vec3f(sp_camera.view_matrix[0].z, sp_camera.view_matrix[1].z, sp_camera.view_matrix[2].z);
+    let basis0 = sp_probe_basis(n0);
+    wg_probe_t = basis0[0];
+    wg_probe_b = basis0[1];
   }
   workgroupBarrier();
 
@@ -545,12 +570,11 @@ fn screen_probe_trace_active(
   var outNear = hNear;
 
   if (traceThisRay) {
-    let basis = sp_probe_basis(n0);
     let r2Idx = (sp_params.flags.x + localId.x * 7u + localId.y * 13u + pCoord.x * 3u + pCoord.y * 5u) & 31u;
     let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.88;
     let octE = ((vec2f(localId.xy) + vec2f(0.5) + jitter) * (1.0 / ${SCREEN_PROBE_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
     let localDir = sp_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
-    let dir = normalize(basis * localDir);
+    let dir = wg_probe_t * localDir.x + wg_probe_b * localDir.y + n0 * localDir.z;
 
     var radLocal = vec3f(0.0);
     var skyVis = 1.0;
@@ -684,7 +708,8 @@ ${
  */
 export function screenProbeProjectShWgsl(
   mode: "atlas" | "phys-fallback" | boolean,
-  useSubgroups = false
+  useSubgroups = false,
+  fused = true
 ): string {
   const redSlots = useSubgroups ? 8 : 32;
   const envWgsl =
@@ -700,11 +725,15 @@ ${envWgsl}
 @group(0) @binding(2) var<storage, read> cur_oct_buf: array<vec2u>;
 @group(0) @binding(3) var out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(4) var out_sh1: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(5) var out_oct_filtered: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var out_oct_filtered: texture_storage_2d<rgba16float, write>;${
+    fused
+      ? ""
+      : `
 @group(0) @binding(6) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
-@group(0) @binding(7) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
+@group(0) @binding(7) var<storage, read_write> out_env_sh1_buf: array<vec4u>;`
+  }
 
-// Reused across Phase 1 (local SH + aux) and Phase 2 (env SH) -> -43% LDS & -12 live VGPRs!
+// Reused across SH reduction (fused production runs ONE reduction & 2 barriers total!).
 var<workgroup> wg_red0: array<vec4f, ${redSlots}>;
 var<workgroup> wg_red1: array<vec4f, ${redSlots}>;
 var<workgroup> wg_red2: array<vec4f, ${redSlots}>;
@@ -713,8 +742,7 @@ var<workgroup> wg_probe_pos: vec3f;
 var<workgroup> wg_probe_t: vec3f;
 var<workgroup> wg_probe_b: vec3f;
 var<workgroup> wg_probe_n: vec3f;
-var<workgroup> wg_probe_valid: u32;
-var<workgroup> wg_any_sky: atomic<u32>;
+var<workgroup> wg_probe_valid: u32;${fused ? "" : "\nvar<workgroup> wg_any_sky: atomic<u32>;"}
 
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_project_sh(
@@ -731,8 +759,7 @@ fn screen_probe_project_sh(
   if (lid == 0u) {
     let cGeom = sp_probes[probeIdx];
     let pValid = inBounds && cGeom.normalValid.w > 0.5;
-    wg_probe_valid = select(0u, 1u, pValid);
-    atomicStore(&wg_any_sky, 0u);
+    wg_probe_valid = select(0u, 1u, pValid);${fused ? "" : "\n    atomicStore(&wg_any_sky, 0u);"}
     if (pValid) {
       let basis = sp_probe_basis(cGeom.normalValid.xyz);
       wg_probe_pos = cGeom.positionDepth.xyz;
@@ -764,7 +791,22 @@ fn screen_probe_project_sh(
     if (tapPacked.x != SP_OCT_INVALID) {
       centerMeta = unpack4x8unorm(tapPacked.y);
       let diffRad = clamp(sp_unpack_rgb9e5(tapPacked.x), vec3f(0.0), vec3f(65000.0));
-      diffSky = clamp(centerMeta.x, 0.0, 1.0);
+      diffSky = clamp(centerMeta.x, 0.0, 1.0);${
+        fused
+          ? `
+      var totRad = diffRad;
+      if (diffSky > 1.0e-4) {
+        let myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
+        totRad = min(diffRad + myEnvRad, vec3f(65000.0));
+      }
+      octOutVal = vec4f(totRad, diffSky);
+      let myWorldMom = dCenter * dOmega;
+      let cosW = max(localDir.z, 0.0) * dOmega;
+      myShR = vec4f(totRad.r * dOmega, totRad.r * myWorldMom);
+      myShG = vec4f(totRad.g * dOmega, totRad.g * myWorldMom);
+      myShB = vec4f(totRad.b * dOmega, totRad.b * myWorldMom);
+      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);`
+          : `
       if (diffSky > 1.0e-4) {
         atomicStore(&wg_any_sky, 1u);
       }
@@ -774,7 +816,8 @@ fn screen_probe_project_sh(
       myShR = vec4f(diffRad.r * dOmega, diffRad.r * myWorldMom);
       myShG = vec4f(diffRad.g * dOmega, diffRad.g * myWorldMom);
       myShB = vec4f(diffRad.b * dOmega, diffRad.b * myWorldMom);
-      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);
+      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);`
+      }
     } else {
       octOutVal = vec4f(0.0, 0.0, 0.0, 1.0);
     }
@@ -784,7 +827,7 @@ fn screen_probe_project_sh(
     textureStore(out_oct_filtered, octOutCoord, octOutVal);
   }
 
-  // Phase 1: Reduce local SH-L1 + aux (frees myShR/G/B before sky sampling & env SH!).
+  // Phase 1: Reduce SH-L1 + aux (in fused production mode, this is the ONLY reduction & 2nd/final barrier!).
   var sumShR = vec4f(0.0);
   var sumShG = vec4f(0.0);
   var sumShB = vec4f(0.0);
@@ -811,9 +854,12 @@ ${
       sumShB += wg_red2[s];
       localAux += wg_red3[s];
     }
-  }
+  }${
+    fused
+      ? ""
+      : `
 
-  // Phase 2: Sky SH-L1 — workgroup-uniform skip when probe sees zero sky (0 extra barriers, 0 env loads!).
+  // Phase 2: Sky SH-L1 — workgroup-uniform skip when probe sees zero sky (capture-only split mode).
   var sumEnvR = vec4f(0.0);
   var sumEnvG = vec4f(0.0);
   var sumEnvB = vec4f(0.0);
@@ -840,6 +886,7 @@ ${
         sumEnvB += wg_red2[s];
       }
     }
+  }`
   }
 
   if (!inBounds || lid != 0u) {
@@ -874,10 +921,16 @@ ${
     sumShG = wg_red1[0];
     sumShB = wg_red2[0];
     localAux = wg_red3[0];
-  }
+  }${
+    fused
+      ? `
+  if (!inBounds || lid != 0u) {
+    return;
+  }`
+      : `
   workgroupBarrier();
 
-  // Phase 2: Sky SH-L1 reusing wg_red0..2
+  // Phase 2: Sky SH-L1 reusing wg_red0..2 (capture-only split mode)
   var myEnvRad = vec3f(0.0);
   if (probeValid && diffSky > 1.0e-4) {
     myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
@@ -914,37 +967,46 @@ ${
   let sumEnvR = wg_red0[0];
   let sumEnvG = wg_red1[0];
   let sumEnvB = wg_red2[0];`
+  }`
 }
-  let rowStride = sp_params.layoutCtrl.x;
-  let envOutIdx = wgId.y * rowStride + wgId.x;
+  ${fused ? "" : "let rowStride = sp_params.layoutCtrl.x;\n  let envOutIdx = wgId.y * rowStride + wgId.x;"}
   if (probeValid && localAux.y > 1.0e-4) {
     let inv4Pi = 0.079577471546;
     let invPreExp = 1.0 / max(sp_params.exposureCtrl.x, 1.0e-5);
     let shR = sumShR * (inv4Pi * invPreExp);
     let shG = sumShG * (inv4Pi * invPreExp);
     let shB = sumShB * (inv4Pi * invPreExp);
-    let envR = sumEnvR * inv4Pi;
-    let envG = sumEnvG * inv4Pi;
-    let envB = sumEnvB * inv4Pi;
     let skyVis = clamp(localAux.x / 6.28318530718, 0.0, 1.0);
-    let probeNearVis = select(1.0, clamp(localAux.z / localAux.w, 0.0, 1.0), localAux.w > 1.0e-4);
     let confidence = clamp(max(centerMeta.z, 0.5), 0.0, 1.0);
     let reactivity = clamp(max(centerMeta.w, select(0.0, 0.35, sp_params.flags.z == 1u)), 0.0, 1.0);
     let rawLocal = sp_pack_sh1(shB, skyVis, confidence, reactivity, confidence);
     textureStore(out_sh0, probeCoord, sp_pack_sh0(shR, shG));
-    textureStore(out_sh1, probeCoord, vec4u(rawLocal.xyz, rawLocal.w | 0x80000000u));
+    // Bit 31 of sh1.w marks fused total (local + sky env) SH so forward/transparent shaders never double-count sky.
+    textureStore(out_sh1, probeCoord, vec4u(rawLocal.xyz, ${fused ? "rawLocal.w | 0x80000000u" : "rawLocal.w & 0x7fffffffu"}));${
+      fused
+        ? ""
+        : `
+    let envR = sumEnvR * inv4Pi;
+    let envG = sumEnvG * inv4Pi;
+    let envB = sumEnvB * inv4Pi;
+    let probeNearVis = select(1.0, clamp(localAux.z / localAux.w, 0.0, 1.0), localAux.w > 1.0e-4);
     if (envOutIdx < arrayLength(&out_env_sh0_buf)) {
       // Every valid probe has immediate Frame-0 directional sky visibility -> envConfidence = 1.0.
       let rawEnv = sp_pack_sh1(envB, skyVis, 1.0, probeNearVis, 1.0);
       out_env_sh0_buf[envOutIdx] = sp_pack_sh0(envR, envG);
       out_env_sh1_buf[envOutIdx] = vec4u(rawEnv.xyz, rawEnv.w | 0x80000000u);
+    }`
     }
   } else {
     textureStore(out_sh0, probeCoord, vec4u(0u));
-    textureStore(out_sh1, probeCoord, vec4u(0u));
+    textureStore(out_sh1, probeCoord, vec4u(0u));${
+      fused
+        ? ""
+        : `
     if (envOutIdx < arrayLength(&out_env_sh0_buf)) {
       out_env_sh0_buf[envOutIdx] = vec4u(0u);
       out_env_sh1_buf[envOutIdx] = vec4u(0u);
+    }`
     }
   }
 }
@@ -952,7 +1014,7 @@ ${
 }
 
 /** Pass 4: Coplanar bilateral probe-space À-Trous SH-L1 wavelet filter. */
-export function screenProbeAtrousShWgsl(): string {
+export function screenProbeAtrousShWgsl(fused = true): string {
   return /* wgsl */ `
 ${SCREEN_PROBE_COMMON_WGSL}
 
@@ -961,12 +1023,17 @@ ${SCREEN_PROBE_COMMON_WGSL}
 @group(0) @binding(2) var in_sh0: texture_2d<u32>;
 @group(0) @binding(3) var in_sh1: texture_2d<u32>;
 @group(0) @binding(4) var out_sh0: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(5) var out_sh1: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(5) var out_sh1: texture_storage_2d<rgba32uint, write>;${
+    fused
+      ? `
+@group(0) @binding(6) var<uniform> atrous_ctrl: vec4u;`
+      : `
 @group(0) @binding(6) var<storage, read> in_env_sh0_buf: array<vec4u>;
 @group(0) @binding(7) var<storage, read> in_env_sh1_buf: array<vec4u>;
 @group(0) @binding(8) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
 @group(0) @binding(9) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
-@group(0) @binding(10) var<uniform> atrous_ctrl: vec4u;
+@group(0) @binding(10) var<uniform> atrous_ctrl: vec4u;`
+  }
 
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
@@ -974,17 +1041,19 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
   if (any(gid.xy >= probeDims)) {
     return;
   }
-  let p = vec2i(gid.xy);
-  let rowStride = sp_params.layoutCtrl.x;
-  let envIdx = gid.y * rowStride + gid.x;
+  let p = vec2i(gid.xy);${fused ? "" : "\n  let rowStride = sp_params.layoutCtrl.x;\n  let envIdx = gid.y * rowStride + gid.x;"}
   let cSh1 = textureLoad(in_sh1, p, 0);
   let cGeom = sp_probes[gid.y * probeDims.x + gid.x];
   if (cGeom.normalValid.w <= 0.5 || (cSh1.w == 0u && all(cSh1.xyz == vec3u(0u)))) {
     textureStore(out_sh0, p, vec4u(0u));
-    textureStore(out_sh1, p, vec4u(0u));
+    textureStore(out_sh1, p, vec4u(0u));${
+      fused
+        ? ""
+        : `
     if (envIdx < arrayLength(&out_env_sh0_buf)) {
       out_env_sh0_buf[envIdx] = vec4u(0u);
       out_env_sh1_buf[envIdx] = vec4u(0u);
+    }`
     }
     return;
   }
@@ -999,7 +1068,10 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
   let maxWorldDist2 = maxWorldDist * maxWorldDist;
 
   let cSc = unpack2x16float(cSh1.z);
-  let cRh = unpack2x16float(cSh1.w & 0x7fffffffu);
+  let cRh = unpack2x16float(cSh1.w & 0x7fffffffu);${
+    fused
+      ? ""
+      : `
   let hasEnv = envIdx < arrayLength(&in_env_sh0_buf) && envIdx < arrayLength(&out_env_sh0_buf);
   var cEnvNearVis = 1.0;
   var cEnvConf = 1.0;
@@ -1010,16 +1082,21 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
     let cerh = unpack2x16float(ce1.w & 0x7fffffffu);
     cEnvNearVis = cerh.x;
     cEnvHist = cerh.y;
+  }`
   }
 
   var accR = vec4f(0.0);
   var accG = vec4f(0.0);
   var accB = vec4f(0.0);
-  var accSky = 0.0;
+  var accSky = 0.0;${
+    fused
+      ? ""
+      : `
   var accEnvR = vec4f(0.0);
   var accEnvG = vec4f(0.0);
   var accEnvB = vec4f(0.0);
-  var accEnvSky = 0.0;
+  var accEnvSky = 0.0;`
+  }
   var wSum = 0.0;
 
   let probeDimsI = vec2i(probeDims);
@@ -1065,7 +1142,10 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
       accR += vec4f(unpack2x16float(qSh0.x), unpack2x16float(qSh0.y)) * w;
       accG += vec4f(unpack2x16float(qSh0.z), unpack2x16float(qSh0.w)) * w;
       accB += vec4f(unpack2x16float(qSh1.x), unpack2x16float(qSh1.y)) * w;
-      accSky += unpack2x16float(qSh1.z).x * w;
+      accSky += unpack2x16float(qSh1.z).x * w;${
+        fused
+          ? ""
+          : `
       if (hasEnv) {
         let qEnvIdx = u32(q.y) * rowStride + u32(q.x);
         let qe0 = in_env_sh0_buf[qEnvIdx];
@@ -1074,6 +1154,7 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
         accEnvG += vec4f(unpack2x16float(qe0.z), unpack2x16float(qe0.w)) * w;
         accEnvB += vec4f(unpack2x16float(qe1.x), unpack2x16float(qe1.y)) * w;
         accEnvSky += unpack2x16float(qe1.z).x * w;
+      }`
       }
       wSum += w;
     }
@@ -1082,11 +1163,15 @@ fn screen_probe_atrous_sh(@builtin(global_invocation_id) gid: vec3u) {
   let invW = 1.0 / max(wSum, 1.0e-5);
   let outLocal = sp_pack_sh1(accB * invW, accSky * invW, cSc.y, cRh.x, cRh.y);
   textureStore(out_sh0, p, sp_pack_sh0(accR * invW, accG * invW));
-  textureStore(out_sh1, p, vec4u(outLocal.xyz, outLocal.w | 0x80000000u));
+  textureStore(out_sh1, p, vec4u(outLocal.xyz, ${fused ? "outLocal.w | 0x80000000u" : "outLocal.w & 0x7fffffffu"}));${
+    fused
+      ? ""
+      : `
   if (hasEnv) {
     let outEnv = sp_pack_sh1(accEnvB * invW, accEnvSky * invW, cEnvConf, cEnvNearVis, cEnvHist);
     out_env_sh0_buf[envIdx] = sp_pack_sh0(accEnvR * invW, accEnvG * invW);
     out_env_sh1_buf[envIdx] = vec4u(outEnv.xyz, outEnv.w | 0x80000000u);
+  }`
   }
 }
 `;

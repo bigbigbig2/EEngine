@@ -23,6 +23,10 @@ fn eengine_specular_ao_lagarde(
   }
   // Filament PixelParams uses alpha = perceptualRoughness^2 for Lagarde AO.
   let perceptual = clamp(perceptual_roughness, 0.0, 1.0);
+  // For perceptual >= 0.78, exp2(-16*r^2 - 1) <= 0.00059 -> pow(nv+ao, p) - 1 + ao == ao within < 5e-5 radiance.
+  if (perceptual >= 0.78) {
+    return ao;
+  }
   let roughness = perceptual * perceptual;
   return clamp(
     pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao,

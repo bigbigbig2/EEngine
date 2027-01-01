@@ -381,6 +381,10 @@ function compileSceneGraph(
             const material = frame.runtime.nativeMaterials!;
             const hasExt = material.hasDeferredExtended;
             const hasSlab2 = material.hasDeferredSlab2;
+            const skipVis =
+              usesDeferred &&
+              !material.publication.hasNonMrtOpaque &&
+              !frame.job.prepared.execution.allowSwThisFrame;
             const acquired = owners.surface.acquireDeferredMrt(
               request.internalWidth,
               request.internalHeight,
@@ -388,7 +392,7 @@ function compileSceneGraph(
               frame.frameIndex,
               hasSlab2,
               needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
-              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,reflectionF90:material.hasReflectionF90Lobes,hasConstExtMrt:material.publication.hasConstExtMrt }
+              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,reflectionF90:material.hasReflectionF90Lobes,hasConstExtMrt:material.publication.hasConstExtMrt,needsMrtStorage:!skipVis,needsReflectionLobesClear:material.hasDeferredIndependent||material.hasReflectionF90Lobes }
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -1316,6 +1320,7 @@ function compileSceneGraph(
       hasDeferredThinFilm: material.hasDeferredThinFilm,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
+      hasDeferredIndependent: material.hasDeferredIndependent,
       hasAmbientFill: frame.view.environment.lights.hasAmbientFill,
       microDispatch: scheme2bEnabledFor(frame)
         ? {

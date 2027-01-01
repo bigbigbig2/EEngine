@@ -1,3 +1,4 @@
+import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -65,8 +66,10 @@ interface ScreenProbeSharedPipelines {
   readonly trace: GPUComputePipeline;
   readonly traceG0: GPUBindGroupLayout;
   readonly traceG1: GPUBindGroupLayout;
-  readonly atrous: GPUComputePipeline;
-  readonly atrousG0: GPUBindGroupLayout;
+  readonly atrousFused: GPUComputePipeline;
+  readonly atrousFusedG0: GPUBindGroupLayout;
+  readonly atrousSplit: GPUComputePipeline;
+  readonly atrousSplitG0: GPUBindGroupLayout;
 }
 
 interface ScreenProbeProjectEntry {
@@ -107,9 +110,14 @@ interface ScreenProbeViewResources {
 }
 
 type ScreenProbeEnvMode = "atlas" | "phys-fallback";
+type ScreenProbeProjectKey = `${ScreenProbeEnvMode}/${"fused" | "split"}`;
+
+function projectKey(mode: ScreenProbeEnvMode, fused: boolean): ScreenProbeProjectKey {
+  return `${mode}/${fused ? "fused" : "split"}`;
+}
 
 const sharedCache = new WeakMap<GPUDevice, Promise<ScreenProbeSharedPipelines>>();
-const projectCache = new WeakMap<GPUDevice, Map<ScreenProbeEnvMode, Promise<ScreenProbeProjectEntry>>>();
+const projectCache = new WeakMap<GPUDevice, Map<ScreenProbeProjectKey, Promise<ScreenProbeProjectEntry>>>();
 
 function compileSharedPipelines(
   device: GPUDevice,
@@ -131,9 +139,13 @@ function compileSharedPipelines(
       label: "ScreenProbeGi/traceActive",
       code: screenProbeTraceActiveWgsl(useSubgroups),
     }));
-    const atrousMod = lazyPipelineShaderModule(device, () => ({
-      label: "ScreenProbeGi/atrous",
-      code: screenProbeAtrousShWgsl(),
+    const atrousFusedMod = lazyPipelineShaderModule(device, () => ({
+      label: "ScreenProbeGi/atrousFused",
+      code: screenProbeAtrousShWgsl(true),
+    }));
+    const atrousSplitMod = lazyPipelineShaderModule(device, () => ({
+      label: "ScreenProbeGi/atrousSplit",
+      code: screenProbeAtrousShWgsl(false),
     }));
     const run = (label: string, mod: () => GPUShaderModule, entryPoint: string) =>
       queue.run(
@@ -150,8 +162,9 @@ function compileSharedPipelines(
       run("ScreenProbeGi/place", placeMod, "screen_probe_place"),
       run("ScreenProbeGi/reprojectCompact", reprojectMod, "screen_probe_reproject_compact"),
       run("ScreenProbeGi/traceActive", traceMod, "screen_probe_trace_active"),
-      run("ScreenProbeGi/atrous", atrousMod, "screen_probe_atrous_sh"),
-    ]).then(([place, reproject, trace, atrous]) => ({
+      run("ScreenProbeGi/atrousFused", atrousFusedMod, "screen_probe_atrous_sh"),
+      run("ScreenProbeGi/atrousSplit", atrousSplitMod, "screen_probe_atrous_sh"),
+    ]).then(([place, reproject, trace, atrousFused, atrousSplit]) => ({
       place,
       placeG0: place.getBindGroupLayout(0),
       reproject,
@@ -159,8 +172,10 @@ function compileSharedPipelines(
       trace,
       traceG0: trace.getBindGroupLayout(0),
       traceG1: trace.getBindGroupLayout(1),
-      atrous,
-      atrousG0: atrous.getBindGroupLayout(0),
+      atrousFused,
+      atrousFusedG0: atrousFused.getBindGroupLayout(0),
+      atrousSplit,
+      atrousSplitG0: atrousSplit.getBindGroupLayout(0),
     }));
     sharedCache.set(device, pending);
     void pending.catch(() => {
@@ -173,30 +188,32 @@ function compileSharedPipelines(
 function compileProjectPipeline(
   device: GPUDevice,
   mode: ScreenProbeEnvMode,
+  fused = true,
   priority = PipelineCompilationPriority.Normal
 ): Promise<ScreenProbeProjectEntry> {
+  const key = projectKey(mode, fused);
   let byMode = projectCache.get(device);
   if (byMode === undefined) {
     byMode = new Map();
     projectCache.set(device, byMode);
   }
-  let pending = byMode.get(mode);
+  let pending = byMode.get(key);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
     const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     const mod = lazyPipelineShaderModule(device, () => ({
-      label: `ScreenProbeGi/project/${mode}`,
-      code: screenProbeProjectShWgsl(mode, useSubgroups),
+      label: `ScreenProbeGi/project/${key}`,
+      code: screenProbeProjectShWgsl(mode, useSubgroups, fused),
     }));
     pending = queue
       .run(
         () =>
           device.createComputePipelineAsync({
-            label: `ScreenProbeGi/project/${mode}`,
+            label: `ScreenProbeGi/project/${key}`,
             layout: "auto",
             compute: { module: mod(), entryPoint: "screen_probe_project_sh" },
           }),
-        `ScreenProbeGi/project/${mode}`,
+        `ScreenProbeGi/project/${key}`,
         priority
       )
       .then((pipeline) => ({
@@ -204,9 +221,9 @@ function compileProjectPipeline(
         g0: pipeline.getBindGroupLayout(0),
         g1: pipeline.getBindGroupLayout(1),
       }));
-    byMode.set(mode, pending);
+    byMode.set(key, pending);
     void pending.catch(() => {
-      byMode!.delete(mode);
+      byMode!.delete(key);
     });
   }
   return pending;
@@ -237,8 +254,8 @@ export class ScreenProbeGi {
   private readonly atrousStep2Buf: GPUBuffer;
 
   private shared: ScreenProbeSharedPipelines | null = null;
-  private readonly project = new Map<ScreenProbeEnvMode, ScreenProbeProjectEntry>();
-  private readonly projectPending = new Set<ScreenProbeEnvMode>();
+  private readonly project = new Map<ScreenProbeProjectKey, ScreenProbeProjectEntry>();
+  private readonly projectPending = new Set<ScreenProbeProjectKey>();
   private stopped = false;
 
   private constructor(
@@ -308,7 +325,7 @@ export class ScreenProbeGi {
   ): Promise<void> {
     return Promise.all([
       compileSharedPipelines(device, priority),
-      compileProjectPipeline(device, "atlas", priority),
+      compileProjectPipeline(device, "atlas", true, priority),
     ]).then(() => undefined);
   }
 
@@ -321,28 +338,30 @@ export class ScreenProbeGi {
     const owner = new ScreenProbeGi(device, accounting);
     const [shared, proj] = await Promise.all([
       compileSharedPipelines(device, priority),
-      compileProjectPipeline(device, "atlas", priority),
+      compileProjectPipeline(device, "atlas", true, priority),
     ]);
     owner.shared = shared;
-    owner.project.set("atlas", proj);
+    owner.project.set(projectKey("atlas", true), proj);
     return owner;
   }
 
   ensureMode(physical: boolean, hasPhysicalIbl = true): void {
     const mode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    if (this.stopped || this.project.has(mode) || this.projectPending.has(mode)) {
+    const fused = !lightingTermsCaptureArmed();
+    const key = projectKey(mode, fused);
+    if (this.stopped || this.project.has(key) || this.projectPending.has(key)) {
       return;
     }
-    this.projectPending.add(mode);
-    void compileProjectPipeline(this.device, mode, PipelineCompilationPriority.Normal)
+    this.projectPending.add(key);
+    void compileProjectPipeline(this.device, mode, fused, PipelineCompilationPriority.Normal)
       .then((entry) => {
         if (!this.stopped) {
-          this.project.set(mode, entry);
+          this.project.set(key, entry);
         }
       })
       .catch(() => undefined)
       .finally(() => {
-        this.projectPending.delete(mode);
+        this.projectPending.delete(key);
       });
   }
 
@@ -352,7 +371,8 @@ export class ScreenProbeGi {
 
   isReadyFor(physical: boolean, hasPhysicalIbl = true): boolean {
     const mode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    return !this.stopped && this.shared !== null && this.project.has(mode);
+    const fused = !lightingTermsCaptureArmed();
+    return !this.stopped && this.shared !== null && this.project.has(projectKey(mode, fused));
   }
 
   get viewCount(): number {
@@ -414,7 +434,8 @@ export class ScreenProbeGi {
     const physical = input.physical !== null;
     const hasPhysicalIbl = physical && input.physical.ibl !== null;
     const envMode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    const projEntry = this.project.get(envMode);
+    const fused = !lightingTermsCaptureArmed();
+    const projEntry = this.project.get(projectKey(envMode, fused));
     if (projEntry === undefined) {
       this.ensureMode(physical, hasPhysicalIbl);
       return false;
@@ -555,19 +576,24 @@ export class ScreenProbeGi {
     tracePass.dispatchWorkgroupsIndirect(res.activeArgsBuf, 0);
     tracePass.end();
 
-    // 3. Spatial gather + two-phase SH-L1 & 1-tap HW-bilinear sky atlas SH-L1 projection
+    // 3. Spatial gather + SH-L1 projection (fused production: single 2-barrier reduction, sky baked into sh0/sh1 & octFiltered)
+    const projG0Entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: res.paramsBuf } },
+      { binding: 1, resource: { buffer: res.probeGeometry } },
+      { binding: 2, resource: { buffer: res.octBufPingPong[writeSlot] } },
+      { binding: 3, resource: sh0View },
+      { binding: 4, resource: sh1View },
+      { binding: 5, resource: octFilteredView },
+    ];
+    if (!fused) {
+      projG0Entries.push(
+        { binding: 6, resource: { buffer: res.envSh0Buf } },
+        { binding: 7, resource: { buffer: res.envSh1Buf } }
+      );
+    }
     const projG0 = this.bindGroups.create(this.device, {
       layout: projEntry.g0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 1, resource: { buffer: res.probeGeometry } },
-        { binding: 2, resource: { buffer: res.octBufPingPong[writeSlot] } },
-        { binding: 3, resource: sh0View },
-        { binding: 4, resource: sh1View },
-        { binding: 5, resource: octFilteredView },
-        { binding: 6, resource: { buffer: res.envSh0Buf } },
-        { binding: 7, resource: { buffer: res.envSh1Buf } },
-      ],
+      entries: projG0Entries,
     });
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
     const envEntries: GPUBindGroupEntry[] =
@@ -600,60 +626,84 @@ export class ScreenProbeGi {
     projPass.dispatchWorkgroups(res.dims.probeW, res.dims.probeH);
     projPass.end();
 
-    // 4. 2-pass coplanar probe À-Trous filter (step 1: diffuse->scratch, step 2: scratch->diffuse)
+    // 4. 2-pass coplanar probe À-Trous filter (fused production filters sh0/sh1 only: -50% DRAM & 0 copyBufferToTexture!)
     const atrousWgx = Math.ceil(res.dims.probeW / 8);
     const atrousWgy = Math.ceil(res.dims.probeH / 8);
+    const atrousPipe = fused ? this.shared.atrousFused : this.shared.atrousSplit;
+    const atrousLayout = fused ? this.shared.atrousFusedG0 : this.shared.atrousSplitG0;
     const atrous1G0 = this.bindGroups.create(this.device, {
-      layout: this.shared.atrousG0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 1, resource: { buffer: res.probeGeometry } },
-        { binding: 2, resource: sh0View },
-        { binding: 3, resource: sh1View },
-        { binding: 4, resource: sh0ScratchView },
-        { binding: 5, resource: sh1ScratchView },
-        { binding: 6, resource: { buffer: res.envSh0Buf } },
-        { binding: 7, resource: { buffer: res.envSh1Buf } },
-        { binding: 8, resource: { buffer: res.envSh0ScratchBuf } },
-        { binding: 9, resource: { buffer: res.envSh1ScratchBuf } },
-        { binding: 10, resource: { buffer: this.atrousStep1Buf } },
-      ],
+      layout: atrousLayout,
+      entries: fused
+        ? [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.probeGeometry } },
+            { binding: 2, resource: sh0View },
+            { binding: 3, resource: sh1View },
+            { binding: 4, resource: sh0ScratchView },
+            { binding: 5, resource: sh1ScratchView },
+            { binding: 6, resource: { buffer: this.atrousStep1Buf } },
+          ]
+        : [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.probeGeometry } },
+            { binding: 2, resource: sh0View },
+            { binding: 3, resource: sh1View },
+            { binding: 4, resource: sh0ScratchView },
+            { binding: 5, resource: sh1ScratchView },
+            { binding: 6, resource: { buffer: res.envSh0Buf } },
+            { binding: 7, resource: { buffer: res.envSh1Buf } },
+            { binding: 8, resource: { buffer: res.envSh0ScratchBuf } },
+            { binding: 9, resource: { buffer: res.envSh1ScratchBuf } },
+            { binding: 10, resource: { buffer: this.atrousStep1Buf } },
+          ],
     });
     const atrous2G0 = this.bindGroups.create(this.device, {
-      layout: this.shared.atrousG0,
-      entries: [
-        { binding: 0, resource: { buffer: res.paramsBuf } },
-        { binding: 1, resource: { buffer: res.probeGeometry } },
-        { binding: 2, resource: sh0ScratchView },
-        { binding: 3, resource: sh1ScratchView },
-        { binding: 4, resource: sh0View },
-        { binding: 5, resource: sh1View },
-        { binding: 6, resource: { buffer: res.envSh0ScratchBuf } },
-        { binding: 7, resource: { buffer: res.envSh1ScratchBuf } },
-        { binding: 8, resource: { buffer: res.envSh0Buf } },
-        { binding: 9, resource: { buffer: res.envSh1Buf } },
-        { binding: 10, resource: { buffer: this.atrousStep2Buf } },
-      ],
+      layout: atrousLayout,
+      entries: fused
+        ? [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.probeGeometry } },
+            { binding: 2, resource: sh0ScratchView },
+            { binding: 3, resource: sh1ScratchView },
+            { binding: 4, resource: sh0View },
+            { binding: 5, resource: sh1View },
+            { binding: 6, resource: { buffer: this.atrousStep2Buf } },
+          ]
+        : [
+            { binding: 0, resource: { buffer: res.paramsBuf } },
+            { binding: 1, resource: { buffer: res.probeGeometry } },
+            { binding: 2, resource: sh0ScratchView },
+            { binding: 3, resource: sh1ScratchView },
+            { binding: 4, resource: sh0View },
+            { binding: 5, resource: sh1View },
+            { binding: 6, resource: { buffer: res.envSh0ScratchBuf } },
+            { binding: 7, resource: { buffer: res.envSh1ScratchBuf } },
+            { binding: 8, resource: { buffer: res.envSh0Buf } },
+            { binding: 9, resource: { buffer: res.envSh1Buf } },
+            { binding: 10, resource: { buffer: this.atrousStep2Buf } },
+          ],
     });
     const atrousPass = beginNativeComputePass(command, 323, { label: "ScreenProbeGi/atrousSH" });
-    atrousPass.setPipeline(this.shared.atrous);
+    atrousPass.setPipeline(atrousPipe);
     atrousPass.setBindGroup(0, atrous1G0);
     atrousPass.dispatchWorkgroups(atrousWgx, atrousWgy);
     atrousPass.setBindGroup(0, atrous2G0);
     atrousPass.dispatchWorkgroups(atrousWgx, atrousWgy);
     atrousPass.end();
 
-    // 5. Copy env SH staging buffers to envDiffuse / envVisibility textures
-    command.gpu_encoder.copyBufferToTexture(
-      { buffer: res.envSh0Buf, bytesPerRow: res.paddedRowBytes, rowsPerImage: res.dims.probeH },
-      { texture: res.envDiffuse },
-      [res.dims.probeW, res.dims.probeH, 1]
-    );
-    command.gpu_encoder.copyBufferToTexture(
-      { buffer: res.envSh1Buf, bytesPerRow: res.paddedRowBytes, rowsPerImage: res.dims.probeH },
-      { texture: res.envVisibility },
-      [res.dims.probeW, res.dims.probeH, 1]
-    );
+    // 5. Copy env SH staging buffers to envDiffuse / envVisibility textures ONLY in split capture mode.
+    if (!fused) {
+      command.gpu_encoder.copyBufferToTexture(
+        { buffer: res.envSh0Buf, bytesPerRow: res.paddedRowBytes, rowsPerImage: res.dims.probeH },
+        { texture: res.envDiffuse },
+        [res.dims.probeW, res.dims.probeH, 1]
+      );
+      command.gpu_encoder.copyBufferToTexture(
+        { buffer: res.envSh1Buf, bytesPerRow: res.paddedRowBytes, rowsPerImage: res.dims.probeH },
+        { texture: res.envVisibility },
+        [res.dims.probeW, res.dims.probeH, 1]
+      );
+    }
 
     // Commit temporal history state
     res.prevViewProj.set(input.viewProjectionMatrix);

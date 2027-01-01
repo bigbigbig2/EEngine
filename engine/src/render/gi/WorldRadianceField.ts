@@ -813,26 +813,30 @@ export class WorldRadianceField {
     }
 
     if (doBootstrap) {
-      this.dirtySweeps = 32;
+      this.dirtySweeps = 12;
     } else if (input.hasSceneChange === true && !input.revoxelizeNearOnly) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 8);
     } else if (needRevoxelize) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 4);
     } else if (camMoved) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 4);
-    } else if (camTurned) {
-      this.dirtySweeps = Math.max(this.dirtySweeps, 2);
     }
 
-    const runMaintenance = fullDirectBounce || this.dirtySweeps > 0 || (input.frameIndex & 15) === 0;
-    if (!runMaintenance) {
+    // Pure in-place camera rotation (camTurned with zero translation/light/scene change) only refines
+    // newly visible C0 surface albedo via G-Buffer injection (0.04 ms); world-space direct & multi-bounce
+    // radiance are view-independent and already converged across all 3 cascades!
+    const runDirectBounce = fullDirectBounce || this.dirtySweeps > 0 || (input.frameIndex & 31) === 0;
+    const runGbufOnly = !runDirectBounce && camTurned;
+    if (!runDirectBounce && !runGbufOnly) {
       this.bootstrapped = true;
       this.stepsCount++;
       return true;
     }
-    this.sliceCounter = (this.sliceCounter + 1) >>> 0;
-    if (this.dirtySweeps > 0 && !fullDirectBounce) {
-      this.dirtySweeps--;
+    if (runDirectBounce) {
+      this.sliceCounter = (this.sliceCounter + 1) >>> 0;
+      if (this.dirtySweeps > 0 && !fullDirectBounce) {
+        this.dirtySweeps--;
+      }
     }
 
     // 3. Lightweight screen G-Buffer albedo refinement (exact textured albedo on visible surfaces).
@@ -858,6 +862,11 @@ export class WorldRadianceField {
         Math.ceil(Math.ceil(input.gbuf.height / 4) / 8)
       );
       pass.end();
+    }
+    if (!runDirectBounce) {
+      this.bootstrapped = true;
+      this.stepsCount++;
+      return true;
     }
 
     // 4. Direct Sun + Local + Emissive injection (instant F0, zero PENDING deadlock!).

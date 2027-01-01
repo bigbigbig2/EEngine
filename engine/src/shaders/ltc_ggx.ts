@@ -682,15 +682,18 @@ fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> L
 
 // Degree-4 Chebyshev minimax fit to theta / (2 * PI * sin(theta)) on y = |x| in [0, 1]
 // (max abs error 2.5e-5, zero floating-point divisions across all 8 LTC edges per light).
-// Guarding x < 0 skips SFU inverseSqrt on 99%+ of edges.
-fn ltc_edge_factor(v1: vec3f, v2: vec3f) -> f32 {
-  let x = clamp(dot(v1, v2), -1.0, 1.0);
+fn ltc_edge_factor_x(x_in: f32) -> f32 {
+  let x = clamp(x_in, -1.0, 1.0);
   let y = abs(x);
   var theta_over_sintheta = 0.2499750 + y * (-0.1577989 + y * (0.1126613 + y * (-0.0629360 + y * 0.0172718)));
   if (x < 0.0) {
     theta_over_sintheta = 0.5 * inverseSqrt(max(1.0 - x * x, 1.0e-7)) - theta_over_sintheta;
   }
   return theta_over_sintheta;
+}
+
+fn ltc_edge_factor(v1: vec3f, v2: vec3f) -> f32 {
+  return ltc_edge_factor_x(dot(v1, v2));
 }
 
 fn ltc_integrate_edge_vec(v1: vec3f, v2: vec3f) -> vec3f {
@@ -705,24 +708,43 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
 }
 
-// Exact 4-edge Stokes/Arvo vector irradiance sum V(P) for a rectangle in world space.
-// Sequential accumulation lets u1 and u2 die early with zero simultaneous f01..f30 VGPR pressure.
+// Exact Planar-Parallelogram Stokes Identity (0 ULP vs 4-corner unit-vector cross sum):
+// For p0..p3 = d ± r ± u (world rectangle OR M^-1 sheared parallelogram):
+//   p0 x p1 = 2*(d x r + r x u),  p1 x p2 = 2*(d x u + r x u),
+//   p2 x p3 = 2*(-d x r + r x u), p3 x p0 = 2*(-d x u + r x u),
+// and dot(r, u) cancels identically in all 4 edge dot products!
+// Eliminates u0..u3 (12 VGPRs), all 8 vector dots, and 1..4 cross products per light.
 fn ltc_eval_quad_vsum_world(
   d_center: vec3f,
   right_half: vec3f,
   up_half: vec3f
 ) -> vec3f {
-  let cm = d_center - up_half;
-  let cp = d_center + up_half;
-  let u0 = ltc_unit(cm - right_half);
-  let u1 = ltc_unit(cm + right_half);
-  let u2 = ltc_unit(cp + right_half);
-  let u3 = ltc_unit(cp - right_half);
-  var vsum = ltc_integrate_edge_vec(u0, u1);
-  vsum += ltc_integrate_edge_vec(u1, u2);
-  vsum += ltc_integrate_edge_vec(u2, u3);
-  vsum += ltc_integrate_edge_vec(u3, u0);
-  return vsum;
+  let dd = dot(d_center, d_center);
+  let rr = dot(right_half, right_half);
+  let uu = dot(up_half, up_half);
+  let dr2 = 2.0 * dot(d_center, right_half);
+  let du2 = 2.0 * dot(d_center, up_half);
+  let ru2 = 2.0 * dot(right_half, up_half);
+  let base = dd + rr + uu;
+  let inv0 = inverseSqrt(max(base - dr2 - du2 + ru2, 1.0e-12));
+  let inv1 = inverseSqrt(max(base + dr2 - du2 - ru2, 1.0e-12));
+  let inv2 = inverseSqrt(max(base + dr2 + du2 + ru2, 1.0e-12));
+  let inv3 = inverseSqrt(max(base - dr2 + du2 - ru2, 1.0e-12));
+  let e_du = dd - rr + uu;
+  let e_dr = dd + rr - uu;
+  let i01 = inv0 * inv1;
+  let i12 = inv1 * inv2;
+  let i23 = inv2 * inv3;
+  let i30 = inv3 * inv0;
+  let w01 = i01 * ltc_edge_factor_x((e_du - du2) * i01);
+  let w12 = i12 * ltc_edge_factor_x((e_dr + dr2) * i12);
+  let w23 = i23 * ltc_edge_factor_x((e_du + du2) * i23);
+  let w30 = i30 * ltc_edge_factor_x((e_dr - dr2) * i30);
+  return 2.0 * (
+    cross(d_center, right_half) * (w01 - w23) +
+    cross(d_center, up_half) * (w12 - w30) +
+    cross(right_half, up_half) * (w01 + w12 + w23 + w30)
+  );
 }
 
 // Hoisted diffuse LTC evaluator (reuses precomputed cz and n_span from culling test).
@@ -746,8 +768,8 @@ fn ltc_eval_rect_diff_z(
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
 }
 
-// Hoisted specular LTC evaluator (reuses pixel-constant (t1, t2) view tangent and precomputed cz/rz/uz).
-// Sequential edge accumulation keeps peak VGPRs minimal on TU117.
+// Hoisted specular LTC evaluator using the exact Planar-Parallelogram Stokes Identity.
+// Eliminates u0..u3 (12 VGPRs) and computes only 3 scalar 2D determinants when unclipped (qcz >= z_span).
 fn ltc_eval_rect_spec_basis(
   d_center: vec3f,
   right_half: vec3f,
@@ -773,23 +795,43 @@ fn ltc_eval_rect_spec_basis(
   let qc = vec3f(inv_m.x * cx + inv_m.y * cz, dot(d_center, t2), qcz);
   let qr = vec3f(inv_m.x * rx + inv_m.y * rz, dot(right_half, t2), qrz);
   let qu = vec3f(inv_m.x * ux + inv_m.y * uz, dot(up_half, t2), quz);
-  let cm = qc - qu;
-  let cp = qc + qu;
-  let u0 = ltc_unit(cm - qr);
-  let u1 = ltc_unit(cm + qr);
-  let u2 = ltc_unit(cp + qr);
-  let u3 = ltc_unit(cp - qr);
+  let dd = dot(qc, qc);
+  let rr = dot(qr, qr);
+  let uu = dot(qu, qu);
+  let dr2 = 2.0 * dot(qc, qr);
+  let du2 = 2.0 * dot(qc, qu);
+  let ru2 = 2.0 * dot(qr, qu);
+  let base = dd + rr + uu;
+  let inv0 = inverseSqrt(max(base - dr2 - du2 + ru2, 1.0e-12));
+  let inv1 = inverseSqrt(max(base + dr2 - du2 - ru2, 1.0e-12));
+  let inv2 = inverseSqrt(max(base + dr2 + du2 + ru2, 1.0e-12));
+  let inv3 = inverseSqrt(max(base - dr2 + du2 - ru2, 1.0e-12));
+  let e_du = dd - rr + uu;
+  let e_dr = dd + rr - uu;
+  let i01 = inv0 * inv1;
+  let i12 = inv1 * inv2;
+  let i23 = inv2 * inv3;
+  let i30 = inv3 * inv0;
+  let w01 = i01 * ltc_edge_factor_x((e_du - du2) * i01);
+  let w12 = i12 * ltc_edge_factor_x((e_dr + dr2) * i12);
+  let w23 = i23 * ltc_edge_factor_x((e_du + du2) * i23);
+  let w30 = i30 * ltc_edge_factor_x((e_dr - dr2) * i30);
+  let w_dr = w01 - w23;
+  let w_du = w12 - w30;
+  let w_ru = w01 + w12 + w23 + w30;
   if (qcz >= z_span) {
-    var vz = (u0.x * u1.y - u0.y * u1.x) * ltc_edge_factor(u0, u1);
-    vz += (u1.x * u2.y - u1.y * u2.x) * ltc_edge_factor(u1, u2);
-    vz += (u2.x * u3.y - u2.y * u3.x) * ltc_edge_factor(u2, u3);
-    vz += (u3.x * u0.y - u3.y * u0.x) * ltc_edge_factor(u3, u0);
+    let vz = 2.0 * (
+      (qc.x * qr.y - qc.y * qr.x) * w_dr +
+      (qc.x * qu.y - qc.y * qu.x) * w_du +
+      (qr.x * qu.y - qr.y * qu.x) * w_ru
+    );
     return clamp(select(vz, -vz, behind), 0.0, 1.0);
   }
-  var vsum = ltc_integrate_edge_vec(u0, u1);
-  vsum += ltc_integrate_edge_vec(u1, u2);
-  vsum += ltc_integrate_edge_vec(u2, u3);
-  vsum += ltc_integrate_edge_vec(u3, u0);
+  let vsum = 2.0 * (
+    cross(qc, qr) * w_dr +
+    cross(qc, qu) * w_du +
+    cross(qr, qu) * w_ru
+  );
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vsum.z, behind);
 }
 

@@ -173,6 +173,7 @@ interface EnvPipelineEntry {
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
   fastPipeline?: GPUComputePipeline;
+  fastSteadyPipeline?: GPUComputePipeline;
   extPipeline?: GPUComputePipeline;
   wavePipeline?: GPUComputePipeline;
 }
@@ -1539,6 +1540,7 @@ export class OpaqueDeferredLightingPass {
     readonly layouts: GPUBindGroupLayout[];
     readonly source: string;
   } {
+    const fusedEnv = !lightingTerms;
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: COMPUTE,
@@ -1558,18 +1560,24 @@ export class OpaqueDeferredLightingPass {
       texture(7, "float"),
       { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } },
-      texture(10, "uint"),
-      texture(11, "uint"),
-      ...(lightingTerms
-        ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }]
+      ...(!fusedEnv
+        ? [
+            texture(10, "uint"),
+            texture(11, "uint"),
+            { binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }
+          ]
         : []),
       texture(13, "uint")
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
-      texture(5, "float"),
-      texture(6, "float"),
-      { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
+      ...(!fusedEnv
+        ? [
+            texture(5, "float"),
+            texture(6, "float"),
+            { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" as const } }
+          ]
+        : []),
       texture(17, "uint"),
       texture(18, "uint"),
       texture(19, "unfilterable-float")
@@ -1579,7 +1587,13 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(this.useF16, false), this.useF16, lightingTerms, false, skipSmoothOct)
+      source: opaqueDeferredHalfResGiWgsl(
+        nativeGiDiffuseWgsl(this.useF16, false),
+        this.useF16,
+        lightingTerms,
+        false,
+        skipSmoothOct
+      )
     };
   }
 
@@ -1810,8 +1824,20 @@ export class OpaqueDeferredLightingPass {
               `Opaque deferred env-gi-fast/${key}`,
               fastLayouts,
               fastSource,
-              priority
+              priority,
+              profile.globalIllumination ? { GI_STEADY_FADE_ONE: 0 } : undefined
             ),
+            ...(profile.globalIllumination
+              ? [
+                  this.compileComputePipeline(
+                    `Opaque deferred env-gi-fast-steady/${key}`,
+                    fastLayouts,
+                    fastSource,
+                    priority,
+                    { GI_STEADY_FADE_ONE: 1 }
+                  )
+                ]
+              : []),
             this.compileComputePipeline(
               `Opaque deferred env-gi-ext/${key}`,
               extLayouts,
@@ -1823,11 +1849,18 @@ export class OpaqueDeferredLightingPass {
         : [])
     ];
     const ready = Promise.all(jobs)
-      .then(([pipeline, wavePipeline, fastPipeline, extPipeline]) => {
-        entry.pipeline = pipeline;
-        entry.wavePipeline = wavePipeline;
-        entry.fastPipeline = fastPipeline;
-        entry.extPipeline = extPipeline;
+      .then((built) => {
+        entry.pipeline = built[0];
+        entry.wavePipeline = built[1];
+        if (useSplit) {
+          entry.fastPipeline = built[2];
+          if (profile.globalIllumination) {
+            entry.fastSteadyPipeline = built[3];
+            entry.extPipeline = built[4];
+          } else {
+            entry.extPipeline = built[3];
+          }
+        }
       })
       .catch((error) => {
         if (this.envPipelines.get(key) === entry) {
@@ -2043,6 +2076,13 @@ export class OpaqueDeferredLightingPass {
     const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
     const useSplit = profile.lightingTerms !== true && profile.debugView !== true;
     const g1Layout = this.device.createBindGroupLayout({ entries: envG1 });
+    const fastG0Entries = envG0.filter(
+      (entry) =>
+        entry.binding !== 19 &&
+        entry.binding !== 20 &&
+        entry.binding !== OPAQUE_DEFERRED_REFL_SECONDARY_BINDING
+    );
+    const fastG1Layout = g1Layout;
     return {
       layouts: [
         this.device.createBindGroupLayout({ entries: envG0 }),
@@ -2053,12 +2093,12 @@ export class OpaqueDeferredLightingPass {
             fastLayouts: [
               this.device.createBindGroupLayout({
                 entries: [
-                  ...envG0,
+                  ...fastG0Entries,
                   rw(OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING),
                   read(OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING)
                 ]
               }),
-              g1Layout
+              fastG1Layout
             ],
             extLayouts: [
               this.device.createBindGroupLayout({
@@ -3271,29 +3311,35 @@ export class OpaqueDeferredLightingPass {
           binding: 8,
           resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
         },
-        { binding: 9, resource: this.ensureHalfGiLinearSampler() },
-        {
-          binding: 10,
-          resource:
-            frame.giEnvDiffuse !== undefined
-              ? createNativeTextureView(frame.giEnvDiffuse)
-              : this.ensureDummyGiEnvShView()
-        },
-        {
-          binding: 11,
-          resource:
-            frame.giEnvVisibility !== undefined
-              ? createNativeTextureView(frame.giEnvVisibility)
-              : this.ensureDummyGiEnvShView()
-        },
-        ...(envHalfGi !== null ? [{ binding: 12, resource: { buffer: envHalfGi } }] : []),
-        { binding: 13, resource: frame.deferredGbuf.reflectionLobesView }
+        { binding: 9, resource: this.ensureHalfGiLinearSampler() }
       ];
+      if (lightingTerms) {
+        halfGiG0Entries.push(
+          {
+            binding: 10,
+            resource:
+              frame.giEnvDiffuse !== undefined
+                ? createNativeTextureView(frame.giEnvDiffuse)
+                : this.ensureDummyGiEnvShView()
+          },
+          {
+            binding: 11,
+            resource:
+              frame.giEnvVisibility !== undefined
+                ? createNativeTextureView(frame.giEnvVisibility)
+                : this.ensureDummyGiEnvShView()
+          },
+          { binding: 12, resource: { buffer: envHalfGi! } }
+        );
+      }
+      halfGiG0Entries.push({ binding: 13, resource: frame.deferredGbuf.reflectionLobesView });
       const halfGiG0 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[0]!,
         entries: halfGiG0Entries
       });
-      const halfGiG1Wanted = new Set<number>([4, 5, 6, 15, 17, 18, 19]);
+      const halfGiG1Wanted = lightingTerms
+        ? new Set<number>([4, 5, 6, 15, 17, 18, 19])
+        : new Set<number>([4, 17, 18, 19]);
       const halfGiG1 = this.bindGroups.create(this.device, {
         layout: compiledHalfGi.layouts[1]!,
         entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
@@ -3422,14 +3468,21 @@ export class OpaqueDeferredLightingPass {
         ranLocalPass && this.localTileActiveBuffer !== null && this.localExtSize[0] === frame.width && this.localExtSize[1] === frame.height
           ? this.localTileActiveBuffer
           : this.ensureDummyTileActiveBuffer();
+      const envFastG0Entries = envG0Entries.filter(
+        (entry) =>
+          entry.binding !== 19 &&
+          entry.binding !== 20 &&
+          entry.binding !== OPAQUE_DEFERRED_REFL_SECONDARY_BINDING
+      );
       const envFastG0 = this.bindGroups.create(this.device, {
         layout: compiledEnv.fastLayouts![0]!,
         entries: [
-          ...envG0Entries,
+          ...envFastG0Entries,
           { binding: OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING, resource: { buffer: envExtBuf } },
           { binding: OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING, resource: { buffer: envTileActiveBuf } }
         ]
       });
+      const envFastG1 = envG1;
       const envExtG0 = this.bindGroups.create(this.device, {
         layout: compiledEnv.extLayouts![0]!,
         entries: [
@@ -3438,12 +3491,16 @@ export class OpaqueDeferredLightingPass {
           { binding: OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING, resource: { buffer: envTileActiveBuf } }
         ]
       });
+      const useSteadyFast =
+        envProfile.globalIllumination &&
+        compiledEnv.fastSteadyPipeline !== undefined &&
+        (giFadeBits === 0 || giFadeBits === 65535);
       const pass = beginNativeComputePass(encoder, 345, {
         label: "Opaque deferred/GI & environment"
       });
-      pass.setPipeline(compiledEnv.fastPipeline!);
+      pass.setPipeline(useSteadyFast ? compiledEnv.fastSteadyPipeline! : compiledEnv.fastPipeline!);
       pass.setBindGroup(0, envFastG0);
-      pass.setBindGroup(1, envG1);
+      pass.setBindGroup(1, envFastG1);
       pass.dispatchWorkgroups(groupsX, groupsY);
       pass.end();
       const extPass = beginNativeComputePass(encoder, 405, {

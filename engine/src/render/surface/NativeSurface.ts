@@ -201,6 +201,8 @@ export interface NativeSurfaceFrame {
   readonly microDispatch?: NativeMicroDispatchArgs;
   /** When true, 100% of opaque winners were shaded by HW MRT (0 VisBuffer pixels); skip compute-3 shading. */
   readonly skipVisBufferShading?: boolean;
+  /** When true, at least one material uses an independent source closure requiring per-frame reflectionLobes clear. */
+  readonly hasDeferredIndependent?: boolean;
 }
 
 export interface NativeSurfaceDeferredResolveInput {
@@ -310,6 +312,8 @@ export interface DeferredGbufSet {
   readonly rt1View: GPUTextureView;
   readonly rt2View: GPUTextureView;
   readonly rt3AuxView: GPUTextureView | null;
+  readonly hasMrtStorage: boolean;
+  readonly needsReflectionLobesClear: boolean;
 }
 
 interface OwnedDeferredGbufSlot {
@@ -621,9 +625,17 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2: boolean,
     publishReflectionLobes: boolean,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean;readonly needsMrtStorage?:boolean;readonly needsReflectionLobesClear?:boolean}
   ): DeferredGbufSet {
+    const hasMrtStorage = closureProfile.needsMrtStorage !== false;
+    const needsReflectionLobesClear = closureProfile.needsReflectionLobesClear !== false;
+    // Drop STORAGE_BINDING on RT0/RT1/RT2 when 100% HW-MRT (skipVisBufferShading): unlocks NVIDIA lossless DCC!
     const mrtUsage =
+      (hasMrtStorage ? GPUTextureUsage.STORAGE_BINDING : 0) |
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.COPY_SRC;
+    const lobeUsage =
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.TEXTURE_BINDING |
       GPUTextureUsage.RENDER_ATTACHMENT |
@@ -703,7 +715,7 @@ export class NativeSurface {
           label: "NativeSurface/frame reflection lobes",
           size: [Math.max(2, width), height],
           format: reflectionLobesFormat,
-          usage: mrtUsage
+          usage: lobeUsage
         })
       : null;
     if (reflectionLobes !== null) {
@@ -738,7 +750,9 @@ export class NativeSurface {
       rt0View: createNativeTextureView(rt0),
       rt1View: createNativeTextureView(rt1),
       rt2View: createNativeTextureView(rt2),
-      rt3AuxView: rt3Aux !== null ? createNativeTextureView(rt3Aux) : null
+      rt3AuxView: rt3Aux !== null ? createNativeTextureView(rt3Aux) : null,
+      hasMrtStorage,
+      needsReflectionLobesClear
     };
   }
   private releaseDeferredGbufSet(gbuf: DeferredGbufSet): void {
@@ -811,16 +825,20 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean;readonly needsMrtStorage?:boolean;readonly needsReflectionLobesClear?:boolean} = {hasEon:true,hasSlab1:true}
   ): OwnedDeferredGbufSlot {
     const effSlab2 = hasExtended && closureProfile.hasSlab1 && hasSlab2;
     const earlyLobes = hasExtended && publishReflectionLobes;
+    const wantMrtStorage = closureProfile.needsMrtStorage !== false;
+    const wantLobesClear = closureProfile.needsReflectionLobesClear !== false;
     if (
       this.ownedDeferredGbuf !== null &&
       this.ownedDeferredGbuf.width === width &&
       this.ownedDeferredGbuf.height === height &&
       this.ownedDeferredGbuf.hasExtended === hasExtended &&
       this.ownedDeferredGbuf.hasSlab2 === effSlab2 &&
+      this.ownedDeferredGbuf.gbuf.hasMrtStorage === wantMrtStorage &&
+      this.ownedDeferredGbuf.gbuf.needsReflectionLobesClear === wantLobesClear &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.eonBytes > 0) === (hasExtended && closureProfile.hasEon) &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.slab1Cap > 0) === (hasExtended && closureProfile.hasSlab1) &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.f90TailWordBase>0)===(hasExtended&&closureProfile.hasF90Tail===true)&&
@@ -960,7 +978,7 @@ export class NativeSurface {
     frameIndex: number,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean;readonly needsMrtStorage?:boolean;readonly needsReflectionLobesClear?:boolean} = {hasEon:true,hasSlab1:true}
   ): { readonly mrt: DeferredGbufSet; readonly needsRt2Clear: boolean } {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
@@ -978,7 +996,11 @@ export class NativeSurface {
   }
   initializeReflectionLobes(encoder: GPUCommandEncoder, gbuf: DeferredGbufSet): void {
     const texture = gbuf.reflectionLobes;
-    if (texture === null || (this.reflectionClear?.texture === texture && this.reflectionClear.encoder === encoder)) {
+    if (
+      texture === null ||
+      !gbuf.needsReflectionLobesClear ||
+      (this.reflectionClear?.texture === texture && this.reflectionClear.encoder === encoder)
+    ) {
       return;
     }
     const clear = beginNativeRenderPass(encoder, 192, {
@@ -2999,7 +3021,7 @@ export class NativeSurface {
       if (deferredProfile !== undefined) {
         const needExt = frame.hasDeferredExtended !== false;
         const needSlab2 = needExt && (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true);
-        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false,hasF90Tail:frame.hasDeferredF90Tail===true,reflectionF90:frame.reflectionF90===true,hasConstExtMrt:frame.publication.hasConstExtMrt}).gbuf;
+        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false,hasF90Tail:frame.hasDeferredF90Tail===true,reflectionF90:frame.reflectionF90===true,hasConstExtMrt:frame.publication.hasConstExtMrt,needsMrtStorage:frame.skipVisBufferShading!==true,needsReflectionLobesClear:frame.hasDeferredIndependent===true||frame.reflectionF90===true}).gbuf;
       }
       deferredLocalDirect = previous?.deferredLocalDirect;
       if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
@@ -3272,31 +3294,34 @@ export class NativeSurface {
             { binding: 7, resource: wind.sampler }
           );
         }
+        const skipComputeRoutes = frame.skipVisBufferShading === true;
         const geoSource = isMicroVis ? microGeometryEntries : geometryEntries;
-        const groups = [
-          this.bindGroups.create(this.device, {
-            layout: pipeline.layouts[0]!,
-            entries: geoSource.filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
-          }),
-          this.bindGroups.create(this.device, {
-            layout: pipeline.layouts[1]!,
-            entries: lightingEntries.filter((entry) =>
-              descriptor.groups[1]!.some((expected) => expected.binding === entry.binding)
-            )
-          }),
-          this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries }),
-          this.bindGroups.create(this.device, {
-            layout: pipeline.layouts[3]!,
-            entries: route.materialEntries
-          })
-        ];
+        const groups = skipComputeRoutes
+          ? []
+          : [
+              this.bindGroups.create(this.device, {
+                layout: pipeline.layouts[0]!,
+                entries: geoSource.filter((entry) => descriptor.groups[0]!.some((expected) => expected.binding === entry.binding))
+              }),
+              this.bindGroups.create(this.device, {
+                layout: pipeline.layouts[1]!,
+                entries: lightingEntries.filter((entry) =>
+                  descriptor.groups[1]!.some((expected) => expected.binding === entry.binding)
+                )
+              }),
+              this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries }),
+              this.bindGroups.create(this.device, {
+                layout: pipeline.layouts[3]!,
+                entries: route.materialEntries
+              })
+            ];
         let chunkGroups: GPUBindGroup[] | undefined;
         let waveMaterialChunkGroups: GPUBindGroup[] | undefined;
         let waveMaterialChunkFeedback: RouteState["waveMaterialChunkFeedback"];
         let chunkFeedback:
           | ReadonlyArray<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>>
           | undefined;
-        if (isMicroVis) {
+        if (isMicroVis && !skipComputeRoutes) {
           const binCount = frame.routes.length;
           chunkGroups = [];
           const fbList: Array<Readonly<{ layout: GPUBindGroupLayout; entries: readonly GPUBindGroupEntry[] }>> = [];
@@ -3335,7 +3360,7 @@ export class NativeSurface {
         const waveEntries = entries.map((e) =>
           e.binding === 3 ? { binding: 3, resource: { buffer: waveConstants } } : e
         );
-        const waveGroup2 = !isMicroVis && !route.unlit && deferredGbuf !== undefined
+        const waveGroup2 = !skipComputeRoutes && !isMicroVis && !route.unlit && deferredGbuf !== undefined
           ? this.bindGroups.create(this.device, { layout: pipeline.layouts[2]!, entries: waveEntries })
           : undefined;
         routes.push({
@@ -3351,7 +3376,7 @@ export class NativeSurface {
           ...(waveMaterialChunkGroups ? { waveMaterialChunkGroups } : {}),
           ...(waveMaterialChunkFeedback ? { waveMaterialChunkFeedback } : {}),
           ...(chunkFeedback ? { chunkFeedback } : {}),
-          ...(program.virtualTextures && !isMicroVis
+          ...(!skipComputeRoutes && program.virtualTextures && !isMicroVis
             ? {
                 feedback: {
                   layout: pipeline.layouts[2]!,

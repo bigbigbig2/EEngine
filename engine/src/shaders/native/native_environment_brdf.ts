@@ -121,7 +121,11 @@ fn environment_eon_diffuse_ratio(albedo: vec3f, no_v: f32, diffuse_roughness: f3
   let e_v = af + bf * g_v;
   let e_avg = af + bf * c2;
   let rho = clamp(albedo, vec3f(0.0), vec3f(1.0));
-  let ms_ratio = (rho * e_avg) / max(vec3f(1.0) - rho * (1.0 - e_avg), vec3f(1.0e-4));
+  // e_avg >= 0.8328 for all r in [0, 1] -> u = rho*(1 - e_avg) <= 0.1672 everywhere.
+  // Degree-5 geometric series (1 + u + u^2)*(1 + u^3) matches 1/(1 - u) within u^6 <= 2.2e-5 (cuts 3 vector SFU divs!).
+  let u_eon = rho * (1.0 - e_avg);
+  let u2 = u_eon * u_eon;
+  let ms_ratio = (rho * e_avg) * ((vec3f(1.0) + u_eon + u2) * (vec3f(1.0) + u2 * u_eon));
   return clamp(vec3f(e_v) + ms_ratio * (1.0 - e_v), vec3f(0.0), vec3f(1.0));
 }
 
