@@ -1,7 +1,7 @@
 import {
   WRF_COMMON_WGSL, WRF_ACTIVE_FACE_WGSL, WRF_TOTAL_VOXELS, WRF_TOTAL_FACES, WRF_MAX_ACTIVE_FACES,
-  WRF_OCC_ARENA_WORDS, WRF_TOTAL_MASK, WRF_TOTAL_COARSE_WORDS, WRF_ACTIVE_DENSE_FLAG,
-  wrfBuildMipsAndCompactWgsl, wrfClearRegionWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl, wrfPropagateBounceWgsl,
+  WRF_OCC_ARENA_WORDS, WRF_SURFACE_WORDS, WRF_FIELD_WORDS, WRF_FIELD_SURFACE_OFFSET, WRF_FIELD_DIRECT_OFFSET, WRF_FIELD_TOTAL_OFFSET, WRF_FIELD_QUALITY_OFFSET, WRF_TOTAL_MASK, WRF_TOTAL_COARSE_WORDS, WRF_ACTIVE_DENSE_FLAG,
+  wrfBuildMipsAndCompactWgsl, wrfClearRegionWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl, wrfPropagateBounceWgsl,wrfVoxelizeWgsl,wrfSurfaceMaterialWgsl,
 } from "../../.test-dist/shaders/gi/world_radiance_field.js";
 import {
   GI_LIGHT_GRID_DIM, GI_LIGHT_GRID_K_LIGHT, GI_LIGHT_GRID_GLOBAL_MAX, GI_LIGHT_GRID_COUNTS_OFFSET,
@@ -40,10 +40,10 @@ export async function runWrfProductionStateGpu(device) {
   function group(p, bs, index = 0) {
     return device.createBindGroup({ layout: p.getBindGroupLayout(index), entries: entries(bs) });
   }
-  async function words(src, count) {
+  async function words(src, count, offset=0) {
     const dst = make(count * 4, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
     const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(src, 0, dst, 0, count * 4);
+    enc.copyBufferToBuffer(src, offset, dst, 0, count * 4);
     device.queue.submit([enc.finish()]);
     await dst.mapAsync(GPUMapMode.READ);
     const value = new Uint32Array(dst.getMappedRange().slice(0));
@@ -53,12 +53,12 @@ export async function runWrfProductionStateGpu(device) {
   async function compute(p, g, count, extra = null) {
     const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
     pass.setPipeline(p); pass.setBindGroup(0, g);
-    if (extra) pass.setBindGroup(extra.index, extra.group);
+    for(const x of (extra??[]))pass.setBindGroup(x.index,x.group);
     pass.dispatchWorkgroups(count); pass.end(); device.queue.submit([enc.finish()]);
   }
 
   try {
-    const occ = make(WRF_OCC_ARENA_WORDS * 4);
+    const occ = make(WRF_FIELD_WORDS * 4);
     const active = make((WRF_MAX_ACTIVE_FACES + 1) * 4);
     const args = make(32, storage | GPUBufferUsage.INDIRECT);
     const params = make(160, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -123,7 +123,9 @@ ${WRF_ACTIVE_FACE_WGSL}
     // The old fixed iteration cap treated this occupied destination as a miss.
     const occupied = new Uint32Array(WRF_OCC_ARENA_WORDS);
     for (let x=0;x<64;x++) occupied[64+x]=65; // y=1 neighbouring ray's row
-    occupied[50]=65;
+    occupied[50]=66;
+    const anchored=new Uint32Array(WRF_SURFACE_WORDS); anchored[0]=(512<<22)>>>0;anchored[2]=0x02ffffff;
+    put(occ,anchored,(WRF_FIELD_SURFACE_OFFSET+(50*6+1)*WRF_SURFACE_WORDS)*4);
     put(occ,occupied); reset(); await publish(); put(params,pu);
     const rayOut = make(16);
     const dda = await pipeline(device.createShaderModule({code:`
@@ -131,11 +133,11 @@ ${WRF_COMMON_WGSL}
 @group(0) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(0) @binding(1) var<storage, read> wrf_occ: array<u32>;
 @group(0) @binding(2) var<storage, read_write> out: array<u32>;
-${wrfDdaHelpersWgsl("wrf_occ",null)}
+${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
 @compute @workgroup_size(1) fn main() {
-  let h = wrf_trace_dda(vec3f(0.1,0.5,0.5),vec3f(1.0,0.0,0.0),0.0,63.0,0u,true,false);
+  let h = wrf_trace_dda(vec3f(0.1,0.5,0.5),vec3f(1.0,0.0,0.0),0.0,63.0,0u,false,false);
   out[0] = select(0u,1u,h.hit); out[1]=bitcast<u32>(h.t);
-  let miss = wrf_trace_dda(vec3f(0.1,0.5,0.5),vec3f(1.0,0.0,0.0),0.0,30.0,0u,true,false);
+  let miss = wrf_trace_dda(vec3f(0.1,0.5,0.5),vec3f(1.0,0.0,0.0),0.0,30.0,0u,false,false);
   out[2] = select(0u,1u,miss.hit);
 }`}),"main");
     await compute(dda,group(dda,[params,occ,rayOut]),1);
@@ -145,22 +147,22 @@ ${wrfDdaHelpersWgsl("wrf_occ",null)}
     // Execute the local clear production kernel with an independently enumerated box.
     // No neighboring field (including face radiance) may be overwritten.
     const vCount=256, fCount=vCount*6;
-    const localOcc=make(vCount*4), localEm=make(vCount*4);
-    const localAlb=make(fCount*4), localDir=make(fCount*4), localTotal=make(fCount*4);
-    const sentinel=0xdeadbeef;
-    for (const [b,n] of [[localOcc,vCount],[localEm,vCount],[localAlb,fCount],[localDir,fCount],[localTotal,fCount]]) {
-      put(b,new Uint32Array(n).fill(sentinel));
-    }
+    const links=make(WRF_TOTAL_FACES*8*4), sentinel=0xdeadbeef;
+    const ranges=[[occ,vCount,1,0],[occ,fCount*WRF_SURFACE_WORDS,6*WRF_SURFACE_WORDS,WRF_FIELD_SURFACE_OFFSET*4],
+      [occ,fCount,6,WRF_FIELD_DIRECT_OFFSET*4],[occ,fCount,6,WRF_FIELD_TOTAL_OFFSET*4],
+      [occ,fCount,6,WRF_FIELD_QUALITY_OFFSET*4],[links,fCount*8,48,0]];
+    for(const [buffer,n,,offset] of ranges)put(buffer,new Uint32Array(n).fill(sentinel),offset);
     const clearParams = new Uint32Array(40);
     clearParams.set([3,1,0],33);
     clearParams.set([7,4,1,1],36);
     const cp=make(160,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     put(cp,clearParams);
     const clearP=await pipeline(device.createShaderModule({code:wrfClearRegionWgsl()}),"wrf_clear_region");
-    await compute(clearP,group(clearP,[cp,localOcc,localAlb,localEm,localDir,localTotal]),1);
+    const clearG=group(clearP,[cp,occ,links]);
+    await compute(clearP,clearG,1);
     let checkedWords=0;
-    for (const [b,n,stride] of [[localOcc,vCount,1],[localEm,vCount,1],[localAlb,fCount,6],[localDir,fCount,6],[localTotal,fCount,6]]) {
-      const results=await words(b,n);
+    for (const [buffer,n,stride,offset] of ranges) {
+      const results=await words(buffer,n,offset);
       for(let k=0;k<n;k++) {
         const v=Math.floor(k/stride), x=v%64, y=Math.floor(v/64);
         const inside=x>=3&&x<7&&y>=1&&y<4;
@@ -173,7 +175,7 @@ ${wrfDdaHelpersWgsl("wrf_occ",null)}
     // Both mandatory tail lists must contribute; CPU independent light integral is analytic.
     const lights=[];
     for (let i=0;i<70;i++) lights.push({id:i,type:2,posOrDir:[1,0,0],colorIntensity:[0.08,0.08,0.08],range:0,spotDir:[0,0,0],coneCos:0,penumbraCos:0,radius:0,castsShadow:false,importance:1});
-    const receiver=[1.02,0.5,0.5], dist=2, range=5;
+    const receiver=[3071/4095,0.5,0.5], dist=2, range=5;
     for(let i=0;i<40;i++) lights.push({id:70+i,type:0,posOrDir:[receiver[0]+dist,receiver[1],receiver[2]],colorIntensity:[0.2,0.2,0.2],range,spotDir:[0,0,0],coneCos:0,penumbraCos:0,radius:0,castsShadow:false,importance:1});
     const built=giBuildLightGridCpu(lights,[0,0,0]);
     check(built.globalTailCount===6 && built.pageOverflows>0,"fixture failed to exercise tails");
@@ -182,25 +184,31 @@ ${wrfDdaHelpersWgsl("wrf_occ",null)}
     gd.set(built.pageIndices,GI_LIGHT_GRID_INDICES_OFFSET);gd.set(built.pageTailMeta,GI_LIGHT_GRID_TAIL_META_OFFSET);gd.set(built.tailPool,GI_LIGHT_GRID_TAIL_POOL_OFFSET);
     const lb=make(built.recordData.byteLength),grid=make(gd.byteLength),lu=make(32,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     put(lb,built.recordData);put(grid,gd);put(lu,new Uint32Array([0,0,0,built.globalTailCount,built.lightCount,built.globalCount,GI_LIGHT_GRID_K_LIGHT,GI_LIGHT_GRID_DIM]));
-    const albedo=make(24),em=make(4),direct=make(24),total=make(24);
-    put(albedo,new Uint32Array([0xffffffff,0,0,0,0,0]));
-    put(direct,new Uint32Array([rgb9e5EncodeExactInteger(1),0,0,0,0,0]));
-    put(total,new Uint32Array([rgb9e5EncodeExactInteger(2),0,0,0,0,0]));
+    const anchor=(3071|(1023<<12)|(512<<22))>>>0;
+    put(occ,new Uint32Array([anchor,0x007f007f,0x02ffffff,0,123,456,rgb9e5EncodeExactInteger(1),0,0x20000000]),WRF_FIELD_SURFACE_OFFSET*4);
+    put(occ,new Uint32Array([rgb9e5EncodeExactInteger(1),0,0,0,0,0]),WRF_FIELD_DIRECT_OFFSET*4);
+    put(occ,new Uint32Array([rgb9e5EncodeExactInteger(2),0,0,0,0,0]),WRF_FIELD_TOTAL_OFFSET*4);
     put(active,new Uint32Array([1,0]));pu[24]=0;pu[31]=1;put(params,pu);
     const csm=make(VSM_PROJECTION_CONSTANT_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     const tex=device.createTexture({size:[1,1],format:"depth32float",usage:GPUTextureUsage.TEXTURE_BINDING}); textures.push(tex);
     const dp=await pipeline(device.createShaderModule({code:wrfInjectDirectWgsl()}),"wrf_inject_direct");
-    const g0=group(dp,[params,occ,albedo,em,active,direct,total]);
+    const g0=device.createBindGroup({layout:dp.getBindGroupLayout(0),entries:[params,occ,active].map((b,i)=>({binding:[0,1,4][i],resource:{buffer:b}}))});
     const g1=device.createBindGroup({layout:dp.getBindGroupLayout(1),entries:[...entries([lu,lb,grid,csm]),{binding:4,resource:tex.createView()},{binding:5,resource:device.createSampler({compare:"less"})}]});
     // WRF's receiver normal is +X. Directional Lo = E/pi; punctual Lo includes finite support window.
     const window=(1-(dist/range)**4)**2;
     const expected=(70*0.08+40*0.2*window/(dist*dist))/Math.PI;
-    await compute(dp,g0,1,{index:1,group:g1});
-    const d=(await words(direct,1))[0], totalWord=(await words(total,1))[0];
+    const dummyStorage=make(256),dummyConfig=make(256,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+    const g2=group(dp,[dummyStorage,dummyStorage,dummyStorage,dummyStorage,dummyConfig],2);
+    await compute(dp,g0,1,[{index:1,group:g1},{index:2,group:g2}]);
+    const d=(await words(occ,1,WRF_FIELD_DIRECT_OFFSET*4))[0], totalWord=(await words(occ,1,WRF_FIELD_TOTAL_OFFSET*4))[0];
     const directRgb=closeRgb(d,expected,"positive support");
     const rebased=closeRgb(totalWord,expected+1,"previous indirect retained");
     // Compile snapshot propagation's real production shader for both environment variants.
     await Promise.all(["atlas","phys-fallback"].map(mode=>pipeline(device.createShaderModule({code:wrfPropagateBounceWgsl(mode)}),"wrf_propagate_bounce")));
+    await Promise.all([
+      pipeline(device.createShaderModule({code:wrfVoxelizeWgsl()}),"wrf_voxelize"),
+      ...["wrf_finalize_samples","wrf_resolve_surface"].map(name=>pipeline(device.createShaderModule({code:wrfSurfaceMaterialWgsl()}),name)),
+    ]);
     return { dirtyRegion: { clearedVoxels: 12, checkedWords, outsidePreserved: true }, domains, longDda:{hit:true,t,shortIntervalMiss:true}, lightGrid:{count:lights.length,globalTail:built.globalTailCount,pageOverflow:built.pageOverflows,expected,directRgb,rebased}, propagationShadersCompiled:2 };
   } finally {
     for(const b of buffers) b.destroy();

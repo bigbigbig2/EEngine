@@ -1627,7 +1627,8 @@ function compileSceneGraph(
             : null;
         const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
         const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
-        const giCoupling = undefined;
+        const field=f.gi?.owner.worldRadianceField;
+        const giCoupling=field?.hasPublishedField?field.readResources:undefined;
         let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
         let fogAlphaResolve:
           | {
@@ -1637,7 +1638,7 @@ function compileSceneGraph(
               readonly shadowOptics?: GPUBuffer;
             }
           | undefined;
-        if (giCoupling === undefined) {
+        {
           const shadowQuery = resolveInlineQuery(f);
           if (shadowQuery !== null) {
             const optics = f.worldQuery?.shadowOpticsBuffer ?? undefined;
@@ -2145,7 +2146,8 @@ function compileSceneGraph(
                 frame.view.environment.lights.authoredIbl.views.specular ??
                 null,
               fog: frame.fog ?? null,
-              wrf: frame.gi?.owner.worldRadianceField?.readResources ?? null,
+              wrf:frame.gi?.owner.worldRadianceField?.hasPublishedField?frame.gi.owner.worldRadianceField.readResources:null,
+              lightGrid:frame.gi?.owner.currentLocalLightGrid??null,
               sunCsm:
                 frame.unifiedShadows !== null &&
                 frame.unifiedShadowSun?.active === true &&
@@ -2190,7 +2192,8 @@ function compileSceneGraph(
                   materials: wq.fullMaterials?.materials ?? null,
                   acquireVtQueryFeedback: wq.fullMaterials?.acquireVtQueryFeedback,
                   sunDirection: sunDirNorm,
-                  sunIrradiance: sunIrr,
+                  sunIrradiance:sunIrr,
+                  solarRadius:pe.source==="physical"?0.004675:(frame.authoredBackground.solarDisc?.angularDiameter??0)*0.5,
                   cameraPosition: [
                     frame.camera.worldMatrix[12]!,
                     frame.camera.worldMatrix[13]!,
@@ -3179,7 +3182,8 @@ function compileSceneGraph(
           sunDirection: sunDir,
           sunActive,
           sunIrradiance: sunIrr,
-          skyScale: 1.0,
+          skyScale:1.0,
+          solarRadius:pe.source==="physical"?0.004675:(f.authoredBackground.solarDisc?.angularDiameter??0)*0.5,
           glassGbuf,
           glassDepth,
           opaqueHdr,
@@ -3191,22 +3195,9 @@ function compileSceneGraph(
             f.environment?.ibl?.views.specular ??
             f.view.environment.lights.authoredIbl.views.specular ??
             null,
-          shadowOpticsBuffer:
-            f.worldQuery?.shadowOpticsBuffer ??
-            f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ??
-            null,
-          wrf: f.gi?.owner.worldRadianceField?.readResources ?? null,
-          sunCsm:
-            f.unifiedShadows !== null &&
-            f.unifiedShadowSun?.active === true &&
-            vsmAtlasDepth !== null &&
-            vsmSamplingConstants !== null
-              ? {
-                  constants: resources.get(vsmSamplingConstants) as GPUBuffer,
-                  atlasView: resolveTextureView(resources.get(vsmAtlasDepth)),
-                  compareSampler: f.unifiedShadows.compareSampler
-                }
-              : null,
+          query:resolveInlineQuery(f),
+          wrf:f.gi?.owner.worldRadianceField?.hasPublishedField?f.gi.owner.worldRadianceField.readResources:null,
+          lightGrid:f.gi?.owner.currentLocalLightGrid??null,
           transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
           opticalVirtualMotionOut: opticalVmotionOutTex,
           inPlaceVirtualMotion: inPlaceReflVmotion,

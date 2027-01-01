@@ -725,14 +725,15 @@ export function planSssrCapacity(
     throw new RangeError(error);
   };
   const statisticsBankBytes = (secondaryLayout.primaryMetaOffsetWords + secondaryLayout.primaryMetaBankWords) * 4;
-  const rayQueueCapacity = Math.max(1, Math.min(tracePixels, 262144));
-  const mirrorQueueCapacity = rayQueueCapacity;
+  // Two lobe residuals per lane, tile-aligned complete batches, no fixed-prefix loss.
+  const mirrorQueueCapacity=Math.max(128,Math.min(traceTiles*128,65536));
+  const rayQueueCapacity=mirrorQueueCapacity;
   const ordinaryChunks = 1;
   const chunkUniformStride = Math.max(16, limits.minUniformBufferOffsetAlignment ?? 256);
   const secondaryContinuationCount = 0;
   const bounceArgsBytes = 16;
   const chunkUniformBytes = chunkUniformStride;
-  const rayAndMissBytes = Math.max(8, rayQueueCapacity * REFL_RAY_ENTRY_BYTES);
+  const rayAndMissBytes=mirrorQueueCapacity*16;
   const hitLightChunkSize = REFL_HITLIGHT_CHUNK_SIZE;
   const hitWorkBytes = 16;
   const rawAndAuxBytes = Math.max(8, tracePixels * 8);

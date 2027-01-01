@@ -158,6 +158,7 @@ fn refl_temporal_spatial(
       let c_sub = refl_raw_aux_sub(c_aux);
       let c_lobe = refl_raw_aux_lobe(c_aux);
       let c_mirror = refl_raw_aux_is_mirror(c_aux);
+      let c_partial=refl_raw_aux_partial(c_aux);
       var c_dist = refl_raw_aux_hit_dist(c_aux);
       var c_sky = refl_raw_aux_is_sky(c_aux);
       var c_sky_frac = refl_raw_aux_sky_frac(c_aux);
@@ -173,7 +174,7 @@ fn refl_temporal_spatial(
       var m1 = select(c_rgb, vec3f(0.0), c_cb_skip);
       var m2 = select(c_rgb * c_rgb, vec3f(0.0), c_cb_skip);
       var m_cnt = select(1.0, 0.0, c_cb_skip);
-      let do_spatial = !c_mirror && c_rough >= 0.08;
+      let do_spatial = !c_partial && !c_mirror && c_rough >= 0.08;
       let rad_lim = select(1, 2, do_spatial && c_rough >= 0.16);
       let k_rough_scale = smoothstep(0.06, 0.16, c_rough);
       let k_decay = select(0.48, 0.22, c_rough >= 0.18);
@@ -201,7 +202,7 @@ fn refl_temporal_spatial(
           let ns = u32(i32(local_id.y) + 2 + oy) * 12u + u32(i32(local_id.x) + 2 + ox);
           let np = wg_rad[ns];
           let na = wg_aux[ns];
-          if (np == REFL_RADIANCE_INVALID || !refl_raw_aux_valid(na) || refl_raw_aux_lobe(na) != c_lobe) {
+          if (np == REFL_RADIANCE_INVALID || !refl_raw_aux_valid(na) || c_partial || refl_raw_aux_partial(na) || refl_raw_aux_lobe(na) != c_lobe) {
             continue;
           }
           let nz = wg_z[ns];
@@ -305,7 +306,7 @@ fn refl_temporal_spatial(
       var reason = 1u;
       var mirror_disagree = 0.0;
 
-      if (frame.state.z != 0u && sssr_inside(reproj_uv) && prev_surf.z > 0.0) {
+      if (!c_partial && frame.state.z != 0u && sssr_inside(reproj_uv) && prev_surf.z > 0.0) {
         let prev_surf_px = sssr_clamp(vec2i(prev_surf.xy * vec2f(frame.dimensions.xy)));
         let curr_id = textureLoad(identity_tex, vec2i(full_px), 0).x;
         let prev_id = textureLoad(prev_identity_tex, prev_surf_px, 0).x;
@@ -336,7 +337,7 @@ fn refl_temporal_spatial(
               }
               let tc = clamp(p00 + vec2i(tx, ty), vec2i(0), work_max);
               let pr = textureLoad(prev_rad, tc, 0);
-              if (pr.x == REFL_RADIANCE_INVALID || (pr.w & 1u) == 0u || ((pr.w >> 2u) & 3u) != c_lobe) {
+              if (pr.x == REFL_RADIANCE_INVALID || (pr.w & 1u) == 0u || (pr.w&2u)!=0u || ((pr.w >> 2u) & 3u) != c_lobe) {
                 continue;
               }
               let pn = deferred_oct_decode(unpack2x16snorm(pr.y));
@@ -422,7 +423,7 @@ fn refl_temporal_spatial(
       let packed_out = refl_pack_rad_u32_dither(exposed_out, true, dither);
       let alpha_hi = pack2x16float(vec2f(0.0, c_rough * c_rough)) & 0xffff0000u;
       let age6 = u32(round(clamp(out_age, 0.0, 63.0))) & 63u;
-      let guide_flags = alpha_hi | (age6 << 6u) | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u;
+      let guide_flags = alpha_hi | (age6 << 6u) | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u | select(0u,2u,c_partial);
       textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, c_n_oct, bitcast<u32>(c_z), guide_flags));
 
       if ((frame.work.z & 0x800u) != 0u) {
@@ -432,8 +433,8 @@ fn refl_temporal_spatial(
       }
 
       if (is_half_owner && all(h_xy < hdims)) {
-        let dominance = select(0.0, 0.98, c_mirror && use_virtual);
-        let react = max(select(0.0, 0.35, !accepted), mirror_disagree * 0.78);
+        let dominance = select(0.0, 0.98, c_mirror && use_virtual && !c_partial);
+        let react = select(max(select(0.0, 0.35, !accepted), mirror_disagree*0.78),1.0,c_partial);
         textureStore(out_vmotion, vec2i(h_xy), vec4f(virt_mv, dominance, react));
       }
 

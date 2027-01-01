@@ -1,25 +1,15 @@
-/**
- * Unified Half-Res Hybrid Reflections Trace Shaders (Wave 3.2):
- *   - Pass R1 (`reflUnifiedTraceHizWrfWgsl`): 1-pass Hi-Z screen-space raymarch -> instant
- *     3-cascade `WorldRadianceField` 2-level-mip DDA -> sky IBL, plus compact indirect queue
- *     for near-mirror off-screen misses (`roughness < 0.08`) and inline dual-lobe clearcoat.
- *   - Pass R1b (`reflUnifiedMirrorTraceWgsl` + `reflUnifiedMirrorShadeWgsl`): Decoupled sparse
- *     indirect Core8 CWBVH-8 exact triangle trace + lean hit shade (`SunCSM` + `WorldRadianceField`
- *     multi-bounce GI + GGX sun specular + sky IBL, `0` workgroups when no mirror misses exist).
- *
- * Output `raw_rad` (`r32uint` rgb9e5) is stored in un-exposed Linear Rec.2020 so Pass R1b
- * needs zero exposure buffer and Pass R2 (`Refl/Denoise`) applies `currentExposure` once.
- */
-import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+/** Reflection production: current-view broad screen/world radiance and a
+ * bounded, complete exact geometric residual queue. The fused residual
+ * consumes actual current material and the same physical direct-light grid;
+ * no historical opaque-only traversal or intermediate hit array. */
 import {
   REFL_SECONDARY_POOL_WGSL,
   SSSR_RECEIVER_LOBES_WGSL
 } from "../../render/reflections/SssrAbi.js";
 import { OPAQUE_DEFERRED_FLAG_COAT } from "../deferred_surface_read.js";
-import { giCwbvh8OpaqueMirrorCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
-import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl, wrfSurfaceLookupHelpersWgsl } from "../gi/world_radiance_field.js";
+import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import { wrfSharedLocalLightingWgsl,WRF_FIELD_TOTAL_OFFSET, WRF_COMMON_WGSL, wrfDdaHelpersWgsl, wrfSurfaceLookupHelpersWgsl } from "../gi/world_radiance_field.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
-import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./refl_common.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./refl_surface_lobes.js";
 
@@ -73,6 +63,7 @@ fn refl_raw_aux_valid(a: u32) -> bool { return (a & (1u << 19u)) != 0u; }
 fn refl_raw_aux_is_sky(a: u32) -> bool { return (a & (1u << 20u)) != 0u; }
 fn refl_raw_aux_rough(a: u32) -> f32 { return f32((a >> 21u) & 255u) * (1.0 / 255.0); }
 fn refl_raw_aux_cb_skip(a: u32) -> bool { return (a & REFL_RAW_AUX_CB_SKIP_BIT) != 0u; }
+fn refl_raw_aux_partial(a:u32)->bool{return (a&(1u<<30u))!=0u;}
 `;
 
 /**
@@ -106,17 +97,17 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(0) @binding(11) var<storage, read> prev_exposure: array<f32>;
 @group(0) @binding(12) var out_raw_rad: texture_storage_2d<r32uint, write>;
 @group(0) @binding(13) var out_raw_aux: texture_storage_2d<r32uint, write>;
-@group(0) @binding(14) var<storage, read_write> mirror_queue: array<vec2u>;
+@group(0) @binding(14) var<storage, read_write> mirror_queue: array<vec4u>;
 @group(0) @binding(15) var<storage, read_write> mirror_args: array<atomic<u32>>;
 @group(0) @binding(16) var<storage, read_write> secondary_base: array<u32>;
 
 // Group 1: Shared 3-cascade WorldRadianceField read buffers + optional sparse reflective tile list
 @group(1) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
-@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
 @group(1) @binding(3) var<storage, read> refl_tile_list: array<u32>;
+@group(1) @binding(4) var<uniform> refl_tile_args:vec4u;
 
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
+${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
 
 var<workgroup> wg_mirror_count: atomic<u32>;
 var<workgroup> wg_mirror_base: u32;
@@ -315,13 +306,13 @@ fn refl_trace_wrf_or_sky(
 ) -> vec4f {
   // Returns rgb = linear Rec.2020 un-exposed radiance, a = encoded hit distance (negative = sky).
   if (has_wrf) {
-    let dda_ro = wrf_safe_dda_origin(world_pos, geom_n, ray_dir, 0.02);
+    let dda_ro=world_pos+geom_n*0.001;
     let dda = wrf_trace_dda(dda_ro, ray_dir, 0.0, 64.0, 0u, false, true);
-    if (dda.hit) {
+    if (dda.hit&&wrf_surface_complete(dda.face)) {
       return vec4f(max(sssr_to2020(dda.radiance), vec3f(0.0)), max(dda.t, 0.01));
     }
   }
-  return vec4f(refl_sample_sky_2020(ray_dir, rough * 0.35), -1.0);
+  return vec4f(0.0,0.0,0.0,-2.0); // proxy miss is unresolved, not sky
 }
 
 @compute @workgroup_size(8, 8)
@@ -332,15 +323,14 @@ fn refl_trace_hiz_wrf(
   @builtin(local_invocation_index) lid: u32
 ) {
   let work_dims = frame.work.xy;
-  var work_xy = gid.xy;
-  var sparse_valid = true;
-  if (frame.state.y != 0u) {
-    if (wg_id.x < arrayLength(&refl_tile_list)) {
-      let packed_t = refl_tile_list[wg_id.x];
-      work_xy = vec2u(packed_t & 0xffffu, packed_t >> 16u) * 8u + local_id.xy;
-    } else {
-      sparse_valid = false;
-    }
+  let tileIndex=frame.work.w+wg_id.x;
+  let tilesX=(work_dims.x+7u)/8u;
+  var work_xy=vec2u(tileIndex%tilesX,tileIndex/tilesX)*8u+local_id.xy;
+  var sparse_valid=true;
+  if frame.state.y!=0u{
+    if tileIndex<refl_tile_args.x&&tileIndex<arrayLength(&refl_tile_list){
+      let packed=refl_tile_list[tileIndex];work_xy=vec2u(packed&0xffffu,packed>>16u)*8u+local_id.xy;
+    }else{sparse_valid=false;}
   }
   let in_bounds = sparse_valid && all(work_xy < work_dims);
   let rate_u = refl_work_rate();
@@ -353,7 +343,8 @@ fn refl_trace_hiz_wrf(
   var push_mirror = false;
   var mirror_slot_local = 0u;
   var mirror_dir = vec3f(0.0, 1.0, 0.0);
-  var mirror_meta_hi = 0u;
+  var mirror_meta_hi=0u;var mirrorRough=0.0;
+  var pushSecondary=false;var secondarySlot=0u;var secondaryDir=vec3f(0.0);var secondaryRough=0.0;var secondarySub=0u;
 
   if (in_bounds) {
     // Read the canonical sub = 0 representative pixel directly (1 G-Buffer load instead of 4x on matte walls!).
@@ -405,8 +396,7 @@ fn refl_trace_hiz_wrf(
       var refl_dir = reflect(-view_dir, target_n);
       if (target_a >= 0.0004) {
         // Trim extreme GGX grazing tail on rough single-ray SSR (r >= 0.08) to curb boiling fireflies.
-        let xi_bias = vec2f(xi.x * select(1.0, 0.72, target_r >= 0.08), xi.y);
-        refl_dir = sssr_reflection(-view_dir, target_n, target_a, xi_bias);
+        refl_dir=sssr_reflection(-view_dir,target_n,target_a,xi);
       }
       // Keep sampled reflection ray strictly above the geometric plane to avoid immediate self-hit.
       let r_dot_g = dot(refl_dir, geom_n);
@@ -422,7 +412,7 @@ fn refl_trace_hiz_wrf(
       var ssr_conf = 0.0;
       var ssr_dist = -1.0;
 
-      if (has_prev_hdr && target_r < 0.16) {
+      if (has_prev_hdr && target_r < 0.16 && !is_mirror_lobe) {
         let p_bias = world_pos + geom_n * max(0.012, view_depth * 0.0025);
         // Clip reflection ray end strictly in front of camera near plane in view space so clip.w > 0 always!
         // Use full 64 m world reach for rays moving away from camera so planar pools (e.g. Atrium) resolve
@@ -480,15 +470,13 @@ fn refl_trace_hiz_wrf(
         }
       }
 
-      // Stage B: Off-screen / occluded miss resolution.
-      // Only true mirror lobes (r < 0.04) escalate to sparse Core8 exact triangle trace;
-      // static off-screen misses use a dynamic-AABB-guarded 2x1 checkerboard (100% full-rate on F0,
-      // whip-pans, and any ray intersecting moving object bounds like Atrium's rotating armillary!).
+      // Broad world radiance only on compatible, complete actual surfaces.
+      // Unknown world geometry goes to the exact residual, not fake sky.
       var final_rad = ssr_rad;
       var final_dist = ssr_dist;
       var is_sky = false;
       var sky_frac = 0.0;
-      var cb_skip = false;
+      var cb_skip = false;var rayQualified=true;
 
       if (ssr_conf < 0.96) {
         if (is_mirror_lobe && has_mirror_cwbvh && ssr_conf < 0.25) {
@@ -511,21 +499,28 @@ fn refl_trace_hiz_wrf(
             // Escalate genuine off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
             push_mirror = true;
             mirror_dir = refl_dir;
-            let r5 = u32(round(clamp(target_r * 4.0, 0.0, 1.0) * 31.0)) & 31u;
+            let r5 = u32(round(clamp(target_r, 0.0, 1.0) * 31.0)) & 31u;
             mirror_meta_hi = (best_sub & 3u) | ((primary_lobe & 1u) << 2u) | (r5 << 3u);
-            mirror_slot_local = atomicAdd(&wg_mirror_count, 1u);
+            mirror_slot_local=atomicAdd(&wg_mirror_count,1u);mirrorRough=target_r;
           }
         } else {
           let wrf_res = refl_trace_wrf_or_sky(world_pos, geom_n, refl_dir, target_r, has_wrf);
-          let fb_is_sky = wrf_res.a < 0.0;
+          let fb_is_sky = wrf_res.a == -1.0;
           final_rad = mix(wrf_res.rgb, ssr_rad, ssr_conf);
           final_dist = select(wrf_res.a, ssr_dist, ssr_conf > 0.5);
           is_sky = fb_is_sky && (ssr_conf < 0.5);
           sky_frac = select(0.0, 1.0 - ssr_conf, fb_is_sky);
+          if wrf_res.a == -2.0 && ssr_conf<0.99 && has_mirror_cwbvh {
+            push_mirror=true;mirror_dir=refl_dir;
+            let r5=u32(round(clamp(target_r,0.0,1.0)*31.0))&31u;
+            mirror_meta_hi=(best_sub&3u)|((primary_lobe&1u)<<2u)|(r5<<3u);
+            mirror_slot_local=atomicAdd(&wg_mirror_count,1u);mirrorRough=target_r;
+          }
+          rayQualified=wrf_res.a>=0.0||ssr_conf>=0.99;
         }
       }
 
-      textureStore(out_raw_rad, vec2i(work_xy), vec4u(refl_pack_rad_u32(final_rad, !push_mirror && !cb_skip), 0u, 0u, 0u));
+      textureStore(out_raw_rad, vec2i(work_xy), vec4u(refl_pack_rad_u32(final_rad, !push_mirror&&!cb_skip&&rayQualified), 0u, 0u, 0u));
       let packed_aux = refl_raw_aux_pack(
         best_sub,
         primary_lobe,
@@ -533,7 +528,7 @@ fn refl_trace_hiz_wrf(
         final_dist,
         is_sky,
         sky_frac,
-        true,
+        rayQualified||push_mirror||cb_skip,
         target_r
       ) | select(0u, REFL_RAW_AUX_CB_SKIP_BIT, cb_skip);
       textureStore(out_raw_aux, vec2i(work_xy), vec4u(packed_aux, 0u, 0u, 0u));
@@ -551,13 +546,17 @@ fn refl_trace_hiz_wrf(
           r_base = normalize(r_base + geom_n * (0.04 - rb_g));
         }
         let base_res = refl_trace_wrf_or_sky(world_pos, geom_n, r_base, base_r, has_wrf);
-        let base_exposed = base_res.rgb * max(lighting.sun_irr_exp.w, 1.0e-6);
+        if base_res.a==-2.0&&has_mirror_cwbvh{
+          pushSecondary=true;secondarySlot=atomicAdd(&wg_mirror_count,1u);
+          secondaryDir=r_base;secondaryRough=base_r;secondarySub=best_sub;
+        }
+        let base_exposed=base_res.rgb*max(lighting.sun_irr_exp.w,1.0e-6);
         let sec_bank = (lighting.flags.x >> 4u) & 1u;
         let hw = refl_secondary_history_word(work_xy, sec_bank);
         let mw = refl_secondary_history_meta_word(work_xy, sec_bank);
         if (hw < arrayLength(&secondary_base) && mw < arrayLength(&secondary_base)) {
-          secondary_base[hw] = refl_pack_rad_u32(base_exposed, true);
-          let d10_b = refl_pack_hit_dist10(base_res.a, base_res.a < 0.0);
+          secondary_base[hw] = refl_pack_rad_u32(base_exposed, base_res.a>=0.0);
+          let d10_b = refl_pack_hit_dist10(base_res.a, base_res.a == -1.0);
           secondary_base[mw] = refl_secondary_meta_pack(8u, best_sub, 0x3fffu, d10_b, false);
         }
       }
@@ -586,433 +585,113 @@ fn refl_trace_hiz_wrf(
     if (dst < lighting.flags.z && dst < arrayLength(&mirror_queue)) {
       let packed_xy = (work_xy.x & 0xfffu) | ((work_xy.y & 0xfffu) << 12u) | ((mirror_meta_hi & 0xffu) << 24u);
       let packed_dir = pack2x16snorm(deferred_oct_encode(mirror_dir));
-      mirror_queue[dst] = vec2u(packed_xy, packed_dir);
+      mirror_queue[dst]=vec4u(packed_xy,packed_dir,bitcast<u32>(mirrorRough),0u);
     }
   }
-  if (lid >= wgc && lid < alloc) {
-    let dst = wg_mirror_base + lid;
-    if (dst < lighting.flags.z && dst < arrayLength(&mirror_queue)) {
-      mirror_queue[dst] = vec2u(0xffffffffu, 0u);
+  if pushSecondary{
+    let dst=wg_mirror_base+secondarySlot;
+    if dst<lighting.flags.z&&dst<arrayLength(&mirror_queue){
+      let xy=(work_xy.x&0xfffu)|((work_xy.y&0xfffu)<<12u)|((secondarySub&3u)<<24u);
+      mirror_queue[dst]=vec4u(xy,pack2x16snorm(deferred_oct_encode(secondaryDir)),bitcast<u32>(secondaryRough),1u);
     }
+  }
+  if wgc+lid<alloc{
+    let dst=wg_mirror_base+wgc+lid;
+    if dst<lighting.flags.z&&dst<arrayLength(&mirror_queue){mirror_queue[dst]=vec4u(0xffffffffu,0u,0u,0u);}
   }
 }
 `;
 }
 
-/** Compact 32-byte trace-to-shade handoff record (`ReflMirrorHit`: pos_t + packed normal/surfaceMeta). */
-export const REFL_MIRROR_HIT_BYTES = 32;
-
-const REFL_MIRROR_HIT_STRUCT_WGSL = /* wgsl */ `
-struct ReflMirrorHit {
-  pos_t: vec4f, // xyz = world hit position, w = hit_t (> 0 hit, < 0 sky/miss)
-  surf: vec4u,  // x = oct16 normal, y = albedo rgba8, z = emissive rgb9e5, w = spec4 rgba8
-}
-`;
-
-/**
- * Pass R1b-1 (`Refl/MirrorTrace`): Lean indirect Core8 CWBVH-8 closest-hit kernel (`@workgroup_size(64)`).
- * Decoupled from SunCSM / WRF / Sky IBL / GGX so peak VGPRs stay low and TU117 occupancy stays high.
- * Storage buffer count: 2 (Group 0: mirror_queue + mirror_hits) + 4 (Group 1 Core8) = 6 (<= 8 WebGPU Core).
- */
-export function reflUnifiedMirrorTraceWgsl(withWpo = false, hotOnly = false): string {
-  return /* wgsl */ `
+/** Complete bounded exact-tail queue entry (work coordinate/lobe, ray,
+ * actual roughness, primary vs second optical lobe). No intermediate hit
+ * arena: real geometry and physical source are consumed at the ray owner. */
+export const REFL_MIRROR_QUEUE_BYTES=16;
+export function reflUnifiedMirrorTraceWgsl(withWpo=false):string {
+ return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
-${REFL_MIRROR_HIT_STRUCT_WGSL}
-${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 12.0, hotOnly)}
-
-// Group 0: Mirror queue, indirect count (uniform), G-Buffer, hit output
-@group(0) @binding(0) var<uniform> frame: SssrFrame;
-@group(0) @binding(1) var<uniform> lighting: ReflLightingParams;
-@group(0) @binding(2) var<uniform> mirror_count_u: vec4u; // w = mirrorCount
-@group(0) @binding(3) var<storage, read> mirror_queue: array<vec2u>;
-@group(0) @binding(4) var final_depth: texture_depth_2d;
-@group(0) @binding(5) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read_write> mirror_hits: array<ReflMirrorHit>;
-
-// Group 1: Core8 CWBVH-8 inline trace resources (declared by giCwbvh8OpaqueMirrorCore8InlineWgsl)
-
-@compute @workgroup_size(64)
-fn refl_mirror_trace(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_index) lid: u32
-) {
-  let idx = gid.x;
-  let count = min(mirror_count_u.w, min(lighting.flags.z, min(arrayLength(&mirror_queue), arrayLength(&mirror_hits))));
-  if (idx >= count) {
-    return;
-  }
-
-  let entry = mirror_queue[idx];
-  let work_xy = vec2u(entry.x & 0xfffu, (entry.x >> 12u) & 0xfffu);
-  if (any(work_xy >= frame.work.xy)) {
-    return;
-  }
-  let meta_hi = (entry.x >> 24u) & 0xffu;
-  let sub = meta_hi & 3u;
-
-  let full_px = refl_work_to_full_pixel(work_xy, sub);
-  let rz = textureLoad(final_depth, vec2i(full_px), 0);
-  let rt2 = textureLoad(gbuf_rt2, vec2i(full_px), 0).xy;
-  let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-  let uv = sssr_uv(vec2i(full_px));
-  let world_pos = sssr_unproject(vec3f(uv, rz), frame.inv_view_projection);
-  let p22 = frame.projection[2].z;
-  let p32 = frame.projection[3].z;
-  var view_depth = 0.05;
-  if (p32 > 0.0) {
-    view_depth = max(p32 / max(rz + p22, 1.0e-6), 0.05);
-  } else {
-    view_depth = max(abs(sssr_unproject(vec3f(uv, rz), frame.inv_projection).z), 0.05);
-  }
-
-  let rd = deferred_oct_decode(unpack2x16snorm(entry.y));
-  let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
-
-  // Stripped opaque-only Core8 CWBVH-8 closest-hit traversal.
-  let hit = mrr_trace_opaque_closest(ro, rd, 40.0, lid);
-  if (hit.y >= 0xfffffffeu) {
-    mirror_hits[idx] = ReflMirrorHit(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));
-    return;
-  }
-
-  let ord = hit.y;
-  let hit_t = bitcast<f32>(hit.x);
-  let tri_idx = hit.z;
-
-  var n_out = -rd;
-  if ((tri_idx & 0x80000000u) != 0u) {
-    let proxy_axis = (tri_idx >> 1u) & 3u;
-    let proxy_sign = select(1.0, -1.0, (tri_idx & 1u) != 0u);
-    var proxy_n = vec3f(0.0, 1.0, 0.0);
-    if ((tri_idx & 8u) == 0u) {
-      proxy_n = select(
-        select(vec3f(0.0, 0.0, proxy_sign), vec3f(0.0, proxy_sign, 0.0), proxy_axis == 1u),
-        vec3f(proxy_sign, 0.0, 0.0),
-        proxy_axis == 0u
-      );
-    } else {
-      let base_elem = min(proxy_axis, 2u);
-      let col = vec3f(
-        shi_w2o_elem(ord, base_elem),
-        shi_w2o_elem(ord, 4u + base_elem),
-        shi_w2o_elem(ord, 8u + base_elem)
-      ) * proxy_sign;
-      let col_l2 = dot(col, col);
-      proxy_n = select(-rd, col * inverseSqrt(col_l2), col_l2 > 1.0e-18);
-    }
-    n_out = select(proxy_n, -proxy_n, dot(proxy_n, rd) > 0.0);
-  } else {
-    // Winning triangle's local geometric normal is already oct16-packed inside hit.w by mrr_trace_opaque_closest
-    // (0 cold V5 cluster/bank loads!).
-    let ord_flags = shi_inst_flags(ord);
-    let local_n = deferred_oct_decode(unpack2x16snorm(hit.w));
-    let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
-    let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
-    let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
-    var wgn = vec3f(dot(m0, local_n), dot(m1, local_n), dot(m2, local_n));
-    if ((ord_flags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
-      wgn = -wgn;
-    }
-    let l2 = dot(wgn, wgn);
-    if (l2 > 1.0e-18) {
-      let wn = wgn * inverseSqrt(l2);
-      n_out = select(wn, -wn, dot(wn, rd) > 0.0);
-    }
-  }
-
-  var surf_x = 0x80808080u;
-  var surf_y = 0u;
-  var surf_z = 0xd5333333u; // f0 = 0.04 (0.2^2), rough = 0.7 (0.836^2)
-  let mat_slot = shi_inst_mat_slot(ord);
-  if (mat_slot < shi_optics_count()) {
-    let opt = shi_load_optics(mat_slot);
-    surf_x = opt.surfaceMeta.x;
-    surf_y = opt.surfaceMeta.y;
-    surf_z = opt.surfaceMeta.z;
-  }
-
-  let hit_pos = ro + rd * hit_t;
-  mirror_hits[idx] = ReflMirrorHit(
-    vec4f(hit_pos, max(hit_t, 0.01)),
-    vec4u(pack2x16snorm(deferred_oct_encode(n_out)), surf_x, surf_y, surf_z)
-  );
-}
-`;
-}
-
-/**
- * Pass R1b-2 (`Refl/MirrorShade`): Ultra-lean indirect mirror hit shader (`@workgroup_size(64)`).
- * Zero CWBVH-8 buffers, zero LDS stack, zero G-Buffer / mat4x4 unproject — shades compact
- * `mirror_hits` with 1-tap `SunCSM` + `WorldRadianceField` bounce GI + GGX sun + sky IBL.
- * Storage buffer count: 2 (Group 0: mirror_queue + mirror_hits) + 3 (Group 1 WRF) = 5 (<= 8 WebGPU Core).
- */
-export function reflUnifiedMirrorShadeWgsl(): string {
-  return /* wgsl */ `
-${SSSR_FRAME_WGSL}
-${SSSR_MATH_WGSL}
+${REFL_SECONDARY_POOL_WGSL}
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${WRF_COMMON_WGSL}
-${VSM_SAMPLING_TYPES_WGSL}
-${REFL_RAW_AUX_CODEC_WGSL}
-${REFL_MIRROR_HIT_STRUCT_WGSL}
-
-// Group 0: Mirror queue, hit records, raw outputs, sky IBL
-@group(0) @binding(0) var<uniform> frame: SssrFrame;
-@group(0) @binding(1) var<uniform> lighting: ReflLightingParams;
-@group(0) @binding(2) var<uniform> mirror_count_u: vec4u; // w = mirrorCount
-@group(0) @binding(3) var<storage, read> mirror_queue: array<vec2u>;
-@group(0) @binding(4) var<storage, read> mirror_hits: array<ReflMirrorHit>;
-@group(0) @binding(5) var out_raw_rad: texture_storage_2d<r32uint, write>;
-@group(0) @binding(6) var out_raw_aux: texture_storage_2d<r32uint, write>;
-@group(0) @binding(7) var env_spec: texture_2d<f32>;
-@group(0) @binding(8) var linear_sampler: sampler;
-
-// Group 1: Shared WorldRadianceField (total + direct -> exact pure multi-bounce GI!) + Sun CSM
-@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
-@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
-@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
-@group(1) @binding(3) var<storage, read> wrf_direct: array<u32>;
-@group(1) @binding(4) var<uniform> vsm_constants: VsmSamplingConstants;
-@group(1) @binding(5) var vsm_atlas_depth: texture_depth_2d;
-@group(1) @binding(6) var vsm_compare_sampler: sampler_comparison;
-
-${wrfSurfaceLookupHelpersWgsl("wrf_occ", "wrf_total")}
-
-fn mirror_wrf_sample_total_and_direct(vIdx: u32, occ: u32, outDir: vec3f) -> mat2x3f {
-  let fx = select(1u, 0u, outDir.x >= 0.0);
-  let fy = select(3u, 2u, outDir.y >= 0.0);
-  let fz = select(5u, 4u, outDir.z >= 0.0);
-  let wRaw = outDir * outDir;
-  let base = vIdx * 6u;
-  var totSum = vec3f(0.0);
-  var dirSum = vec3f(0.0);
-  var wSum = 0.0;
-  if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
-    totSum += wrf_unpack_rgb9e5(wrf_total[base + fx]) * wRaw.x;
-    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fx]) * wRaw.x;
-    wSum += wRaw.x;
-  }
-  if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
-    totSum += wrf_unpack_rgb9e5(wrf_total[base + fy]) * wRaw.y;
-    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fy]) * wRaw.y;
-    wSum += wRaw.y;
-  }
-  if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
-    totSum += wrf_unpack_rgb9e5(wrf_total[base + fz]) * wRaw.z;
-    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fz]) * wRaw.z;
-    wSum += wRaw.z;
-  }
-  if (wSum > 1.0e-5) {
-    let invW = 1.0 / wSum;
-    let tot = totSum * invW;
-    let dir = dirSum * invW;
-    return mat2x3f(max(tot - dir, vec3f(0.0)), dir);
-  }
-  var anyTot = vec3f(0.0);
-  var anyDir = vec3f(0.0);
-  var anyCount = 0.0;
-  for (var f = 0u; f < 6u; f++) {
-    if ((occ & (1u << f)) != 0u) {
-      anyTot += wrf_unpack_rgb9e5(wrf_total[base + f]);
-      anyDir += wrf_unpack_rgb9e5(wrf_direct[base + f]);
-      anyCount += 1.0;
-    }
-  }
-  if (anyCount > 0.0) {
-    let invC = 1.0 / anyCount;
-    let tot = anyTot * invC;
-    let dir = anyDir * invC;
-    return mat2x3f(max(tot - dir, vec3f(0.0)), dir);
-  }
-  return mat2x3f(vec3f(0.0), vec3f(0.0));
-}
-
-fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3f {
-  for (var c = 0u; c < WRF_CASCADES; c++) {
-    let info = wrf_cascade_info(c);
-    let s = info.w;
-    let invS = 1.0 / s;
-    let offsets = array<f32, 4>(0.25, -0.05, 0.65, -0.50);
-    for (var k = 0u; k < 4u; k++) {
-      let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) * invS;
-      let vi = vec3i(floor(rel));
-      if (vi.x >= 0 && vi.x < i32(WRF_DIM_X) && vi.y >= 0 && vi.y < i32(WRF_DIM_Y) && vi.z >= 0 && vi.z < i32(WRF_DIM_Z)) {
-        let ux = u32(vi.x);
-        let uy = u32(vi.y);
-        let uz = u32(vi.z);
-        if (wrf_is_solid_fast(c, ux, uy, uz)) {
-          let vIdx = wrf_voxel_index(c, ux, uy, uz);
-          return mirror_wrf_sample_total_and_direct(vIdx, wrf_occ[vIdx], normal);
-        }
-      }
-    }
-  }
-  return mat2x3f(vec3f(-1.0, 0.0, 0.0), vec3f(0.0));
-}
-
-fn mirror_try_sun_csm_cascade(
-  world_pos: vec3f,
-  geom_n: vec3f,
-  texel: f32,
-  vp: mat4x4f,
-  rect: vec4f
-) -> f32 {
-  let p = world_pos + geom_n * (texel * 2.0);
-  let clip = vp * vec4f(p, 1.0);
-  if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
-    let inv_a = vsm_constants.atlas_and_control.xy;
-    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-    let base_uv = clamp(rect.xy + uv * rect.zw, rect.xy + inv_a * 1.5, rect.xy + rect.zw - inv_a * 1.5);
-    return textureSampleCompareLevel(
-      vsm_atlas_depth,
-      vsm_compare_sampler,
-      base_uv,
-      clamp(clip.z + 2.0e-5, 0.0, 1.0)
-    );
-  }
-  return -1.0;
-}
-
-fn mirror_sample_sun_csm(world_pos: vec3f, geom_n: vec3f) -> f32 {
-  if ((lighting.flags.x & 1u) == 0u || vsm_constants.atlas_and_control.z < 0.5) {
-    return 1.0;
-  }
-  let s0 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.x, vsm_constants.cascade_vp[0], vsm_constants.cascade_atlas[0]);
-  if (s0 >= 0.0) { return s0; }
-  let s1 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.y, vsm_constants.cascade_vp[1], vsm_constants.cascade_atlas[1]);
-  if (s1 >= 0.0) { return s1; }
-  let s2 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.z, vsm_constants.cascade_vp[2], vsm_constants.cascade_atlas[2]);
-  if (s2 >= 0.0) { return s2; }
-  let s3 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.w, vsm_constants.cascade_vp[3], vsm_constants.cascade_atlas[3]);
-  if (s3 >= 0.0) { return s3; }
-  return 1.0;
-}
-
-fn mirror_ggx_sun(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
-  let nl = dot(n, l);
-  let nv = dot(n, v);
-  if (nl <= 0.0 || nv <= 0.0) {
-    return vec3f(0.0);
-  }
-  let h = normalize(v + l);
-  let nh = max(dot(n, h), 0.0);
-  let vh = max(dot(v, h), 0.0);
-  let a = max(rough * rough, 0.0016);
-  let a2 = a * a;
-  let denom = nh * nh * (a2 - 1.0) + 1.0;
-  let d = a2 / max(3.14159265 * denom * denom, 1.0e-8);
-  let k = (rough + 1.0) * (rough + 1.0) * 0.125;
-  let g = (nv / max(nv * (1.0 - k) + k, 1.0e-5)) * (nl / max(nl * (1.0 - k) + k, 1.0e-5));
-  let f = f0 + (vec3f(1.0) - f0) * pow(1.0 - vh, 5.0);
-  return min((d * g * f) / max(4.0 * nv, 1.0e-5), vec3f(32.0));
-}
-
+${giCwbvh8RefractTraceCore8InlineWgsl(64,1,12,false,withWpo)}
+@group(0) @binding(0) var<uniform> frame:SssrFrame;
+@group(0) @binding(1) var<uniform> lighting:ReflLightingParams;
+@group(0) @binding(2) var<uniform> mirror_count_u:vec4u;
+@group(0) @binding(3) var<storage,read> mirror_queue:array<vec4u>;
+@group(0) @binding(4) var final_depth:texture_depth_2d;
+@group(0) @binding(5) var gbuf_rt2:texture_2d<u32>;
+@group(0) @binding(6) var out_raw_rad:texture_storage_2d<r32uint,write>;
+@group(0) @binding(7) var out_raw_aux:texture_storage_2d<r32uint,write>;
+@group(0) @binding(8) var env_spec:texture_2d<f32>;
+@group(0) @binding(9) var linear_sampler:sampler;
+@group(0) @binding(10) var<storage,read_write> secondary_base:array<u32>;
+@group(2) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(2) @binding(1) var<storage,read> wrf_occ:array<u32>;
+${wrfSurfaceLookupHelpersWgsl("wrf_occ","wrf_occ","wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
+${wrfSharedLocalLightingWgsl(2,2)}
 @compute @workgroup_size(64)
-fn refl_mirror_shade(@builtin(global_invocation_id) gid: vec3u) {
-  let idx = gid.x;
-  let count = min(mirror_count_u.w, min(lighting.flags.z, min(arrayLength(&mirror_queue), arrayLength(&mirror_hits))));
-  if (idx >= count) {
-    return;
-  }
-
-  let entry = mirror_queue[idx];
-  let work_xy = vec2u(entry.x & 0xfffu, (entry.x >> 12u) & 0xfffu);
-  if (any(work_xy >= frame.work.xy)) {
-    return;
-  }
-  let meta_hi = (entry.x >> 24u) & 0xffu;
-  let sub = meta_hi & 3u;
-  let lobe = (meta_hi >> 2u) & 1u;
-  let rough_r = f32((meta_hi >> 3u) & 31u) * (0.25 / 31.0);
-  let rd = deferred_oct_decode(unpack2x16snorm(entry.y));
-
-  let mh = mirror_hits[idx];
-  var rad_2020 = vec3f(0.0);
-  var hit_dist = -1.0;
-  var is_sky = true;
-
-  if (mh.pos_t.w > 0.0) {
-    let hit_pos = mh.pos_t.xyz;
-    let hit_t = mh.pos_t.w;
-    let n_out = deferred_oct_decode(unpack2x16snorm(mh.surf.x));
-    let albedo = unpack4x8unorm(mh.surf.y).rgb;
-    let emissive = wrf_unpack_rgb9e5(mh.surf.z);
-    let spec4 = unpack4x8unorm(mh.surf.w);
-    let f0 = spec4.rgb * spec4.rgb;
-    let hit_rough = max(0.04, spec4.a * spec4.a);
-
-    let has_sun = lighting.sun_dir_active.w > 0.5;
-    let sun_dir = lighting.sun_dir_active.xyz;
-    let ndl = max(dot(n_out, sun_dir), 0.0);
-    var sun_vis = 0.0;
-    var sun_max = vec3f(0.0);
-    var sun_exact = vec3f(0.0);
-    var spec_sun = vec3f(0.0);
-
-    if (has_sun && ndl > 0.0) {
-      sun_vis = mirror_sample_sun_csm(hit_pos, n_out);
-      sun_max = albedo * (1.0 / 3.14159265) * lighting.sun_irr_exp.rgb * ndl;
-      sun_exact = sun_max * sun_vis;
-      if (sun_vis > 0.01) {
-        spec_sun = mirror_ggx_sun(n_out, -rd, sun_dir, hit_rough, f0) * lighting.sun_irr_exp.rgb * sun_vis;
-      }
-    }
-
-    var indirect_rad = vec3f(0.0);
-    let has_wrf = lighting.cam_wrf.w > 0.5;
-    if (has_wrf) {
-      let bd = mirror_wrf_lookup_bounce_and_direct(hit_pos, n_out);
-      if (bd[0].x >= 0.0) {
-        indirect_rad = bd[0];
-        if (wrf_params.ctrl.w > 0u) {
-          let non_em_dir = max(bd[1] - emissive, vec3f(0.0));
-          let sun_leak = sun_vis < 0.05 && ndl > 0.0 && all(non_em_dir >= sun_max * 0.72);
-          let sun_sub = select(sun_exact, sun_max, sun_leak);
-          let local_est = max(non_em_dir - sun_sub, vec3f(0.0));
-          indirect_rad += local_est;
-        }
-      } else {
-        let amb = max(sample_native_environment_atlas(env_spec, linear_sampler, n_out, 0.9), vec3f(0.0));
-        indirect_rad = albedo * amb * 0.5;
-      }
-    } else {
-      let amb = max(sample_native_environment_atlas(env_spec, linear_sampler, n_out, 0.9), vec3f(0.0));
-      indirect_rad = albedo * amb * 0.5;
-    }
-
-    let rad_709 = max(emissive + sun_exact + spec_sun + indirect_rad, vec3f(0.0));
-    rad_2020 = max(sssr_to2020(rad_709), vec3f(0.0));
-    hit_dist = hit_t;
-    is_sky = false;
-  } else {
-    let sky_709 = max(sample_native_environment_atlas(env_spec, linear_sampler, normalize(rd), rough_r * 0.2), vec3f(0.0));
-    rad_2020 = max(sssr_to2020(sky_709), vec3f(0.0));
-    hit_dist = -1.0;
-    is_sky = true;
-  }
-
-  textureStore(out_raw_rad, vec2i(work_xy), vec4u(refl_pack_rad_u32(rad_2020, true), 0u, 0u, 0u));
-  textureStore(
-    out_raw_aux,
-    vec2i(work_xy),
-    vec4u(
-      refl_raw_aux_pack(
-        sub,
-        lobe,
-        true,
-        hit_dist,
-        is_sky,
-        select(0.0, 1.0, is_sky),
-        true,
-        rough_r
-      ),
-      0u,
-      0u,
-      0u
-    )
-  );
+fn refl_mirror_trace(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32){
+ let idx=gid.x;
+ if idx>=min(mirror_count_u.w,min(lighting.flags.z,arrayLength(&mirror_queue))){return;}
+ let entry=mirror_queue[idx];let work_xy=vec2u(entry.x&0xfffu,(entry.x>>12u)&0xfffu);
+ if entry.x==0xffffffffu||any(work_xy>=frame.work.xy){return;}
+ let sub=(entry.x>>24u)&3u;let lobe=(entry.x>>26u)&1u;
+ let rough=bitcast<f32>(entry.z);let secondary=entry.w!=0u;
+ let px=refl_work_to_full_pixel(work_xy,sub);
+ let rz=textureLoad(final_depth,vec2i(px),0);
+ let geom=deferred_unpack_oct8((textureLoad(gbuf_rt2,vec2i(px),0).y>>8u)&0xffffu);
+ let world=sssr_unproject(vec3f(sssr_uv(vec2i(px)),rz),frame.inv_view_projection);
+ let rd=deferred_oct_decode(unpack2x16snorm(entry.y));let ro=world+geom*0.001;
+ let q=rfr_trace_with_alpha_candidate(ro,rd,0.0001,1e6,7u,0xffffffffu,false,false,false,lid,vec3u(0u));
+ var rgb=vec3f(0.0);var hitDist=0.0;var sky=false;var qualified=false;var hasValue=false;
+ if q.status==RFR_QUERY_MISS {
+   // The environment atlas excludes the finite solar source already handled
+   // by primary direct lighting. A geometry miss is the only true sky case.
+   rgb=sample_native_environment_atlas(env_spec,linear_sampler,rd,0.0);hitDist=-1.0;sky=true;qualified=true;hasValue=true;
+ }else if q.status==RFR_QUERY_HIT{
+   let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1e6),rd,q.barycentric,false,true);
+   if h.hit&&h.matSlot<shi_optics_count(){
+     let pos=ro+rd*h.hitT;let gn=select(h.worldGeomNormal,-h.worldGeomNormal,dot(h.worldGeomNormal,rd)>0.0);
+     let opt=shi_load_optics(h.matSlot);
+     var ns=select(gn,normalize(h.worldNormal),dot(h.worldNormal,gn)>0.0);var ngloss=ns;var closureFlags=0u;var kd=unpack4x8unorm(opt.surfaceMeta.x).rgb;var sp=unpack4x8unorm(opt.surfaceMeta.z);
+     rgb=wrf_unpack_rgb9e5(opt.surfaceMeta.y);hasValue=true;hitDist=h.hitT;
+     if lighting.cam_wrf.w>0.5{
+       let f=wrf_surface_face(pos,gn,h.ordinal);
+       if f!=0xffffffffu{
+         let w=WRF_SURFACE_OFF+f*9u;
+         ns=wrf_shading_normal(wrf_occ[w+1u]);ngloss=wrf_glossy_normal(wrf_occ[w+1u]);kd=wrf_unpack_rgb9e5(wrf_occ[w+6u]);sp=unpack4x8unorm(wrf_occ[w+7u]);closureFlags=wrf_occ[w+8u];
+         // Actual shared indirect radiance + real emissive, not a directional direct term captured for another view.
+         rgb=wrf_unpack_rgb9e5(wrf_occ[w+3u])+max(wrf_load_radiance(f)-wrf_unpack_rgb9e5(wrf_occ[WRF_DIRECT_OFF+f]),vec3f(0.0));
+         // A low-frequency surface sample is not an exact textured terminal hit.
+         qualified=wrf_surface_complete(f)&&((opt.surfaceMeta.w>>24u)==255u);
+       }
+     }
+     let receiver=WrfDirectReceiver(ns,gn,ngloss,-rd,kd,sp,closureFlags);
+     var pending=false;rgb+=wrf_grid_direct(pos,receiver,lid,&pending);if pending{qualified=false;}
+     let sun=lighting.sun_dir_active.xyz;
+     let nl=max(dot(ns,sun),0.0);
+     if lighting.sun_dir_active.w!=0.0&&dot(gn,sun)>0.0&&nl>0.0 {
+       let sh=rfr_trace_with_alpha_candidate(pos+gn*0.0005,sun,0.0001,1e6,3u,0xffffffffu,false,true,true,lid,vec3u(0u));
+       if sh.status==RFR_QUERY_MISS{
+         rgb+=lighting.sun_irr_exp.rgb*wrf_direct_response(receiver,sun,max(lighting.sun_dir_active.w,0.0));
+       }else if sh.status!=RFR_QUERY_HIT{qualified=false;}
+     }
+   }
+ }
+ let rad=max(sssr_to2020(rgb),vec3f(0.0));
+ if secondary{
+   let bank=(lighting.flags.x>>4u)&1u;let hw=refl_secondary_history_word(work_xy,bank);let mw=refl_secondary_history_meta_word(work_xy,bank);
+   if hw<arrayLength(&secondary_base)&&mw<arrayLength(&secondary_base){
+     secondary_base[hw]=refl_pack_rad_u32(rad*max(lighting.sun_irr_exp.w,1e-6),hasValue);
+     secondary_base[mw]=refl_secondary_meta_pack(select(0u,8u,qualified),sub,0x3fffu,refl_pack_hit_dist10(hitDist,sky),false);
+   }
+ }else{
+   textureStore(out_raw_rad,vec2i(work_xy),vec4u(refl_pack_rad_u32(rad,hasValue),0u,0u,0u));
+   let aux=refl_raw_aux_pack(sub,lobe,rough*rough<${REFL_MIRROR_EXACT_MAX_ALPHA},hitDist,sky,select(0.0,1.0,sky),hasValue,rough)|select(1u<<30u,0u,qualified);
+   textureStore(out_raw_aux,vec2i(work_xy),vec4u(aux,0u,0u,0u));
+ }
 }
 `;
 }
