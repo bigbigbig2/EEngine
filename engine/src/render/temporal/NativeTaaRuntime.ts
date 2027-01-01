@@ -2443,7 +2443,7 @@ fn main(
         let qp_uv = (vec2f(qp) + vec2f(0.5)) * inv_half;
         let prev_l_uv = qp_uv - block_motion;
         var lres = InstabilityLogResult(vec4f(encode_log_luma_u8(q_vals[qi]), 0.0, 0.0, 0.0), 0.0);
-        if (params.history_valid != 0u && inside_unit_uv(prev_l_uv) && block_shading < 0.25) {
+        if (motion_px < 0.20 && params.history_valid != 0u && inside_unit_uv(prev_l_uv) && block_shading < 0.25) {
           var conv_c = 0.0;
           if (static_blk) {
             conv_c = textureLoad(prev_convergence, clamp(qp * 2, vec2i(0), out_max_i), 0).x;
@@ -3176,6 +3176,13 @@ fn main(
                   }
                 } else {
                   fast_ok = prev_id_near == curr_id;
+                  if (fast_ok && params.has_previous_depth != 0u) {
+                    let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
+                    let z_tol = max(expected_view_z, 0.05) * select(0.025, 0.035, depth_flat);
+                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
+                      fast_ok = false;
+                    }
+                  }
                   var same_cross_checked = false;
                   var same_cross = true;
                   if (fast_ok && (!depth_flat || center_facts.z > 0.75)) {
@@ -3186,13 +3193,6 @@ fn main(
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
                     if (!depth_flat && !same_cross) {
-                      fast_ok = false;
-                    }
-                  }
-                  if (fast_ok && params.has_previous_depth != 0u) {
-                    let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
-                    let z_tol = max(expected_view_z, 0.05) * select(0.025, 0.035, depth_flat);
-                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
                       fast_ok = false;
                     }
                   }

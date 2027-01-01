@@ -1149,6 +1149,9 @@ export function createUberStandardMaterialBindings(
     readonly sin: number;
     readonly w0: number;
     readonly h0: number;
+    readonly base0: number;
+    readonly levels: number;
+    readonly linear: boolean;
   }
   let baseVtInfo: SlotVtInfo | null = null;
   const vtFeedbackSlots: NativeMaterialVtFeedbackSlot[] = [];
@@ -1266,7 +1269,7 @@ export function createUberStandardMaterialBindings(
       let shareFlags = isIdentityUv ? 8 : 0;
       const address = info.samplerClass & 15;
       if (roleIdx === 0) {
-        baseVtInfo = { uvSet, address, offset: [offX, offY], scale: [scX, scY], cos: rotCos, sin: rotSin, w0, h0 };
+        baseVtInfo = { uvSet, address, offset: [offX, offY], scale: [scX, scY], cos: rotCos, sin: rotSin, w0, h0, base0, levels, linear: vtLinear };
       } else if (
         baseVtInfo !== null &&
         (roleIdx === 1 || roleIdx === 2) &&
@@ -1282,6 +1285,9 @@ export function createUberStandardMaterialBindings(
         h0 === baseVtInfo.h0
       ) {
         shareFlags |= 1;
+        if (base0 === baseVtInfo.base0 && levels === baseVtInfo.levels && vtLinear === baseVtInfo.linear) {
+          shareFlags |= 2 | ((channel & 3) << 4);
+        }
       }
       refLowOrShare = shareFlags;
     } else if (decoded) {
@@ -1669,10 +1675,15 @@ ${postLines.join("\n")}
     let vt_linear = (flags & 8192u) != 0u;
     let vt_iso = coord.pmax <= coord.pmin * 1.2;
     let atlas_idx = (flags >> 4u) & 7u;
-    let pair = native_vt_resolve_pair(${vtTableVar}, material_base, slot_base + 10u, vt_linear, 8.0, coord, use_group, vt_grp);
-    value = uber_sample_vt_fetch(atlas_idx, vt_linear, vt_iso, pair.a, coord.dx, coord.dy);
-    if (pair.two_levels) {
-      value = mix(value, uber_sample_vt_fetch(atlas_idx, true, vt_iso, pair.b, coord.dx, coord.dy), pair.blend);
+    if (shared_follower && (share_bits & 2u) != 0u && (*vt_grp).generation != 0u && (*vt_grp).cached_aniso > 0.5) {
+      let a_shared = native_vt_extract_channel(*vt_grp, (share_bits >> 4u) & 3u);
+      value = uber_sample_vt_fetch(atlas_idx, vt_linear, vt_iso, a_shared, coord.dx, coord.dy);
+    } else {
+      let pair = native_vt_resolve_pair(${vtTableVar}, material_base, slot_base + 10u, vt_linear, 8.0, coord, use_group, vt_grp);
+      value = uber_sample_vt_fetch(atlas_idx, vt_linear, vt_iso, pair.a, coord.dx, coord.dy);
+      if (pair.two_levels) {
+        value = mix(value, uber_sample_vt_fetch(atlas_idx, true, vt_iso, pair.b, coord.dx, coord.dy), pair.blend);
+      }
     }`;
       const sampleBody = canResAny
         ? `  if (mode == 1u) {\n    ${resBranch}\n  } else {\n    ${vtBranch}\n  }`

@@ -685,7 +685,8 @@ export class OpaqueDeferredLightingPass {
             localContactShadows: false,
             hasRectAreaLights: hasRect,
             hasAuthoredRect,
-            hasPrevRectHdr: runSplitBoth
+            hasPrevRectHdr: runSplitBoth,
+            hasInd
           },
           {
             hasCoat: profile.hasCoat !== false,
@@ -752,7 +753,8 @@ export class OpaqueDeferredLightingPass {
               localContactShadows: true,
               hasRectAreaLights: hasRect,
               hasAuthoredRect,
-              hasPrevRectHdr: runSplitBoth
+              hasPrevRectHdr: runSplitBoth,
+              hasInd
             },
             {
               hasCoat: profile.hasCoat !== false,
@@ -810,9 +812,11 @@ export class OpaqueDeferredLightingPass {
     }
     this.destroyLocalExtResources();
     const tileCount = Math.max(2, Math.ceil(width / 8) * Math.ceil(height / 8));
-    // 3 compact indirect tile job queues (rect, punctual, ext) + optional 4th queue (ind), 16 B per tile per queue.
+    // 3 compact indirect tile job queues (rect, punctual, per-tile ext masks) + optional 4th queue (ind),
+    // followed by a 1D compacted extended-pixel coordinate list (1 u32/px worst-case) for 100%-lane ClusteredLocalExt.
     const queueCount = hasInd ? 4 : 3;
-    const tilesBytes = Math.max(64, tileCount * 16 * queueCount);
+    const pixelCount = Math.max(1, width * height);
+    const tilesBytes = Math.max(64, tileCount * 16 * queueCount + pixelCount * 4);
     this.localExtTilesBuffer = this.trackBuffer(
       this.device.createBuffer({
         label: "Opaque deferred/local sparse tile jobs",
@@ -1340,7 +1344,7 @@ export class OpaqueDeferredLightingPass {
     opts: LocalLightExtOptions,
     spec: Readonly<{ hasCoat: boolean; hasTranslucency: boolean; hasSlab2: boolean; hasThinFilm: boolean }>
   ): string {
-    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}/${Number(spec.hasCoat)}/${Number(spec.hasTranslucency)}/${Number(spec.hasSlab2)}/${Number(spec.hasThinFilm)}`;
+    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}/${Number(opts.hasInd === true)}/${Number(spec.hasCoat)}/${Number(spec.hasTranslucency)}/${Number(spec.hasSlab2)}/${Number(spec.hasThinFilm)}`;
   }
 
   private prepareLocalExt(
@@ -1717,27 +1721,28 @@ export class OpaqueDeferredLightingPass {
     this.destroyHalfGiEnvTargets(immediate);
   }
 
-  private ensureEnvExtJobsBuffer(groupsX: number, groupsY: number): GPUBuffer {
-    const bytes = Math.max(64, (4 + Math.max(1, groupsX * groupsY) * 3) * 4);
+  private ensureEnvExtJobsBuffer(width: number, height: number): GPUBuffer {
+    const pixelCount = Math.max(1, width * height);
+    const bytes = Math.max(64, (4 + pixelCount) * 4);
     if (
       this.envExtJobsBuffer === null ||
       this.envExtJobsBuffer.size < bytes ||
-      this.envExtJobsSize[0] !== groupsX ||
-      this.envExtJobsSize[1] !== groupsY
+      this.envExtJobsSize[0] !== width ||
+      this.envExtJobsSize[1] !== height
     ) {
       this.releaseTracked(this.envExtJobsBuffer);
       this.envExtJobsBuffer = this.trackBuffer(
         this.device.createBuffer({
-          label: "Opaque deferred/env-gi extended-closure tile jobs",
+          label: "Opaque deferred/env-gi extended-closure compacted pixel jobs",
           size: bytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
         }),
         bytes,
-        "Opaque deferred/env-gi extended-closure tile jobs",
+        "Opaque deferred/env-gi extended-closure compacted pixel jobs",
         "OpaqueDeferredLighting",
         "work-cache"
       );
-      this.envExtJobsSize = [groupsX, groupsY];
+      this.envExtJobsSize = [width, height];
       this.bindGroups.clear();
     }
     return this.envExtJobsBuffer;
@@ -2554,7 +2559,8 @@ export class OpaqueDeferredLightingPass {
               localContactShadows: localProfile.localContactShadows,
               hasRectAreaLights: hasRectLights,
               hasAuthoredRect,
-              hasPrevRectHdr: runSplitBoth
+              hasPrevRectHdr: runSplitBoth,
+              hasInd: hasIndLocal
             },
             {
               hasCoat: frame.hasCoat !== false && frame.profile.hasCoat !== false,
@@ -3384,7 +3390,7 @@ export class OpaqueDeferredLightingPass {
       compiledEnv.fastLayouts !== undefined &&
       compiledEnv.extLayouts !== undefined;
     if (canSplitEnv) {
-      const envExtBuf = this.ensureEnvExtJobsBuffer(groupsX, groupsY);
+      const envExtBuf = this.ensureEnvExtJobsBuffer(frame.width, frame.height);
       this.device.queue.writeBuffer(envExtBuf, 0, ENV_EXT_INDIRECT_RESET);
       const envTileActiveBuf =
         ranLocalPass && this.localTileActiveBuffer !== null && this.localExtSize[0] === frame.width && this.localExtSize[1] === frame.height

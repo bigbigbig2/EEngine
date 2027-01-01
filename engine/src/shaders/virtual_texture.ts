@@ -464,9 +464,9 @@ fn native_vt_physical_fast(atlas: texture_2d_array<f32>, filtering: sampler,
   var pdx = dx * grad_scale;
   var pdy = dy * grad_scale;
   let max_grad = ${15.0 / VT_ATLAS_SIZE};
-  let gmax = max(length(pdx), length(pdy));
-  if (gmax > max_grad) {
-    let clamp_s = max_grad / gmax;
+  let gmax2 = max(dot(pdx, pdx), dot(pdy, pdy));
+  if (gmax2 > max_grad * max_grad) {
+    let clamp_s = max_grad * inverseSqrt(gmax2);
     pdx *= clamp_s;
     pdy *= clamp_s;
   }
@@ -1010,6 +1010,9 @@ ${trackGiMaterialValidity ? "  native_gi_material_valid = native_gi_material_val
 ${trackGiMaterialValidity ? "    native_gi_material_valid = native_gi_material_valid && b.generation != 0u;\n" : ""}${diagnostic ? "    if (capture) { native_vt_debug_value = native_vt_debug_hit(level_a, lambda, a, b, blend); }\n" : ""}    if (a.page == b.page && a.level == b.level) {
       two_levels = false;
     }
+  }
+  if (use_group) {
+    (*grp).cached_aniso = select(-1.0, 1.0, !two_levels && ${diagnostic ? "false" : "true"});
   }
   return NativeVtPair(a, b, blend, two_levels);
 }

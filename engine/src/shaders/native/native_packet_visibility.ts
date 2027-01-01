@@ -1003,11 +1003,16 @@ fn native_visibility_fragment(
       needsTangent
         ? `let uv0_dx = dpdx(fragment.uv0);
     let uv0_dy = dpdy(fragment.uv0);
-    let fallback_t = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
-    var unflipped_tangent = fallback_t;
+    var unflipped_tangent = vec3f(1.0, 0.0, 0.0);
     var tangent_w = 1.0;
     if (abs(fragment.tangent.w) >= 0.5) {
-      unflipped_tangent = native_safe_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback_t);
+      let t_ortho = fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz);
+      let t_len2 = dot(t_ortho, t_ortho);
+      if (t_len2 > 1.0e-12) {
+        unflipped_tangent = t_ortho * inverseSqrt(t_len2);
+      } else {
+        unflipped_tangent = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+      }
       tangent_w = fragment.tangent.w;
     } else {
       let implicit_t = frame_implicit_tangent_from_edges_v5(pos_dx, pos_dy, uv0_dx, uv0_dy, unflipped);

@@ -1434,7 +1434,7 @@ fn pre_alloc_extended_tiles(
     if (!skip_mrt && !(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
       let inst_slot = vis.x;
       if (inst_slot < arrayLength(&frame_instances)) {
-        let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+        let mat_slot = frame_instances[inst_slot].material_and_bin & 0xffffu;
         if (mat_slot < arrayLength(&raster_directory)) {
           let rdir = raster_directory[mat_slot];
           let rflags = rdir.z;
@@ -1557,7 +1557,9 @@ fn pre_alloc_extended_tiles(
           if (eff_c2 != 0u) {
             atomicAdd(&ctrl[17u], eff_c2);
           }
-          atomicMax(&ctrl[15u], 1u);
+          if (atomicLoad(&ctrl[15u]) == 0u) {
+            atomicMax(&ctrl[15u], 1u);
+          }
           let w_slot = atomicAdd(&ctrl[3u], 1u);
           if (w_slot < tile_cap) {
             let wt_base = atomicLoad(&ctrl[7u]);
@@ -1732,18 +1734,9 @@ fn pre_alloc_extended_tiles(
   let final_eon = (settings.tiles_y & 0x80000000u) != 0u;
   let slab_enabled = (settings.tiles_y & 0x40000000u) == 0u;
   let emissive_enabled = (settings.tiles_y & 0x20000000u) == 0u;
+  // WGSL §13.3.1 zero-initializes all var<workgroup> atomics/scalars before invocation entry;
+  // skipping the redundant zero-clear + Barrier #1 lets all 64 lanes issue visibility DRAM fetches at cycle 0.
   let tiles_y = settings.tiles_y & 0x1fffffffu;
-  if (lane == 0u) {
-    wg_alloc_ok = 0u;
-    if (slab_enabled) {
-      atomicStore(&wg_m1_lo, 0u);
-      atomicStore(&wg_m1_hi, 0u);
-      atomicStore(&wg_m2_lo, 0u);
-      atomicStore(&wg_m2_hi, 0u);
-      atomicStore(&wg_tflags, 0u);
-    }
-  }
-  workgroupBarrier();
 
   let pixel = group.xy * 8u + lid.xy;
   let meta0 = pool[0u];
@@ -1762,7 +1755,7 @@ fn pre_alloc_extended_tiles(
     if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
       let inst_slot = vis.x;
       if (inst_slot < arrayLength(&frame_instances)) {
-        let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+        let mat_slot = frame_instances[inst_slot].material_and_bin & 0xffffu;
         if (mat_slot < arrayLength(&raster_directory)) {
           let rdir = raster_directory[mat_slot];
           let rflags = rdir.z;
@@ -1881,7 +1874,9 @@ fn pre_alloc_extended_tiles(
           if (eff_c2 != 0u) {
             atomicAdd(&ctrl[17u], eff_c2);
           }
-          atomicMax(&ctrl[15u], 1u);
+          if (atomicLoad(&ctrl[15u]) == 0u) {
+            atomicMax(&ctrl[15u], 1u);
+          }
           let w_slot = atomicAdd(&ctrl[3u], 1u);
           if (w_slot < tile_cap) {
             let wt_base = atomicLoad(&ctrl[7u]);
@@ -1979,7 +1974,7 @@ fn materialize_const_ext_wave(
   if (inst_slot >= arrayLength(&frame_instances)) {
     return;
   }
-  let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+  let mat_slot = frame_instances[inst_slot].material_and_bin & 0xffffu;
   if (mat_slot >= arrayLength(&raster_directory)) {
     return;
   }
@@ -2517,7 +2512,7 @@ fn wm_pixel_bin(pixel: vec2u) -> u32 {
   if (inst_slot >= arrayLength(&frame_instances)) {
     return 0xffffffffu;
   }
-  let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+  let mat_slot = frame_instances[inst_slot].material_and_bin & 0xffffu;
   if (mat_slot >= native_material_count()) {
     return 0xffffffffu;
   }

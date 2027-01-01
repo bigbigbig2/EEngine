@@ -102,6 +102,41 @@ fn authored_independent_fast_asin(x: f32) -> f32 {
   let asin_ax = 1.5707963 - acos_ax;
   return select(asin_ax, -asin_ax, x < 0.0);
 }
+fn authored_independent_specular_a2_h(
+  kind: u32,
+  glossy: vec3f,
+  a2: f32,
+  nGlossy: vec3f,
+  nv: f32,
+  lv_coeff: f32,
+  h: vec3f,
+  nl: f32
+) -> vec3f {
+  let nh = max(dot(nGlossy, h), 0.0);
+  if (nh <= 0.0) {
+    return vec3f(0.0);
+  }
+  let nh2 = min(nh * nh, 1.0);
+  // Evaluate the tangent norm directly, avoiding catastrophic cancellation
+  // of 1-NoH^2 at the true narrow authored .1-roughness highlight.
+  let tangent = h - nGlossy * nh;
+  let tangential2 = dot(tangent, tangent);
+  let inv_pi = 0.31830988618379067;
+  if (kind == 1u) {
+    let denom = tangential2 + a2 * nh2;
+    let ll_coeff = sqrt(fma(nl * nl, 1.0 - a2, a2));
+    // Fused Smith-GGX D * (0.25 * G / nv): 1 reciprocal instead of 2 divisions.
+    let d_g_over_4nv = (0.5 * a2 * inv_pi * nl) / max((denom * denom) * max(nl * lv_coeff + nv * ll_coeff, 1.0e-8), 1.0e-30);
+    return glossy * d_g_over_4nv;
+  }
+  let nh2_a2 = nh2 * a2;
+  let exp_arg = tangential2 / nh2_a2;
+  if (exp_arg > 18.0) {
+    return vec3f(0.0);
+  }
+  let g_denom = 1.0 + lv_coeff + authored_independent_lambda_beckmann(a2, nl);
+  return glossy * ((0.25 * exp(-exp_arg) * inv_pi) / max(nh2_a2 * nh2 * nv * g_denom, 1.0e-30));
+}
 fn authored_independent_specular_a2_fast(
   kind: u32,
   glossy: vec3f,
@@ -119,32 +154,7 @@ fn authored_independent_specular_a2_fast(
     return vec3f(0.0);
   }
   let h = hv * inverseSqrt(h2);
-  let nh = max(dot(nGlossy, h), 0.0);
-  if (nh <= 0.0) {
-    return vec3f(0.0);
-  }
-  let nh2 = min(nh * nh, 1.0);
-  // Evaluate the tangent norm directly, avoiding catastrophic cancellation
-  // of 1-NoH^2 at the true narrow authored .1-roughness highlight.
-  let tangent = h - nGlossy * nh;
-  let tangential2 = dot(tangent, tangent);
-  let inv_pi = 0.31830988618379067;
-  if (kind == 1u) {
-    let denom = tangential2 + a2 * nh2;
-    let distribution = a2 * inv_pi / (denom * denom);
-    let ll_coeff = sqrt(fma(nl * nl, 1.0 - a2, a2));
-    // Exact Smith-GGX identity: 0.25 * G / nv == 0.5 * nl / (nl * lv_coeff + nv * ll_coeff).
-    let g_over_4nv = (0.5 * nl) / max(nl * lv_coeff + nv * ll_coeff, 1.0e-8);
-    return glossy * (distribution * g_over_4nv);
-  }
-  let nh2_a2 = nh2 * a2;
-  let exp_arg = tangential2 / nh2_a2;
-  if (exp_arg > 18.0) {
-    return vec3f(0.0);
-  }
-  let distribution = exp(-exp_arg) * inv_pi / (nh2_a2 * nh2);
-  let g = 1.0 / (1.0 + authored_independent_lambda_beckmann(a2, nv) + authored_independent_lambda_beckmann(a2, nl));
-  return glossy * (0.25 * distribution * g / nv);
+  return authored_independent_specular_a2_h(kind, glossy, a2, nGlossy, nv, lv_coeff, h, nl);
 }
 fn authored_independent_specular_a2(
   kind: u32,
@@ -159,7 +169,12 @@ fn authored_independent_specular_a2(
   if (!any(glossy > vec3f(1.0e-5)) || (kind != 1u && kind != 2u) || nv <= 0.0 || nl <= 0.0 || a2 <= 2e-10) {
     return vec3f(0.0);
   }
-  let lv_coeff = select(0.0, sqrt(fma(nv * nv, 1.0 - a2, a2)), kind == 1u);
+  var lv_coeff = 0.0;
+  if (kind == 1u) {
+    lv_coeff = sqrt(fma(nv * nv, 1.0 - a2, a2));
+  } else {
+    lv_coeff = authored_independent_lambda_beckmann(a2, nv);
+  }
   return authored_independent_specular_a2_fast(kind, glossy, a2, nGlossy, nv, lv_coeff, v, l, nl);
 }
 fn authored_independent_directional(kind:u32,diffuse:vec3f,glossy:vec3f,roughness:f32,
@@ -198,7 +213,14 @@ fn authored_ind_prepare_pixel(
   let nv = dot(nGlossy, v);
   let d_view = dot(nDiffuse, v) > 0.0;
   let has_glossy = any(glossy > vec3f(1.0e-5)) && (kind == 1u || kind == 2u) && nv > 0.0 && base_a2 > 2.0e-10;
-  let lv_coeff = select(0.0, sqrt(fma(nv * nv, 1.0 - base_a2, base_a2)), has_glossy && kind == 1u);
+  var lv_coeff = 0.0;
+  if (has_glossy) {
+    if (kind == 1u) {
+      lv_coeff = sqrt(fma(nv * nv, 1.0 - base_a2, base_a2));
+    } else {
+      lv_coeff = authored_independent_lambda_beckmann(base_a2, nv);
+    }
+  }
   let r_vec = select(nGlossy, reflect(-v, nGlossy), has_glossy);
   let flags = select(0u, 1u, d_view) | select(0u, 2u, has_glossy);
   return AuthoredIndPixelCtx(diffuse * 0.31830988618379067, base_alpha, glossy, base_a2, r_vec, nv, lv_coeff, flags);
@@ -244,6 +266,8 @@ fn authored_independent_directional_disk_ctx(
   var lSpec = lCentre;
   var nlSpec = nl;
   var mrpNorm = 1.0;
+  var hSpec = vec3f(0.0);
+  var hasHSpec = false;
   if (mrpT > 1.0e-4) {
     let sinR = authored_independent_fast_sin(radius * mrpT);
     let c2r = max(dot(lCentre, ctx.r_vec), 0.0) * ctx.r_vec - lCentre;
@@ -256,14 +280,29 @@ fn authored_independent_directional_disk_ctx(
       nlSpec = dot(nGlossy, lSpec);
     }
     let hs = lSpec + v;
-    let voH = saturate(dot(v, hs * inverseSqrt(max(dot(hs, hs), 1.0e-12))));
+    hSpec = hs * inverseSqrt(max(dot(hs, hs), 1.0e-12));
+    hasHSpec = true;
+    let voH = saturate(dot(v, hSpec));
     mrpNorm = ctx.base_a2 / max(ctx.base_a2 + mrpT * (rhoH * rhoH) / max(voH, 0.05), 1.0e-8);
   }
   if (nlSpec > 0.0) {
     let effA2 = clamp(ctx.base_a2 + (1.0 - mrpT) * 0.0625 * radius * radius, 1.0e-8, 1.0);
-    let lv_eff = select(0.0, select(sqrt(fma(ctx.nv * ctx.nv, 1.0 - effA2, effA2)), ctx.lv_coeff, effA2 == ctx.base_a2), kind == 1u);
+    var lv_eff = ctx.lv_coeff;
+    if (effA2 != ctx.base_a2) {
+      if (kind == 1u) {
+        lv_eff = sqrt(fma(ctx.nv * ctx.nv, 1.0 - effA2, effA2));
+      } else {
+        lv_eff = authored_independent_lambda_beckmann(effA2, ctx.nv);
+      }
+    }
     let horizonVis = select(smoothstep(-sr, sr, nl), 1.0, nl >= sr);
-    sum += authored_independent_specular_a2_fast(kind, ctx.glossy, effA2, nGlossy, ctx.nv, lv_eff, v, lSpec, nlSpec) * (mrpNorm * horizonVis);
+    var spec_val: vec3f;
+    if (hasHSpec) {
+      spec_val = authored_independent_specular_a2_h(kind, ctx.glossy, effA2, nGlossy, ctx.nv, lv_eff, hSpec, nlSpec);
+    } else {
+      spec_val = authored_independent_specular_a2_fast(kind, ctx.glossy, effA2, nGlossy, ctx.nv, lv_eff, v, lSpec, nlSpec);
+    }
+    sum += spec_val * (mrpNorm * horizonVis);
   }
   return sum;
 }

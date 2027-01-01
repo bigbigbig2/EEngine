@@ -3677,8 +3677,9 @@ export class ViewGeometryExecution {
               }
               fastColorAttachments.push({
                 view: scheme2b.mrt.rt3AuxView,
-                loadOp: "load",
-                storeOp: "store"
+                loadOp: clearRt2Now ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
               });
             }
             const fastPass = beginNativeRenderPass(encoder, 364, {

@@ -121,7 +121,7 @@ fn winner_bin(pixel: vec2u, key: vec2u) -> vec2u {
     return vec2u(0xffffffffu, 1u);
   }
   let instance_slot = decoded.instance_slot;
-  let material_slot = hot_instance_material(instances[instance_slot]);
+  let material_slot = instances[instance_slot].material_and_bin & 0xffffu;
   if (material_slot >= native_material_count()) {
     return vec2u(0xffffffffu, 1u);
   }

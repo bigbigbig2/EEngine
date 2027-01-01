@@ -868,12 +868,16 @@ fn main(
  * Zero-barrier `6x6` LDS (`288 B`) depth+normal bilateral upsampler emitted into `OpaqueDeferredLightingPass`
  * Pass 2B when AO is enabled (`0` VBAO ALU, `0` extra barriers, `0` VGPR bloat over `ao=0`).
  */
-export function inlineVbaoPass2BWgsl(halfTexBinding: number): string {
+export function inlineVbaoPass2BWgsl(halfTexBinding: number, directLoad = false): string {
   return /* wgsl */ `
-@group(0) @binding(${halfTexBinding}) var vbao_half_in: texture_2d<u32>;
+@group(0) @binding(${halfTexBinding}) var vbao_half_in: texture_2d<u32>;${
+    directLoad
+      ? ""
+      : `
 
 // 288 B (6x6 x 8 B) half-res VBAO tile preloaded inside Pass 2B's existing lid < 36u block.
-var<workgroup> wg_vbao_half: array<vec2u, 36>;
+var<workgroup> wg_vbao_half: array<vec2u, 36>;`
+  }
 
 struct InlineVbaoSample {
   vis: f32,
@@ -895,9 +899,14 @@ fn vbao_upsample_half(
   // Align bilinear sample grid with 2x2 checkerboard sample center (2*id + cb) when !revert_fixes.
   let f = select((vec2f(pixel) - vec2f(cb)) * 0.5, vec2f(pixel) * 0.5, revert_fixes);
   let b0 = vec2i(floor(f));
-  let frac = clamp(f - vec2f(b0), vec2f(0.0), vec2f(1.0));
+  let frac = clamp(f - vec2f(b0), vec2f(0.0), vec2f(1.0));${
+    directLoad
+      ? `
+  let v_half_hi = vec2i(textureDimensions(vbao_half_in)) - vec2i(1);`
+      : `
   let wg_half_origin = vec2i((pixel - local_xy) >> vec2u(1u)) - vec2i(1);
-  let lb = b0 - wg_half_origin;
+  let lb = b0 - wg_half_origin;`
+  }
 
   let inv_z_tol = 1.0 / max(0.10, 0.085 * view_depth);
   let c_oct = deferred_oct_encode(world_normal);
@@ -910,9 +919,14 @@ fn vbao_upsample_half(
   for (var dy = 0i; dy < 2i; dy++) {
     let wy = select(1.0 - frac.y, frac.y, dy == 1i);
     for (var dx = 0i; dx < 2i; dx++) {
-      let wx = select(1.0 - frac.x, frac.x, dx == 1i);
+      let wx = select(1.0 - frac.x, frac.x, dx == 1i);${
+        directLoad
+          ? `
+      let pkt = textureLoad(vbao_half_in, clamp(b0 + vec2i(dx, dy), vec2i(0), v_half_hi), 0).xy;`
+          : `
       let lc = clamp(lb + vec2i(dx, dy), vec2i(0), vec2i(5));
-      let pkt = wg_vbao_half[u32(lc.y) * 6u + u32(lc.x)];
+      let pkt = wg_vbao_half[u32(lc.y) * 6u + u32(lc.x)];`
+      }
       let hz = unpack2x16float(pkt.y).y;
       if (hz <= 1.0e-4) {
         continue;

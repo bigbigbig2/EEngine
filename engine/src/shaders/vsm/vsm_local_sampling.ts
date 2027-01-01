@@ -292,9 +292,12 @@ struct CachedFaceProj {
   atlas_rect: vec4f,
 }
 
-const MAX_LDS_FACES: u32 = 48u;
+// Compact 24-face LDS cache (2.3 KiB, total LDS ~3.4 KiB <= 4 KiB -> 100% TU117 occupancy on Atrium
+// while eliminating global 24-word face reloads across shadowed lights on Classroom).
+const MAX_LDS_FACES: u32 = 24u;
 var<workgroup> wg_hdr: array<LocalVsmLightHeader, 16>;
-var<workgroup> wg_faces: array<CachedFaceProj, 48>;
+var<workgroup> wg_light_pos: array<vec4f, 16>; // xyz = light pos, w = cull_r^2
+var<workgroup> wg_faces: array<CachedFaceProj, 24>;
 var<workgroup> wg_light_count: u32;
 var<workgroup> wg_face_count: u32;
 var<workgroup> wg_rz: array<f32, 64>;
@@ -474,7 +477,14 @@ fn main(
     return;
   }
   if (lid < light_count) {
-    wg_hdr[lid] = local_shadow_read_header(lid);
+    let hdr = local_shadow_read_header(lid);
+    wg_hdr[lid] = hdr;
+    let light_type = (hdr.info.w >> 8u) & 0xffu;
+    let far_d = max(hdr.params.y, 0.1);
+    let light_radius = max(hdr.params.z, 0.02);
+    let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
+    let lpos = select(vec3f(0.0), local_shadow_face_light_pos(hdr.info.x).xyz, hdr.info.y > 0u);
+    wg_light_pos[lid] = vec4f(lpos, cull_r * cull_r);
   }
   if (lid < face_count_lds) {
     wg_faces[lid] = load_face_from_dir(lid);
@@ -514,7 +524,8 @@ fn main(
   }
   workgroupBarrier();
 
-  // Stage 3: Per-tile sphere + shadow-frustum culling across all lights in parallel.
+  // Stage 3: Per-tile sphere + lazy shadow-frustum culling across all lights in parallel
+  // (0 face-matrix reads for out-of-range lights; drops 4.6 KiB wg_faces LDS bloat for 100% TU117 occupancy).
   if (lid < light_count) {
     let c0 = wg_corner[0];
     let hdr = wg_hdr[lid];
@@ -526,18 +537,12 @@ fn main(
         tmin = min(tmin, ck);
         tmax = max(tmax, ck);
       }
-      let first_face = hdr.info.x;
-      let face_count = hdr.info.y;
-      let light_type = (hdr.info.w >> 8u) & 0xffu;
-      let far_d = max(hdr.params.y, 0.1);
-      let light_radius = max(hdr.params.z, 0.02);
-      let fp_cull = get_face(first_face, face_count_lds);
-      let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
-      let cl_p = clamp(fp_cull.light_pos_tan.xyz, tmin, tmax);
-      let td = cl_p - fp_cull.light_pos_tan.xyz;
-      var alive = dot(td, td) < cull_r * cull_r;
-      if (alive && face_count == 1u) {
-        alive = tile_intersects_face_frustum(fp_cull);
+      let lpos_r2 = wg_light_pos[lid];
+      let cl_p = clamp(lpos_r2.xyz, tmin, tmax);
+      let td = cl_p - lpos_r2.xyz;
+      var alive = dot(td, td) < lpos_r2.w;
+      if (alive && hdr.info.y == 1u) {
+        alive = tile_intersects_face_frustum(get_face(hdr.info.x, face_count_lds));
       }
       if (alive) {
         atomicOr(&wg_tile_light_mask, 1u << lid);
@@ -586,7 +591,7 @@ fn main(
         let far_d = max(hdr.params.y, 0.1);
         let light_radius = max(hdr.params.z, 0.02);
         let bias_scale = max(hdr.params.w, 1.0);
-        let fp_cull = get_face(first_face, face_count_lds);
+        let light_pos_cull = wg_light_pos[li].xyz;
         var vis = 1.0;
 
         if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
@@ -614,15 +619,16 @@ fn main(
               vis = vis_sum / w_sum;
             }
           } else {
-            let to_l = fp_cull.light_pos_tan.xyz - world_pos;
+            let to_l = light_pos_cull - world_pos;
             let d2 = dot(to_l, to_l);
             if (d2 < far_d * far_d) {
               let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
+              let fp_cull = get_face(first_face, face_count_lds);
               vis = sample_cached_face(fp_cull, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
             }
           }
         } else {
-          let to_l = fp_cull.light_pos_tan.xyz - world_pos;
+          let to_l = light_pos_cull - world_pos;
           let d2 = dot(to_l, to_l);
           if (d2 < far_d * far_d) {
             let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
