@@ -79,7 +79,7 @@ fn refl_raw_aux_cb_skip(a: u32) -> bool { return (a & REFL_RAW_AUX_CB_SKIP_BIT) 
  * Pass R1: Unified Half-Res Hi-Z + WorldRadianceField DDA Reflection Tracer (`@workgroup_size(8, 8)`).
  * Storage buffer count: 6 (4 in Group 0 + 2 in Group 1 <= 8 WebGPU Core limit).
  */
-export function reflUnifiedTraceHizWrfWgsl(): string {
+export function reflUnifiedTraceHizWrfWgsl(_useSubgroups = false): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
@@ -331,11 +331,6 @@ fn refl_trace_hiz_wrf(
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  if (lid == 0u) {
-    atomicStore(&wg_mirror_count, 0u);
-  }
-  workgroupBarrier();
-
   let work_dims = frame.work.xy;
   var work_xy = gid.xy;
   var sparse_valid = true;
@@ -589,7 +584,6 @@ fn refl_trace_hiz_wrf(
   if (push_mirror) {
     let dst = wg_mirror_base + mirror_slot_local;
     if (dst < lighting.flags.z && dst < arrayLength(&mirror_queue)) {
-      // Pack 12-bit work_x, 12-bit work_y, 2-bit sub, 1-bit lobe, 5-bit rough into entry.x (supports up to 4095x4095 work grid).
       let packed_xy = (work_xy.x & 0xfffu) | ((work_xy.y & 0xfffu) << 12u) | ((mirror_meta_hi & 0xffu) << 24u);
       let packed_dir = pack2x16snorm(deferred_oct_encode(mirror_dir));
       mirror_queue[dst] = vec2u(packed_xy, packed_dir);

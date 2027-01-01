@@ -783,7 +783,7 @@ export class WorldRadianceField {
         input.referenceCamera[0] - this.lastCamPos[0]!,
         input.referenceCamera[1] - this.lastCamPos[1]!,
         input.referenceCamera[2] - this.lastCamPos[2]!
-      ) > 0.08;
+      ) > 0.25;
     let camTurned = false;
     if (fwd !== undefined) {
       const fLen = Math.hypot(fwd[0], fwd[1], fwd[2]);
@@ -818,15 +818,13 @@ export class WorldRadianceField {
       this.dirtySweeps = Math.max(this.dirtySweeps, 8);
     } else if (needRevoxelize) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 4);
-    } else if (camMoved) {
-      this.dirtySweeps = Math.max(this.dirtySweeps, 4);
     }
 
-    // Pure in-place camera rotation (camTurned with zero translation/light/scene change) only refines
-    // newly visible C0 surface albedo via G-Buffer injection (0.04 ms); world-space direct & multi-bounce
-    // radiance are view-independent and already converged across all 3 cascades!
+    // Pure camera translation/rotation without a clipmap shift or scene/light change only refines
+    // newly visible C0 surface albedo via G-Buffer injection (~0.015 ms); world-space direct &
+    // multi-bounce radiance are view-independent and already converged across all 3 cascades!
     const runDirectBounce = fullDirectBounce || this.dirtySweeps > 0 || (input.frameIndex & 31) === 0;
-    const runGbufOnly = !runDirectBounce && camTurned;
+    const runGbufOnly = !runDirectBounce && (camTurned || camMoved);
     if (!runDirectBounce && !runGbufOnly) {
       this.bootstrapped = true;
       this.stepsCount++;

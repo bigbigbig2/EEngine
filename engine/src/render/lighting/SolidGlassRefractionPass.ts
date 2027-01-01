@@ -101,6 +101,7 @@ export class SolidGlassRefractionPass {
   private paramsBuf: GPUBuffer | null = null;
   private indirectArgsBuf: GPUBuffer | null = null;
   private linearSampler: GPUSampler | null = null;
+  private pointSampler: GPUSampler | null = null;
   private dummyOpticsBuf: GPUBuffer | null = null;
   private dummySkyTex: GPUTexture | null = null;
   private dummySkyView: GPUTextureView | null = null;
@@ -204,6 +205,13 @@ export class SolidGlassRefractionPass {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge"
     });
+    this.pointSampler = this.device.createSampler({
+      label: "UnifiedGlassWater/point",
+      minFilter: "nearest",
+      magFilter: "nearest",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
     this.dummyOpticsBuf = this.trackBuffer(
       this.device.createBuffer({
         label: "UnifiedGlassWater/dummyOptics",
@@ -304,7 +312,8 @@ export class SolidGlassRefractionPass {
         { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
         { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } },
         { binding: 3, visibility: COMPUTE, buffer: { type: "storage" } },
-        { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+        { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+        { binding: 5, visibility: COMPUTE, sampler: { type: "non-filtering" } }
       ]
     });
     const scatterLayout = this.device.createBindGroupLayout({
@@ -515,7 +524,8 @@ export class SolidGlassRefractionPass {
         { binding: 1, resource: glassDepthView },
         { binding: 2, resource: { buffer: input.activeTilesBuffer } },
         { binding: 3, resource: { buffer: this.indirectArgsBuf! } },
-        { binding: 4, resource: clearStandaloneVm ? vmOutView : this.dummyVmotionOutView! }
+        { binding: 4, resource: clearStandaloneVm ? vmOutView : this.dummyVmotionOutView! },
+        { binding: 5, resource: this.pointSampler! }
       ]
     });
 
@@ -572,7 +582,7 @@ export class SolidGlassRefractionPass {
     });
     shadePass.setPipeline(aux.compactPipeline);
     shadePass.setBindGroup(0, compactBg);
-    shadePass.dispatchWorkgroups(Math.ceil(input.width / 8), Math.ceil(input.height / 8));
+    shadePass.dispatchWorkgroups(Math.ceil(input.width / 16), Math.ceil(input.height / 16));
     shadePass.setPipeline(shade.pipeline);
     shadePass.setBindGroup(0, shadeG0);
     shadePass.setBindGroup(1, shadeG1);

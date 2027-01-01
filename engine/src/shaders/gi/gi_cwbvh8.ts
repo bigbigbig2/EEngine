@@ -7609,6 +7609,7 @@ fn shi_tr_valid(ord: u32) -> bool {
 }
 
 var<workgroup> wg_mrr_stack: array<u32, ${wgSize * effectiveStackDepth}>;
+var<workgroup> wg_mrr_stack_t: array<f32, ${wgSize * effectiveStackDepth}>;
 var<workgroup> wg_mrr_ctx: array<u32, ${wgSize * 2}>;
 
 fn mrr_box_span(originInv: vec3f, invDir: vec3f, low: vec3f, high: vec3f, tMin: f32, tMax: f32) -> vec2f {
@@ -7751,8 +7752,8 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
                     if (max(instExt.x, max(instExt.y, instExt.z)) <= worldBox.x * 0.42) {
                       let lodT = max(tMin, worldBox.x);
                       if (lodT < bestT) {
-                        let tSlab0 = (topN.low - rayOrigin) * worldInvDir;
-                        let tSlab1 = (topN.high - rayOrigin) * worldInvDir;
+                        let tSlab0 = topN.low * worldInvDir - worldOriginInv;
+                        let tSlab1 = topN.high * worldInvDir - worldOriginInv;
                         let tMin3 = min(tSlab0, tSlab1);
                         let slabAxis = select(select(2u, 1u, tMin3.y >= tMin3.x && tMin3.y >= tMin3.z), 0u, tMin3.x >= tMin3.y && tMin3.x >= tMin3.z);
                         let slabNeg = select(0u, 1u, rayDir[slabAxis] > 0.0);
@@ -7794,23 +7795,21 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
             }
           }
         } else {
-          let topOcc = shi_core_meta[shi_core_cfg.offsets0.x + tlasNode * 8u + 7u];
-          if ((topOcc & 1u) != 0u) {
-            let li = tlasNode * 2u;
-            let ri = li + 1u;
-            let ls = mrr_top_span(worldOriginInv, worldInvDir, tMin, bestT, li);
-            let rs = mrr_top_span(worldOriginInv, worldInvDir, tMin, bestT, ri);
-            let hl = ls.x <= ls.y;
-            let hr = rs.x <= rs.y;
-            if (hl && hr) {
-              tlasBitstack = (tlasBitstack << 1u) | 1u;
-              tlasNode = select(ri, li, ls.x <= rs.x);
-              descend = true;
-            } else if (hl || hr) {
-              tlasBitstack = tlasBitstack << 1u;
-              tlasNode = select(ri, li, hl);
-              descend = true;
-            }
+          // Root and every descended/sibling TLAS internal node already passed (occupied & 1u) != 0u in parent.
+          let li = tlasNode * 2u;
+          let ri = li + 1u;
+          let ls = mrr_top_span(worldOriginInv, worldInvDir, tMin, bestT, li);
+          let rs = mrr_top_span(worldOriginInv, worldInvDir, tMin, bestT, ri);
+          let hl = ls.x <= ls.y;
+          let hr = rs.x <= rs.y;
+          if (hl && hr) {
+            tlasBitstack = (tlasBitstack << 1u) | 1u;
+            tlasNode = select(ri, li, ls.x <= rs.x);
+            descend = true;
+          } else if (hl || hr) {
+            tlasBitstack = tlasBitstack << 1u;
+            tlasNode = select(ri, li, hl);
+            descend = true;
           }
         }
         if (!descend) {
@@ -7839,6 +7838,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         let subRoot = leaf.triCount & 0x00ffffffu;
         if (nodeGroup >= 0x01000000u && sp < ${effectiveStackDepth}u) {
           wg_mrr_stack[sp * ${wgSize}u + lid] = nodeGroup;
+          wg_mrr_stack_t[sp * ${wgSize}u + lid] = nodeGroupNearT;
           sp += 1u;
           nodeGroup = 0u;
         }
@@ -7946,6 +7946,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       let remN = nMask & ~(1u << nb);
       if (remN != 0u && sp < ${effectiveStackDepth}u) {
         wg_mrr_stack[sp * ${wgSize}u + lid] = baseN | (remN << 24u);
+        wg_mrr_stack_t[sp * ${wgSize}u + lid] = nodeGroupNearT;
         sp += 1u;
       }
       let curNode = baseN + nb;
@@ -7977,6 +7978,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       let negZ = adjStep.z < 0.0;
       var hitPacked = 0u;
       var nearChildT = 3.0e38;
+      var remChildT = 3.0e38;
       var curFar = bestT;
       let qx_v = shi_cwbvh8_nodes[curNode].q_x;
       let qy_v = shi_cwbvh8_nodes[curNode].q_y;
@@ -8023,8 +8025,11 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
               if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
                 hitPacked |= (1u << off);
                 if (tn < nearChildT) {
+                  remChildT = min(remChildT, nearChildT);
                   nearChildT = tn;
                   hitPacked = (hitPacked & 0x0000ffffu) | (off << 16u);
+                } else {
+                  remChildT = min(remChildT, tn);
                 }
               } else {
                 ${coneClusterLodMinT > 0 ? /* wgsl */ `
@@ -8061,6 +8066,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         let rem = hitIntMask & ~(1u << bestBit);
         if (rem != 0u && sp < ${effectiveStackDepth}u) {
           wg_mrr_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
+          wg_mrr_stack_t[sp * ${wgSize}u + lid] = remChildT;
           sp += 1u;
         }
         nodeGroup = childBase | (1u << (24u + bestBit));
@@ -8072,7 +8078,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
     } else if (sp > 0u) {
       sp -= 1u;
       nodeGroup = wg_mrr_stack[sp * ${wgSize}u + lid];
-      nodeGroupNearT = bMinT;
+      nodeGroupNearT = wg_mrr_stack_t[sp * ${wgSize}u + lid];
     } else {
       inBlas = false;
       runLoop = mrr_tlas_ascend(lid);

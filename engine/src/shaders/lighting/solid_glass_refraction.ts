@@ -140,30 +140,42 @@ ${SOLID_GLASS_PARAMS_STRUCT_WGSL}
 @group(0) @binding(2) var<storage, read_write> active_tiles: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> glass_indirect: array<atomic<u32>>;
 @group(0) @binding(4) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var point_sampler: sampler;
 
-var<workgroup> wg_mask_lo: atomic<u32>;
-var<workgroup> wg_mask_hi: atomic<u32>;
+// 4x 8x8 sub-tiles per 16x16 workgroup (8 atomic u32s = 32 B LDS); 1 textureGather = 4 depth pixels!
+var<workgroup> wg_masks: array<atomic<u32>, 8>;
 
 @compute @workgroup_size(8, 8, 1)
 fn glass_compact_tiles(
   @builtin(workgroup_id) wg_id: vec3u,
-  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  // WGSL §13.3.1 zero-initializes wg_mask_lo and wg_mask_hi before invocation (0 extra barrier).
+  // WGSL §13.3.1 zero-initializes wg_masks before invocation (0 extra barrier).
   let dims = params.dims_flags.xy;
-  let pixel = gid.xy;
-  if (pixel.x < dims.x && pixel.y < dims.y) {
-    let g_rz = textureLoad(glass_depth, vec2i(pixel), 0);
-    if (g_rz > 0.0 && g_rz <= 1.0) {
-      if (lid < 32u) {
-        atomicOr(&wg_mask_lo, 1u << lid);
-      } else {
-        atomicOr(&wg_mask_hi, 1u << (lid - 32u));
-      }
+  let px_base = wg_id.xy * 16u + local_id.xy * 2u;
+  if (px_base.x < dims.x && px_base.y < dims.y) {
+    let gather_uv = (vec2f(px_base) + vec2f(1.0)) / vec2f(dims);
+    let g4 = textureGather(glass_depth, point_sampler, gather_uv);
+    // WGSL §17.7.10 depth gather order: w=(x,y), z=(x+1,y), x=(x,y+1), y=(x+1,y+1).
+    let ok_x1 = px_base.x + 1u < dims.x;
+    let ok_y1 = px_base.y + 1u < dims.y;
+    let sx = local_id.x >> 2u;
+    let sy = local_id.y >> 2u;
+    let sub_id = (sy << 1u) | sx;
+    let lx0 = (local_id.x & 3u) * 2u;
+    let ly0 = (local_id.y & 3u) * 2u;
+    let b00 = ((ly0 & 3u) << 3u) | lx0;
+    let m4 =
+      select(0u, 1u << b00, g4.w > 0.0 && g4.w <= 1.0) |
+      select(0u, 1u << (b00 + 1u), ok_x1 && g4.z > 0.0 && g4.z <= 1.0) |
+      select(0u, 1u << (b00 + 8u), ok_y1 && g4.x > 0.0 && g4.x <= 1.0) |
+      select(0u, 1u << (b00 + 9u), ok_x1 && ok_y1 && g4.y > 0.0 && g4.y <= 1.0);
+    if (m4 != 0u) {
+      atomicOr(&wg_masks[sub_id * 2u + select(0u, 1u, ly0 >= 4u)], m4);
     }
-    if ((params.dims_flags.z & 16u) != 0u && ((pixel.x | pixel.y) & 1u) == 0u) {
-      let hp = pixel >> vec2u(1u);
+    if ((params.dims_flags.z & 16u) != 0u) {
+      let hp = wg_id.xy * 8u + local_id.xy;
       if (all(hp < textureDimensions(optical_vmotion_out))) {
         textureStore(optical_vmotion_out, vec2i(hp), vec4f(0.0));
       }
@@ -171,13 +183,14 @@ fn glass_compact_tiles(
   }
 
   workgroupBarrier();
-  if (lid == 0u) {
-    let lo = atomicLoad(&wg_mask_lo);
-    let hi = atomicLoad(&wg_mask_hi);
+  if (lid < 4u) {
+    let lo = atomicLoad(&wg_masks[lid * 2u]);
+    let hi = atomicLoad(&wg_masks[lid * 2u + 1u]);
     if ((lo | hi) != 0u) {
+      let tile_xy = wg_id.xy * 2u + vec2u(lid & 1u, lid >> 1u);
       let slot = atomicAdd(&glass_indirect[3u], 1u);
       if (slot < arrayLength(&active_tiles)) {
-        let packed_tile = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+        let packed_tile = (tile_xy.x & 0xffffu) | ((tile_xy.y & 0xffffu) << 16u);
         active_tiles[slot] = vec4u(packed_tile, lo, hi, 0u);
         atomicMax(&glass_indirect[0u], min(slot + 1u, ${SOLID_GLASS_DISPATCH_X_STRIDE}u));
         atomicMax(&glass_indirect[1u], (slot >> 14u) + 1u);

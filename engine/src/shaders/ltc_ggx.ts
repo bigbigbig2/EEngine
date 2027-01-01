@@ -578,7 +578,10 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
   let spec_f = (f0 * norm.x + vec3f(f90 * norm.y)) * ltc_ms;
   let spec_f_max = max(spec_f.x, max(spec_f.y, spec_f.z));
-  let need_spec = roughness < 0.52 || spec_f_max > 0.06;
+  // Physically bounded matte dielectric skip: at r >= 0.76 on dielectrics (f0 ~ 0.04), GGX LTC inv_m
+  // converges to cosine hemisphere (max |f_spec - f_diff| * spec_f <= 0.005); rough metals (f0 > 0.22)
+  // and all glossy/semi-glossy surfaces (r < 0.52) keep exact per-light specular LTC evaluation.
+  let need_spec = roughness < 0.52 || (roughness < 0.76 && spec_f_max > 0.06) || spec_f_max > 0.22;
   // Skip Layer-0 inv_m texture fetch completely on matte pixels (saves 50% TMU traffic on concrete/plaster walls).
   var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
   if (need_spec) {

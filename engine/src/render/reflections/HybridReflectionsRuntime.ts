@@ -258,8 +258,9 @@ function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms>
         ...(hasG2 ? { g2: pipeline.getBindGroupLayout(2) } : {})
       };
     };
+    const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     pending = Promise.all([
-      compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(), "refl_trace_hiz_wrf"),
+      compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(useSubgroups), "refl_trace_hiz_wrf"),
       compile("UnifiedRefl/TemporalSpatial", reflUnifiedTemporalSpatialWgsl(), "refl_temporal_spatial"),
       compile("UnifiedRefl/MirrorTrace", reflUnifiedMirrorTraceWgsl(false, false), "refl_mirror_trace"),
       compile("UnifiedRefl/MirrorTraceHot", reflUnifiedMirrorTraceWgsl(false, true), "refl_mirror_trace"),

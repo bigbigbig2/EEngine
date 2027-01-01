@@ -46,10 +46,12 @@ import {
   OPAQUE_DEFERRED_VBAO_HALF_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
+  opaqueDeferredHalfResGiFallbackWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredLocalLightTileCullWgsl,
   opaqueDeferredLocalIndirectFinalizeWgsl,
   opaqueDeferredLocalRectOnlyFastWgsl,
+  opaqueDeferredLocalRectSpecFastWgsl,
   opaqueDeferredLocalPunctualFastWgsl,
   opaqueDeferredLocalPunctualIndFastWgsl,
   opaqueDeferredLocalLightExtWgsl,
@@ -175,6 +177,7 @@ interface EnvPipelineEntry {
   fastPipeline?: GPUComputePipeline;
   fastSteadyPipeline?: GPUComputePipeline;
   extPipeline?: GPUComputePipeline;
+  extSteadyPipeline?: GPUComputePipeline;
   wavePipeline?: GPUComputePipeline;
 }
 
@@ -190,6 +193,8 @@ export interface HalfResGiSparseReflDispatch {
 const COMPUTE = GPUShaderStage.COMPUTE;
 const ENV_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 const REFL_TILE_ARGS_RESET = new Uint32Array([0, 1, 1, 0]);
+const HALF_GI_FB_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+const LOCAL_RECT_SPEC_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 const GI_GAP_STATS_RESET = new Uint32Array([0, 0, 0, 0]);
 const LOCAL_EXT_AND_IND_INDIRECT_RESET = new Uint32Array([
   0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -265,12 +270,14 @@ export class OpaqueDeferredLightingPass {
   private readonly localTileCullPipelines = new Map<string, LocalPipelineEntry>();
   private localIndirectFinalizePipeline: LocalPipelineEntry | null = null;
   private readonly localRectFastPipelines = new Map<string, LocalPipelineEntry>();
+  private readonly localRectSpecFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localPunctualFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localPunctualIndFastPipelines = new Map<string, LocalPipelineEntry>();
   private readonly localExtPipelines = new Map<string, LocalPipelineEntry>();
   private localExtTilesBuffer: GPUBuffer | null = null;
   private localExtIndirectBuffer: GPUBuffer | null = null;
   private localExtOnlyIndirectBuffer: GPUBuffer | null = null;
+  private localRectSpecJobsBuffer: GPUBuffer | null = null;
   private localTileActiveBuffer: GPUBuffer | null = null;
   private dummyTileActiveBuffer: GPUBuffer | null = null;
   private localExtSize: [number, number, boolean] = [0, 0, false];
@@ -280,9 +287,11 @@ export class OpaqueDeferredLightingPass {
   private dummyDepthPyramidView: GPUTextureView | null = null;
   private halfResGiPipeline: LocalPipelineEntry | null = null;
   private halfResGiReflPipeline: LocalPipelineEntry | null = null;
+  private halfResGiFallbackPipeline: LocalPipelineEntry | null = null;
   private halfResGiTermsPipeline: LocalPipelineEntry | null = null;
   private halfGiPackedTexture: GPUTexture | null = null;
   private halfGiPackedView: GPUTextureView | null = null;
+  private halfGiFbJobsBuffer: GPUBuffer | null = null;
   private halfGiSize: readonly [number, number] = [0, 0];
   private halfGiEnvBuffer: GPUBuffer | null = null;
   private halfGiEnvSize: readonly [number, number] = [0, 0];
@@ -308,6 +317,7 @@ export class OpaqueDeferredLightingPass {
   private dummyReceiverBuffers: GPUBuffer[] | null=null;
   private halfGiLinearSampler: GPUSampler | null = null;
   private readonly useF16: boolean;
+  private readonly useSubgroups: boolean;
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
@@ -386,6 +396,7 @@ export class OpaqueDeferredLightingPass {
     private readonly accounting?: ResourceAccounting
   ) {
     this.useF16 = device.features?.has("shader-f16") ?? false;
+    this.useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
   }
 
   private trackBuffer(
@@ -468,6 +479,7 @@ export class OpaqueDeferredLightingPass {
     for (const entries of [
       this.localPipelines,
       this.localRectFastPipelines,
+      this.localRectSpecFastPipelines,
       this.localPunctualFastPipelines,
       this.localPunctualIndFastPipelines,
       this.localExtPipelines
@@ -832,12 +844,14 @@ export class OpaqueDeferredLightingPass {
     readonly tilesBuffer: GPUBuffer;
     readonly indirectBuffer: GPUBuffer;
     readonly extIndirectBuffer: GPUBuffer;
+    readonly rectSpecJobsBuffer: GPUBuffer;
     readonly tileActiveBuffer: GPUBuffer;
   } {
     if (
       this.localExtTilesBuffer !== null &&
       this.localExtIndirectBuffer !== null &&
       this.localExtOnlyIndirectBuffer !== null &&
+      this.localRectSpecJobsBuffer !== null &&
       this.localTileActiveBuffer !== null &&
       this.localExtSize[0] === width &&
       this.localExtSize[1] === height &&
@@ -847,6 +861,7 @@ export class OpaqueDeferredLightingPass {
         tilesBuffer: this.localExtTilesBuffer,
         indirectBuffer: this.localExtIndirectBuffer,
         extIndirectBuffer: this.localExtOnlyIndirectBuffer,
+        rectSpecJobsBuffer: this.localRectSpecJobsBuffer,
         tileActiveBuffer: this.localTileActiveBuffer
       };
     }
@@ -892,6 +907,19 @@ export class OpaqueDeferredLightingPass {
       "LocalLights",
       "work-cache"
     );
+    // Compacted glossy-only RectAreaLight pixel queue ([0..3]=indirect, [4..4+numTiles-1]=per-tile raw_mask, [4+numTiles..]=packed_xy).
+    const rectSpecBytes = Math.max(64, (4 + tileCount + pixelCount) * 4);
+    this.localRectSpecJobsBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/local rect-spec compacted jobs",
+        size: rectSpecBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      }),
+      rectSpecBytes,
+      "Opaque deferred/local rect-spec compacted jobs",
+      "LocalLights",
+      "work-cache"
+    );
     // Per-8x8-tile active local-light flag (always >= 2 u32s so arrayLength == 1 unambiguously marks dummy fallback).
     const tileActiveBytes = tileCount * 4;
     this.localTileActiveBuffer = this.trackBuffer(
@@ -911,6 +939,7 @@ export class OpaqueDeferredLightingPass {
       tilesBuffer: this.localExtTilesBuffer,
       indirectBuffer: this.localExtIndirectBuffer,
       extIndirectBuffer: this.localExtOnlyIndirectBuffer,
+      rectSpecJobsBuffer: this.localRectSpecJobsBuffer,
       tileActiveBuffer: this.localTileActiveBuffer
     };
   }
@@ -920,15 +949,18 @@ export class OpaqueDeferredLightingPass {
       this.localExtTilesBuffer !== null ||
       this.localExtIndirectBuffer !== null ||
       this.localExtOnlyIndirectBuffer !== null ||
+      this.localRectSpecJobsBuffer !== null ||
       this.localTileActiveBuffer !== null
     ) {
       this.releaseTracked(this.localExtTilesBuffer, immediate);
       this.releaseTracked(this.localExtIndirectBuffer, immediate);
       this.releaseTracked(this.localExtOnlyIndirectBuffer, immediate);
+      this.releaseTracked(this.localRectSpecJobsBuffer, immediate);
       this.releaseTracked(this.localTileActiveBuffer, immediate);
       this.localExtTilesBuffer = null;
       this.localExtIndirectBuffer = null;
       this.localExtOnlyIndirectBuffer = null;
+      this.localRectSpecJobsBuffer = null;
       this.localTileActiveBuffer = null;
       this.localExtSize = [0, 0, false];
       this.bindGroups.clear();
@@ -1149,14 +1181,79 @@ export class OpaqueDeferredLightingPass {
     return `${Number(opts.hasShadowedRect)}/${Number(opts.localContactShadows)}/${Number(opts.hasInd)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasScratchHdr)}`;
   }
 
+  private prepareLocalRectSpecFast(
+    opts: LocalRectOnlyFastOptions,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<void> {
+    const key = this.localRectFastKey(opts);
+    const existing = this.localRectSpecFastPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const needRanges = opts.hasShadowedRect || opts.localContactShadows;
+    const g0Layout = this.device.createBindGroupLayout({
+      entries: [
+        uniform(0),
+        texture(1, "unfilterable-float"),
+        texture(2, "depth"),
+        { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+        texture(4, "unfilterable-float"),
+        texture(5, "uint"),
+        ...(opts.hasInd ? [read(6)] : []),
+        ...(opts.hasScratchHdr
+          ? [{ binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba16float" as const, access: "write-only" as const } }]
+          : []),
+        read(13)
+      ]
+    });
+    const g1Layout = this.device.createBindGroupLayout({
+      entries: [
+        read(0),
+        read(3),
+        uniform(4),
+        ...(needRanges ? [uniform(9)] : []),
+        ...(opts.hasShadowedRect ? [texture(10, "uint")] : []),
+        { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
+        { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" } },
+        ...(opts.localContactShadows
+          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
+          : [])
+      ]
+    });
+    const layouts = [g0Layout, g1Layout];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.compileComputePipeline(
+      `Opaque deferred local-rect-spec-fast/${key}`,
+      layouts,
+      opaqueDeferredLocalRectSpecFastWgsl(opts),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.localRectSpecFastPipelines.get(key) === entry) {
+          this.localRectSpecFastPipelines.delete(key);
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.localRectSpecFastPipelines.set(key, entry);
+    return ready;
+  }
+
   private prepareLocalRectFast(
     opts: LocalRectOnlyFastOptions,
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
     const key = this.localRectFastKey(opts);
+    const specReady = this.prepareLocalRectSpecFast(opts, priority);
     const existing = this.localRectFastPipelines.get(key);
     if (existing !== undefined) {
-      return existing.ready;
+      return Promise.all([existing.ready, specReady]).then(() => undefined);
     }
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
@@ -1178,7 +1275,8 @@ export class OpaqueDeferredLightingPass {
         rw(9),
         read(10),
         read(11),
-        rw(12)
+        rw(12),
+        rw(13)
       ]
     });
     const g1Layout = this.device.createBindGroupLayout({
@@ -1200,7 +1298,7 @@ export class OpaqueDeferredLightingPass {
     const ready = this.compileComputePipeline(
       `Opaque deferred local-rect-fast/${key}`,
       layouts,
-      opaqueDeferredLocalRectOnlyFastWgsl(opts),
+      opaqueDeferredLocalRectOnlyFastWgsl({ ...opts, useSubgroups: this.useSubgroups }),
       priority
     )
       .then((pipeline) => {
@@ -1214,14 +1312,18 @@ export class OpaqueDeferredLightingPass {
       });
     Object.assign(entry, { ready });
     this.localRectFastPipelines.set(key, entry);
-    return ready;
+    return Promise.all([ready, specReady]).then(() => undefined);
   }
 
-  private getReadyLocalRectFastOrKickAsync(opts: LocalRectOnlyFastOptions): LocalPipelineEntry | null {
+  private getReadyLocalRectFastOrKickAsync(opts: LocalRectOnlyFastOptions): {
+    readonly diff: LocalPipelineEntry;
+    readonly spec: LocalPipelineEntry;
+  } | null {
     const key = this.localRectFastKey(opts);
-    const existing = this.localRectFastPipelines.get(key);
-    if (existing !== undefined && existing.pipeline !== undefined) {
-      return existing;
+    const diff = this.localRectFastPipelines.get(key);
+    const spec = this.localRectSpecFastPipelines.get(key);
+    if (diff !== undefined && diff.pipeline !== undefined && spec !== undefined && spec.pipeline !== undefined) {
+      return { diff, spec };
     }
     void this.prepareLocalRectFast(opts, PipelineCompilationPriority.Material).catch(() => undefined);
     return null;
@@ -1599,7 +1701,8 @@ export class OpaqueDeferredLightingPass {
               { binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }
             ]
           : []),
-      texture(13, "uint")
+      texture(13, "uint"),
+      ...(fusedEnv ? [{ binding: 15, visibility: COMPUTE, buffer: { type: "storage" as const } }] : [])
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -1624,9 +1727,58 @@ export class OpaqueDeferredLightingPass {
         this.useF16,
         lightingTerms,
         false,
-        skipSmoothOct
+        skipSmoothOct,
+        this.useSubgroups
       )
     };
+  }
+
+  private prepareHalfResGiFallback(priority = PipelineCompilationPriority.Normal): Promise<void> {
+    if (this.halfResGiFallbackPipeline !== null) {
+      return this.halfResGiFallbackPipeline.ready;
+    }
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
+    const g0: GPUBindGroupLayoutEntry[] = [
+      uniform(0),
+      texture(1, "depth"),
+      texture(2, "uint"),
+      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } },
+      texture(6, "float"),
+      { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      texture(13, "uint"),
+      { binding: 15, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+    ];
+    const g1: GPUBindGroupLayoutEntry[] = [
+      uniform(4),
+      texture(17, "uint"),
+      texture(18, "uint"),
+      texture(19, "unfilterable-float")
+    ];
+    const layouts = [
+      this.device.createBindGroupLayout({ entries: g0 }),
+      this.device.createBindGroupLayout({ entries: g1 })
+    ];
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const precision = this.useF16 ? "f16" : "f32";
+    const ready = this.compileComputePipeline(
+      `Opaque deferred/GI half-res fallback/${precision}`,
+      layouts,
+      opaqueDeferredHalfResGiFallbackWgsl(nativeGiDiffuseWgsl(this.useF16, false), this.useF16),
+      priority
+    )
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      })
+      .catch((error) => {
+        if (this.halfResGiFallbackPipeline === entry) {
+          this.halfResGiFallbackPipeline = null;
+        }
+        throw error;
+      });
+    Object.assign(entry, { ready });
+    this.halfResGiFallbackPipeline = entry;
+    return ready;
   }
 
   private prepareHalfResGi(
@@ -1635,13 +1787,14 @@ export class OpaqueDeferredLightingPass {
     skipSmoothOct = false
   ): Promise<void> {
     const useSkip = !lightingTerms && skipSmoothOct;
+    const fbReady = !lightingTerms ? this.prepareHalfResGiFallback(priority) : Promise.resolve();
     const existing = lightingTerms
       ? this.halfResGiTermsPipeline
       : useSkip
         ? this.halfResGiReflPipeline
         : this.halfResGiPipeline;
     if (existing !== null) {
-      return existing.ready;
+      return !lightingTerms ? Promise.all([existing.ready, fbReady]).then(() => undefined) : existing.ready;
     }
     const { layouts, source } = this.buildHalfResGiResources(lightingTerms, useSkip);
     const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
@@ -1673,7 +1826,7 @@ export class OpaqueDeferredLightingPass {
     } else {
       this.halfResGiPipeline = entry;
     }
-    return ready;
+    return !lightingTerms ? Promise.all([ready, fbReady]).then(() => undefined) : ready;
   }
 
   private getReadyHalfResGiOrKickAsync(lightingTerms = false, skipSmoothOct = false): LocalPipelineEntry | null {
@@ -1683,7 +1836,8 @@ export class OpaqueDeferredLightingPass {
       : useSkip
         ? this.halfResGiReflPipeline
         : this.halfResGiPipeline;
-    if (existing !== null && existing.pipeline !== undefined) {
+    const fbOk = lightingTerms || (this.halfResGiFallbackPipeline !== null && this.halfResGiFallbackPipeline.pipeline !== undefined);
+    if (existing !== null && existing.pipeline !== undefined && fbOk) {
       return existing;
     }
     void this.prepareHalfResGi(PipelineCompilationPriority.Material, lightingTerms, useSkip).catch(() => undefined);
@@ -1727,6 +1881,7 @@ export class OpaqueDeferredLightingPass {
 
   private ensureHalfGiTargets(width: number, height: number): {
     readonly packedView: GPUTextureView;
+    readonly fbJobsBuffer: GPUBuffer;
     readonly halfWidth: number;
     readonly halfHeight: number;
   } {
@@ -1735,11 +1890,13 @@ export class OpaqueDeferredLightingPass {
     if (
       this.halfGiPackedTexture !== null &&
       this.halfGiPackedView !== null &&
+      this.halfGiFbJobsBuffer !== null &&
       this.halfGiSize[0] === halfWidth &&
       this.halfGiSize[1] === halfHeight
     ) {
       return {
         packedView: this.halfGiPackedView,
+        fbJobsBuffer: this.halfGiFbJobsBuffer,
         halfWidth,
         halfHeight
       };
@@ -1761,10 +1918,23 @@ export class OpaqueDeferredLightingPass {
       "work-cache"
     );
     this.halfGiPackedView = createNativeTextureView(this.halfGiPackedTexture);
+    const fbBytes = Math.max(64, (4 + halfWidth * halfHeight) * 4);
+    this.halfGiFbJobsBuffer = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI fallback compacted jobs",
+        size: fbBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      }),
+      fbBytes,
+      "Opaque deferred/half-res GI fallback compacted jobs",
+      "GI/half-res resolve",
+      "work-cache"
+    );
     this.halfGiSize = [halfWidth, halfHeight];
     this.bindGroups.clear();
     return {
       packedView: this.halfGiPackedView,
+      fbJobsBuffer: this.halfGiFbJobsBuffer,
       halfWidth,
       halfHeight
     };
@@ -1919,6 +2089,7 @@ export class OpaqueDeferredLightingPass {
     }
     const seq = this.halfGiReflSeq++;
     this.device.queue.writeBuffer(tileRes.tileArgs, 0, REFL_TILE_ARGS_RESET);
+    this.device.queue.writeBuffer(baseHalfGi.fbJobsBuffer, 0, HALF_GI_FB_INDIRECT_RESET);
     this.halfGiReflCtrlU32[0] = seq >>> 0;
     this.halfGiReflCtrlF32[1] = input.maxAlpha;
     this.halfGiReflCtrlU32[2] = input.allowCoat ? 1 : 0;
@@ -1950,7 +2121,8 @@ export class OpaqueDeferredLightingPass {
         { binding: 11, resource: { buffer: tileRes.tileState } },
         { binding: 12, resource: { buffer: tileRes.tileList } },
         { binding: 13, resource: input.deferredGbuf.reflectionLobesView },
-        { binding: 14, resource: { buffer: tileRes.tileArgs } }
+        { binding: 14, resource: { buffer: tileRes.tileArgs } },
+        { binding: 15, resource: { buffer: baseHalfGi.fbJobsBuffer } }
       ]
     });
     const halfGiG1Wanted = new Set<number>([4, 17, 18, 19]);
@@ -1966,6 +2138,36 @@ export class OpaqueDeferredLightingPass {
     halfGiPass.setBindGroup(1, halfGiG1);
     halfGiPass.dispatchWorkgroups(tileRes.halfTilesX, tileRes.halfTilesY);
     halfGiPass.end();
+
+    const fbPipe = this.halfResGiFallbackPipeline!;
+    const halfGiFbG0 = this.bindGroups.create(this.device, {
+      layout: fbPipe.layouts[0]!,
+      entries: [
+        { binding: 0, resource: { buffer: input.settings } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: input.deferredGbuf.rt2View },
+        { binding: 3, resource: baseHalfGi.packedView },
+        { binding: 6, resource: input.deferredGbuf.rt1View },
+        {
+          binding: 8,
+          resource: { buffer: input.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
+        },
+        { binding: 13, resource: input.deferredGbuf.reflectionLobesView },
+        { binding: 15, resource: { buffer: baseHalfGi.fbJobsBuffer } }
+      ]
+    });
+    const halfGiFbG1 = this.bindGroups.create(this.device, {
+      layout: fbPipe.layouts[1]!,
+      entries: input.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
+    });
+    const halfGiFbPass = beginNativeComputePass(encoder, 372, {
+      label: "Opaque deferred/GI half-res fallback"
+    });
+    halfGiFbPass.setPipeline(fbPipe.pipeline!);
+    halfGiFbPass.setBindGroup(0, halfGiFbG0);
+    halfGiFbPass.setBindGroup(1, halfGiFbG1);
+    halfGiFbPass.dispatchWorkgroupsIndirect(baseHalfGi.fbJobsBuffer, 0);
+    halfGiFbPass.end();
 
     this.prepassHalfGiFrame = {
       packedView: baseHalfGi.packedView,
@@ -1983,10 +2185,12 @@ export class OpaqueDeferredLightingPass {
   }
 
   private destroyHalfGiTargets(immediate = false): void {
-    if (this.halfGiPackedTexture !== null) {
+    if (this.halfGiPackedTexture !== null || this.halfGiFbJobsBuffer !== null) {
       this.releaseTracked(this.halfGiPackedTexture, immediate);
+      this.releaseTracked(this.halfGiFbJobsBuffer, immediate);
       this.halfGiPackedTexture = null;
       this.halfGiPackedView = null;
+      this.halfGiFbJobsBuffer = null;
       this.halfGiSize = [0, 0];
       this.bindGroups.clear();
     }
@@ -2088,8 +2292,19 @@ export class OpaqueDeferredLightingPass {
               extLayouts,
               extSource,
               priority,
-              constants
-            )
+              profile.globalIllumination ? { ...constants, GI_STEADY_FADE_ONE: 0 } : constants
+            ),
+            ...(profile.globalIllumination
+              ? [
+                  this.compileComputePipeline(
+                    `Opaque deferred env-gi-ext-steady/${key}`,
+                    extLayouts,
+                    extSource,
+                    priority,
+                    { ...constants, GI_STEADY_FADE_ONE: 1 }
+                  )
+                ]
+              : [])
           ]
         : [])
     ];
@@ -2102,6 +2317,7 @@ export class OpaqueDeferredLightingPass {
           if (profile.globalIllumination) {
             entry.fastSteadyPipeline = built[3];
             entry.extPipeline = built[4];
+            entry.extSteadyPipeline = built[5];
           } else {
             entry.extPipeline = built[3];
           }
@@ -2353,7 +2569,7 @@ export class OpaqueDeferredLightingPass {
               }),
               g1Layout
             ],
-            fastSource: opaqueDeferredEnvGiWgsl(profile, "", this.useF16, "fast"),
+            fastSource: opaqueDeferredEnvGiWgsl(profile, "", this.useF16, "fast", this.useSubgroups),
             extSource: opaqueDeferredEnvGiWgsl(profile, "", this.useF16, "ext")
           }
         : {}),
@@ -2941,6 +3157,9 @@ export class OpaqueDeferredLightingPass {
         if (extRes !== null) {
           encoder.clearBuffer(extRes.indirectBuffer, 0, 160);
           this.device.queue.writeBuffer(extRes.extIndirectBuffer, 0, LOCAL_EXT_AND_IND_INDIRECT_RESET);
+          if (hasRectLights) {
+            this.device.queue.writeBuffer(extRes.rectSpecJobsBuffer, 0, LOCAL_RECT_SPEC_INDIRECT_RESET);
+          }
         }
         const localShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
         if (localProfile.localContactShadows) {
@@ -3006,11 +3225,11 @@ export class OpaqueDeferredLightingPass {
           cullPass.dispatchWorkgroups(1, 1, 1);
           cullPass.end();
 
-          // Pass 2A-1: Indirect ultra-lean RectAreaLight fast kernel (writes deferredLocalDirect on rect-only tiles, frame.hdr on mixed tiles).
+          // Pass 2A-1a/1b: 2-stage ultra-lean Diffuse-Only RectAreaLight -> Compacted 100%-dense Glossy Spec RectAreaLight.
           if (hasRectLights && compiledRectFast !== null) {
             const rectNeedRanges = hasShadowedRect || localProfile.localContactShadows;
             const rectG0 = this.bindGroups.create(this.device, {
-              layout: compiledRectFast.layouts[0]!,
+              layout: compiledRectFast.diff.layouts[0]!,
               entries: [
                 { binding: 0, resource: { buffer: frame.settings } },
                 { binding: 1, resource: frame.deferredGbuf.rt0View },
@@ -3023,25 +3242,54 @@ export class OpaqueDeferredLightingPass {
                 { binding: 9, resource: { buffer: extRes.tilesBuffer } },
                 { binding: 10, resource: { buffer: extRes.indirectBuffer } },
                 { binding: 11, resource: { buffer: closureCtrlBuffer } },
-                { binding: 12, resource: { buffer: extRes.extIndirectBuffer } }
+                { binding: 12, resource: { buffer: extRes.extIndirectBuffer } },
+                { binding: 13, resource: { buffer: extRes.rectSpecJobsBuffer } }
               ]
             });
+            const rectG1Entries = buildG1Entries(
+              true,
+              hasShadowedRect,
+              rectNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
+            );
             const rectG1 = this.bindGroups.create(this.device, {
-              layout: compiledRectFast.layouts[1]!,
-              entries: buildG1Entries(
-                true,
-                hasShadowedRect,
-                rectNeedRanges ? fastShadeWithRangesWanted : fastShadeNoRangesWanted
-              )
+              layout: compiledRectFast.diff.layouts[1]!,
+              entries: rectG1Entries
             });
             const rectPass = beginNativeComputePass(encoder, 344, {
               label: "Opaque deferred/LocalRectOnlyFast"
             });
-            rectPass.setPipeline(compiledRectFast.pipeline!);
+            rectPass.setPipeline(compiledRectFast.diff.pipeline!);
             rectPass.setBindGroup(0, rectG0);
             rectPass.setBindGroup(1, rectG1);
             rectPass.dispatchWorkgroupsIndirect(extRes.indirectBuffer, 0);
             rectPass.end();
+
+            const rectSpecG0 = this.bindGroups.create(this.device, {
+              layout: compiledRectFast.spec.layouts[0]!,
+              entries: [
+                { binding: 0, resource: { buffer: frame.settings } },
+                { binding: 1, resource: frame.deferredGbuf.rt0View },
+                { binding: 2, resource: depthView },
+                { binding: 3, resource: localDirectOutView },
+                { binding: 4, resource: frame.deferredGbuf.rt1View },
+                { binding: 5, resource: frame.deferredGbuf.rt2View },
+                ...(hasIndLocal ? [{ binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } }] : []),
+                ...(scratchHdrView !== null ? [{ binding: 8, resource: scratchHdrView }] : []),
+                { binding: 13, resource: { buffer: extRes.rectSpecJobsBuffer } }
+              ]
+            });
+            const rectSpecG1 = this.bindGroups.create(this.device, {
+              layout: compiledRectFast.spec.layouts[1]!,
+              entries: rectG1Entries
+            });
+            const rectSpecPass = beginNativeComputePass(encoder, 344, {
+              label: "Opaque deferred/LocalRectSpecFast"
+            });
+            rectSpecPass.setPipeline(compiledRectFast.spec.pipeline!);
+            rectSpecPass.setBindGroup(0, rectSpecG0);
+            rectSpecPass.setBindGroup(1, rectSpecG1);
+            rectSpecPass.dispatchWorkgroupsIndirect(extRes.rectSpecJobsBuffer, 0);
+            rectSpecPass.end();
           }
 
           // Pass 2A-2: Indirect LDS-cached Punctual fast kernel (active punctual tiles only; 0 work on empty tiles).
@@ -3608,6 +3856,10 @@ export class OpaqueDeferredLightingPass {
           );
         }
         halfGiG0Entries.push({ binding: 13, resource: frame.deferredGbuf.reflectionLobesView });
+        if (!lightingTerms) {
+          this.device.queue.writeBuffer(baseHalfGi.fbJobsBuffer, 0, HALF_GI_FB_INDIRECT_RESET);
+          halfGiG0Entries.push({ binding: 15, resource: { buffer: baseHalfGi.fbJobsBuffer } });
+        }
         const halfGiG0 = this.bindGroups.create(this.device, {
           layout: compiledHalfGi.layouts[0]!,
           entries: halfGiG0Entries
@@ -3630,6 +3882,37 @@ export class OpaqueDeferredLightingPass {
           Math.ceil(halfGiTargets.halfHeight / 8)
         );
         halfGiPass.end();
+        if (!lightingTerms && this.halfResGiFallbackPipeline?.pipeline !== undefined) {
+          const fbPipe = this.halfResGiFallbackPipeline;
+          const halfGiFbG0 = this.bindGroups.create(this.device, {
+            layout: fbPipe.layouts[0]!,
+            entries: [
+              { binding: 0, resource: { buffer: frame.settings } },
+              { binding: 1, resource: depthView },
+              { binding: 2, resource: frame.deferredGbuf.rt2View },
+              { binding: 3, resource: baseHalfGi.packedView },
+              { binding: 6, resource: frame.deferredGbuf.rt1View },
+              {
+                binding: 8,
+                resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
+              },
+              { binding: 13, resource: frame.deferredGbuf.reflectionLobesView },
+              { binding: 15, resource: { buffer: baseHalfGi.fbJobsBuffer } }
+            ]
+          });
+          const halfGiFbG1 = this.bindGroups.create(this.device, {
+            layout: fbPipe.layouts[1]!,
+            entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
+          });
+          const halfGiFbPass = beginNativeComputePass(encoder, 372, {
+            label: "Opaque deferred/GI half-res fallback"
+          });
+          halfGiFbPass.setPipeline(fbPipe.pipeline!);
+          halfGiFbPass.setBindGroup(0, halfGiFbG0);
+          halfGiFbPass.setBindGroup(1, halfGiFbG1);
+          halfGiFbPass.dispatchWorkgroupsIndirect(baseHalfGi.fbJobsBuffer, 0);
+          halfGiFbPass.end();
+        }
       }
     } else {
       this.destroyHalfGiTargets();
@@ -3780,7 +4063,11 @@ export class OpaqueDeferredLightingPass {
       const extPass = beginNativeComputePass(encoder, 405, {
         label: "Opaque deferred/GI & environment (Ext)"
       });
-      extPass.setPipeline(compiledEnv.extPipeline!);
+      extPass.setPipeline(
+        useSteadyFast && compiledEnv.extSteadyPipeline !== undefined
+          ? compiledEnv.extSteadyPipeline
+          : compiledEnv.extPipeline!
+      );
       extPass.setBindGroup(0, envExtG0);
       extPass.setBindGroup(1, envG1);
       extPass.dispatchWorkgroupsIndirect(envExtBuf, 0);

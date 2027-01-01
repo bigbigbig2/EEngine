@@ -5986,18 +5986,6 @@ export class Renderer {
       }
       view.update(command);
       state.lastJitteredProjection = Float32Array.from(view.gpu_camera_state.projectionMatrix);
-      if (world.physical !== null) {
-        state.atmosphereView.encode(command, {
-          parameters: world.physical.parameters,
-          luts: world.physical.luts,
-          snapshot: batch.environmentSnapshots.get(scene)!,
-          cameraPosition: [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
-          inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
-          environmentGeneration: world.physical.queryGeneration,
-        });
-        batch.aborts.push(() => state.atmosphereView.abort());
-        batch.commits.push(() => state.atmosphereView.commit());
-      }
       const giSettings = this._globalIlluminationSettings;
       let giFrame: GiRendererFrame | null = null;
       const giConsumed = giSettings.enabled && runtime.nativeMaterials!.giConsumed;
@@ -7057,6 +7045,46 @@ export class Renderer {
       })();
       const hasRefractiveTransmission =
         sceneHasRefractive && viewVisibility.hasVisibleRefractiveSurface;
+      if (world.physical !== null) {
+        const peSnap = batch.environmentSnapshots.get(scene)!;
+        const peOpt = resolveAtmosphereOpticalProfile(peSnap);
+        const maxExtKm = Math.max(
+          peOpt.rayleighScattering[0] + peOpt.mieExtinction[0] + peOpt.ozoneAbsorption[0],
+          peOpt.rayleighScattering[1] + peOpt.mieExtinction[1] + peOpt.ozoneAbsorption[1],
+          peOpt.rayleighScattering[2] + peOpt.mieExtinction[2] + peOpt.ozoneAbsorption[2]
+        );
+        const maxDistKm = Number.isFinite(viewVisibility.maxVisibleReceiverDistM)
+          ? viewVisibility.maxVisibleReceiverDistM * peSnap.worldToUnit
+          : Infinity;
+        const fogHeight = scene.volumetrics.heightFog;
+        const analyticFogEligible =
+          fogEnabled &&
+          !froxelFogActive &&
+          fogHeight.maxDistance > 0 &&
+          fogHeight.maxDistance <= 500;
+        const aerialStartKm = fogEnabled
+          ? froxelFogActive
+            ? fogHeight.froxelMaxDistance * 0.001
+            : analyticFogEligible
+              ? fogHeight.maxDistance * 0.001
+              : peOpt.aerialStartDistanceKm
+          : peOpt.aerialStartDistanceKm;
+        const aerialPathKm = Math.max(0, maxDistKm - aerialStartKm);
+        const skipAerial =
+          peSnap.lightingDiagnostic === "all" &&
+          (!peSnap.aerialPerspectiveEnabled || aerialPathKm <= 0 || aerialPathKm * maxExtKm < 0.002);
+        state.atmosphereView.encode(command, {
+          parameters: world.physical.parameters,
+          luts: world.physical.luts,
+          snapshot: peSnap,
+          cameraPosition: [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+          inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
+          environmentGeneration: world.physical.queryGeneration,
+          skipAerial,
+        });
+        batch.aborts.push(() => state.atmosphereView.abort());
+        batch.commits.push(() => state.atmosphereView.commit());
+      }
       const hasRefractiveCaustics = false;
       const hasTransparency = hasOit || hasSeparateTranslucency || hasRefractiveTransmission;
       if (!hasSeparateTranslucency) {

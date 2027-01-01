@@ -329,7 +329,6 @@ var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
 var<workgroup> wg_hist_snap: u32;
 var<workgroup> wg_hist_any: u32;
-var<workgroup> wg_probe_valid: u32;
 var<workgroup> wg_any_trace: atomic<u32>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -356,7 +355,6 @@ fn screen_probe_reproject_compact(
     if (lid == 0u) {
       wg_hist_any = 0u;
       wg_hist_snap = 4u;
-      wg_probe_valid = select(0u, 1u, probeValid);
       atomicStore(&wg_any_trace, 0u);
     }
     if (probeValid && !resetHist) {
@@ -417,7 +415,7 @@ fn screen_probe_reproject_compact(
   if (!inBounds) {
     return;
   }
-  if (workgroupUniformLoad(&wg_probe_valid) == 0u) {
+  if (!probeValid) {
     out_oct_buf[cellIdx] = vec2u(SP_OCT_INVALID, 0u);
     return;
   }

@@ -563,6 +563,66 @@ fn sample_history_catmull_rom_5tap(uv: vec2f, delta_pre_exposure: f32) -> vec4f 
   let clamped_rgb = clamp(raw_rgb * inv_w, lo_rgb, hi_rgb);
   return vec4f(sanitize_hdr(clamped_rgb * delta_pre_exposure), clamp(r_mid.a, 0.0, 2.0));
 }
+
+// Lean Motion 5-tap sharpened Catmull-Rom (0 ULP exact vs above when motion_px >= 0.015):
+// drops dead nearest-snap textureLoad branch, 6 hardware-redundant clamp()s (linear_clamp already clamps),
+// 5 redundant non-negative clamps (previous_history is guaranteed finite >= 0), and simplifies inv_w algebraically.
+fn sample_history_catmull_rom_5tap_motion(uv: vec2f, delta_pre_exposure: f32) -> vec4f {
+  let size_f = vec2f(params.output_resolution);
+  let inv_size = params.inv_output_resolution;
+  let sample_pos = uv * size_f - vec2f(0.5);
+  let floor_p = floor(sample_pos);
+  let tc = floor_p + vec2f(0.5);
+  let f = sample_pos - floor_p;
+  let omf = vec2f(1.0) - f;
+
+  let w0 = -0.80 * f * omf * omf;
+  let w3 = -0.80 * f * f * omf;
+  let w2 = f + w0 - 2.0 * w3;
+  let w1 = omf - 2.0 * w0 + w3;
+
+  let w12 = w1 + w2;
+  let tc12 = (tc + w2 / w12) * inv_size;
+  let tc0 = (tc - vec2f(1.0)) * inv_size;
+  let tc3 = (tc + vec2f(2.0)) * inv_size;
+
+  let wt = w12.x * w0.y;
+  let wl = w0.x * w12.y;
+  let wm = w12.x * w12.y;
+  let wr = w3.x * w12.y;
+  let wb = w12.x * w3.y;
+  let inv_w = 1.0 / (w12.x + (1.0 - w12.x) * w12.y);
+
+  let r_mid = textureSampleLevel(previous_history, linear_clamp, tc12, 0.0);
+  let c_mid = r_mid.rgb;
+  let mid165 = c_mid * 1.65;
+  var raw_rgb = c_mid * wm;
+
+  let c_left = textureSampleLevel(previous_history, linear_clamp, vec2f(tc0.x, tc12.y), 0.0).rgb;
+  raw_rgb += c_left * wl;
+
+  let c_right = textureSampleLevel(previous_history, linear_clamp, vec2f(tc3.x, tc12.y), 0.0).rgb;
+  raw_rgb += c_right * wr;
+
+  let h_min = min(c_left, c_right);
+  let h_max = max(c_left, c_right);
+  var lo_rgb = min(h_min, mid165 - h_min * 0.65);
+  var hi_rgb = max(h_max, mid165 - h_max * 0.65);
+
+  let c_top = textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc0.y), 0.0).rgb;
+  raw_rgb += c_top * wt;
+
+  let c_bot = textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc3.y), 0.0).rgb;
+  raw_rgb += c_bot * wb;
+
+  let v_min = min(c_top, c_bot);
+  let v_max = max(c_top, c_bot);
+  lo_rgb = max(min(lo_rgb, min(v_min, mid165 - v_min * 0.65)), vec3f(0.0));
+  hi_rgb = max(hi_rgb, max(v_max, mid165 - v_max * 0.65));
+
+  let clamped_rgb = clamp(raw_rgb * inv_w, lo_rgb, hi_rgb) * delta_pre_exposure;
+  return vec4f(clamp(clamped_rgb, vec3f(0.0), vec3f(FP16_MAX_SAFE)), clamp(r_mid.a, 0.0, 2.0));
+}
 `;
 
 // Shared Prepare core (used identically by <1.0x Pass 1 Prepare and 1:1 Pass 2 Fused Prepare+Accumulate).
@@ -2220,7 +2280,9 @@ fn main(
 // + ISO-100 scene_luma_stats directly from input_color with ZERO full-res intermediate Prepare textures!
 // Bindings: 8 read textures <= 16, 2 uniforms <= 12, 4 storage buffers <= 8, 4 write storage textures <= 4.
 // ============================================================================
-export const NATIVE_TSR_1X_BLOCK_SHADING_WGSL = /* wgsl */ `
+export function buildNativeTsr1xBlockShadingWgsl(useSubgroups = false): string {
+  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
+override IS_STATIC_CAMERA: u32 = 0u;
 ${GPU_INSTANCE_RECORD_WGSL}
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
@@ -2254,11 +2316,11 @@ ${temporalMotionHelperWgsl({
 })}
 ${BLOCK_SHADING_HELPERS_WGSL}
 
-// 18x18 half-res quadrant luma tile (1.3 KiB) + 8x8 block motion LDS (0.5 KiB) for single-reproject Jacobian.
+// 18x18 half-res quadrant luma tile (1.3 KiB) + 18x18 static prev_raw_luma tile (1.3 KiB) + 8x8 block motion LDS (0.5 KiB).
 var<workgroup> wg_qluma: array<f32, 324>;
+var<workgroup> wg_prev_qluma: array<f32, 324>;
 var<workgroup> wg_bmotion: array<vec2f, 64>;
-var<workgroup> wg_log_sum: array<f32, 64>;
-var<workgroup> wg_log_cnt: array<u32, 64>;
+${useSubgroups ? "" : "var<workgroup> wg_log_sum: array<f32, 64>;\nvar<workgroup> wg_log_cnt: array<u32, 64>;"}
 
 fn clamp_px(p: vec2i, res_i: vec2i) -> vec2i {
   return clamp(p, vec2i(0), res_i - vec2i(1));
@@ -2301,6 +2363,9 @@ fn main(
   // Fill 16x16 interior of 18x18 quadrant LDS tile (4 quadrants per thread = 16 pixels).
   let q_origin = vec2i(group_id.xy * 16u) - vec2i(1);
   let q_local_base = vec2i(local_id.xy * 2u) + vec2i(1);
+  let prev_max_wg = half_i - vec2i(1);
+  let j_shift = vec2i(floor(vec2f(0.5) - params.jitter_delta_uv * half_f));
+  let static_prev_lds = IS_STATIC_CAMERA != 0u && params.history_valid != 0u;
   var q_vals: array<f32, 4>;
   for (var qi = 0u; qi < 4u; qi++) {
     let off = vec2i(i32(qi & 1u), i32(qi >> 1u));
@@ -2308,7 +2373,11 @@ fn main(
     let ql = load_phys_luma_2x2(qp, res_i, inv_exp);
     q_vals[qi] = ql;
     let lc = q_local_base + off;
-    wg_qluma[u32(lc.y) * 18u + u32(lc.x)] = ql;
+    let lds_at = u32(lc.y) * 18u + u32(lc.x);
+    wg_qluma[lds_at] = ql;
+    if (static_prev_lds) {
+      wg_prev_qluma[lds_at] = max(textureLoad(prev_raw_luma, clamp(qp + j_shift, vec2i(0), prev_max_wg), 0).x, 0.000061);
+    }
     if (all(vec2u(qp) < half_dims)) {
       textureStore(curr_raw_luma_out, qp, vec4f(ql, 0.0, 0.0, 0.0));
     }
@@ -2327,7 +2396,11 @@ fn main(
       hx = 17u; hy = h_idx - 51u;
     }
     let hq = q_origin + vec2i(i32(hx), i32(hy));
-    wg_qluma[hy * 18u + hx] = load_phys_luma_2x2(hq, res_i, inv_exp);
+    let h_slot = hy * 18u + hx;
+    wg_qluma[h_slot] = load_phys_luma_2x2(hq, res_i, inv_exp);
+    if (static_prev_lds) {
+      wg_prev_qluma[h_slot] = max(textureLoad(prev_raw_luma, clamp(hq + j_shift, vec2i(0), prev_max_wg), 0).x, 0.000061);
+    }
   }
   workgroupBarrier();
 
@@ -2356,22 +2429,42 @@ fn main(
     // When motion_px < 2.0, all 4 quadrants share identical block_motion, so their 4x 5-tap crosses
     // cover only 12 unique prev_raw_luma texels (-40% loads on static/slow frames!).
     if (params.history_valid != 0u && block_valid && motion_px < 2.0) {
-      let prev_max = half_i - vec2i(1);
+      let prev_max = prev_max_wg;
       let qp0_uv = (vec2f(q_global_base) + vec2f(0.5)) * inv_half;
       let prev0_uv = qp0_uv - block_motion - params.jitter_delta_uv;
       let pbase = vec2i(floor(prev0_uv * vec2f(half_dims)));
-      let p_10 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, -1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_20 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, -1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_01 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 0), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_11 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 0), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_21 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 0), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_31 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 0), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_02 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_12 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_22 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_32 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 1), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_13 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 2), vec2i(0), prev_max), 0).x, 0.000061);
-      let p_23 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 2), vec2i(0), prev_max), 0).x, 0.000061);
+      var p_10: f32; var p_20: f32;
+      var p_01: f32; var p_11: f32; var p_21: f32; var p_31: f32;
+      var p_02: f32; var p_12: f32; var p_22: f32; var p_32: f32;
+      var p_13: f32; var p_23: f32;
+      if (static_prev_lds && all(pbase == q_global_base + j_shift)) {
+        let idx0 = u32(q_local_base.y) * 18u + u32(q_local_base.x);
+        p_10 = wg_prev_qluma[idx0 - 18u];
+        p_20 = wg_prev_qluma[idx0 - 17u];
+        p_01 = wg_prev_qluma[idx0 - 1u];
+        p_11 = wg_prev_qluma[idx0];
+        p_21 = wg_prev_qluma[idx0 + 1u];
+        p_31 = wg_prev_qluma[idx0 + 2u];
+        p_02 = wg_prev_qluma[idx0 + 17u];
+        p_12 = wg_prev_qluma[idx0 + 18u];
+        p_22 = wg_prev_qluma[idx0 + 19u];
+        p_32 = wg_prev_qluma[idx0 + 20u];
+        p_13 = wg_prev_qluma[idx0 + 36u];
+        p_23 = wg_prev_qluma[idx0 + 37u];
+      } else {
+        p_10 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, -1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_20 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, -1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_01 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 0), vec2i(0), prev_max), 0).x, 0.000061);
+        p_11 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 0), vec2i(0), prev_max), 0).x, 0.000061);
+        p_21 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 0), vec2i(0), prev_max), 0).x, 0.000061);
+        p_31 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 0), vec2i(0), prev_max), 0).x, 0.000061);
+        p_02 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_12 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_22 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_32 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 1), vec2i(0), prev_max), 0).x, 0.000061);
+        p_13 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 2), vec2i(0), prev_max), 0).x, 0.000061);
+        p_23 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 2), vec2i(0), prev_max), 0).x, 0.000061);
+      }
 
       let n_quads = select(4u, 0u, params.resolution.x == 0u);
       for (var qi = 0u; qi < n_quads; qi++) {
@@ -2497,7 +2590,17 @@ fn main(
     thread_cnt = 1u;
   }
 
-  wg_log_sum[local_index] = thread_log_shifted;
+${
+  useSubgroups
+    ? `  // 0-barrier warp-level atomic reduction via subgroupAdd (deletes all 6 workgroupBarrier()s!).
+  let sg_log = subgroupAdd(thread_log_shifted);
+  let sg_cnt = subgroupAdd(thread_cnt);
+  let is_elect = subgroupElect();
+  if (sg_cnt > 0u && is_elect) {
+    atomicAdd(&scene_luma_stats[0], u32(round(sg_log * 16.0)));
+    atomicAdd(&scene_luma_stats[1], sg_cnt);
+  }`
+    : `  wg_log_sum[local_index] = thread_log_shifted;
   wg_log_cnt[local_index] = thread_cnt;
   workgroupBarrier();
   if (local_index < 32u) { wg_log_sum[local_index] += wg_log_sum[local_index + 32u]; wg_log_cnt[local_index] += wg_log_cnt[local_index + 32u]; }
@@ -2517,9 +2620,13 @@ fn main(
       atomicAdd(&scene_luma_stats[0], u32(round(total_log * 16.0)));
       atomicAdd(&scene_luma_stats[1], total_cnt);
     }
-  }
+  }`
+}
 }
 `;
+}
+
+export const NATIVE_TSR_1X_BLOCK_SHADING_WGSL = buildNativeTsr1xBlockShadingWgsl(false);
 
 // ============================================================================
 // < 1.0x Pass 3: Temporal/NativeTSR accumulate (Scope 361, Output Resolution)
@@ -2878,7 +2985,7 @@ fn main(
 // bit-masked into `ext_jobs` and shaded bit-exactly by `NATIVE_TSR_1X_FUSED_EXT_WGSL`
 // via `dispatchWorkgroupsIndirect` inside the same Scope 304 compute pass.
 // ============================================================================
-export function buildNativeTsr1xStaticFastWgsl(useF16 = false): string {
+export function buildNativeTsr1xStaticFastWgsl(useF16 = false, useSubgroups = false): string {
   const tileVecType = useF16 ? "vec4<f16>" : "vec4f";
   const tilePack = (rgbExpr: string, onExpr: string): string =>
     useF16
@@ -2889,7 +2996,7 @@ export function buildNativeTsr1xStaticFastWgsl(useF16 = false): string {
   const tileReadLuma = (slotExpr: string): string =>
     useF16 ? `f32(tsr_tile_ycocg[${slotExpr}].x)` : `tsr_tile_ycocg[${slotExpr}].x`;
 
-  return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}override IS_STATIC_CAMERA: u32 = 0u;
+  return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}${useSubgroups ? "enable subgroups;\n" : ""}override IS_STATIC_CAMERA: u32 = 0u;
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -2923,9 +3030,11 @@ var<workgroup> tile_depth: array<f32, 100>;
 var<workgroup> wg_sf_gw: array<f32, 9>;
 var<workgroup> wg_sf_knee_k: f32;
 var<workgroup> wg_sf_delta_exp: f32;
-var<workgroup> wg_sf_inv_exp: f32;
-var<workgroup> wg_taa_ext_count: atomic<u32>;
-var<workgroup> wg_taa_ext_base: u32;
+var<workgroup> wg_sf_inv_exp: f32;${
+    useSubgroups
+      ? ""
+      : "\nvar<workgroup> wg_taa_ext_count: atomic<u32>;\nvar<workgroup> wg_taa_ext_base: u32;"
+  }
 
 fn sf_clamp_render_pixel(p: vec2i) -> vec2i {
   return clamp(p, vec2i(0), vec2i(params.resolution) - vec2i(1));
@@ -3011,7 +3120,7 @@ fn main(
     let tg = max(1.0 - 0.54 * dot(off, off), 0.0);
     wg_sf_gw[local_index] = tg * tg * tg;
   }
-  var my_ext_slot = 0xffffffffu;
+  ${useSubgroups ? "var need_ext = false;" : "var my_ext_slot = 0xffffffffu;"}
   let tile_origin = vec2i(group_id.xy * 8u) - vec2i(1);
   let render_res = vec2i(params.resolution);
   let pixel = vec2i(global_id.xy);
@@ -3066,7 +3175,16 @@ fn main(
       min(select(1.0, d_t, d_t > 0.0), select(1.0, d_b, d_b > 0.0))
     );
     let farthest_depth = select(0.0, fd_min, fd_min < 1.0 || center_depth > 0.0);
-    let depth_flat = abs(nearest_depth - center_depth) <= max(center_depth, 1e-6) * 0.01;
+    let dz_local = max(
+      max(abs(d_l - center_depth), abs(d_r - center_depth)),
+      max(abs(d_t - center_depth), abs(d_b - center_depth))
+    );
+    let dz_curv = max(abs(d_l + d_r - 2.0 * center_depth), abs(d_t + d_b - 2.0 * center_depth));
+    let depth_c_safe = max(center_depth, 1e-6);
+    // Planar 2nd-difference check recognizes smooth oblique floors/walls without false silhouette spills.
+    let depth_flat =
+      abs(nearest_depth - center_depth) <= depth_c_safe * 0.01 ||
+      (dz_curv <= depth_c_safe * 0.004 && dz_local <= depth_c_safe * 0.05);
     let center_hashed = center_facts.z > 0.25 && center_facts.z < 0.75;
 
     let is_sky = center_depth <= 1e-6;
@@ -3194,10 +3312,11 @@ fn main(
                 } else {
                   fast_ok = prev_id_near == curr_id;
                   if (fast_ok && params.has_previous_depth != 0u) {
-                    // Lean one-sided disocclusion gate (expected_view_z > prev_view_z): zero extra live
-                    // neighbor registers across previous_depth and fewer false-positive FUSED_EXT routes.
+                    // Slope-aware one-sided disocclusion gate (expected_view_z > prev_view_z): accounts for
+                    // <= 0.5 px integer rounding on smooth oblique planes of the SAME object instance.
                     let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
-                    let z_tol = max(expected_view_z, 0.05) * select(0.025, 0.035, depth_flat);
+                    let slope_frac = select(0.0, min(dz_local / depth_c_safe, 0.05) * 0.75, depth_flat);
+                    let z_tol = max(expected_view_z, 0.05) * (select(0.025, 0.035, depth_flat) + slope_frac);
                     if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || (expected_view_z - prev_view_z) > z_tol) {
                       fast_ok = false;
                     }
@@ -3272,7 +3391,7 @@ fn main(
     }
 
     if (!fast_ok) {
-      my_ext_slot = atomicAdd(&wg_taa_ext_count, 1u);
+      ${useSubgroups ? "need_ext = true;" : "my_ext_slot = atomicAdd(&wg_taa_ext_count, 1u);"}
     } else if (fast_passthrough) {
       let reset_rgb = round_f16_rne_rgb(eengine_rec2020_project_rec709_gamut(sanitize_hdr(ycocg_to_rgb(own_ycocg))));
       textureStore(output_history, pixel, vec4f(reset_rgb, 0.0));
@@ -3293,7 +3412,7 @@ fn main(
         let raw_h = textureLoad(previous_history, pixel, 0);
         hist_sample = vec4f(sanitize_hdr(raw_h.rgb * delta_pre_exposure), clamp(raw_h.a, 0.0, 2.0));
       } else {
-        hist_sample = sample_history_catmull_rom_5tap(history_uv, delta_pre_exposure);
+        hist_sample = sample_history_catmull_rom_5tap_motion(history_uv, delta_pre_exposure);
       }
       let history_ycocg = rgb_to_ycocg(hist_sample.rgb);
       var lock = hist_sample.a;
@@ -3416,7 +3535,30 @@ fn main(
     }
   }
 
-  let ext_cnt = workgroupUniformLoad(&wg_taa_ext_count);
+  ${
+    useSubgroups
+      ? `// Zero-barrier subgroup compaction replaces workgroupUniformLoad (2 barriers) + Barrier #4!
+  let ext_ballot = subgroupBallot(need_ext);
+  let warp_ext_cnt = countOneBits(ext_ballot.x) + countOneBits(ext_ballot.y) + countOneBits(ext_ballot.z) + countOneBits(ext_ballot.w);
+  let my_ext_off = subgroupExclusiveAdd(select(0u, 1u, need_ext));
+  let is_elect = subgroupElect();
+  var warp_ext_base = 0u;
+  if (warp_ext_cnt > 0u && is_elect) {
+    warp_ext_base = atomicAdd(&ext_jobs[3u], warp_ext_cnt);
+    let max_px = max(arrayLength(&ext_jobs), 4u) - 4u;
+    let end_cnt = min(warp_ext_base + warp_ext_cnt, max_px);
+    let wgs = (end_cnt + 63u) >> 6u;
+    atomicMax(&ext_jobs[0u], min(wgs, ${TAA_EXT_DISPATCH_X_STRIDE}u));
+    atomicMax(&ext_jobs[1u], (wgs + ${TAA_EXT_DISPATCH_X_STRIDE - 1}u) / ${TAA_EXT_DISPATCH_X_STRIDE}u);
+  }
+  let base_px = subgroupBroadcastFirst(warp_ext_base);
+  if (need_ext) {
+    let dst = 4u + base_px + my_ext_off;
+    if (dst < arrayLength(&ext_jobs)) {
+      atomicStore(&ext_jobs[dst], (global_id.x & 0xffffu) | ((global_id.y & 0xffffu) << 16u));
+    }
+  }`
+      : `let ext_cnt = workgroupUniformLoad(&wg_taa_ext_count);
   if (ext_cnt == 0u) {
     return;
   }
@@ -3435,6 +3577,7 @@ fn main(
     if (dst < arrayLength(&ext_jobs)) {
       atomicStore(&ext_jobs[dst], (global_id.x & 0xffffu) | ((global_id.y & 0xffffu) << 16u));
     }
+  }`
   }
 }
 `;
@@ -3732,6 +3875,7 @@ export class NativeTaaRuntime {
   private readonly tsrBlockShadingPipeline: PreparedComputePipeline;
   private readonly tsr1xBlockShadingLayout: GPUBindGroupLayout;
   private readonly tsr1xBlockShadingPipeline: PreparedComputePipeline;
+  private readonly tsr1xBlockShadingStaticPipeline: PreparedComputePipeline;
   private readonly tsrAccumulateLayout: GPUBindGroupLayout;
   private readonly tsrAccumulatePipeline: PreparedComputePipeline;
   private readonly tsr1xFusedLayout: GPUBindGroupLayout;
@@ -3771,6 +3915,8 @@ export class NativeTaaRuntime {
 
   private histories: NativeTaaHistoryPair | null = null;
   private tsrHistories: NativeTsrHistorySet | null = null;
+  private taaExtJobsBuffer: GPUBuffer | null = null;
+  private taaExtJobsBytes = 0;
   private lastCommittedViewProj: Float32Array | null = null;
   private checkpoint: NativeTaaCheckpoint | null = null;
   private pending: {
@@ -3974,20 +4120,41 @@ export class NativeTaaRuntime {
           }
         ]
       });
+    const useBlock1xSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
+    const tsr1xBlockShadingPipelineLayout =
+      programs !== undefined
+        ? null
+        : device.createPipelineLayout({
+            label: "Temporal/NativeTSR 1x block shading pipeline layout",
+            bindGroupLayouts: [this.tsr1xBlockShadingLayout]
+          });
+    const tsr1xBlockShadingModule =
+      programs !== undefined
+        ? null
+        : device.createShaderModule({
+            label: `Temporal/NativeTSR 1x block shading shader${useBlock1xSubgroups ? " (+sg)" : ""}`,
+            code: buildNativeTsr1xBlockShadingWgsl(useBlock1xSubgroups)
+          });
     this.tsr1xBlockShadingPipeline =
       programs?.tsr1xBlockShadingPipeline ??
       new PreparedComputePipeline(device, {
-        label: "Temporal/NativeTSR 1x block shading",
-        layout: device.createPipelineLayout({
-          label: "Temporal/NativeTSR 1x block shading pipeline layout",
-          bindGroupLayouts: [this.tsr1xBlockShadingLayout]
-        }),
+        label: "Temporal/NativeTSR 1x block shading (motion)",
+        layout: tsr1xBlockShadingPipelineLayout!,
         compute: {
-          module: device.createShaderModule({
-            label: "Temporal/NativeTSR 1x block shading shader",
-            code: NATIVE_TSR_1X_BLOCK_SHADING_WGSL
-          }),
-          entryPoint: "main"
+          module: tsr1xBlockShadingModule!,
+          entryPoint: "main",
+          constants: { IS_STATIC_CAMERA: 0 }
+        }
+      });
+    this.tsr1xBlockShadingStaticPipeline =
+      programs?.tsr1xBlockShadingStaticPipeline ??
+      new PreparedComputePipeline(device, {
+        label: "Temporal/NativeTSR 1x block shading (static)",
+        layout: tsr1xBlockShadingPipelineLayout!,
+        compute: {
+          module: tsr1xBlockShadingModule!,
+          entryPoint: "main",
+          constants: { IS_STATIC_CAMERA: 1 }
         }
       });
 
@@ -4164,12 +4331,13 @@ export class NativeTaaRuntime {
             bindGroupLayouts: [this.tsr1xStaticFastLayout]
           });
     const useStaticFastF16 = device.features?.has("shader-f16") ?? false;
+    const useStaticFastSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     const tsr1xStaticFastModule =
       programs !== undefined
         ? null
         : device.createShaderModule({
-            label: `Temporal/NativeTaa 1x static fast shader (${useStaticFastF16 ? "f16" : "f32"})`,
-            code: buildNativeTsr1xStaticFastWgsl(useStaticFastF16)
+            label: `Temporal/NativeTaa 1x static fast shader (${useStaticFastF16 ? "f16" : "f32"}${useStaticFastSubgroups ? "+sg" : ""})`,
+            code: buildNativeTsr1xStaticFastWgsl(useStaticFastF16, useStaticFastSubgroups)
           });
     this.tsr1xStaticFastPipeline =
       programs?.tsr1xStaticFastPipeline ??
@@ -4432,6 +4600,7 @@ export class NativeTaaRuntime {
       this.tsrPreparePipeline.prepare(),
       this.tsrBlockShadingPipeline.prepare(),
       this.tsr1xBlockShadingPipeline.prepare(),
+      this.tsr1xBlockShadingStaticPipeline.prepare(),
       this.tsrAccumulatePipeline.prepare(),
       this.tsr1xFusedPipeline.prepare(),
       this.tsr1xStaticFastPipeline.prepare(),
@@ -4487,7 +4656,7 @@ export class NativeTaaRuntime {
         GPU_INSTANCE_RECORD_STRIDE +
         16
       : 0;
-    let bytes = this.retiredBytes + permanentBytes;
+    let bytes = this.retiredBytes + permanentBytes + this.taaExtJobsBytes;
     bytes += this.historyBytes(this.histories);
     bytes += this.tsrHistoryBytes(this.tsrHistories);
     if (this.checkpoint !== null && this.checkpoint.histories !== this.histories) {
@@ -5246,7 +5415,11 @@ export class NativeTaaRuntime {
           const compute = beginNativeComputePass(command, 375, {
             label: "Temporal/NativeTSR block shading"
           });
-          compute.setPipeline(runtime.tsr1xBlockShadingPipeline.requirePrepared());
+          const blockPipe =
+            runtime.pending?.cameraStatic === true && runtime.tsr1xBlockShadingStaticPipeline.isPrepared
+              ? runtime.tsr1xBlockShadingStaticPipeline
+              : runtime.tsr1xBlockShadingPipeline;
+          compute.setPipeline(blockPipe.requirePrepared());
           compute.setBindGroup(0, group);
           compute.dispatchWorkgroups(Math.ceil(blockWidth / 8), Math.ceil(blockHeight / 8));
           compute.end();
@@ -5280,7 +5453,6 @@ export class NativeTaaRuntime {
 
       let writtenHistory = -1;
       let writtenConvergence = -1;
-      let extJobsId = -1;
       const fusedPass = graph.add(
         "Temporal/NativeTaa reconstruct",
         { input, runtimeRef, seedRef },
@@ -5307,14 +5479,13 @@ export class NativeTaaRuntime {
               ? runtime.tsr1xStaticFastPipeline
               : runtime.tsr1xStaticFastMotionPipeline;
           const useStaticFast =
-            extJobsId >= 0 &&
+            data.input.inlineClassify &&
             runtime.pending?.useStaticFast1x === true &&
             fastPipe.isPrepared &&
             runtime.tsr1xFusedExtPipeline.isPrepared;
           if (useStaticFast) {
-            const extBuf = resources.get(extJobsId) as GPUBuffer;
-            const stage = command.allocateStagingSlice(TAA_EXT_INDIRECT_RESET, 4, 16);
-            command.copyBufferToBuffer(stage.buffer, stage.offset, extBuf, 0, 16);
+            const extBuf = runtime.ensureTaaExtJobsBuffer(outputWidth, outputHeight);
+            runtime.device.queue.writeBuffer(extBuf, 0, TAA_EXT_INDIRECT_RESET);
             const prevHistView = resolveTextureView(resources.get(previousHistory));
             const factsView = resolveTextureView(resources.get(factsId));
             const currIdView =
@@ -5556,13 +5727,6 @@ export class NativeTaaRuntime {
       if (hasOpticalVirtualMotion) fusedPass.read(input.opticalVirtualMotion!);
       writtenHistory = fusedPass.write(currentHistory);
       writtenConvergence = fusedPass.write(currConvergence);
-      if (input.inlineClassify) {
-        extJobsId = fusedPass.create("Temporal/NativeTaa static ext pixel queue", {
-          kind: "transient_buffer",
-          size: Math.max(64, (4 + outputWidth * outputHeight) * 4),
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
-        });
-      }
       return writtenHistory;
     }
 
@@ -6055,6 +6219,7 @@ export class NativeTaaRuntime {
       this.retireTsrHistories(this.tsrHistories, this.lastFence);
       this.tsrHistories = null;
     }
+    this.retireTaaExtJobsBuffer(this.lastFence);
     this.renderSize = [0, 0];
     this.size = [0, 0];
     this.index = 0;
@@ -6065,6 +6230,53 @@ export class NativeTaaRuntime {
     this.submittedJitterDelta = null;
     this.resetResurrectionState();
     this.bindGroups.clear();
+  }
+
+  private ensureTaaExtJobsBuffer(width: number, height: number): GPUBuffer {
+    const bytes = Math.max(64, (4 + width * height) * 4);
+    if (this.taaExtJobsBuffer !== null && this.taaExtJobsBuffer.size >= bytes && this.taaExtJobsBuffer.size <= bytes * 2) {
+      return this.taaExtJobsBuffer;
+    }
+    this.retireTaaExtJobsBuffer(this.lastFence);
+    const buf = this.device.createBuffer({
+      label: "Temporal/NativeTaa static ext pixel queue",
+      size: bytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    });
+    if (this.accounting) {
+      const handle = this.accounting.trackBuffer(buf, "NativeTaaRuntime", "work-cache");
+      this.accountingHandles.set(buf, handle);
+    }
+    this.taaExtJobsBuffer = buf;
+    this.taaExtJobsBytes = bytes;
+    this.bindGroups.clear();
+    return buf;
+  }
+
+  private retireTaaExtJobsBuffer(fence: Promise<void> | null): void {
+    const buf = this.taaExtJobsBuffer;
+    if (buf === null) {
+      return;
+    }
+    const bytes = this.taaExtJobsBytes;
+    this.taaExtJobsBuffer = null;
+    this.taaExtJobsBytes = 0;
+    const handle = this.accountingHandles.get(buf);
+    if (handle !== undefined) {
+      this.accounting?.setRetired(handle, fence !== null);
+    }
+    const release = (): void => {
+      this.releaseResource(buf);
+      if (fence !== null) {
+        this.retiredBytes -= bytes;
+      }
+    };
+    if (fence !== null) {
+      this.retiredBytes += bytes;
+      void fence.then(release, release);
+    } else {
+      release();
+    }
   }
 
   private retire(histories: NativeTaaHistoryPair, fence: Promise<void> | null): void {

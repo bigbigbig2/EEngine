@@ -1405,17 +1405,10 @@ fn pre_alloc_extended_tiles(
   @builtin(local_invocation_index) lane: u32
 ) {
   // Final EON publication is requested only by the post-recovery NativeSurface owner.
+  // WGSL §13.3.1 zero-initializes wg_m1_lo..wg_tflags before invocation (0 initial barrier!).
   let final_eon=(settings.tiles_y & 0x80000000u)!=0u;
   let slab_enabled=(settings.tiles_y & 0x40000000u)==0u;
   let tiles_y=settings.tiles_y & 0x3fffffffu;
-  if (lane == 0u && slab_enabled) {
-    atomicStore(&wg_m1_lo, 0u);
-    atomicStore(&wg_m1_hi, 0u);
-    atomicStore(&wg_m2_lo, 0u);
-    atomicStore(&wg_m2_hi, 0u);
-    atomicStore(&wg_tflags, 0u);
-  }
-  workgroupBarrier();
 
   let pixel = group.xy * 8u + lid.xy;
   let meta0 = pool[0u];
