@@ -130,9 +130,9 @@ async function stepPoseFrames(page, frames, { hasAnim = false } = {}) {
         ...(hasAnim && f.animT !== undefined ? { animT: f.animT } : {})
       };
       host.apply(sample, Boolean(f.cut));
-      const before = r.frame_count;
+      const before = r.frameSubmissionEvidence().renderedFrameCount;
       let tries = 0;
-      while (r.frame_count <= before && tries < 8) {
+      while (r.frameSubmissionEvidence().renderedFrameCount <= before && tries < 8) {
         await new Promise((res) => {
           window.__DIAG_ORIG_RAF__(() => {
             r.render(b.scene, b.camera, 1 / 60);
@@ -142,14 +142,16 @@ async function stepPoseFrames(page, frames, { hasAnim = false } = {}) {
         await r.device.queue.onSubmittedWorkDone();
         tries++;
       }
-      if (r.frame_count <= before) {
-        throw new Error(`Deterministic render failed to advance frame_count from ${before}`);
+      if (r.frameSubmissionEvidence().renderedFrameCount <= before) {
+        throw new Error(`Deterministic render failed to advance produced View from ${before}`);
       }
       stepped++;
     }
     return {
       stepped,
       frameCount: r.frame_count,
+      renderedView: r.frameSubmissionEvidence().renderedFrameCount,
+      ownerFrame: r.inspectAuditProducts()?.frameIndex ?? null,
       internalScale: r.internal_resolution_scale,
       resolution: r.resolutionEvidence?.() ?? null,
       displayExposure: r.displayExposure,
@@ -199,9 +201,15 @@ function makePose(basePose, { strafeM = 0, liftM = 0, yawRad = 0, pitchRad = 0, 
  */
 async function captureSnapshot(session, outDir, tag, channels) {
   const t0 = Date.now();
+  const identify = () => session.page.evaluate(() => {
+    const r = globalThis.__EENGINE_ECP__.renderer;
+    return { global: r.frame_count, rendered: r.frameSubmissionEvidence().renderedFrameCount,
+      audit: r.inspectAuditProducts()?.frameIndex ?? null };
+  });
+  const before = await identify();
   const pngPath = join(outDir, `${tag}.png`);
   await session.page.locator("canvas").first().screenshot({ path: pngPath });
-  const meta = { tag, png: `${tag}.png`, channels: {} };
+  const meta = { tag, png: `${tag}.png`, frameIdentity: before, channels: {} };
   for (const ch of channels) {
     const res = await session.ecp("visual", "capture_aov_float", {
       channels: [ch],
@@ -244,11 +252,15 @@ async function captureSnapshot(session, outDir, tag, channels) {
       height: c.height,
       stride,
       sampleFormat: c.dtype,
+      captureFrame: res.frameCount ?? null,
+      captureView: res.viewFrame ?? null,
       diagnosticSampleMaxWidth: 960,
       nonfinite,
       colorSpace: c.colorSpace ?? null
     };
   }
+  const after = await identify();
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("Mixed View identities during paused diagnostic: " + tag);
   console.log(`  [SNAP] ${tag} (${channels.length} AOVs) in ${Date.now() - t0}ms`);
   return meta;
 }

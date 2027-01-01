@@ -280,6 +280,9 @@ def main():
     report = {
         "scene": man["scene"],
         "qualification": "INDEPENDENT_MATCHED_SCENE_OBSERVATION_NOT_FORMAL_C",
+        "production_result": "combined_vs_prod is from the pure production capture",
+        "attribution_result": "UNPAIRED_DIAGNOSTIC_VARIANT_NOT_PRODUCTION_QUALIFIED",
+        "attribution_limit": "The lighting-terms variant was captured on later frames; report its disagreement but do not assign its terms to the pure production frame or treat counterfactual transmission deltas as signed physical light.",
         "reference": {"path": a.cycles, "sha256": reference_sha, "samples": reference_receipt.get("samples"), "bounces": reference_receipt.get("bounces"), "blender": reference_receipt.get("blender")},
         "engine_manifest_sha256": engine_sha,
         "comparison_exposure": a.exposure,

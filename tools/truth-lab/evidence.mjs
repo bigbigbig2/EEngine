@@ -66,6 +66,8 @@ export async function runtimeEvidence(session) {
         deviceLost: r.deviceLost,
         giSettings: r.globalIlluminationSettings,
         giEvidence: r.globalIlluminationEvidence?.(scene) ?? null,
+        submission: r.frameSubmissionEvidence?.() ?? null,
+        startup: r.initializationEvidence?.(scene) ?? null,
         resourceAccounting: mem ? { allocatedBytes: mem.allocatedBytes, transientPoolBytes: mem.transientPoolBytes, retiringBytes: mem.retiringBytes, vramGovernor: mem.vramGovernor } : null,
         reflectionSettings: r.screenSpaceReflectionsSettings,
         camera: camera ? {

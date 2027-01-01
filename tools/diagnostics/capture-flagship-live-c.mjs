@@ -27,6 +27,7 @@ const { values } = parseArgs({
     "reference-dir": { type: "string", default: ".local/validation/references" },
     "output-dir": { type: "string", default: ".local/validation/R0.20/parity" },
     "run-parity": { type: "boolean", default: true },
+    "capture-only": { type: "boolean", default: false },
     "core-baseline": {type:"boolean",default:false},
     "secondary-census":{type:"boolean",default:false}, "transport-motion":{type:"boolean",default:false}, "safety-first":{type:"boolean",default:false}, "guarded":{type:"boolean",default:false},"classroom-right-terms":{type:"boolean",default:false}
   }
@@ -522,7 +523,7 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
 
   // JOD evaluation may use CUDA. Keep the same device lock through the entire
   // capture/score transaction, including the Python child process.
-  if (!values["core-baseline"] && values["run-parity"] && pythonExe && existsSync(pythonExe)) {
+  if (!values["core-baseline"] && !values["capture-only"] && values["run-parity"] && pythonExe && existsSync(pythonExe)) {
     const results = [];
     for (const item of captured) {
       const refDir = resolve(referenceRoot, item.id, "original");
