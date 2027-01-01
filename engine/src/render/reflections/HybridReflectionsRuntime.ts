@@ -173,6 +173,11 @@ export interface HybridReflectionsFrameInput {
     readonly mode: SssrSignalCaptureMode;
     readonly texture: GPUTexture;
   };
+  /** Optional sparse active+flush reflective 8x8 tile dispatch produced by HalfResGI prepass (rate == 2). */
+  readonly sparseTileDispatch?: {
+    readonly tileArgs: GPUBuffer;
+    readonly tileList: GPUBuffer;
+  };
 }
 
 export type SssrCamera = HybridReflectionsCamera;
@@ -767,6 +772,14 @@ export class HybridReflectionsRuntime {
     return true;
   }
 
+  get pendingMaxAlpha(): number {
+    return this.pending?.maxAlpha ?? this.lastMaxAlpha;
+  }
+
+  get pendingWorkRate(): number {
+    return this.pending?.set.capacity.rate ?? 0;
+  }
+
   attach(command: GPUCommandContext): void {
     const pending = this.requirePending();
     if (pending.attached || command.closed) {
@@ -786,7 +799,10 @@ export class HybridReflectionsRuntime {
     });
   }
 
-  encode(encoder: GPUCommandEncoder): HybridReflectionsResolvedProduct {
+  encode(
+    encoder: GPUCommandEncoder,
+    sparseTileDispatchOverride?: { readonly tileArgs: GPUBuffer; readonly tileList: GPUBuffer }
+  ): HybridReflectionsResolvedProduct {
     if (this.destroyed) {
       throw new Error("HybridReflectionsRuntime is destroyed");
     }
@@ -797,6 +813,7 @@ export class HybridReflectionsRuntime {
     const { input, set, write, historyValid, maxAlpha, strength } = pending;
     const cap = set.capacity;
     const read: 0 | 1 = write === 0 ? 1 : 0;
+    const sparseTileDispatch = sparseTileDispatchOverride ?? input.sparseTileDispatch;
 
     // 1. Upload SssrFrame uniform (672 B, exact ABI with SssrDebug).
     this.uniformF32.fill(0);
@@ -811,8 +828,17 @@ export class HybridReflectionsRuntime {
     this.uniformF32[6] = input.settings.temporalStability;
     this.uniformF32[7] = strength;
 
+    const useSparseTiles =
+      sparseTileDispatch !== undefined &&
+      cap.rate === 2 &&
+      input.diagnostic === undefined &&
+      input.capture === undefined &&
+      !lightingTermsCaptureArmed() &&
+      input.writeStatistics !== true;
+    const sparseTileListBuf = useSparseTiles ? sparseTileDispatch!.tileList : this.dummyWrfStorageBuf;
+
     this.uniformU32[8] = this.submittedPhase >>> 0;
-    this.uniformU32[9] = 0;
+    this.uniformU32[9] = useSparseTiles ? 1 : 0;
     this.uniformU32[10] = historyValid ? 1 : 0;
     this.uniformU32[11] = diagnosticModeCode(input.diagnostic?.mode);
 
@@ -1014,7 +1040,8 @@ export class HybridReflectionsRuntime {
       entries: [
         { binding: 0, resource: { buffer: wrfParamsBuf } },
         { binding: 1, resource: { buffer: wrfOccBuf } },
-        { binding: 2, resource: { buffer: wrfTotalBuf } }
+        { binding: 2, resource: { buffer: wrfTotalBuf } },
+        { binding: 3, resource: { buffer: sparseTileListBuf } }
       ]
     });
 
@@ -1022,7 +1049,11 @@ export class HybridReflectionsRuntime {
     pass1.setPipeline(this.programs.traceHizWrf.pipeline);
     pass1.setBindGroup(0, r1G0);
     pass1.setBindGroup(1, r1G1);
-    pass1.dispatchWorkgroups(groupsX, groupsY);
+    if (useSparseTiles) {
+      pass1.dispatchWorkgroupsIndirect(sparseTileDispatch!.tileArgs, 0);
+    } else {
+      pass1.dispatchWorkgroups(groupsX, groupsY);
+    }
     pass1.end();
 
     // 4. Pass R1b: Decoupled Sparse Indirect Core8 Mirror Trace -> Lean Mirror Shade (0 workgroups when mirrorCount == 0).
@@ -1105,14 +1136,19 @@ export class HybridReflectionsRuntime {
         {
           binding: 7,
           resource: input.capture ? createNativeTextureView(input.capture.texture) : this.dummyCaptureView
-        }
+        },
+        { binding: 8, resource: { buffer: sparseTileListBuf } }
       ]
     });
     const pass2 = beginNativeComputePass(encoder, 185, { label: "Refl/Denoise" });
     pass2.setPipeline(this.programs.temporalSpatial.pipeline);
     pass2.setBindGroup(0, r2G0);
     pass2.setBindGroup(1, r2G1);
-    pass2.dispatchWorkgroups(groupsX, groupsY);
+    if (useSparseTiles) {
+      pass2.dispatchWorkgroupsIndirect(sparseTileDispatch!.tileArgs, 0);
+    } else {
+      pass2.dispatchWorkgroups(groupsX, groupsY);
+    }
     pass2.end();
 
     pending.encoded = true;

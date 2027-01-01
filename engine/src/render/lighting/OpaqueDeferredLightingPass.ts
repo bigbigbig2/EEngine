@@ -178,8 +178,19 @@ interface EnvPipelineEntry {
   wavePipeline?: GPUComputePipeline;
 }
 
+export interface HalfResGiSparseReflDispatch {
+  readonly tileArgs: GPUBuffer;
+  readonly tileList: GPUBuffer;
+  readonly tileState: GPUBuffer;
+  readonly frameSeq: number;
+  readonly halfTilesX: number;
+  readonly halfTilesY: number;
+}
+
 const COMPUTE = GPUShaderStage.COMPUTE;
 const ENV_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
+const REFL_TILE_ARGS_RESET = new Uint32Array([0, 1, 1, 0]);
+const GI_GAP_STATS_RESET = new Uint32Array([0, 0, 0, 0]);
 const LOCAL_EXT_AND_IND_INDIRECT_RESET = new Uint32Array([
   0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 1, 1, 0
@@ -275,6 +286,20 @@ export class OpaqueDeferredLightingPass {
   private halfGiSize: readonly [number, number] = [0, 0];
   private halfGiEnvBuffer: GPUBuffer | null = null;
   private halfGiEnvSize: readonly [number, number] = [0, 0];
+  private halfGiReflTileArgs: GPUBuffer | null = null;
+  private halfGiReflTileList: GPUBuffer | null = null;
+  private halfGiReflTileState: GPUBuffer | null = null;
+  private halfGiReflTileUniform: GPUBuffer | null = null;
+  private readonly halfGiReflCtrlData = new ArrayBuffer(16);
+  private readonly halfGiReflCtrlU32 = new Uint32Array(this.halfGiReflCtrlData);
+  private readonly halfGiReflCtrlF32 = new Float32Array(this.halfGiReflCtrlData);
+  private halfGiReflTileSize: [number, number] = [0, 0];
+  private halfGiReflSeq = 10;
+  private prepassHalfGiFrame: {
+    readonly packedView: GPUTextureView;
+    readonly halfWidth: number;
+    readonly halfHeight: number;
+  } | null = null;
   private dummyGiOctTexture: GPUTexture | null = null;
   private dummyGiOctView: GPUTextureView | null = null;
   private dummyGiEnvShTexture: GPUTexture | null = null;
@@ -1560,13 +1585,20 @@ export class OpaqueDeferredLightingPass {
       texture(7, "float"),
       { binding: 8, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } },
-      ...(!fusedEnv
+      ...(fusedEnv && skipSmoothOct
         ? [
-            texture(10, "uint"),
-            texture(11, "uint"),
-            { binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }
+            uniform(10),
+            { binding: 11, visibility: COMPUTE, buffer: { type: "storage" as const } },
+            { binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } },
+            { binding: 14, visibility: COMPUTE, buffer: { type: "storage" as const } }
           ]
-        : []),
+        : !fusedEnv
+          ? [
+              texture(10, "uint"),
+              texture(11, "uint"),
+              { binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }
+            ]
+          : []),
       texture(13, "uint")
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
@@ -1738,6 +1770,218 @@ export class OpaqueDeferredLightingPass {
     };
   }
 
+  private ensureHalfGiReflTileResources(halfWidth: number, halfHeight: number): {
+    readonly tileArgs: GPUBuffer;
+    readonly tileList: GPUBuffer;
+    readonly tileState: GPUBuffer;
+    readonly tileUniform: GPUBuffer;
+    readonly halfTilesX: number;
+    readonly halfTilesY: number;
+  } {
+    const halfTilesX = Math.max(1, Math.ceil(halfWidth / 8));
+    const halfTilesY = Math.max(1, Math.ceil(halfHeight / 8));
+    if (
+      this.halfGiReflTileArgs !== null &&
+      this.halfGiReflTileList !== null &&
+      this.halfGiReflTileState !== null &&
+      this.halfGiReflTileUniform !== null &&
+      this.halfGiReflTileSize[0] === halfTilesX &&
+      this.halfGiReflTileSize[1] === halfTilesY
+    ) {
+      return {
+        tileArgs: this.halfGiReflTileArgs,
+        tileList: this.halfGiReflTileList,
+        tileState: this.halfGiReflTileState,
+        tileUniform: this.halfGiReflTileUniform,
+        halfTilesX,
+        halfTilesY
+      };
+    }
+    this.destroyHalfGiReflTileResources();
+    const tileBytes = Math.max(16, halfTilesX * halfTilesY * 4);
+    this.halfGiReflTileArgs = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI sparse refl tile args",
+        size: 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      }),
+      16,
+      "Opaque deferred/half-res GI sparse refl tile args",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiReflTileList = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI sparse refl tile list",
+        size: tileBytes,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      tileBytes,
+      "Opaque deferred/half-res GI sparse refl tile list",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiReflTileState = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI sparse refl tile state",
+        size: tileBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      }),
+      tileBytes,
+      "Opaque deferred/half-res GI sparse refl tile state",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiReflTileUniform = this.trackBuffer(
+      this.device.createBuffer({
+        label: "Opaque deferred/half-res GI sparse refl ctrl",
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      }),
+      16,
+      "Opaque deferred/half-res GI sparse refl ctrl",
+      "GI/half-res resolve",
+      "work-cache"
+    );
+    this.halfGiReflTileSize = [halfTilesX, halfTilesY];
+    this.halfGiReflSeq = 10;
+    this.bindGroups.clear();
+    return {
+      tileArgs: this.halfGiReflTileArgs,
+      tileList: this.halfGiReflTileList,
+      tileState: this.halfGiReflTileState,
+      tileUniform: this.halfGiReflTileUniform,
+      halfTilesX,
+      halfTilesY
+    };
+  }
+
+  private destroyHalfGiReflTileResources(immediate = false): void {
+    if (
+      this.halfGiReflTileArgs !== null ||
+      this.halfGiReflTileList !== null ||
+      this.halfGiReflTileState !== null ||
+      this.halfGiReflTileUniform !== null
+    ) {
+      this.releaseTracked(this.halfGiReflTileArgs, immediate);
+      this.releaseTracked(this.halfGiReflTileList, immediate);
+      this.releaseTracked(this.halfGiReflTileState, immediate);
+      this.releaseTracked(this.halfGiReflTileUniform, immediate);
+      this.halfGiReflTileArgs = null;
+      this.halfGiReflTileList = null;
+      this.halfGiReflTileState = null;
+      this.halfGiReflTileUniform = null;
+      this.halfGiReflTileSize = [0, 0];
+      this.halfGiReflSeq = 10;
+      this.prepassHalfGiFrame = null;
+      this.bindGroups.clear();
+    }
+  }
+
+  clearPrepassHalfResGi(): void {
+    this.prepassHalfGiFrame = null;
+  }
+
+  /**
+   * Zero-overhead HalfResGI prepass invoked directly inside `reflectionPass`:
+   * produces `half_gi_packed` AND compacts active + 2-frame-flush 8x8 reflective half-res tiles
+   * (`reflTileArgs`, `reflTileList`, `reflTileState`) with zero extra FrameGraph nodes or GPU clears.
+   */
+  encodeHalfResGiPrepass(
+    encoder: GPUCommandEncoder,
+    input: Readonly<{
+      readonly width: number;
+      readonly height: number;
+      readonly settings: GPUBuffer;
+      readonly deferredGbuf: {
+        readonly rt1View: GPUTextureView;
+        readonly rt2View: GPUTextureView;
+        readonly reflectionLobesView: GPUTextureView;
+      };
+      readonly depth: GPUTexture;
+      readonly lightingEntries: readonly GPUBindGroupEntry[];
+      readonly giOctFiltered?: GPUTexture;
+      readonly giProbeGeometry?: GPUBuffer;
+      readonly maxAlpha: number;
+      readonly allowCoat: boolean;
+    }>
+  ): HalfResGiSparseReflDispatch | null {
+    this.prepassHalfGiFrame = null;
+    const compiledHalfGi = this.getReadyHalfResGiOrKickAsync(false, true);
+    if (compiledHalfGi === null || compiledHalfGi.pipeline === undefined) {
+      return null;
+    }
+    const baseHalfGi = this.ensureHalfGiTargets(input.width, input.height);
+    const tileRes = this.ensureHalfGiReflTileResources(baseHalfGi.halfWidth, baseHalfGi.halfHeight);
+    if (this.halfGiReflSeq >= 0x7ffffff0) {
+      encoder.clearBuffer(tileRes.tileState);
+      this.halfGiReflSeq = 10;
+    }
+    const seq = this.halfGiReflSeq++;
+    this.device.queue.writeBuffer(tileRes.tileArgs, 0, REFL_TILE_ARGS_RESET);
+    this.halfGiReflCtrlU32[0] = seq >>> 0;
+    this.halfGiReflCtrlF32[1] = input.maxAlpha;
+    this.halfGiReflCtrlU32[2] = input.allowCoat ? 1 : 0;
+    this.halfGiReflCtrlU32[3] = tileRes.halfTilesX >>> 0;
+    this.device.queue.writeBuffer(tileRes.tileUniform, 0, this.halfGiReflCtrlData);
+
+    const depthView = createNativeTextureView(input.depth);
+    const halfGiG0 = this.bindGroups.create(this.device, {
+      layout: compiledHalfGi.layouts[0]!,
+      entries: [
+        { binding: 0, resource: { buffer: input.settings } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: input.deferredGbuf.rt2View },
+        { binding: 3, resource: baseHalfGi.packedView },
+        { binding: 6, resource: input.deferredGbuf.rt1View },
+        {
+          binding: 7,
+          resource:
+            input.giOctFiltered !== undefined
+              ? createNativeTextureView(input.giOctFiltered)
+              : this.ensureDummyGiOctView()
+        },
+        {
+          binding: 8,
+          resource: { buffer: input.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
+        },
+        { binding: 9, resource: this.ensureHalfGiLinearSampler() },
+        { binding: 10, resource: { buffer: tileRes.tileUniform } },
+        { binding: 11, resource: { buffer: tileRes.tileState } },
+        { binding: 12, resource: { buffer: tileRes.tileList } },
+        { binding: 13, resource: input.deferredGbuf.reflectionLobesView },
+        { binding: 14, resource: { buffer: tileRes.tileArgs } }
+      ]
+    });
+    const halfGiG1Wanted = new Set<number>([4, 17, 18, 19]);
+    const halfGiG1 = this.bindGroups.create(this.device, {
+      layout: compiledHalfGi.layouts[1]!,
+      entries: input.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
+    });
+    const halfGiPass = beginNativeComputePass(encoder, 372, {
+      label: "Opaque deferred/GI half-res resolve"
+    });
+    halfGiPass.setPipeline(compiledHalfGi.pipeline);
+    halfGiPass.setBindGroup(0, halfGiG0);
+    halfGiPass.setBindGroup(1, halfGiG1);
+    halfGiPass.dispatchWorkgroups(tileRes.halfTilesX, tileRes.halfTilesY);
+    halfGiPass.end();
+
+    this.prepassHalfGiFrame = {
+      packedView: baseHalfGi.packedView,
+      halfWidth: baseHalfGi.halfWidth,
+      halfHeight: baseHalfGi.halfHeight
+    };
+    return {
+      tileArgs: tileRes.tileArgs,
+      tileList: tileRes.tileList,
+      tileState: tileRes.tileState,
+      frameSeq: seq,
+      halfTilesX: tileRes.halfTilesX,
+      halfTilesY: tileRes.halfTilesY
+    };
+  }
+
   private destroyHalfGiTargets(immediate = false): void {
     if (this.halfGiPackedTexture !== null) {
       this.releaseTracked(this.halfGiPackedTexture, immediate);
@@ -1747,6 +1991,7 @@ export class OpaqueDeferredLightingPass {
       this.bindGroups.clear();
     }
     this.destroyHalfGiEnvTargets(immediate);
+    this.destroyHalfGiReflTileResources(immediate);
   }
 
   private ensureEnvExtJobsBuffer(width: number, height: number): GPUBuffer {
@@ -1993,8 +2238,7 @@ export class OpaqueDeferredLightingPass {
             texture(5, "uint"),
             uniform(6),
             read(OPAQUE_DEFERRED_REFL_SECONDARY_BINDING),
-            texture(19, "uint"),
-            read(20)
+            texture(19, "uint")
           ]
         : []),
       texture(7, "unfilterable-float"),
@@ -2079,7 +2323,6 @@ export class OpaqueDeferredLightingPass {
     const fastG0Entries = envG0.filter(
       (entry) =>
         entry.binding !== 19 &&
-        entry.binding !== 20 &&
         entry.binding !== OPAQUE_DEFERRED_REFL_SECONDARY_BINDING
     );
     const fastG1Layout = g1Layout;
@@ -3279,6 +3522,9 @@ export class OpaqueDeferredLightingPass {
       envG0Entries.push({ binding: OPAQUE_DEFERRED_VBAO_HALF_BINDING, resource: vbaoRes.view });
     }
     // Pass 2G (V2-W2 W2-A, Scope 372): Half-Res GI Pre-Resolve (1/4 pixels, fused rgba32uint).
+    // When `encodeHalfResGiPrepass` already ran inside `reflectionPass`, reuse it directly (0 duplicate work!).
+    const prepassHalfGi = this.prepassHalfGiFrame;
+    this.prepassHalfGiFrame = null;
     let halfGiTargets: {
       readonly packedView: GPUTextureView;
       readonly envBuffer?: GPUBuffer;
@@ -3286,75 +3532,105 @@ export class OpaqueDeferredLightingPass {
       readonly halfHeight: number;
     } | null = null;
     if (envProfile.globalIllumination && compiledHalfGi !== null) {
-      const baseHalfGi = this.ensureHalfGiTargets(frame.width, frame.height);
-      const envHalfGi = lightingTerms
-        ? this.ensureHalfGiEnvTargets(baseHalfGi.halfWidth, baseHalfGi.halfHeight)
-        : null;
-      if (!lightingTerms) {
+      const expectHalfW = Math.max(1, (frame.width + 1) >> 1);
+      const expectHalfH = Math.max(1, (frame.height + 1) >> 1);
+      if (
+        !lightingTerms &&
+        frame.profile.reflections !== "off" &&
+        prepassHalfGi !== null &&
+        prepassHalfGi.halfWidth === expectHalfW &&
+        prepassHalfGi.halfHeight === expectHalfH
+      ) {
         this.destroyHalfGiEnvTargets();
-      }
-      halfGiTargets = envHalfGi !== null ? { ...baseHalfGi, envBuffer: envHalfGi } : baseHalfGi;
-      const halfGiG0Entries: GPUBindGroupEntry[] = [
-        { binding: 0, resource: { buffer: frame.settings } },
-        { binding: 1, resource: depthView },
-        { binding: 2, resource: frame.deferredGbuf.rt2View },
-        { binding: 3, resource: halfGiTargets.packedView },
-        { binding: 6, resource: frame.deferredGbuf.rt1View },
-        {
-          binding: 7,
-          resource:
-            frame.giOctFiltered !== undefined
-              ? createNativeTextureView(frame.giOctFiltered)
-              : this.ensureDummyGiOctView()
-        },
-        {
-          binding: 8,
-          resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
-        },
-        { binding: 9, resource: this.ensureHalfGiLinearSampler() }
-      ];
-      if (lightingTerms) {
-        halfGiG0Entries.push(
+        halfGiTargets = {
+          packedView: prepassHalfGi.packedView,
+          halfWidth: prepassHalfGi.halfWidth,
+          halfHeight: prepassHalfGi.halfHeight
+        };
+      } else {
+        const baseHalfGi = this.ensureHalfGiTargets(frame.width, frame.height);
+        const envHalfGi = lightingTerms
+          ? this.ensureHalfGiEnvTargets(baseHalfGi.halfWidth, baseHalfGi.halfHeight)
+          : null;
+        if (!lightingTerms) {
+          this.destroyHalfGiEnvTargets();
+        }
+        halfGiTargets = envHalfGi !== null ? { ...baseHalfGi, envBuffer: envHalfGi } : baseHalfGi;
+        const halfGiG0Entries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: frame.settings } },
+          { binding: 1, resource: depthView },
+          { binding: 2, resource: frame.deferredGbuf.rt2View },
+          { binding: 3, resource: halfGiTargets.packedView },
+          { binding: 6, resource: frame.deferredGbuf.rt1View },
           {
-            binding: 10,
+            binding: 7,
             resource:
-              frame.giEnvDiffuse !== undefined
-                ? createNativeTextureView(frame.giEnvDiffuse)
-                : this.ensureDummyGiEnvShView()
+              frame.giOctFiltered !== undefined
+                ? createNativeTextureView(frame.giOctFiltered)
+                : this.ensureDummyGiOctView()
           },
           {
-            binding: 11,
-            resource:
-              frame.giEnvVisibility !== undefined
-                ? createNativeTextureView(frame.giEnvVisibility)
-                : this.ensureDummyGiEnvShView()
+            binding: 8,
+            resource: { buffer: frame.giProbeGeometry ?? this.ensureDummyGiProbeGeomBuffer() }
           },
-          { binding: 12, resource: { buffer: envHalfGi! } }
+          { binding: 9, resource: this.ensureHalfGiLinearSampler() }
+        ];
+        if (lightingTerms) {
+          halfGiG0Entries.push(
+            {
+              binding: 10,
+              resource:
+                frame.giEnvDiffuse !== undefined
+                  ? createNativeTextureView(frame.giEnvDiffuse)
+                  : this.ensureDummyGiEnvShView()
+            },
+            {
+              binding: 11,
+              resource:
+                frame.giEnvVisibility !== undefined
+                  ? createNativeTextureView(frame.giEnvVisibility)
+                  : this.ensureDummyGiEnvShView()
+            },
+            { binding: 12, resource: { buffer: envHalfGi! } }
+          );
+        } else if (frame.profile.reflections !== "off") {
+          const tileRes = this.ensureHalfGiReflTileResources(baseHalfGi.halfWidth, baseHalfGi.halfHeight);
+          this.halfGiReflCtrlU32[0] = 0;
+          this.halfGiReflCtrlF32[1] = 0;
+          this.halfGiReflCtrlU32[2] = 0;
+          this.halfGiReflCtrlU32[3] = tileRes.halfTilesX >>> 0;
+          this.device.queue.writeBuffer(tileRes.tileUniform, 0, this.halfGiReflCtrlData);
+          halfGiG0Entries.push(
+            { binding: 10, resource: { buffer: tileRes.tileUniform } },
+            { binding: 11, resource: { buffer: tileRes.tileState } },
+            { binding: 12, resource: { buffer: tileRes.tileList } },
+            { binding: 14, resource: { buffer: tileRes.tileArgs } }
+          );
+        }
+        halfGiG0Entries.push({ binding: 13, resource: frame.deferredGbuf.reflectionLobesView });
+        const halfGiG0 = this.bindGroups.create(this.device, {
+          layout: compiledHalfGi.layouts[0]!,
+          entries: halfGiG0Entries
+        });
+        const halfGiG1Wanted = lightingTerms
+          ? new Set<number>([4, 5, 6, 15, 17, 18, 19])
+          : new Set<number>([4, 17, 18, 19]);
+        const halfGiG1 = this.bindGroups.create(this.device, {
+          layout: compiledHalfGi.layouts[1]!,
+          entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
+        });
+        const halfGiPass = beginNativeComputePass(encoder, 372, {
+          label: "Opaque deferred/GI half-res resolve"
+        });
+        halfGiPass.setPipeline(compiledHalfGi.pipeline!);
+        halfGiPass.setBindGroup(0, halfGiG0);
+        halfGiPass.setBindGroup(1, halfGiG1);
+        halfGiPass.dispatchWorkgroups(
+          Math.ceil(halfGiTargets.halfWidth / 8),
+          Math.ceil(halfGiTargets.halfHeight / 8)
         );
+        halfGiPass.end();
       }
-      halfGiG0Entries.push({ binding: 13, resource: frame.deferredGbuf.reflectionLobesView });
-      const halfGiG0 = this.bindGroups.create(this.device, {
-        layout: compiledHalfGi.layouts[0]!,
-        entries: halfGiG0Entries
-      });
-      const halfGiG1Wanted = lightingTerms
-        ? new Set<number>([4, 5, 6, 15, 17, 18, 19])
-        : new Set<number>([4, 17, 18, 19]);
-      const halfGiG1 = this.bindGroups.create(this.device, {
-        layout: compiledHalfGi.layouts[1]!,
-        entries: frame.lightingEntries.filter((entry) => halfGiG1Wanted.has(entry.binding))
-      });
-      const halfGiPass = beginNativeComputePass(encoder, 372, {
-        label: "Opaque deferred/GI half-res resolve"
-      });
-      halfGiPass.setPipeline(compiledHalfGi.pipeline!);
-      halfGiPass.setBindGroup(0, halfGiG0);
-      halfGiPass.setBindGroup(1, halfGiG1);
-      halfGiPass.dispatchWorkgroups(
-        Math.ceil(halfGiTargets.halfWidth / 8),
-        Math.ceil(halfGiTargets.halfHeight / 8)
-      );
-      halfGiPass.end();
     } else {
       this.destroyHalfGiTargets();
     }
@@ -3397,7 +3673,6 @@ export class OpaqueDeferredLightingPass {
         { binding: 5, resource: createNativeTextureView(refl.radiance) },
         { binding: 6, resource: { buffer: paramsBuf } },
         { binding: 19, resource: frame.deferredGbuf.reflectionLobesView },
-        { binding:20,resource:{buffer:refl.statistics} },
         {
           binding: OPAQUE_DEFERRED_REFL_SECONDARY_BINDING,
           resource: { buffer: refl.secondaryBase }
@@ -3414,7 +3689,7 @@ export class OpaqueDeferredLightingPass {
     }
     const giGapStatsBuffer = halfGiTargets !== null ? this.ensureGiGapStatsBuffer() : null;
     if (giGapStatsBuffer !== null) {
-      encoder.clearBuffer(giGapStatsBuffer, 0, OPAQUE_DEFERRED_GI_GAP_STATS_BYTES);
+      this.device.queue.writeBuffer(giGapStatsBuffer, 0, GI_GAP_STATS_RESET);
     }
     const filteredEnvG1 = frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding));
     const envG1Entries: GPUBindGroupEntry[] = [
@@ -3471,7 +3746,6 @@ export class OpaqueDeferredLightingPass {
       const envFastG0Entries = envG0Entries.filter(
         (entry) =>
           entry.binding !== 19 &&
-          entry.binding !== 20 &&
           entry.binding !== OPAQUE_DEFERRED_REFL_SECONDARY_BINDING
       );
       const envFastG0 = this.bindGroups.create(this.device, {

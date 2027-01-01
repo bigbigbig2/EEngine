@@ -110,10 +110,11 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(0) @binding(15) var<storage, read_write> mirror_args: array<atomic<u32>>;
 @group(0) @binding(16) var<storage, read_write> secondary_base: array<u32>;
 
-// Group 1: Shared 3-cascade WorldRadianceField read buffers
+// Group 1: Shared 3-cascade WorldRadianceField read buffers + optional sparse reflective tile list
 @group(1) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
 @group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
+@group(1) @binding(3) var<storage, read> refl_tile_list: array<u32>;
 
 ${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
 
@@ -326,6 +327,8 @@ fn refl_trace_wrf_or_sky(
 @compute @workgroup_size(8, 8)
 fn refl_trace_hiz_wrf(
   @builtin(global_invocation_id) gid: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
   if (lid == 0u) {
@@ -334,8 +337,17 @@ fn refl_trace_hiz_wrf(
   workgroupBarrier();
 
   let work_dims = frame.work.xy;
-  let work_xy = gid.xy;
-  let in_bounds = all(work_xy < work_dims);
+  var work_xy = gid.xy;
+  var sparse_valid = true;
+  if (frame.state.y != 0u) {
+    if (wg_id.x < arrayLength(&refl_tile_list)) {
+      let packed_t = refl_tile_list[wg_id.x];
+      work_xy = vec2u(packed_t & 0xffffu, packed_t >> 16u) * 8u + local_id.xy;
+    } else {
+      sparse_valid = false;
+    }
+  }
+  let in_bounds = sparse_valid && all(work_xy < work_dims);
   let rate_u = refl_work_rate();
   let allow_coat = (lighting.flags.x & 8u) != 0u;
   let has_wrf = lighting.cam_wrf.w > 0.5;
@@ -828,7 +840,7 @@ fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3
     let info = wrf_cascade_info(c);
     let s = info.w;
     let invS = 1.0 / s;
-    let offsets = array<f32, 4>(-0.05, 0.25, -0.50, 0.65);
+    let offsets = array<f32, 4>(0.25, -0.05, 0.65, -0.50);
     for (var k = 0u; k < 4u; k++) {
       let rel = (worldPos + normal * (offsets[k] * s) - info.xyz) * invS;
       let vi = vec3i(floor(rel));

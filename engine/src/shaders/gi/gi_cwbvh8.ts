@@ -7978,14 +7978,14 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       var hitPacked = 0u;
       var nearChildT = 3.0e38;
       var curFar = bestT;
+      let qx_v = shi_cwbvh8_nodes[curNode].q_x;
+      let qy_v = shi_cwbvh8_nodes[curNode].q_y;
+      let qz_v = shi_cwbvh8_nodes[curNode].q_z;
       for (var half = 0u; half < 2u; half++) {
         let mw = select(base_meta.w, base_meta.z, half == 0u);
         if (mw == 0u) {
           continue;
         }
-        let qx_v = shi_cwbvh8_nodes[curNode].q_x;
-        let qy_v = shi_cwbvh8_nodes[curNode].q_y;
-        let qz_v = shi_cwbvh8_nodes[curNode].q_z;
         let rxLo = select(qx_v.y, qx_v.x, half == 0u);
         let rxHi = select(qx_v.w, qx_v.z, half == 0u);
         let ryLo = select(qy_v.y, qy_v.x, half == 0u);

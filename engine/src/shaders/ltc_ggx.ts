@@ -768,6 +768,58 @@ fn ltc_eval_rect_diff_z(
   return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), vz, behind);
 }
 
+// LDS-precomputed diffuse LTC evaluator for LocalRectOnlyFast (0 ULP vs ltc_eval_rect_diff_z):
+// reuses dr=dot(d,r), du=dot(d,u) already computed for range culling plus per-light LDS constants
+// (ru_cross=cross(r,u), rr_plus_uu=rr+uu, rr_minus_uu=rr-uu, ru2=2*dot(r,u)) — saves 5 dots + 1 cross/light!
+fn ltc_eval_rect_diff_lds(
+  d_center: vec3f,
+  right_half: vec3f,
+  up_half: vec3f,
+  normal: vec3f,
+  cz: f32,
+  n_span: f32,
+  dr: f32,
+  du: f32,
+  ru_cross: vec3f,
+  rr_plus_uu: f32,
+  rr_minus_uu: f32,
+  ru2: f32,
+  behind: bool
+) -> f32 {
+  if (cz + n_span <= 0.0) {
+    return 0.0;
+  }
+  let dd = dot(d_center, d_center);
+  let dr2 = 2.0 * dr;
+  let du2 = 2.0 * du;
+  let base = dd + rr_plus_uu;
+  let inv0 = inverseSqrt(max(base - dr2 - du2 + ru2, 1.0e-12));
+  let inv1 = inverseSqrt(max(base + dr2 - du2 - ru2, 1.0e-12));
+  let inv2 = inverseSqrt(max(base + dr2 + du2 + ru2, 1.0e-12));
+  let inv3 = inverseSqrt(max(base - dr2 + du2 - ru2, 1.0e-12));
+  let e_du = dd - rr_minus_uu;
+  let e_dr = dd + rr_minus_uu;
+  let i01 = inv0 * inv1;
+  let i12 = inv1 * inv2;
+  let i23 = inv2 * inv3;
+  let i30 = inv3 * inv0;
+  let w01 = i01 * ltc_edge_factor_x((e_du - du2) * i01);
+  let w12 = i12 * ltc_edge_factor_x((e_dr + dr2) * i12);
+  let w23 = i23 * ltc_edge_factor_x((e_du + du2) * i23);
+  let w30 = i30 * ltc_edge_factor_x((e_dr - dr2) * i30);
+  let w_dr = w01 - w23;
+  let w_du = w12 - w30;
+  let w_ru = w01 + w12 + w23 + w30;
+  if (cz >= n_span) {
+    // Exact triple-product identity: dot(cross(d, r), n) == -dot(cross(n, d), r) (1 cross instead of 2!).
+    let n_x_d = cross(normal, d_center);
+    let vz = 2.0 * (dot(ru_cross, normal) * w_ru - dot(n_x_d, right_half) * w_dr - dot(n_x_d, up_half) * w_du);
+    return clamp(select(vz, -vz, behind), 0.0, 1.0);
+  }
+  let vsum = 2.0 * (cross(d_center, right_half) * w_dr + cross(d_center, up_half) * w_du + ru_cross * w_ru);
+  return ltc_sphere_cap_form_factor_z(dot(vsum, vsum), dot(vsum, normal), behind);
+}
+
 // Hoisted specular LTC evaluator using the exact Planar-Parallelogram Stokes Identity.
 // Eliminates u0..u3 (12 VGPRs) and computes only 3 scalar 2D determinants when unclipped (qcz >= z_span).
 fn ltc_eval_rect_spec_basis(

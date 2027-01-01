@@ -1177,12 +1177,14 @@ ${localFastCommonHelpersWgsl(hasShadowedRect)}
 }
 ${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 
-// 1.9 KiB LDS active rect light cache (zero depth/AABB/cull scratch!).
+// 2.5 KiB LDS active rect light cache + precomputed per-light (cross(r,u), rr+uu, rr-uu, 2*dot(r,u)).
 var<workgroup> wg_rc_pos_invd2: array<vec4f, 24>;
 var<workgroup> wg_rc_col_sm: array<vec4f, 24>;
 var<workgroup> wg_rc_dir_info: array<vec4f, 24>;
 var<workgroup> wg_rc_right: array<vec4f, 24>;
-var<workgroup> wg_rc_up: array<vec4f, 24>;${needMeta ? "\nvar<workgroup> wg_rc_meta: array<vec2u, 24>;" : ""}${
+var<workgroup> wg_rc_up: array<vec4f, 24>;
+var<workgroup> wg_rc_ru_sum: array<vec4f, 24>;  // xyz = cross(r, u), w = rr + uu
+var<workgroup> wg_rc_ru_diff: array<vec2f, 24>; // x = rr - uu, y = 2 * dot(r, u)${needMeta ? "\nvar<workgroup> wg_rc_meta: array<vec2u, 24>;" : ""}${
   hasAuthoredRect ? "\nvar<workgroup> wg_rc_auth_sun: array<vec3f, 24>;" : ""
 }
 var<workgroup> wg_spill: vec2u;
@@ -1254,7 +1256,8 @@ fn main(
     let rx = max(dot(s.right_half, s.right_half), 1.0e-8);
     let ry = max(dot(s.up_half, s.up_half), 1.0e-8);
     let is_auth = (s.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u) != 0u;
-    let cross_same_dir = dot(cross(s.right_half, s.up_half), s.direction) >= 0.0;
+    let ru_cross = cross(s.right_half, s.up_half);
+    let cross_same_dir = dot(ru_cross, s.direction) >= 0.0;
     let packed_info =
       select(0u, 1u, (s.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u) |
       select(0u, 2u, (s.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) |
@@ -1287,7 +1290,9 @@ fn main(
     wg_rc_col_sm[lid] = vec4f(s.color, s.quadratic_smooth);
     wg_rc_dir_info[lid] = vec4f(s.direction, bitcast<f32>(packed_info));
     wg_rc_right[lid] = vec4f(s.right_half, 1.0 / rx);
-    wg_rc_up[lid] = vec4f(s.up_half, 1.0 / ry);${needMeta ? "\n    wg_rc_meta[lid] = vec2u(tuple, lut_base);" : ""}
+    wg_rc_up[lid] = vec4f(s.up_half, 1.0 / ry);
+    wg_rc_ru_sum[lid] = vec4f(ru_cross, rx + ry);
+    wg_rc_ru_diff[lid] = vec2f(rx - ry, 2.0 * dot(s.right_half, s.up_half));${needMeta ? "\n    wg_rc_meta[lid] = vec2u(tuple, lut_base);" : ""}
   }
 
   workgroupBarrier();
@@ -1418,8 +1423,10 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
                   }
                   let r_lds = wg_rc_right[li];
                   let u_lds = wg_rc_up[li];
-                  let u = clamp(-dot(d_center, r_lds.xyz) * r_lds.w, -1.0, 1.0);
-                  let v = clamp(-dot(d_center, u_lds.xyz) * u_lds.w, -1.0, 1.0);
+                  let dr_c = dot(d_center, r_lds.xyz);
+                  let du_c = dot(d_center, u_lds.xyz);
+                  let u = clamp(-dr_c * r_lds.w, -1.0, 1.0);
+                  let v = clamp(-du_c * u_lds.w, -1.0, 1.0);
                   let to_closest_vec = d_center + r_lds.xyz * u + u_lds.xyz * v;
                   let dist2 = dot(to_closest_vec, to_closest_vec);
                   let r2 = dist2 * pos_invd2.w;
@@ -1511,7 +1518,12 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
                   let need_spec = ltc_base_need_spec_full(ltc_ctx);
                   var f_diff = 0.0;
                   if (max_z_n > 0.0 && (!need_spec || any(s_diff > vec3f(1.0e-5)))) {
-                    f_diff = ltc_eval_rect_diff_z(d_center, r_lds.xyz, u_lds.xyz, mapped_normal, cz, n_span, behind);
+                    let ru_sum = wg_rc_ru_sum[li];
+                    let ru_diff = wg_rc_ru_diff[li];
+                    f_diff = ltc_eval_rect_diff_lds(
+                      d_center, r_lds.xyz, u_lds.xyz, mapped_normal, cz, n_span,
+                      dr_c, du_c, ru_sum.xyz, ru_sum.w, ru_diff.x, ru_diff.y, behind
+                    );
                   }
                   var f_spec = f_diff;
                   if (need_spec && ${hasInd ? "max_z_g > 0.0" : "true"}) {
@@ -2893,7 +2905,8 @@ fn main(
       let inv_ry = 1.0 / max(dot(s.up_half, s.up_half), 1.0e-8);
       let has_range = s.distance > 0.0 && s.distance < 1.0e18;
       let inv_d = select(0.0, 1.0 / s.distance, has_range);
-      let cross_same_dir = dot(cross(s.right_half, s.up_half), s.direction) >= 0.0;
+      let ru_cross = cross(s.right_half, s.up_half);
+    let cross_same_dir = dot(ru_cross, s.direction) >= 0.0;
       let rect_flags = (s.flags & 0x7fffu) | select(0u, 0x8000u, cross_same_dir);
       wg_e_pos_dist[lid] = vec4f(s.position, inv_d * inv_d);
       wg_e_col_rad[lid] = vec4f(s.color, inv_ry);
@@ -3324,7 +3337,19 @@ struct HalfGiProbeGeom {
 @group(0) @binding(8) var<storage, read> gi_probe_geom: array<HalfGiProbeGeom>;
 @group(0) @binding(9) var gi_oct_sampler: sampler;${
     fusedEnv
-      ? ""
+      ? skipSmoothOct
+        ? `
+struct HalfGiReflCtrl {
+  frame_seq: u32,
+  max_alpha: f32,
+  allow_coat: u32,
+  half_tiles_x: u32,
+}
+@group(0) @binding(10) var<uniform> half_gi_refl_ctrl: HalfGiReflCtrl;
+@group(0) @binding(11) var<storage, read_write> refl_tile_state: array<u32>;
+@group(0) @binding(12) var<storage, read_write> refl_tile_list: array<u32>;
+@group(0) @binding(14) var<storage, read_write> refl_tile_args: array<atomic<u32>>;`
+        : ""
       : `
 @group(0) @binding(10) var gi_env_sh0: texture_2d<u32>;
 @group(0) @binding(11) var gi_env_sh1: texture_2d<u32>;`
@@ -3395,7 +3420,7 @@ var<workgroup> wg_half_loc_sh1: array<vec4u, 9>;`
 }
 var<workgroup> wg_half_loc_ready: u32;
 var<workgroup> wg_half_oct_size_f: f32;
-var<workgroup> wg_half_inv_oct_dims: vec2f;
+var<workgroup> wg_half_inv_oct_dims: vec2f;${fusedEnv && skipSmoothOct ? "\nvar<workgroup> wg_tile_refl: atomic<u32>;" : ""}
 
 fn half_gi_sample_local_lds(
   pixel: vec2u,
@@ -4110,7 +4135,7 @@ fn main(
   let dims = settings.dimensions.xy;
   let half_dims = (dims + vec2u(1u)) >> vec2u(1u);
   let wg_probe_base = vec2i(wg_id.xy) - vec2i(1);
-  let probe_dims_all = (dims + vec2u(15u)) / 16u;
+  let probe_dims_all = (dims + vec2u(15u)) / 16u;${fusedEnv && skipSmoothOct ? "\n  if (lid == 0u) {\n    atomicStore(&wg_tile_refl, 0u);\n  }" : ""}
   // Parallel 18-thread LDS preload: lanes 0..8 load fused SH textures while lanes 9..17 load
   // gi_probe_geom + build orthonormal probe bases concurrently in Warp 0.
   if ((settings.source_payload.x & 2u) != 0u && lid < 18u) {
@@ -4216,7 +4241,18 @@ ${
       rep_rt2 = textureLoad(deferred_rt2, vec2i(rep_pixel), 0).xy;
       found = deferred_is_valid_pixel(rep_rt2.y, shading_view.frame_index);
       if (found) {
-        rep_rt1_a = textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a;
+        rep_rt1_a = textureLoad(deferred_rt1, vec2i(rep_pixel), 0).a;${
+          fusedEnv && skipSmoothOct
+            ? `
+        if (half_gi_refl_ctrl.frame_seq != 0u) {
+          let rr_refl = deferred_decode_base_roughness(rep_rt1_a);
+          let has_coat_refl = (half_gi_refl_ctrl.allow_coat != 0u) && ((rep_rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u);
+          if (rr_refl * rr_refl < half_gi_refl_ctrl.max_alpha || has_coat_refl) {
+            atomicStore(&wg_tile_refl, 1u);
+          }
+        }`
+            : ""
+        }
       }
     }
     if (!gi_enabled) {
@@ -4419,6 +4455,31 @@ ${
         }
       }
     }
+  }${
+    fusedEnv && skipSmoothOct
+      ? `
+  if (half_gi_refl_ctrl.frame_seq != 0u) {
+    workgroupBarrier();
+    if (lid == 0u) {
+      let half_tx = half_gi_refl_ctrl.half_tiles_x;
+      let tile_idx = wg_id.y * half_tx + wg_id.x;
+      let curr_seq = half_gi_refl_ctrl.frame_seq;
+      let curr_active = atomicLoad(&wg_tile_refl) != 0u;
+      if (tile_idx < arrayLength(&refl_tile_state)) {
+        let prev_seq = refl_tile_state[tile_idx];
+        if (curr_active) {
+          refl_tile_state[tile_idx] = curr_seq;
+        }
+        if (curr_active || (prev_seq != 0u && (curr_seq - prev_seq) <= 2u)) {
+          let slot = atomicAdd(&refl_tile_args[0u], 1u);
+          if (slot < arrayLength(&refl_tile_list)) {
+            refl_tile_list[slot] = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
+          }
+        }
+      }
+    }
+  }`
+      : ""
   }
 }
 `;
@@ -4673,12 +4734,6 @@ ${REFL_PRIMARY_META_WGSL}
 ${SSSR_SURFACE_LOBES_WGSL}
 ${SSSR_RECEIVER_LOBES_WGSL}
 @group(0) @binding(19) var reflection_lobes:texture_2d<u32>;
-@group(0) @binding(20) var<storage,read> refl_statistics:array<u32>;
-fn deferred_reflection_meta(p:vec2u)->u32{
- let w=refl_primary_history_meta_word(p,deferred_refl.layout_info.zw,arrayLength(&refl_statistics));
- if(w>=arrayLength(&refl_statistics)){return 0u;}
- return refl_statistics[w];
-}
 ${OPAQUE_DEFERRED_SECONDARY_COMPOSITE_WGSL}
 @group(0) @binding(${OPAQUE_DEFERRED_REFL_SECONDARY_BINDING}) var<storage, read> refl_secondary_base: array<u32>;`
 }
@@ -4779,6 +4834,7 @@ fn deferred_sample_reflection(
   let plane_tol = max(0.04, view_depth * 0.018);
   let inv_plane_tol = 1.0 / plane_tol;
   let plane_hard = plane_tol * 2.5;
+  let rz_lo = reverse_z * 0.70;
   let geom_normal = deferred_unpack_oct8(geom_oct_packed);
   let inv_vz = 1.0 / max(dot(view_dir, wg_cam_b), 0.1);
   var accum = vec3f(0.0);
@@ -4795,10 +4851,9 @@ fn deferred_sample_reflection(
     if (r_packed == 0u || !(wz > 0.0) || ((r_raw.w >> 2u) & 3u) != target_lobe) {
       continue;
     }
-    if (wz < reverse_z * 0.70 || reverse_z < wz * 0.70) {
+    if (wz < rz_lo || reverse_z < wz * 0.70) {
       continue;
     }
-    let rel_z = abs(reverse_z - wz) / max(max(reverse_z, wz), 1.0e-6);
     let ws_n = deferred_oct_decode(unpack2x16snorm(r_raw.y));
     let n_dot = dot(ws_n, target_normal);
     if (n_dot < 0.52) {
@@ -4820,10 +4875,9 @@ fn deferred_sample_reflection(
     let nd2 = n_dot * n_dot;
     let nd4 = nd2 * nd2;
     let pd = d_plane * inv_plane_tol;
-    let w_depth = 1.0 / (1.0 + pd * pd * 4.0);
-    let w_edge = smoothstep(0.52, 0.74, n_dot) * select(1.0, 1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane), plane_up_on);
-    let w_rough = 1.0 / (1.0 + abs(unpack2x16float(r_raw.w).y - target_alpha) * 16.0);
-    let w = sw_t * w_edge * w_rough * w_depth * (nd4 * nd4);
+    let w_edge = select(smoothstep(0.52, 0.74, n_dot), 1.0, n_dot >= 0.74) * select(1.0, 1.0 - smoothstep(plane_hard * 0.72, plane_hard, d_plane), plane_up_on);
+    let w_dr = 1.0 / ((1.0 + pd * pd * 4.0) * (1.0 + abs(unpack2x16float(r_raw.w).y - target_alpha) * 16.0));
+    let w = sw_t * w_edge * w_dr * (nd4 * nd4);
     accum += r_rgb * w;
     wsum += w;
   }
@@ -4841,6 +4895,8 @@ fn deferred_sample_reflection(
   let plane_tol = max(0.04, view_depth * 0.018);
   let inv_plane_tol = 1.0 / plane_tol;
   let plane_hard = plane_tol * 2.5;
+  let rz_lo = reverse_z * 0.70;
+  let inv_rz = 1.0 / max(reverse_z, 1.0e-6);
   var accum = vec3f(0.0);
   var wsum = 0.0;
   var geom_ready = false;
@@ -4857,8 +4913,7 @@ fn deferred_sample_reflection(
     if (r_packed == 0u || !(wz > 0.0) || ((r_raw.w >> 2u) & 3u) != target_lobe) {
       continue;
     }
-    let rel_z = abs(reverse_z - wz) / max(max(reverse_z, wz), 1.0e-6);
-    if (plane_up_on && rel_z > 0.30) {
+    if (plane_up_on && (wz < rz_lo || reverse_z < wz * 0.70)) {
       continue;
     }
     let ws_n = deferred_oct_decode(unpack2x16snorm(r_raw.y));
@@ -4866,6 +4921,7 @@ fn deferred_sample_reflection(
     if (n_dot < 0.52) {
       continue;
     }
+    let rel_z = select(abs(reverse_z - wz) * inv_rz, (wz - reverse_z) / wz, wz > reverse_z);
     var d_plane = 0.0;
     var plane_fade = 1.0;
     if (plane_up_on) {
@@ -4894,10 +4950,9 @@ fn deferred_sample_reflection(
     let nd2 = n_dot * n_dot;
     let nd4 = nd2 * nd2;
     let pd = d_plane * inv_plane_tol;
-    let w_depth = 1.0 / (1.0 + pd * pd * 4.0);
-    let w_edge = smoothstep(0.52, 0.74, n_dot) * plane_fade;
-    let w_rough = 1.0 / (1.0 + abs(unpack2x16float(r_raw.w).y - target_alpha) * 16.0);
-    let w = sw_t * w_edge * w_rough * w_depth * (nd4 * nd4);
+    let w_edge = select(smoothstep(0.52, 0.74, n_dot), 1.0, n_dot >= 0.74) * plane_fade;
+    let w_dr = 1.0 / ((1.0 + pd * pd * 4.0) * (1.0 + abs(unpack2x16float(r_raw.w).y - target_alpha) * 16.0));
+    let w = sw_t * w_edge * w_dr * (nd4 * nd4);
     accum += r_rgb * w;
     wsum += w;
   }

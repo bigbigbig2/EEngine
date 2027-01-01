@@ -47,7 +47,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type HalfResGiSparseReflDispatch, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -3468,6 +3468,7 @@ export class NativeSurface {
       throw new Error("NativeSurface.encodeGBuffer requires one encoding of a prepared frame");
     }
     const state = this.preparedState;
+    this.deferredLighting.clearPrepassHalfResGi();
     this.tiles.assertEncoded();
     if (state.deferredGbuf !== undefined) {
       this.initializeReflectionLobes(encoder, state.deferredGbuf);
@@ -3727,6 +3728,47 @@ export class NativeSurface {
       recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
       recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
     }
+  }
+
+  /** Zero-overhead HalfResGI prepass invoked directly inside `reflectionPass` to emit sparse reflective tiles. */
+  encodeHalfResGiPrepass(
+    encoder: GPUCommandEncoder,
+    input: Readonly<{
+      readonly lightingEntries: readonly GPUBindGroupEntry[];
+      readonly giOctFiltered?: GPUTexture;
+      readonly giProbeGeometry?: GPUBuffer;
+      readonly maxAlpha: number;
+      readonly allowCoat: boolean;
+    }>
+  ): HalfResGiSparseReflDispatch | null {
+    if (!this.prepared || !this.gbufferEncoded || this.encoded || this.preparedState === null) {
+      return null;
+    }
+    const state = this.preparedState;
+    if (
+      state.deferredProfile === undefined ||
+      state.deferredGbuf === undefined ||
+      !state.deferredProfile.globalIllumination ||
+      state.deferredProfile.reflections === "off"
+    ) {
+      return null;
+    }
+    const merged = [
+      ...input.lightingEntries.filter((entry) => entry.binding !== 4),
+      { binding: 4, resource: { buffer: state.shadingView } }
+    ];
+    return this.deferredLighting.encodeHalfResGiPrepass(encoder, {
+      width: state.width,
+      height: state.height,
+      settings: state.settings,
+      deferredGbuf: state.deferredGbuf,
+      depth: state.depth,
+      lightingEntries: merged,
+      giOctFiltered: input.giOctFiltered,
+      giProbeGeometry: input.giProbeGeometry,
+      maxAlpha: input.maxAlpha,
+      allowCoat: input.allowCoat
+    });
   }
 
   /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/Reflections. */

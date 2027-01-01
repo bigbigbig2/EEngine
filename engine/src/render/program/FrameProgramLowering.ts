@@ -2255,7 +2255,39 @@ function compileSceneGraph(
           }
           const command = context.encoder as GPUCommandContext;
           owner.attach(command);
-          owner.encode(command.gpu_encoder);
+          let sparseTileDispatch: { readonly tileArgs: GPUBuffer; readonly tileList: GPUBuffer } | undefined;
+          if (
+            usesDeferred &&
+            owner.pendingWorkRate === 2 &&
+            frame.gi &&
+            frame.gi.active &&
+            giField !== undefined &&
+            giVisibility !== undefined &&
+            giMeta !== undefined &&
+            giOctFiltered !== undefined &&
+            giProbeGeom !== undefined &&
+            reflectionDiagnostic < 0 &&
+            reflectionCapture < 0 &&
+            !lightingTermsCaptureArmed() &&
+            !isSssrDebug(request.debugView) &&
+            (request.debugView === undefined || request.debugView === RenderDebugViewValue.None)
+          ) {
+            const prepass = owners.surface.encodeHalfResGiPrepass(command.gpu_encoder, {
+              lightingEntries: [
+                { binding: 17, resource: resolveTextureView(resources.get(giField)) },
+                { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
+                { binding: 19, resource: resolveTextureView(resources.get(giMeta)) }
+              ],
+              giOctFiltered: texture(giOctFiltered),
+              giProbeGeometry: resources.get(giProbeGeom) as GPUBuffer,
+              maxAlpha: owner.pendingMaxAlpha,
+              allowCoat: request.reflectionProfile === "base-coat"
+            });
+            if (prepass !== null) {
+              sparseTileDispatch = prepass;
+            }
+          }
+          owner.encode(command.gpu_encoder, sparseTileDispatch);
         }
       )
     );

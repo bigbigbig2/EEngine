@@ -49,6 +49,7 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(1) @binding(5) var<storage, read_write> secondary_base: array<u32>;
 @group(1) @binding(6) var<storage, read_write> debug_values: array<f32>;
 @group(1) @binding(7) var capture_out: texture_storage_2d<r32uint, write>;
+@group(1) @binding(8) var<storage, read> refl_tile_list: array<u32>;
 
 // 12x12 LDS tile for zero-extra-fetch 3x3 / 13-tap roughness-adaptive spatial filter (2.31 KiB <= 4 KiB -> 100% TU117 occupancy).
 var<workgroup> wg_rad: array<u32, 144>;
@@ -68,7 +69,17 @@ fn refl_temporal_spatial(
 ) {
   let work_dims = frame.work.xy;
   let work_max = vec2i(work_dims) - vec2i(1);
-  let tile_origin = vec2i(wg_id.xy * 8u) - vec2i(2);
+  var tile_xy = wg_id.xy;
+  var sparse_valid = true;
+  if (frame.state.y != 0u) {
+    if (wg_id.x < arrayLength(&refl_tile_list)) {
+      let packed_t = refl_tile_list[wg_id.x];
+      tile_xy = vec2u(packed_t & 0xffffu, packed_t >> 16u);
+    } else {
+      sparse_valid = false;
+    }
+  }
+  let tile_origin = vec2i(tile_xy * 8u) - vec2i(2);
 
   if (lid == 0u) {
     atomicStore(&wg_any_valid, 0u);
@@ -99,8 +110,8 @@ fn refl_temporal_spatial(
   }
   let any_valid_tile = workgroupUniformLoad(&wg_any_valid) != 0u;
 
-  let work_xy = gid.xy;
-  let in_bounds = all(work_xy < work_dims);
+  let work_xy = tile_xy * 8u + local_id.xy;
+  let in_bounds = sparse_valid && all(work_xy < work_dims);
   let rate_u = refl_work_rate();
 
   if (!any_valid_tile && frame.state.w == 0u && (frame.work.z & 0xd00u) == 0u) {
