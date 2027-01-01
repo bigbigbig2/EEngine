@@ -27,11 +27,8 @@ import {
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_BINDING,
   OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,
+  OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
@@ -1663,9 +1660,9 @@ export class OpaqueDeferredLightingPass {
         : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
       ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),
-        read(OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING),read(OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING),
-        read(OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING),read(OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING),read(OPAQUE_DEFERRED_INCIDENT_PDF_BINDING)]:[]),
-      ...(profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint")]:[]),
+        read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)]:[]),
+      ...(profile.incidentTransport&&profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint"),
+        read(OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
@@ -2649,16 +2646,16 @@ export class OpaqueDeferredLightingPass {
     if (frame.profile.ambientOcclusion === "off") {
       this.destroyVbaoHalfResources();
     }
+    if (frame.incidentSamples?.opticalMap && !frame.incidentSamples.received) {
+      throw new Error("Current optical map has no actual independent delta result product");
+    }
     const envG0Entries: GPUBindGroupEntry[] = [
       ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,resource:{buffer:primaryBuffer}}]:[]),
       ...(frame.incidentSamples?[
         {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
-        {binding:OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,resource:{buffer:frame.incidentSamples.rays}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,resource:{buffer:frame.incidentSamples.receiver}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,resource:{buffer:frame.incidentSamples.summary}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,resource:{buffer:frame.incidentSamples.proposalPdf}},
-        ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)}]:[])
+        {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field}},
+        ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)},
+          {binding:OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received!}}]:[])
       ]:[]),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },

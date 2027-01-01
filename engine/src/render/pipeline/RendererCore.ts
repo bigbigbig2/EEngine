@@ -3717,11 +3717,7 @@ export class Renderer {
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating
         // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("one-bounce incident with Lambert/EON, finite GGX and finite independent authored glossy response; delta and other extended closures, dynamic convergence and multibounce still incomplete");
-        const demand=this.worldStates.get(scene)?.incident?.demandEvidence;
-        if(demand?.overflowPixels)pending.push(`current geometric incident capacity: ${demand.overflowPixels} unresolved receiver pixels`);
-        if(demand?.nativeContextUnknown)pending.push(`current incident Native context: ${demand.nativeContextUnknown} unresolved pixels`);
-        if(demand?.physicalUnresolvedRepresentatives)pending.push(`current incident physical result: ${demand.physicalUnresolvedRepresentatives} unresolved representatives`);
+        limited.push("world source directional low-frequency incident; source support, sampling convergence, dynamic invalidation, finite narrow glossy and extended closures still require true production quality verification");
         const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
         if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
@@ -4639,7 +4635,8 @@ export class Renderer {
       const ordinaryIncidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
         runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
       const glassWanted=runtime.refractiveInstanceCount>0&&!material.hasUnsupportedRefractiveTransport;
-      const incidentWanted=ordinaryIncidentWanted||glassWanted;
+      const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;
+      const incidentWanted=ordinaryIncidentWanted||exactOpticalWanted;
       const endpointVisibilityWanted=facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources||
         (scene.physical_environment.source==="physical"&&(scene.physical_environment.solarEnabled||(scene.physical_environment.celestial?.moonIntensity??0)>0));
       // Standalone sparse closest-surface transport does not ask for an inline
@@ -4663,20 +4660,20 @@ export class Renderer {
       }
       let primaryReady=!primaryVisibilityWanted;
       if((primaryVisibilityWanted||incidentWanted)&&query){
-        if(query.hasTransparentCasters&&(primaryVisibilityWanted||endpointVisibilityWanted))throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
+        if(query.hasTransparentCasters&&(primaryVisibilityWanted||incidentWanted&&endpointVisibilityWanted))throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
         world.primaryVisibility??=new PrimaryVisibilityPass(this.device);
         if(primaryVisibilityWanted)primaryReady=world.primaryVisibility.prepare(query);
       }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}
       let incidentReady=!incidentWanted;
       if(incidentWanted&&query){
         world.incident??=new IncidentTransportPass(this.device,this._graphics.resource_accounting,this._graphics.vram_governor,world.primaryVisibility!,()=>{if(!this._destroyed&&!this._deviceLost)this._frameCoordinator.onFrameAvailable.send0();});
-        // World owner owns one scratch sized for largest actual View. Each
-        // graph consumes its directional result before the next reuse.
+        // The world owns one actual world-source field across views; only
+        // necessary high-frequency optical scratch scales with actual view demand.
         const width=Math.max(...group.observations.map(o=>o.state.width));
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({

@@ -1,0 +1,357 @@
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
+import type { GpuVramGovernor } from "../../gpu/GpuVramGovernor.js";
+import type { GPULightCollection } from "../../gpu/LightDatabase.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
+import { PipelineCompilationQueue, PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
+import { SHADOW_COMPARISON_SAMPLER_DESCRIPTOR } from "../../gpu/GPUSamplerCache.js";
+import { GiGpuOwner } from "../gi/GiGpuOwner.js";
+import { WorldSurfaceAtlas } from "./WorldSurfaceAtlas.js";
+import { WorldDistanceField, WORLD_DISTANCE_HIT_BYTES } from "./WorldDistanceField.js";
+import { IncidentScreenTrace } from "./IncidentScreenTrace.js";
+import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
+import {
+  WORLD_INCIDENT_FIELD_BYTES, WORLD_SOURCE_DIRECT_BYTES, WORLD_SOURCE_SETTINGS_BYTES,
+  WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
+  WORLD_SOURCE_SHADOW_RESOLVE_WGSL, WORLD_SOURCE_SCREEN_BOUND_WGSL,
+  WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL, WORLD_PRIMARY_SOURCE_MAP_WGSL
+} from "../../shaders/transport/world_source_lighting.js";
+
+export interface WorldSourceUnknownWork{
+  /** Actual selected source angular rays. Screen upper bounds may shorten
+   * far/rules; an independent exact residual must restore the original
+   * distant domain and exact GiSceneRay ABI before testing an unresolved lane. */
+  readonly rays:GPUBuffer;
+  /** Header work[0]=actual selected; source indices at word 8. */
+  readonly work:GPUBuffer;
+  /** Four u32 bitcast-float words per lane inside work; w!=1 is unresolved. */
+  readonly updatesWordOffset:number;
+  /** Offset zero: groups64,1,1, actual selected count. */
+  readonly args:GPUBuffer;
+  readonly count:number;
+}
+export interface WorldSourceLightingInput{
+  readonly command:GPUCommandContext;
+  readonly snapshot:WorldSceneQuerySnapshot;
+  readonly lights:GPULightCollection;
+  readonly environment:PhysicalEnvironmentView|null;
+  readonly physical:boolean;
+  readonly solarEnabled:boolean;
+  readonly sunDirection:readonly number[];
+  readonly sunCosHalfAngle:number;
+  readonly sunTanAngularRadius:number;
+  readonly viewProjection:ArrayLike<number>;
+  readonly inverseViewProjection:ArrayLike<number>;
+  readonly physicalEpoch:Readonly<{
+    casterRevision:number;materialIdentity:number;materialRevision:number;
+    textureRevision?:number;environmentRevision:number;sunRevision:number;
+    movingBounds?:Readonly<{min:readonly number[];max:readonly number[]}>|null;
+    hasMovingInstances?:boolean;
+  }>;
+  readonly frameIndex:number;
+  readonly width:number;
+  readonly height:number;
+  readonly depth:GPUTextureView;
+  readonly rt2:GPUTextureView;
+  readonly visibility:GPUTextureView;
+  readonly representativeMap:GPUTextureView;
+  readonly hzb?:GPUTextureView;
+  readonly sunShadow?:Readonly<{constants:GPUBuffer;atlas:GPUTextureView}>;
+  readonly textureRevision?:number;
+  readonly resolveUnknown?:(work:WorldSourceUnknownWork)=>void;
+}
+
+type Pipeline={promise:Promise<GPUComputePipeline>;value?:GPUComputePipeline;error?:unknown};
+const pipelinesByDevice=new WeakMap<GPUDevice,Map<string,Pipeline>>();
+function program(device:GPUDevice,name:string,source:string):Pipeline{
+  let map=pipelinesByDevice.get(device);if(!map){map=new Map();pipelinesByDevice.set(device,map);}
+  const old=map.get(name);if(old)return old;
+  const label="WorldSourceLighting/"+name;
+  const promise=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({
+    label,layout:"auto",compute:{module:device.createShaderModule({label,code:source}),entryPoint:"main"}
+  }),label,PipelineCompilationPriority.Normal);
+  const entry:Pipeline={promise};map.set(name,entry);
+  void promise.then(value=>{entry.value=value;},error=>{entry.error=error;});
+  return entry;
+}
+type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;publish:Pipeline;primary:Pipeline};
+function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
+  return {
+    select:program(device,"actual source angular demand",WORLD_SOURCE_SELECT_WGSL),
+    dispatch:program(device,"compact actual work",WORLD_SOURCE_DISPATCH_WGSL),
+    direct:program(device,"direct/"+Number(physical)+"/"+Number(csm),worldSourceDirectWgsl(physical,csm)),
+    shadow:program(device,"actual selected source visibility",WORLD_SOURCE_SHADOW_RESOLVE_WGSL),
+    screen:program(device,"actual screen nearer bound",WORLD_SOURCE_SCREEN_BOUND_WGSL),
+    bounce:program(device,"actual angular source transport",WORLD_SOURCE_BOUNCE_WGSL),
+    publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL),
+    primary:program(device,"current primary physical source map",WORLD_PRIMARY_SOURCE_MAP_WGSL)
+  };
+}
+function align(n:number){return Math.max(16,Math.ceil(n/4)*4);}
+function allocationSizes(cap:number,slots:number,lights:number):number[]{
+  return [cap*WORLD_INCIDENT_FIELD_BYTES,cap*WORLD_SOURCE_DIRECT_BYTES,
+    cap*GI_SCENE_RAY_BYTES,cap*GI_SCENE_RAY_BYTES,cap*WORLD_DISTANCE_HIT_BYTES,
+    (8+7*cap)*4,32,slots*4,lights*4].map(align);
+}
+class LightingAllocation extends GiGpuOwner {
+  readonly field:GPUBuffer;readonly direct:GPUBuffer;readonly rays:GPUBuffer;readonly shadowRays:GPUBuffer;
+  readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
+  readonly slotToOrdinal:GPUBuffer;readonly localLights:GPUBuffer;
+  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,
+    readonly capacity:number,readonly slotCapacity:number,readonly lightCapacity:number){
+    const sizes=allocationSizes(capacity,slotCapacity,lightCapacity);
+    super(device,"Transport/world source directional lighting",sizes.reduce((sum,x)=>sum+x,0),accounting);
+    const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+    try{
+      this.field=this.allocate("physical world incident SH and history",sizes[0]!,S);
+      this.direct=this.allocate("one actual selected direct-light fact per source",sizes[1]!,S);
+      this.rays=this.allocate("compact angular source connections",sizes[2]!,S);
+      this.shadowRays=this.allocate("compact unresolved direct visibility",sizes[3]!,S);
+      // Shadow resolve, screen bound and ordinary nearest world candidates
+      // occur in that order; no parallel persistent hit arrays.
+      this.hits=this.allocate("shared actual compact geometry candidates",sizes[4]!,S);
+      this.work=this.allocate("actual source/shadow indices and angular results",sizes[5]!,S);
+      this.args=this.allocate("actual compact source/shadow dispatch records",sizes[6]!,S|GPUBufferUsage.INDIRECT);
+      this.slotToOrdinal=this.allocate("actual physical slot to compact world ordinal",sizes[7]!,S);
+      this.localLights=this.allocate("actual active local light tuples",sizes[8]!,S);
+    }catch(error){void this.retire();throw error;}
+  }
+}
+type Publication={readonly allocation:LightingAllocation;readonly frame:number;readonly epoch:string;readonly geometryRevision:number;readonly slots:Uint32Array};
+type PendingPublication=Publication&{readonly command:GPUCommandContext};
+const sameSlots=(a:Uint32Array|undefined,b:Uint32Array)=>a!==undefined&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+function equalEpoch(input:WorldSourceLightingInput,atlas:WorldSurfaceAtlas):string{
+  const e=input.physicalEpoch,m=input.snapshot.fullMaterials;
+  // Atlas generation covers actual topology/index changes. Texture physical
+  // mapping revisions are deliberately omitted (atlas retries only unresolved
+  // material records). Geometry, authored source and lighting changes cannot
+  // authored topology/light changes cannot retain an unrelated field. Rigid
+  // motion advances physical source anchors and keeps temporal estimates;
+  // geometry revision separately guards concurrent view consistency.
+  return [atlas.generation,e.casterRevision,e.materialIdentity,e.materialRevision,
+    m?.identity??0,m?.revision??0,m?.contentRevision??0,input.lights.publicationRevision,
+    input.physical?0:input.lights.authoredIbl.publicationRevision,e.environmentRevision,e.sunRevision,
+    Number(input.physical),Number(input.solarEnabled),...input.sunDirection,input.sunCosHalfAngle,input.sunTanAngularRadius].join("/");
+}
+
+/** One scene-owned directional product. A world source has one physical
+ * outgoing lighting fact, sampled on its actual surface support; all views
+ * consume this product through independently rebuilt primary maps. */
+export class WorldSourceLighting{
+  readonly atlas:WorldSurfaceAtlas;
+  readonly distance:WorldDistanceField;
+  private readonly screen:IncidentScreenTrace;
+  private readonly compareSampler:GPUSampler;
+  private allocation:LightingAllocation|null=null;
+  private pending:Promise<void>|null=null;
+  private published:Publication|null=null;
+  private encoding:PendingPublication|null=null;
+  private watched=new Set<Pipeline>();
+  private currentPrograms:Programs|null=null;
+  private failure:unknown=null;
+  private stopped=false;
+  private readyState=false;
+  private retiring:Promise<void>=Promise.resolve();
+  get ready():boolean{return this.readyState&&!this.stopped;}
+  get pendingWork():Promise<void>|null{
+    if(this.stopped)return null;
+    if(this.pending)return this.pending;
+    const distance=this.distance.pendingWork;if(distance)return distance;
+    const p=this.currentPrograms,pending=p?Object.values(p).filter(x=>x.value===undefined&&x.error===undefined):[];
+    return pending.length?Promise.all(pending.map(x=>x.promise)).then(()=>undefined):null;
+  }
+  get error():unknown{return this.failure??this.distance.error??null;}
+  get capacity():number{return this.atlas.capacity;}
+  get surfaces():GPUBuffer{return this.atlas.surfaces;}
+  get materials():GPUBuffer{return this.atlas.materials;}
+  get hash():GPUBuffer{return this.atlas.hash;}
+  get field():GPUBuffer{return this.require().field;}
+  get byteLength():number{return (this.allocation?.byteLength??0)+this.atlas.byteLength+this.distance.allocatedBytes;}
+  constructor(private readonly device:GPUDevice,private readonly accounting?:ResourceAccounting,
+    private readonly governor?:GpuVramGovernor,private readonly wakeup?:()=>void){
+    this.atlas=new WorldSurfaceAtlas(device,accounting,governor,wakeup);
+    this.distance=new WorldDistanceField(device,accounting,undefined,wakeup);
+    this.screen=new IncidentScreenTrace(device);
+    this.compareSampler=device.createSampler(SHADOW_COMPARISON_SAMPLER_DESCRIPTOR);
+    void device.lost.then(()=>this.destroy());
+  }
+  private require():LightingAllocation{
+    if(!this.allocation?.valid)throw new Error("World source lighting product unavailable");
+    return this.allocation;
+  }
+  private checkPrograms(p:Programs):boolean{
+    let ready=true;
+    for(const value of Object.values(p)){
+      if(value.error!==undefined){this.failure=value.error;throw value.error;}
+      if(value.value===undefined){
+        ready=false;
+        if(!this.watched.has(value)){this.watched.add(value);void value.promise.then(()=>this.wakeup?.(),()=>this.wakeup?.());}
+      }
+    }
+    return ready;
+  }
+  private retireAllocation(a:LightingAllocation):void{
+    this.retiring=Promise.all([this.retiring,a.retire()]).then(()=>undefined);void this.retiring.then(()=>this.wakeup?.());
+  }
+  prepare(snapshot:WorldSceneQuerySnapshot,physical:boolean,csm:boolean,localCount:number,textureRevision=0):boolean{
+    this.readyState=false;
+    if(this.stopped||!snapshot.generation||!snapshot.query||!snapshot.epochsConsistent||!Number.isSafeInteger(localCount)||localCount<0)return false;
+    if(this.failure!==null)throw this.failure;
+    if(this.distance.error!==null)throw this.distance.error;
+    if(this.device.limits.maxStorageBuffersPerShaderStage<8)return false;
+    const ps=programs(this.device,physical,physical&&csm);this.currentPrograms=ps;
+    const psReady=this.checkPrograms(ps);
+    const surfaceReady=this.atlas.prepare(snapshot,textureRevision);
+    const distanceReady=this.distance.prepare(snapshot);
+    this.screen.prepare(); // optional current view first-hit candidate; world product is independently complete
+    if(!surfaceReady)return false;
+    const cap=this.atlas.capacity,slots=snapshot.generation.source.physicalSlots;
+    let maxSlot=0;for(const slot of slots)maxSlot=Math.max(maxSlot,slot+1);
+    const capacity=Math.max(1,cap),slotCapacity=Math.max(1,maxSlot),lightCapacity=Math.max(1,localCount);
+    const old=this.allocation;
+    if(!old?.valid||old.capacity!==capacity||old.slotCapacity<slotCapacity||old.lightCapacity<lightCapacity){
+      if(this.pending||this.encoding)return false;
+      const slotCap=Math.max(old?.slotCapacity??0,slotCapacity),lightCap=Math.max(old?.lightCapacity??0,lightCapacity);
+      const sizes=allocationSizes(capacity,slotCap,lightCap),limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
+      if(sizes.some(n=>!Number.isSafeInteger(n)||n>limit))return false;
+      const bytes=sizes.reduce((sum,n)=>sum+n,0);
+      if(this.governor&&bytes>this.governor.transportAvailableBytes){
+        // The old allocation cannot serve the new source address domain.
+        // Release it behind its submitted fences rather than double memory.
+        if(old){this.retireAllocation(old);this.allocation=null;this.published=null;}
+        return false;
+      }
+      const create=async()=>{await this.retiring;return new LightingAllocation(this.device,this.accounting,capacity,slotCap,lightCap);};
+      const job=this.governor?this.governor.createTransportOwner(bytes,create):create();
+      this.pending=job.then(next=>{
+        if(this.stopped){this.retireAllocation(next);return;}
+        const previous=this.allocation;this.allocation=next;this.published=null;
+        if(previous)this.retireAllocation(previous);
+      });
+      void this.pending.then(()=>{this.pending=null;this.wakeup?.();},error=>{this.pending=null;this.failure=error;this.wakeup?.();});
+      return false;
+    }
+    this.readyState=psReady&&distanceReady;
+    return this.readyState;
+  }
+  encode(input:WorldSourceLightingInput):{field:GPUBuffer}|undefined{
+    const {command,snapshot,physical}=input;
+    if(command!==snapshot.command||command.closed||input.inverseViewProjection.length!==16||
+      input.viewProjection.length!==16||input.sunDirection.length!==3||
+      !Number.isSafeInteger(input.width)||input.width<1||!Number.isSafeInteger(input.height)||input.height<1)return undefined;
+    const textureRevision=input.textureRevision??input.physicalEpoch.textureRevision??0;
+    const csm=physical&&input.sunShadow!==undefined;
+    const active=input.lights.activeLocalLightIds;
+    if(!this.prepare(snapshot,physical,csm,active.length,textureRevision)||!snapshot.generation||!snapshot.query||!this.currentPrograms)return undefined;
+    const sky=physical?input.environment?.ibl:input.lights.authoredIbl;
+    if(!sky||(physical&&!input.environment))return undefined;
+    const a=this.require(),p=this.currentPrograms;
+    const epoch=equalEpoch(input,this.atlas),frame=input.frameIndex>>>0,geometryRevision=snapshot.epochs.geometryRevision;
+    // Unsubmitted foreign encoders cannot read mutable scene fields.
+    if(this.encoding&&this.encoding.command!==command)return undefined;
+    const pending=this.encoding;
+    if(pending&&(pending.frame!==frame||pending.epoch!==epoch||pending.geometryRevision!==geometryRevision||pending.allocation!==a))return undefined;
+    const published=this.published;
+    if(!pending&&published?.frame===frame&&(published.epoch!==epoch||published.geometryRevision!==geometryRevision))return undefined;
+    const update=!pending&&(!published||published.frame!==frame||published.allocation!==a);
+    const slots=snapshot.generation.source.physicalSlots;
+    const reference=pending??published;
+    if(!update&&!sameSlots(reference?.slots,slots))return undefined;
+    a.observe(command);this.atlas.observe(command);
+    const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
+    const t=(binding:number,resource:GPUTextureView|GPUSampler):GPUBindGroupEntry=>({binding,resource});
+    const dispatch=(name:string,prog:Pipeline,entries:GPUBindGroupEntry[],x:number,y=1,offset?:number)=>{
+      const pp=prog.value!;const scope=name.startsWith("one selected")||name.startsWith("resolve selected")||name.startsWith("actual directional")?410:408;
+      const pass=command.beginComputePass({label:"WorldSourceLighting/"+name},scope);
+      pass.setPipeline(pp);pass.setBindGroup(0,this.device.createBindGroup({layout:pp.getBindGroupLayout(0),entries}));
+      if(offset!==undefined)pass.dispatchWorkgroupsIndirect(a.args,offset);else pass.dispatchWorkgroups(x,y);
+      pass.end();
+    };
+    if(update){
+      // Scene geometry publication and native VT source values are produced
+      // before lighting consumes them. No other view re-runs these producers.
+      snapshot.query.observe(command);snapshot.query.ensureTopLevelBuilt(command);
+      this.atlas.encode(command,snapshot,textureRevision);
+      if(!published||published.epoch!==epoch||published.allocation!==a){
+        command.clearBuffer(a.field);command.clearBuffer(a.direct);
+      }
+      if(!sameSlots(published?.slots,slots)||published?.allocation!==a){
+        const table=new Uint32Array(a.slotCapacity);
+        slots.forEach((slot,ordinal)=>{table[slot]=ordinal+1;});
+        command.writeBuffer(a.slotToOrdinal,0,table.buffer,0,table.byteLength);
+      }
+      if(active.length){
+        const tuples=Uint32Array.from(active);
+        command.writeBuffer(a.localLights,0,tuples.buffer,0,tuples.byteLength);
+      }
+      const data=new ArrayBuffer(WORLD_SOURCE_SETTINGS_BYTES),f=new Float32Array(data),u=new Uint32Array(data);
+      u.set([a.capacity,frame,active.length,Number(input.solarEnabled)],0);
+      f.set(input.sunDirection,4);f[7]=input.sunCosHalfAngle;f[8]=input.sunTanAngularRadius;
+      f[9]=Number(!!published&&published.epoch===epoch&&published.geometryRevision!==geometryRevision);
+      f[10]=Number(input.physicalEpoch.hasMovingInstances===true);
+      const params=command.allocateTransientBufferAndLoad(data,GPUBufferUsage.UNIFORM);
+      command.clearBuffer(a.work,0,32);
+      const pp=p.select.value!,select=command.beginComputePass({label:"WorldSourceLighting/actual world source work"},408);
+      select.setPipeline(pp);select.setBindGroup(0,this.device.createBindGroup({layout:pp.getBindGroupLayout(0),entries:[
+        b(0,params),b(1,this.atlas.surfaces),b(2,this.atlas.materials),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.rays)
+      ]}));select.dispatchWorkgroupsIndirect(this.atlas.dispatchArgs,0);select.end();
+      dispatch("compact angular work",p.dispatch,[b(0,a.work),b(1,a.args)],1);
+      dispatch("one selected direct sample per actual source",p.direct,[
+        b(0,params),b(1,this.atlas.surfaces),b(2,a.work),b(3,a.direct),b(4,input.lights.buffer_data),b(5,a.localLights),b(6,a.shadowRays),
+        ...(physical?[b(7,input.environment!.parameters)]:[]),
+        ...(csm?[b(8,input.sunShadow!.constants),t(9,input.sunShadow!.atlas),t(10,this.compareSampler)]:[])
+      ],0,1,0);
+      dispatch("compact unresolved direct visibility",p.dispatch,[b(0,a.work),b(1,a.args)],1);
+      if(!this.distance.encode(command,snapshot,a.shadowRays,a.hits,a.capacity,a.args,16))
+        throw new Error("Actual world source shadow distance route unavailable");
+      dispatch("resolve selected direct visibility from physical source support",p.shadow,[
+        b(0,params),b(1,a.work),b(2,a.shadowRays),b(3,a.hits),b(4,a.direct),b(6,this.atlas.surfaces),b(7,this.atlas.hash)
+      ],0,1,16);
+      if(input.hzb&&this.screen.ready){
+        if(!this.screen.encode(command,{rays:a.rays,hits:a.hits,count:a.capacity,viewProjection:input.viewProjection,
+          inverseViewProjection:input.inverseViewProjection,frameIndex:frame,hzb:input.hzb,depth:input.depth,
+          visibility:input.visibility,rt2:input.rt2,actualDispatch:{buffer:a.args,offset:0}}))
+          throw new Error("Actual screen source candidate route unavailable");
+        dispatch("physical screen source finite upper bound",p.screen,[
+          b(0,params),b(1,a.work),b(2,a.rays),b(3,a.hits),b(4,a.slotToOrdinal),b(5,this.atlas.surfaces),b(6,this.atlas.hash)
+        ],0,1,0);
+      }
+      if(!this.distance.encode(command,snapshot,a.rays,a.hits,a.capacity,a.args,0))
+        throw new Error("Actual ordinary world distance source route unavailable");
+      dispatch("actual directional angular source integration",p.bounce,[
+        b(0,params),b(1,a.work),b(2,a.rays),b(3,a.hits),b(4,this.atlas.materials),b(5,a.direct),
+        b(6,a.field),b(8,this.atlas.surfaces),b(9,this.atlas.hash),
+        t(10,sky.views.specular),t(11,sky.sampler),t(12,sky.views.dfg)
+      ],0,1,0);
+      input.resolveUnknown?.({rays:a.rays,work:a.work,args:a.args,count:a.capacity,updatesWordOffset:8+3*a.capacity});
+      dispatch("publish incident angular field",p.publish,[b(0,a.work),b(1,a.rays),b(3,a.field)],0,1,0);
+      const receipt:PendingPublication={allocation:a,epoch,frame,geometryRevision,slots:slots.slice(),command};this.encoding=receipt;
+      command.observeSubmission({
+        submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
+        aborted:()=>{if(this.encoding===receipt)this.encoding=null;},
+        failed:()=>{if(this.encoding===receipt){this.published=null;this.encoding=null;}}
+      });
+    }
+    // Primary mapping is always this View's actual GBuffer and camera.
+    const view=new ArrayBuffer(80),vf=new Float32Array(view),vu=new Uint32Array(view);
+    vf.set(input.inverseViewProjection,0);vu.set([input.width,input.height,frame,0],16);
+    const viewParams=command.allocateTransientBufferAndLoad(view,GPUBufferUsage.UNIFORM);
+    dispatch("current primary surface to actual world source",p.primary,[
+      b(0,viewParams),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,a.slotToOrdinal),
+      t(5,input.representativeMap),b(6,this.atlas.surfaces),b(7,this.atlas.hash)
+    ],Math.ceil(input.width/8),Math.ceil(input.height/8));
+    return{field:a.field};
+  }
+  observe(command:GPUCommandContext):void{this.require().observe(command);this.atlas.observe(command);}
+  destroy():void{
+    if(this.stopped)return;this.stopped=true;this.readyState=false;
+    this.atlas.destroy();this.distance.destroy();const a=this.allocation;this.allocation=null;this.published=null;this.encoding=null;
+    if(a)this.retireAllocation(a);
+  }
+  async retire():Promise<void>{
+    const pending=this.pending;this.destroy();
+    await pending?.catch(()=>undefined);await Promise.all([this.retiring,this.distance.retire()]);
+  }
+}
+

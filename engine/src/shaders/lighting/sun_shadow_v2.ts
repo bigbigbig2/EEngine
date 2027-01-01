@@ -70,24 +70,19 @@ export function packSunShadowResolveParams(
   return target;
 }
 
-export function sunShadowResolveWgsl(): string {
-  return /* wgsl */ `
-${DEFERRED_SETTINGS_AND_VIEW_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-${DEFERRED_RECONSTRUCT_POSITION_WGSL}
-${VSM_SAMPLING_TYPES_WGSL}
-
-struct SunResolveParams {
-  dims_frame_flags: vec4u, // width, height, frameIndex, flags
-  sun_dir_tan_r: vec4f,    // xyz = sunDirToLight, w = tanSunAngularRadius
-  contact_params: vec4f,   // x = thicknessM, y = maxDistM, z = 0, w = 0
-  trans_min: vec4f,
-  trans_max: vec4f,
-}
-
-const FLAG_CSM_ACTIVE: u32 = ${SUN_SHADOW_FLAGS.csmActive}u;
-const FLAG_CONTACT_ACTIVE: u32 = ${SUN_SHADOW_FLAGS.contactActive}u;
-
+/** The actual current SunShadow PCSS approximation, shared by receivers in
+ * the main view and source-space illumination. Consumers include
+ * VSM_SAMPLING_TYPES_WGSL once and declare these existing product bindings:
+ *   vsm_constants: VsmSamplingConstants (uniform)
+ *   shadow_atlas: texture_depth_2d
+ *   shadow_compare_sampler: sampler_comparison
+ * `world_sun_visibility` returns vec2(approximateIntegratedVisibility,
+ * usableSupport), NOT an exact direction-specific visibility sample. Invalid
+ * support always has y=0; its x must never be consumed as a physical value.
+ * reserved[0].x is a float-encoded mask of current, successfully recorded
+ * cascade tiles, published by the real atlas owner after raster completion.
+ */
+export const SHARED_WORLD_SUN_VISIBILITY_WGSL = /* wgsl */ `
 const SUN_VOGEL_8 = array<vec2f, 8>(
   vec2f(0.2500, 0.0000),
   vec2f(-0.3193, 0.2929),
@@ -113,16 +108,6 @@ const COMP_PCF_4 = array<vec2f, 4>(
   vec2f(-0.22, -0.28)
 );
 
-// Group 0: frame, G-Buffer depth/normal, shadow atlas, output mask
-@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var<uniform> params: SunResolveParams;
-@group(0) @binding(2) var depth_tex: texture_depth_2d;
-@group(0) @binding(3) var rt2_tex: texture_2d<u32>;
-@group(0) @binding(4) var<uniform> vsm_constants: VsmSamplingConstants;
-@group(0) @binding(5) var shadow_atlas: texture_depth_2d;
-@group(0) @binding(6) var shadow_compare_sampler: sampler_comparison;
-@group(0) @binding(7) var out_mask: texture_storage_2d<rgba8unorm, write>;
-
 fn sun_ign(pixel: vec2f, frame: f32) -> f32 {
   let p = pixel + vec2f(frame * 5.588238, frame * 5.588238);
   return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
@@ -138,6 +123,16 @@ fn csm_span_m(c: u32) -> f32 {
   return select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
 }
 
+fn csm_biased_clip(c: u32, world_pos: vec3f, geom_n: vec3f, sun_dir: vec3f, texel_m: f32) -> vec4f {
+  let ndl = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+  // Same adaptive world-space normal offset for sampling and its support test.
+  let normal_bias = texel_m * (1.35 + 1.35 * (1.0 - ndl));
+  return vsm_constants.cascade_vp[c] * vec4f(world_pos + geom_n * normal_bias, 1.0);
+}
+fn csm_blocker_search_tx(tan_r: f32, texel_m: f32) -> f32 {
+  return clamp((tan_r * 16.0) / max(texel_m, 1.0e-4), 1.5, 6.0);
+}
+
 fn eval_csm_cascade(
   c: u32,
   world_pos: vec3f,
@@ -149,11 +144,7 @@ fn eval_csm_cascade(
   inv_atlas: vec2f
 ) -> f32 {
   let texel_m = csm_texel_m(c);
-  let ndl = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
-  // Adaptive world-space normal offset bias scales cleanly across all 4 cascades with zero peter-panning.
-  let normal_bias = texel_m * (1.35 + 1.35 * (1.0 - ndl));
-  let p_bias = world_pos + geom_n * normal_bias;
-  let clip = vsm_constants.cascade_vp[c] * vec4f(p_bias, 1.0);
+  let clip = csm_biased_clip(c,world_pos,geom_n,sun_dir,texel_m);
   let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
   let rect = vsm_constants.cascade_atlas[c];
   let pad = inv_atlas * 1.5;
@@ -189,7 +180,7 @@ fn eval_csm_cascade(
   var filter_tx = 1.25;
   if (c <= 1u) {
     let span_m = csm_span_m(c);
-    let search_tx = clamp((tan_r * 16.0) / max(texel_m, 1e-4), 1.5, 6.0);
+    let search_tx = csm_blocker_search_tx(tan_r,texel_m);
     let search_uv = inv_atlas * search_tx;
     var blocker_dz = 0.0;
     var blocker_cnt = 0.0;
@@ -243,6 +234,118 @@ fn eval_csm_cascade(
   }
   return vis * 0.125;
 }
+
+// Actual receiver bias and all possible PCSS sample footprints must fit the
+// same live cascade rectangle. Original main-view CSM retains its existing
+// clamped behavior; source-space use cannot claim support by clamping into an
+// unrelated tile or by interpreting an unrendered/invalid rectangle as clear.
+fn world_sun_cascade_support(c: u32, world_pos: vec3f, geom_n: vec3f, sun_dir: vec3f, tan_r: f32,
+                             atlas_dims: vec2f, inv_atlas: vec2f, valid_mask: u32) -> bool {
+  if (valid_mask & (1u << c)) == 0u { return false; }
+  let texel_m = csm_texel_m(c);
+  let span_m = csm_span_m(c);
+  if !(texel_m > 0.0 && texel_m < 3.402823466e38 && span_m > 0.0 && span_m < 3.402823466e38) { return false; }
+  let rect = vsm_constants.cascade_atlas[c];
+  if !(all(rect.xy >= vec2f(0.0)) && all(rect.zw > vec2f(0.0)) && all(rect.xy + rect.zw <= vec2f(1.0))) { return false; }
+  // Actual atlas tiles have integer texel boundaries. Reject malformed
+  // constants rather than comparing across local-sun atlas allocations.
+  let rect_texels = rect * vec4f(atlas_dims, atlas_dims);
+  if any(abs(rect_texels - round(rect_texels)) > vec4f(0.01)) { return false; }
+  let vp = vsm_constants.cascade_vp[c];
+  let unoffset = vp * vec4f(world_pos, 1.0);
+  if !(abs(unoffset.w - 1.0) <= 1.0e-5 && all(abs(unoffset.xy) < vec2f(0.98)) && unoffset.z > 0.002 && unoffset.z < 0.998) { return false; }
+  let clip = csm_biased_clip(c,world_pos,geom_n,sun_dir,texel_m);
+  if !(abs(clip.w - 1.0) <= 1.0e-5 && clip.z > 0.002 && clip.z < 0.998) { return false; }
+  let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+  let base_uv = rect.xy + uv * rect.zw;
+  // The current near-cascade blocker search is capped at 6 texels, Vogel
+  // filter at 4.25. All rotated offsets have norm <=1.0. Add the exact 1.5
+  // texel inset used by eval_csm_cascade (including PCF filter footprint).
+  let search_tx = csm_blocker_search_tx(tan_r,texel_m);
+  let max_offset = select(1.25, max(search_tx, 4.25), c <= 1u);
+  let margin = inv_atlas * (1.5 + max_offset);
+  return all(base_uv >= rect.xy + margin) && all(base_uv <= rect.xy + rect.zw - margin);
+}
+
+fn world_sun_visibility(world_pos: vec3f, geom_n: vec3f, sun_dir: vec3f, tan_r: f32,
+                        seed: vec2f, frame: f32) -> vec2f {
+  // This mask is the real raster producer's publication, not graph allocation
+  // or some(cascadeReady). With no publication (legacy reserved=0), fail
+  // closed instead of inventing valid source illumination.
+  let raw_mask = vsm_constants.reserved[0].x;
+  if !(vsm_constants.atlas_and_control.z == 4.0 && vsm_constants.atlas_and_control.w >= 0.5 &&
+       raw_mask >= 1.0 && raw_mask <= 15.0 && raw_mask == floor(raw_mask)) { return vec2f(0.0); }
+  let valid_mask = u32(raw_mask);
+  let dir2 = dot(sun_dir,sun_dir);
+  let geom2 = dot(geom_n,geom_n);
+  let atlas_dir = vsm_constants.sun_dir_tan_radius.xyz;
+  let atlas_dir2 = dot(atlas_dir,atlas_dir);
+  let atlas_tan = vsm_constants.sun_dir_tan_radius.w;
+  if !(all(abs(world_pos) <= vec3f(3.402823466e38)) && all(abs(seed) <= vec2f(3.402823466e38)) &&
+       abs(frame) <= 3.402823466e38 && abs(dir2 - 1.0) <= 1.0e-3 && abs(geom2 - 1.0) <= 1.0e-3 &&
+       abs(atlas_dir2 - 1.0) <= 1.0e-3 && distance(normalize(sun_dir), normalize(atlas_dir)) <= 2.0e-5 &&
+       tan_r >= 0.0005 && tan_r < 3.402823466e38 && abs(tan_r - atlas_tan) <= max(tan_r,atlas_tan) * 1.0e-5) {
+    return vec2f(0.0);
+  }
+  let atlas_dims = vec2f(textureDimensions(shadow_atlas));
+  if any(atlas_dims < vec2f(1.0)) { return vec2f(0.0); }
+  let inv_atlas = vec2f(1.0)/atlas_dims;
+  if !all(abs(vsm_constants.atlas_and_control.xy - inv_atlas) <= inv_atlas * 1.0e-5) { return vec2f(0.0); }
+  // Search the finest actually supported current tile. The inherited
+  // stochastic seam blend uses a coarser tile only when it too is supported.
+  var selected = 4u;
+  for (var c = 0u; c < 4u; c++) {
+    if world_sun_cascade_support(c,world_pos,geom_n,sun_dir,tan_r,atlas_dims,inv_atlas,valid_mask) { selected = c; break; }
+  }
+  if selected >= 4u { return vec2f(0.0); }
+  let jitter = sun_ign(seed,frame);
+  let clip = vsm_constants.cascade_vp[selected] * vec4f(world_pos,1.0);
+  let edge_margin = 0.98 - max(abs(clip.x),abs(clip.y));
+  var chosen = selected;
+  if selected < 3u && edge_margin < 0.10 {
+    let blend = clamp(1.0 - edge_margin * 10.0,0.0,1.0);
+    if jitter < blend && world_sun_cascade_support(selected+1u,world_pos,geom_n,sun_dir,tan_r,atlas_dims,inv_atlas,valid_mask) {
+      chosen = selected + 1u;
+    }
+  }
+  let angle = jitter * 6.2831853;
+  let rot_cs = vec2f(cos(angle),sin(angle));
+  let value = eval_csm_cascade(chosen,world_pos,geom_n,sun_dir,tan_r,rot_cs,atlas_dims,inv_atlas);
+  // PCSS is an approximate solar-disc visibility integral within the shared
+  // shadow map's geometry/LOD domain, not a proof of exact physical escape.
+  return select(vec2f(0.0),vec2f(value,1.0),value >= 0.0 && value <= 1.0);
+}
+`;
+
+export function sunShadowResolveWgsl(): string {
+  return /* wgsl */ `
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${VSM_SAMPLING_TYPES_WGSL}
+
+struct SunResolveParams {
+  dims_frame_flags: vec4u, // width, height, frameIndex, flags
+  sun_dir_tan_r: vec4f,    // xyz = sunDirToLight, w = tanSunAngularRadius
+  contact_params: vec4f,   // x = thicknessM, y = maxDistM, z = 0, w = 0
+  trans_min: vec4f,
+  trans_max: vec4f,
+}
+
+const FLAG_CSM_ACTIVE: u32 = ${SUN_SHADOW_FLAGS.csmActive}u;
+const FLAG_CONTACT_ACTIVE: u32 = ${SUN_SHADOW_FLAGS.contactActive}u;
+
+// Group 0: frame, G-Buffer depth/normal, shadow atlas, output mask
+@group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
+@group(0) @binding(1) var<uniform> params: SunResolveParams;
+@group(0) @binding(2) var depth_tex: texture_depth_2d;
+@group(0) @binding(3) var rt2_tex: texture_2d<u32>;
+@group(0) @binding(4) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(0) @binding(5) var shadow_atlas: texture_depth_2d;
+@group(0) @binding(6) var shadow_compare_sampler: sampler_comparison;
+@group(0) @binding(7) var out_mask: texture_storage_2d<rgba8unorm, write>;
+
+${SHARED_WORLD_SUN_VISIBILITY_WGSL}
 
 fn eval_screen_contact_shadow(
   world_pos: vec3f,

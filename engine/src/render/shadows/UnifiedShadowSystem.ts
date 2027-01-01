@@ -1100,9 +1100,13 @@ export class UnifiedShadowSystem {
     f[97] = cam[1];
     f[98] = cam[2];
     f[99] = inputs.frameIndex & 255;
-    command.writeBuffer(this.sunConstantsBuffer, 0, this.sunConstantsData, 0, VSM_PROJECTION_CONSTANT_BYTES);
-
-    if (dirtyIndices.length === 0) return false;
+    // The shared light-space product publishes only actual complete raster
+    // cascades. A requested/dirty tile is not a currently usable source.
+    const publish = () => {
+      f[100] = this.sunCascades.reduce((mask,c,i)=>mask|(c.valid?1<<i:0),0);
+      command.writeBuffer(this.sunConstantsBuffer,0,this.sunConstantsData,0,VSM_PROJECTION_CONSTANT_BYTES);
+    };
+    if (dirtyIndices.length === 0) { publish(); return false; }
     if (!this.prepared) throw new Error("Current Sun shadow raster pipeline is unavailable");
 
     const buildSunHierarchyView = (indices: readonly number[]): GeometryHierarchyView => {
@@ -1335,6 +1339,12 @@ export class UnifiedShadowSystem {
         this.sunCascades[ci]!.valid = true;
       }
     }
+    // The GPU command's consumers read this only after the raster producer.
+    // Aborted/failed work must never publish a cache tile as actual next-frame
+    // depth, even if preparation completed on the CPU.
+    const invalidate=()=>{for(const ci of dirtyIndices){const c=this.sunCascades[ci]!;c.valid=false;c.staticValid=false;c.prevDynScissor=null;}};
+    command.observeSubmission({submitted:()=>{},aborted:invalidate,failed:invalidate});
+    publish();
     return true;
   }
 

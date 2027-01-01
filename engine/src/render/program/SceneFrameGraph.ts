@@ -1272,7 +1272,7 @@ export function compileSceneFrameGraph(
   let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined,glassMask:ResourceId|undefined;
   if(request.incidentTransport||request.glassOptical){
     if(request.incidentTransport&&(!usesDeferred||deferredSurfaceProduct===undefined))throw new Error("Incident transport requires the actual lit Native receiver product");
-    const incident=graph.add("Transport/current directional incident",nativeFrame,(data,resources,context)=>{
+    const incident=graph.add("Transport/actual world-source incident and optical demand",nativeFrame,(data,resources,context)=>{
       const f=data.bindings,world=f.transport.world,owner=world.incident;
       const mrt=owners.surface.preparedDeferredMrt;
       if(!owner||!world.query||(request.incidentTransport&&!mrt))throw new Error("Current directional incident source or receiver is missing");
@@ -1283,19 +1283,22 @@ export function compileSceneFrameGraph(
       const radius=sceneSunTanAngularRadius(f);
       owner.encode({command:context.encoder as GPUCommandContext,snapshot:world.query,lights:world.lights,
         environment:f.transport.environment,physical:request.environmentSource==="physical",solarEnabled:sun.solarEnabled,
-        sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),
+        sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),sunTanAngularRadius:radius,
+        viewProjection:f.view.gpu_camera_state.viewProjectionMatrix,
         inverseViewProjection:f.view.gpu_camera_state.view_projection_matrix_inverse,
         physicalEpoch:{casterRevision:world.geometryCasterRevision,materialIdentity:world.materialIdentity,materialRevision:world.materialRevision,
           textureRevision:f.virtualTextures?.mappingGeneration(context.encoder as GPUCommandContext)??0,environmentRevision:f.lightingEnvironmentRevision,sunRevision:f.lightingSunRevision,
           hasMovingInstances:!!f.hasMovingInstances,movingBounds:f.movingCasterBounds??null},
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
         depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
+        hzb:builtHzb!==undefined?resolveTextureView(resources.get(builtHzb)):undefined,
+        sunShadow:request.environmentSource==="physical"&&f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
         glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
         glassBounds:glassMask!==undefined?{slots:f.runtime.activeSlots,instances:f.job.prepared.execution.instances,bounds:f.job.prepared.execution.worldBounds,optics:f.runtime.nativeMaterials!.publication.shadowOpticsBuffer!,count:f.runtime.instanceCount,projection:f.view.gpu_camera_state.viewProjectionMatrix,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15))}:undefined});
     });
-    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
+    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth])
       if(id!==undefined&&id!==null)incident.read(id);
-    if(request.incidentTransport)incidentMap=incident.create("Transport/current geometric incident representative",{
+    if(request.incidentTransport)incidentMap=incident.create("Transport/current physical world source index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
     if(request.exactOptical||request.glassOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{

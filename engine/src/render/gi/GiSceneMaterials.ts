@@ -178,12 +178,14 @@ export class GiSceneMaterials extends GiGpuOwner {
   private secondaryProfile:GiSceneMaterials|null=null;
   private attributeDemand:GPUBuffer|null=null;
   private attributeDemandCount=0;
-  // Actual ordinary source program's independent height-context admission.
-  // Unknown or unrouted slot is 1; a valid ordinary program explicitly proves 0.
-  private sourceHeightDemand:GPUBuffer|null=null;
-  geometrySourceHeightDemand(command:GPUCommandContext):GPUBuffer|undefined{
-    if(!this.valid||!this.sourceHeightDemand)return undefined;
-    this.observe(command);return this.sourceHeightDemand;
+  // Actual current Native route membership for direction-independent source
+  // surface capture. This is source-program data, not a second material owner.
+  private worldSourceDemand:GPUBuffer|null=null;
+  worldSurfaceSourceDemand(command:GPUCommandContext):GPUBuffer|undefined{
+    if(!this.valid)return undefined;
+    if(!this.exactEvaluator)return this.secondaryProfile?.worldSurfaceSourceDemand(command);
+    if(!this.worldSourceDemand)return undefined;
+    this.observe(command);return this.worldSourceDemand;
   }
   get qualifiedAttributeDemandSlots():number{return this.attributeDemandCount;}
   geometryAttributeDemand(command:GPUCommandContext):GPUBuffer|undefined{
@@ -649,25 +651,22 @@ export class GiSceneMaterials extends GiGpuOwner {
         result.secondaryFailure=String(error instanceof Error?error.message:error);
       }
     }
-    if(!exactEvaluator&&!coverageOnly){
-      const height=new Uint32Array(directory.length/2);height.fill(1);
+    if(exactEvaluator&&!coverageOnly){
+      // Source-atlas evaluation stores actual Native values at a fixed true
+      // surface, not a directional material result from a synthetic camera.
+      // Its actual BRDF is evaluated later for the consuming outgoing ray.
+      const domains=new Uint32Array(directory.length/2);
       for(const source of sources){
         const program=source.material?.program;
         if(!program||!source.materialConstants||source.unresolvedReason!==undefined||
           directory[source.slot*2]===0||directory[source.slot*2]!>=0x80000000)continue;
-        const needsHeight=program.pointHeight===true||giProgramNeedsSourceHeight(program);
-        // Rigid invariant packed material requires actual stable local
-        // inputs and no footprint/view/resource/dynamic dependency.
-        const rigid=!needsHeight&&!program.virtualTextures&&!program.instanceInputs&&
-          program.textureQueries.every(n=>n===0)&&program.productQueries.every(n=>n===0)&&
-          program.inputs.every(i=>i.domain==="geometry"&&["uv0","uv1","uv2","vertexColor","_eeSourceObjectPosition"].includes(i.name));
-        height[source.slot]=Number(needsHeight)|(rigid?2:0);
+        if(program.pointHeight||giProgramNeedsSourceHeight(program)||program.secondaryDielectric||
+          program.terminalAuthoredSky||program.secondaryTerminalUnlit||
+          program.inputs.some(i=>RAY_MATERIAL_INPUT_NAMES.includes(i.name)))continue;
+        domains[source.slot]=1;
       }
-      let table:GPUBuffer|undefined;
-      try{
-        table=result.allocate("actual material source-height demand",Math.max(height.byteLength,4),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
-        device.queue.writeBuffer(table,0,height.length?height:new Uint32Array([1]));result.sourceHeightDemand=table;
-      }catch{if(table)result.releaseUnsubmitted([table]);}
+      const table=result.allocate("Native actual stable surface source routes",Math.max(domains.byteLength,4),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+      device.queue.writeBuffer(table,0,domains.length?domains:new Uint32Array([0]));result.worldSourceDemand=table;
     }
     // Material owner publishes one immutable proof per actual source handle.
     // Where a separate exact source profile exists both source programs must

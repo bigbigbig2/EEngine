@@ -33,7 +33,6 @@ import {
 } from "./vsm/vsm_local_sampling.js";
 import {
   LIGHTING_BRDF_MATH_WGSL,
-  LIGHTING_GGX_WGSL,
   LIGHTING_BRDF_TYPES_WGSL,
   OPENPBR_CLOSURE_MATH_WGSL,
   AUTHORED_INDEPENDENT_CLOSURE_WGSL
@@ -80,6 +79,7 @@ import {
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
+import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/world_source_lighting.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
 import { cloudBindingsWgsl } from "./clouds.js";
@@ -145,11 +145,8 @@ export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
 export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
-export const OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING=23;
-export const OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING=24;
-export const OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING=25;
-export const OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING=26;
-export const OPAQUE_DEFERRED_INCIDENT_PDF_BINDING=27;
+export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
+export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -3678,7 +3675,7 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${OPENPBR_CLOSURE_MATH_WGSL}
-${profile.incidentTransport?LIGHTING_GGX_WGSL:""}
+${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL:""}
 ${independentSource ? AUTHORED_INDEPENDENT_CLOSURE_WGSL + AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL : ""}
 ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
@@ -3779,15 +3776,10 @@ ${
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
 ${profile.incidentTransport?`
-struct CurrentIncidentRay {originNear:vec4f,directionFar:vec4f,rules:vec4u}
-struct CurrentIncidentReceiver {pointPdf:vec4f,geometricSupport:vec4f,shadingValid:vec4f,identityPixel:vec4u}
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING}) var<storage,read> current_incident_rays:array<CurrentIncidentRay>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING}) var<storage,read> current_incident_receivers:array<CurrentIncidentReceiver>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING}) var<storage,read> current_incident_radiance:array<vec4f>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING}) var<storage,read> current_incident_summary:array<vec4f>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_PDF_BINDING}) var<storage,read> current_incident_pdf:array<f32>;
-${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;`:""}
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<WorldIncidentField>;
+${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
+@group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage,read> exact_optical_radiance:array<vec4f>;`:""}
 `:""}
 ${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
@@ -4791,89 +4783,66 @@ fn main(
         : ""
     }
     ${profile.incidentTransport?`
-    // Actual shared directional source product, not camera RGB and not a
-    // scalar irradiance masquerading as directional material response.
+    // The primary map points to a real world source's angular moments, not
+    // a receiver's four rays or the previous view RGB. SH2 represents only
+    // the low-frequency incident hemisphere. Known partial illumination is
+    // retained while outstanding/unsupported physical components remain
+    // explicitly incomplete (reactive and actual completion channel).
     let key=textureLoad(current_incident_representative,vec2i(pixel),0).x;
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
-    incident_complete=(!wants_diffuse&&!wants_continuous_specular)||(key!=0u&&key!=0xffffffffu);
-    if incident_complete&&(wants_diffuse||wants_continuous_specular){
-      let index=key-1u;
-      if index>=arrayLength(&current_incident_receivers)||index>=arrayLength(&current_incident_summary)||index>=arrayLength(&current_incident_radiance)/4u||index>=arrayLength(&current_incident_rays)/4u||index>=arrayLength(&current_incident_pdf)/4u {
-        incident_complete=false;
-      }else{
-        let rep=current_incident_receivers[index];
-        let summary=current_incident_summary[index];
-        var receiver_geom=deferred_unpack_oct8((flags>>8u)&0xffffu);
-        if dot(receiver_geom,direction)<0.0 {receiver_geom=-receiver_geom;}
-        let need_directional_diffuse=wants_diffuse&&(cached_eon_rough>1.0e-4||dot(normal,rep.shadingValid.xyz)<0.999999||dot(receiver_geom,rep.geometricSupport.xyz)<0.999999);
-        // The ordinary Lambert consumer reuses its already integrated result
-        // rather than loading and integrating the same four rays per pixel.
-        if wants_diffuse&&!need_directional_diffuse {diffuse=summary.rgb*mat_diffuse*RECIPROCAL_PI;}
-        let known_summary=summary.w==4.0&&rep.shadingValid.w==1.0;
-        incident_complete=known_summary;
-        if known_summary&&(need_directional_diffuse||wants_continuous_specular){
-          var spec_comp=vec3f(1.0);
-          if wants_specular&&${independentSource?"independent_kind==0u":"true"}{
-            var dfg_inc=unpack2x16float(cached_dfg_u);
-            if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
-            spec_comp=environment_dfg_energy_compensation(dfg_inc,mat_f0);
+    if wants_diffuse||wants_continuous_specular {
+      incident_complete=false;
+      if key!=0u&&key<0xfffffffeu&&(key-1u)<arrayLength(&current_incident_field){
+        let field=current_incident_field[key-1u];
+        var available=world_field_available(field);
+        for(var i=0u;i<9u;i++){available=available&&deferred_finite_vec3(field.coeff[i].rgb);}
+        if available{
+          incident_complete=world_field_known(field);
+          if wants_diffuse{
+            // Cosine-convolved order-2 incident SH -> physical diffuse
+            // response. EON directional-albedo ratio is the Native low-
+            // frequency approximation, exact for uniform incident/furnace
+            // limits; it does not claim the missing high angular moments.
+            diffuse=world_field_irradiance(field,normal)*mat_diffuse*RECIPROCAL_PI;
+            diffuse*=environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough);
+            diffuse*=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
+            if !deferred_finite_vec3(diffuse)||any(diffuse<vec3f(0.0)){diffuse=vec3f(0.0);incident_complete=false;}
           }
-          let alpha=mat_roughness*mat_roughness;
-          ${independentSource?`let indRough=f0_r.a*f0_r.a;
-          let indA2=indRough*indRough*indRough*indRough;
-          let indNv=dot(independent_glossy_n,direction);
-          if independent_kind!=0u&&wants_specular&&((independent_kind!=1u&&independent_kind!=2u)||(!independent_delta&&!(indA2>0.0))){incident_complete=false;}
-`:""}
-          for(var d=0u;d<4u;d++){
-            let lane=index*4u+d;
-            let wi=current_incident_rays[lane].directionFar.xyz;
-            let density=current_incident_pdf[lane];
-            // A real VNDF direction outside the representative's geometric
-            // outward domain has exactly zero projected reflection. The
-            // generator marks this, distinct from unresolved source work.
-            if density<0.0 {
-              if dot(receiver_geom,wi)>0.0 {incident_complete=false;}
-              continue;
-            }
-            let sample_li=current_incident_radiance[lane];
-            if sample_li.w!=1.0||!(density>0.0)||!all(sample_li.rgb>=vec3f(0.0))||!all(sample_li.rgb<=vec3f(3.402823466e38)){
-              incident_complete=false;continue;
-            }
-            if dot(receiver_geom,wi)<=0.0 {continue;}
-            let no_l=max(dot(normal,wi),0.0);
-            let incoming=sample_li.rgb*(no_l/(4.0*density));
-            if need_directional_diffuse&&no_l>0.0 {diffuse+=incoming*openpbr_eon_diffuse_brdf_pi(mat_diffuse,cached_eon_rough,no_l,n_dot_v,dot(wi,direction))*RECIPROCAL_PI;}
-            ${independentSource?`if wants_specular&&independent_kind!=0u&&!independent_delta&&indA2>0.0&&(independent_kind==1u||independent_kind==2u){
-              // Independent source response contains the glossy normal's projected cosine.
-              // Reuse the same measured incoming radiance and the exact proposal PDF.
-              let projected=authored_independent_specular_a2(independent_kind,mat_f0,indA2,independent_glossy_n,indNv,direction,wi);
-              incident_specular+=sample_li.rgb*(projected/(4.0*density));
-            }`:""}
-            if wants_specular&&${independentSource?"independent_kind==0u":"true"}&&n_dot_v>0.0&&no_l>0.0 {
-              let hraw=wi+direction;
-              if dot(hraw,hraw)>1.0e-20&&alpha>0.0 {
-                let h=normalize(hraw);let no_h=max(dot(normal,h),0.0);let vo_h=max(dot(direction,h),0.0);
-                let dggx=D_GGX_Projected(alpha*alpha,normal,h,no_h);
-                let smith=V_GGX_SmithCorrelated(alpha,no_l,n_dot_v);
-                let fresnel=F_Schlick_F82(mat_f0,vec3f(1.0),base_f90,vo_h);
-                incident_specular+=incoming*fresnel*(dggx*smith)*spec_comp;
+          if wants_continuous_specular{
+            // Heat-kernel reconstruction in world_field_specular is band-
+            // limited to l<=2. The first omitted degree l=3 has factor
+            // exp(-6*r^4); we do not certify narrower lobes for which this
+            // factor exceeds 0.1. Still retain the represented component;
+            // missing angular detail is explicitly unresolved, not black.
+            let broad_supported=mat_roughness>=0.787075;
+            ${independentSource?`if independent_kind!=0u {
+              if independent_kind==1u{
+                let nvg=max(dot(independent_glossy_n,direction),0.0);
+                incident_specular=world_field_specular(field,reflect(-direction,independent_glossy_n),mat_roughness)*
+                  mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
+                if !broad_supported{incident_complete=false;}
+              }else{incident_complete=false;} // authored Beckmann/other lobes require their own directional support
+            }else`:""}{
+              if n_dot_v>0.0{
+                var dfg_inc=unpack2x16float(cached_dfg_u);
+                if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
+                incident_specular=world_field_specular(field,reflect(-direction,normal),mat_roughness)*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
+                if !broad_supported{incident_complete=false;}
               }
             }
+            if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
           }
         }
-        diffuse*=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
-        if !all(diffuse>=vec3f(0.0))||!all(diffuse<=vec3f(3.402823466e38))||!all(incident_specular>=vec3f(0.0))||!all(incident_specular<=vec3f(3.402823466e38)){incident_complete=false;}
       }
     }
     ${independentSource?`    if independent_delta&&wants_specular{
             ${profile.exactOptical?`let lane=textureLoad(exact_optical_map,vec2i(pixel),0).x;
-            let base=arrayLength(&current_incident_rays);
-            if lane>=0xfffffffeu||base+lane>=arrayLength(&current_incident_radiance){incident_complete=false;}
+            if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;}
             else {
-              let result=current_incident_radiance[base+lane];
-              if result.a==1.0 {incident_specular+=result.rgb;}else{incident_complete=false;}
+              let result=exact_optical_radiance[lane];
+              if result.a==1.0&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;}else{incident_complete=false;}
             }
             // Virtual analytic emitters are not actual world intersection
             // geometry. Until their delta response is solved this domain
@@ -5218,10 +5187,12 @@ fn main(
       : ""
   }
   var output_radiance = max(eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w, vec3f(0.0));
-  // A required estimate without actual supported samples is not black, sky,
-  // nor a complete physical pixel. Explicit visible invalid marker until its
-  // real adaptive/high-frequency solve exists; never accumulated as history.
-  if !local_visibility_complete || !incident_complete {output_radiance=vec3f(1.0,0.0,1.0);}
+  // Keep the actual known direct/low-frequency terms even if the full
+  // incident field or its high-frequency residual is unresolved. The reactive
+  // response above and actual lighting-term completion below remain invalid;
+  // partial radiance must not accumulate as a complete current physical pixel.
+  // Preserve the existing explicit marker for unresolved local visibility.
+  if !local_visibility_complete {output_radiance=vec3f(1.0,0.0,1.0);}
   ${
     profile.physicalSun && hasDebugView
       ? `if (vsm_debug_active) {
