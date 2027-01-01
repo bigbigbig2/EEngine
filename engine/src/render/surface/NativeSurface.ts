@@ -1,5 +1,4 @@
 import { PrimaryIncidentGather } from "../transport/PrimaryIncidentGather.js";
-import { FiniteSpecularView } from "../transport/FiniteSpecularView.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/reflections/refl_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -407,13 +406,7 @@ export class NativeSurface {
     this.primaryGather??=new PrimaryIncidentGather(this.device,this.graphics?.resource_accounting,this.graphics?.vram_governor);
     return this.primaryGather.prepare(width,height);
   }
-  private finiteSpecular:FiniteSpecularView|null=null;
-  get finiteSpecularView():FiniteSpecularView|null{return this.finiteSpecular;}
-  prepareFiniteSpecularView(width:number,height:number):boolean{
-    this.finiteSpecular??=new FiniteSpecularView(this.device,this.graphics?.resource_accounting,this.graphics?.vram_governor);
-    return this.finiteSpecular.prepare(width,height);
-  }
-  releasePrimaryIncidentGather():void{this.primaryGather?.destroy();this.primaryGather=null;this.finiteSpecular?.destroy();this.finiteSpecular=null;}
+  releasePrimaryIncidentGather():void{this.primaryGather?.destroy();this.primaryGather=null;}
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
   deferredLighting: OpaqueDeferredLightingPass;
@@ -1626,7 +1619,6 @@ export class NativeSurface {
             ...profile,
             sunShadows: profile.physicalSun && sunShadows,
             incidentTransport:deferredFlags?.incidentTransport===true,
-            finiteSpecular:deferredFlags?.incidentTransport===true,
             exactOptical:deferredFlags?.exactOptical===true,
             primaryVisibility:deferredFlags?.primaryVisibility===true,
             localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,

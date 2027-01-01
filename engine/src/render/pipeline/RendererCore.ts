@@ -3717,11 +3717,7 @@ export class Renderer {
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating
         // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("actual directional screen/world incident and stochastic finite base reflection; source support, sampling convergence, dynamic response, complex optical closures and product quality remain unqualified");
-        for(const [view,state] of this.viewStates)if(view.scene===scene){
-          const finite=state.surface.finiteSpecularView;if(finite?.resourceBlocked)limited.push(finite.resourceBlocked);
-          const actual=finite?.demandEvidence;if(actual?.overflow)pending.push(`current finite optical capacity overflow: ${actual.overflow}`);
-        }
+        limited.push("world source directional low-frequency incident; source support, sampling convergence, dynamic invalidation, finite narrow glossy and extended closures still require true production quality verification");
         const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
         if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
@@ -4644,11 +4640,8 @@ export class Renderer {
         const state=observation.state;
         if(ordinaryIncidentWanted){
           const ready=state.surface.preparePrimaryIncidentGather(state.width,state.height);
-          const finiteReady=state.surface.prepareFiniteSpecularView(state.width,state.height);
           if(!ready){primaryGatherReady=false;this.observePendingWakeup(state.surface.primaryIncidentGather?.pendingWork??null);}
           else primaryPhaseCapacity=Math.max(primaryPhaseCapacity,state.surface.primaryIncidentGather!.phaseCapacity);
-          if(!finiteReady){primaryGatherReady=false;this.observePendingWakeup(state.surface.finiteSpecularView?.pendingWork??null);}
-          else primaryPhaseCapacity=Math.max(primaryPhaseCapacity,state.surface.finiteSpecularView?.capacity??0);
         }else state.surface.releasePrimaryIncidentGather();
       }
       const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;

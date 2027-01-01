@@ -149,7 +149,6 @@ export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
 export const OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING=24;
 export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
-export const OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING=26;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -3783,7 +3782,6 @@ ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<WorldIncidentField>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
 ${PRIMARY_PROBE_RECONSTRUCT_WGSL}
-${profile.finiteSpecular?`@group(0) @binding(${OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING}) var finite_specular_radiance:texture_2d<f32>;`:""}
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage,read> exact_optical_radiance:array<vec4f>;`:""}
 `:""}
@@ -4809,8 +4807,7 @@ fn main(
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
-    ${profile.finiteSpecular?`let finiteSpecular=textureLoad(finite_specular_radiance,vec2i(pixel),0);
-    let finiteRepresented=wants_continuous_specular&&finiteSpecular.w>0.0&&finiteSpecular.w<=2.0&&deferred_finite_vec3(finiteSpecular.rgb)&&all(finiteSpecular.rgb>=vec3f(0.0));`:"let finiteRepresented=false;"}
+
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
       var irradiance=vec3f(0.0);var glossyIncident=vec3f(0.0);
@@ -4853,26 +4850,21 @@ fn main(
             if independent_kind==1u{
               let nvg=max(dot(independent_glossy_n,direction),0.0);
               incident_specular=glossyIncident*mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
-              if !broad_supported&&!finiteRepresented{incident_complete=false;}
+              if !broad_supported{incident_complete=false;}
             }else{incident_complete=false;}
           }else`:""}{
             if n_dot_v>0.0{
               var dfg_inc=unpack2x16float(cached_dfg_u);
               if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
               incident_specular=glossyIncident*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
-              if !broad_supported&&!finiteRepresented{incident_complete=false;}
+              if !broad_supported{incident_complete=false;}
             }
           }
           if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
         }
       }
     }
-    ${profile.finiteSpecular?`if finiteRepresented {
-      // This actual sampled finite BRDF response replaces (never adds to)
-      // the low-bandwidth SH proxy for the same base reflection lobe.
-      incident_specular=finiteSpecular.rgb;
-      if finiteSpecular.w!=1.0{incident_complete=false;}
-    }else if wants_continuous_specular{incident_complete=false;}`:""}
+
     ${independentSource?`    if independent_delta&&wants_specular{
             ${profile.exactOptical?`let lane=textureLoad(exact_optical_map,vec2i(pixel),0).x;
             if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;incident_reactivity=1.0;}

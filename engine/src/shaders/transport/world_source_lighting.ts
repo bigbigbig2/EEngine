@@ -272,15 +272,6 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
   let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,select(1.0,2.0,(r.rules.y&0x10000000u)!=0u)));}return;
  }
  if h.identity.x!=1u{return;}
- // A finite optical lobe may only use approximate SDF/card geometry when
- // the real world interval fits its measured outgoing angular footprint.
- // Narrow/near high-frequency support stays an actual precise tail.
- if (r.rules.y&0x800u)!=0u{
-  let q=(r.rules.y>>12u)&0xfffu;
-  let cone=f32(q)*(3.14159265359/4095.0);
-  let support=max(bitcast<f32>(r.rules.z),h.pointT.w*tan(min(0.25*cone,1.0)));
-  if q==0u||!(support>0.0)||h.normalScale.w>support{return;}
- }
  let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction);
  if src.status==1u&&dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5{work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
 }
@@ -330,17 +321,5 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]=old;
-}
-`;
-
-/** Finite directional consumers publish actual source use without modifying
- * the ordinary angular estimator. No second source field. */
-export const WORLD_SOURCE_USE_ONLY_WGSL=/* wgsl */`
-@group(0) @binding(0) var<storage,read> work:array<u32>;
-@group(0) @binding(4) var<storage,read_write> lastUse:array<atomic<u32>>;
-@group(0) @binding(5) var<uniform> usageParams:vec4u;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=work[0]{return;}let cap=(arrayLength(&work)-8u)/7u;
- let used=work[8u+cap+i];if used>0u&&used-1u<arrayLength(&lastUse){atomicMax(&lastUse[used-1u],usageParams.x);}
 }
 `;

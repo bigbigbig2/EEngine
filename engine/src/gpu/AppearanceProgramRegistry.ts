@@ -17,7 +17,6 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly ambientOcclusion: "off" | "scalar" | "directional";
   /** Actual current irradiance product, specialized only in environment resolve. */
   readonly incidentTransport?:boolean;
-  readonly finiteSpecular?:boolean;
   readonly exactOptical?:boolean;
   readonly primaryVisibility?:boolean;
   readonly hasCoat?: boolean;
