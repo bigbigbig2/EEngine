@@ -4798,8 +4798,8 @@ fn main(
       var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;
       let specNormal=${independentSource?"select(normal,independent_glossy_n,independent_kind!=0u)":"normal"};
       let specDirection=reflect(-direction,specNormal);
-      // Actual local-chart support, not a nearest-neighbor screen color.
-      // Each packed tap owns an actual world surface sample and quantized
+      // Actual geometry-adaptive screen probe support, not previous camera color.
+      // Each packed tap owns an actual surface incident probe and quantized
       // physical spatial weight. Missing or unresolved taps are distinct from
       // completed black and produce only a qualified partial reconstruction.
       for(var tap=0u;tap<4u;tap++){

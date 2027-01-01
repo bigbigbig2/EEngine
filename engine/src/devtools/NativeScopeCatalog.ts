@@ -716,7 +716,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 411, owner: "PrimaryVisibility", name: "Transport/selected physical light visibility and MASK", domain: "gpu", role: "production" },
   { id: 412, owner: "IncidentTransport", name: "Optical/actual sparse demand and continuation", domain: "gpu", role: "production" },
   { id: 413, owner: "IncidentTransport", name: "Optical/actual dielectric image replacement", domain: "gpu", role: "production" },
-  { id: 414, owner: "WorldSourceLighting", name: "World source/primary surface gather", domain: "gpu", role: "production" },
+  { id: 414, owner: "PrimaryIncidentGather", name: "Primary incident/geometry adaptive screen gather", domain: "gpu", role: "production" },
   { id: 415, owner: "WorldDistanceField", name: "World source/actual sparse distance queries", domain: "gpu", role: "production" },
   { id: 416, owner: "WorldSurfaceAtlas", name: "World source/actual leaf chart capture and motion", domain: "gpu", role: "production" },
   { id: 417, owner: "WorldSourceLighting", name: "World source/actual direct and angular radiance", domain: "gpu", role: "production" },

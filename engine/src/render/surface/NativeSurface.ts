@@ -1,3 +1,4 @@
+import { PrimaryIncidentGather } from "../transport/PrimaryIncidentGather.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/reflections/refl_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -399,6 +400,13 @@ interface ExtentAllocation {
  * pipelines, groups and scratch. Resize/rebind retires against the last fence.
  */
 export class NativeSurface {
+  private primaryGather:PrimaryIncidentGather|null=null;
+  get primaryIncidentGather():PrimaryIncidentGather|null{return this.primaryGather;}
+  preparePrimaryIncidentGather(width:number,height:number):boolean{
+    this.primaryGather??=new PrimaryIncidentGather(this.device,this.graphics?.resource_accounting,this.graphics?.vram_governor);
+    return this.primaryGather.prepare(width,height);
+  }
+  releasePrimaryIncidentGather():void{this.primaryGather?.destroy();this.primaryGather=null;}
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
   deferredLighting: OpaqueDeferredLightingPass;
@@ -4240,6 +4248,7 @@ export class NativeSurface {
   }
 
   destroy(): void {
+    this.releasePrimaryIncidentGather();
     this.bindGroups.clear();
     this.microVisPipelines.clear();
     this.microVisPipelinePromises.clear();

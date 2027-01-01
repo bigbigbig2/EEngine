@@ -12,7 +12,6 @@ import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL,INCIDENT_SOURCE_MATERIAL_WGSL } from "./incident_endpoint.js";
 import { WORLD_SURFACE_RECORD_WGSL,worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
 import { WORLD_DISTANCE_HIT_WGSL,WORLD_DISTANCE_SHADOW_BIT } from "./world_distance_field.js";
-import { DEFERRED_OCT_CODEC_WGSL,DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 
 export const WORLD_INCIDENT_FIELD_BYTES=144;
 export const WORLD_SOURCE_DIRECT_BYTES=32;
@@ -285,26 +284,5 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]=old;
-}
-`;
-export const WORLD_PRIMARY_SOURCE_MAP_WGSL=/* wgsl */`
-${DEFERRED_OCT_CODEC_WGSL}${DEFERRED_RECONSTRUCT_POSITION_WGSL}${worldSurfaceLookupWgsl(0,6)}
-struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
-@group(0) @binding(0) var<uniform> p:ViewParams;
-@group(0) @binding(1) var depth:texture_depth_2d;
-@group(0) @binding(2) var visibility:texture_2d<u32>;
-@group(0) @binding(3) var nativeSurface:texture_2d<u32>;
-@group(0) @binding(4) var<storage,read> slotToOrdinal:array<u32>;
-@group(0) @binding(5) var out:texture_storage_2d<rgba32uint,write>;
-fn sf_unproject(pixel:vec2u,z:f32)->vec3f{
- let uv=(vec2f(pixel)+0.5)/vec2f(p.dimensions.xy);let h=p.inverse*vec4f(uv.x*2.0-1.0,1.0-uv.y*2.0,z,1.0);return h.xyz/h.w;
-}
-@compute @workgroup_size(8,8)fn main(@builtin(global_invocation_id) id:vec3u){
- let pix=id.xy;if any(pix>=p.dimensions.xy){return;}let xy=vec2i(pix);let flags=textureLoad(nativeSurface,xy,0).y;let z=textureLoad(depth,xy,0);let key=textureLoad(visibility,xy,0).xy;
- if !deferred_is_valid_pixel(flags,p.dimensions.z)||!(z>0.0){textureStore(out,xy,vec4u(0u));return;}
- textureStore(out,xy,vec4u(0u));if key.x>=arrayLength(&slotToOrdinal)||(key.y&0xffffffu)==0u||(key.y&0xffffffu)==0xffffffu{return;}
- let ordinal=slotToOrdinal[key.x];if ordinal==0u{return;}
- let w=sf_unproject(pix,z);let nearPoint=sf_unproject(pix,1.0);let farPoint=sf_unproject(pix,0.001);let direction=normalize(farPoint-nearPoint);if !ws_finite(direction){return;}
- let gather=worldSurfacePrimaryGatherDescriptor(ordinal-1u,w,direction,deferred_unpack_oct8((flags>>8u)&0xffffu),key.y&0xffffffu);textureStore(out,xy,gather);
 }
 `;

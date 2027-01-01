@@ -4635,6 +4635,15 @@ export class Renderer {
       const ordinaryIncidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
         runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
       const glassWanted=runtime.refractiveInstanceCount>0&&!material.hasUnsupportedRefractiveTransport;
+      let primaryGatherReady=true,primaryPhaseCapacity=0;
+      for(const observation of group.observations){
+        const state=observation.state;
+        if(ordinaryIncidentWanted){
+          const ready=state.surface.preparePrimaryIncidentGather(state.width,state.height);
+          if(!ready){primaryGatherReady=false;this.observePendingWakeup(state.surface.primaryIncidentGather?.pendingWork??null);}
+          else primaryPhaseCapacity=Math.max(primaryPhaseCapacity,state.surface.primaryIncidentGather!.phaseCapacity);
+        }else state.surface.releasePrimaryIncidentGather();
+      }
       const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;
       const incidentWanted=ordinaryIncidentWanted||exactOpticalWanted;
       const endpointVisibilityWanted=facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources||
@@ -4673,15 +4682,15 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null,primaryPhaseCapacity);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({
         frameIndex:this._frame_count,
-        runtime,lights:environment.lights,query,incident:incidentWanted&&incidentReady?world.incident:null,primaryVisibility:primaryVisibilityWanted&&primaryReady?world.primaryVisibility:null,lightRevision:environment.lights.publicationRevision,
+        runtime,lights:environment.lights,query,incident:incidentWanted&&incidentReady&&primaryGatherReady?world.incident:null,primaryVisibility:primaryVisibilityWanted&&primaryReady?world.primaryVisibility:null,lightRevision:environment.lights.publicationRevision,
         materialIdentity:material.identity,materialRevision:material.revision,geometryCasterRevision:world.casterRevision
       });
-      return incidentReady&&primaryReady&&(!mediumGeometry||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedShadowCasters||query.coverageMaterials!==null)));
+      return incidentReady&&primaryReady&&primaryGatherReady&&(!mediumGeometry||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedShadowCasters||query.coverageMaterials!==null)));
     }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}
   }
 
