@@ -1533,7 +1533,7 @@ export function compileSceneFrameGraph(
     });
   }
 
-  let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined,glassMask:ResourceId|undefined;
+  let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined,glassMask:ResourceId|undefined,glassWinner:ResourceId|undefined;
   if(request.incidentTransport||request.glassOptical){
     if(request.incidentTransport&&(!usesDeferred||deferredSurfaceProduct===undefined))throw new Error("Incident transport requires the actual lit Native receiver product");
     const incident=graph.add("Transport/actual world-source incident and optical demand",nativeFrame,(data,resources,context)=>{
@@ -1559,6 +1559,7 @@ export function compileSceneFrameGraph(
         hzb:builtHzb!==undefined?resolveTextureView(resources.get(builtHzb)):undefined,
         sunShadow:request.environmentSource==="physical"&&f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
         glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
+        glassWinner:glassWinner!==undefined?resolveTextureView(resources.get(glassWinner)):undefined,
         glassBounds:glassMask!==undefined?{slots:f.runtime.activeSlots,instances:f.job.prepared.execution.instances,bounds:f.job.prepared.execution.worldBounds,optics:f.runtime.nativeMaterials!.publication.shadowOpticsBuffer!,count:f.runtime.instanceCount,projection:f.view.gpu_camera_state.viewProjectionMatrix,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15))}:undefined});
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth,sunShadowMask])
@@ -1569,8 +1570,13 @@ export function compileSceneFrameGraph(
     if(request.exactOptical||request.glassOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
-    if(request.glassOptical)glassMask=incident.create("Transport/conservative actual optical tile depth",{
-      kind:"transient_texture",width:Math.ceil(request.internalWidth/8),height:Math.ceil(request.internalHeight/8),format:"depth32float",domain:"tile",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+    if(request.glassOptical){
+      const raster=request.glassPrimaryRaster===true;
+      glassMask=incident.create(raster?"Transport/actual primary optical depth":"Transport/conservative actual optical tile depth",{
+        kind:"transient_texture",width:raster?request.internalWidth:Math.ceil(request.internalWidth/8),height:raster?request.internalHeight:Math.ceil(request.internalHeight/8),format:"depth32float",domain:raster?"internal-full":"tile",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+      if(raster)glassWinner=incident.create("Transport/actual original-triangle primary optical winner",{
+        kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+    }
   }
 
   const envInlineNoDebugView =

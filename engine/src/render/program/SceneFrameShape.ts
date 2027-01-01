@@ -54,6 +54,8 @@ export type SceneFrameRequest = Readonly<{
   incidentTransport?:boolean;
   exactOptical?:boolean;
   glassOptical?:boolean;
+  /** Real retained original-triangle primary optical visibility, not an AABB demand. */
+  glassPrimaryRaster?:boolean;
   /** Current authored non-neutral froxel extinction side product, internal profile. */
   fogRgbExtinction?:boolean;
   precipitationOcclusion?: boolean;

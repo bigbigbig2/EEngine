@@ -119,7 +119,8 @@ struct ExactOpticalSettings {
  * UNKNOWN is a demanded lobe with no valid material/geometry/capacity, or
  * unavailable source product. Only valid map indices address active results.
  */
-export function exactOpticalDemandWgsl(glassCandidate=false,mirrorEnabled=true):string{
+export function exactOpticalDemandWgsl(glassCandidate=false,mirrorEnabled=true,rasterPrimary=false):string{
+  if(rasterPrimary&&!glassCandidate)throw new Error("Primary optical raster needs the current Glass domain");
   return /* wgsl */`
 ${GI_SCENE_RAY_WGSL}
 ${DEFERRED_OCT_CODEC_WGSL}
@@ -136,6 +137,7 @@ ${SETTINGS_WGSL}
 @group(0) @binding(8) var<storage,read_write> weights:array<vec4f>;
 @group(0) @binding(9) var<storage,read_write> header:array<atomic<u32>,4>;
 ${glassCandidate?"@group(0) @binding(10) var glassMask:texture_depth_2d;":""}
+${rasterPrimary?"@group(0) @binding(11) var glassWinner:texture_2d<u32>;":""}
 fn eo_map(p:vec2u,v:u32){textureStore(demandMap,vec2i(p),vec4u(v,0u,0u,0u));}
 fn eo_reject(p:vec2u){eo_map(p,EO_UNKNOWN);atomicAdd(&header[2],1u);}
 fn eo_append(p:vec2u,e:ExactOpticalEvent){
@@ -154,13 +156,22 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   eo_map(p,EO_NONE);
   if any(textureDimensions(depth)!=dims){eo_reject(p);return;}
   ${glassCandidate?`
-  // Conservative candidates only. A reverse-Z maximum greater than or equal
-  // to the opaque depth cannot exclude a true glass first intersection.
+  ${rasterPrimary?`
+  // Actual retained original-triangle visibility. The regular reverse-Z
+  // opaque raster depth decides the current primary competition, including
+  // the same strict greater test at a representable tie. No box is a hit.
+  if any(textureDimensions(glassMask)!=dims)||any(textureDimensions(glassWinner)!=dims){eo_reject(p);return;}
+  let candidateZ=textureLoad(glassMask,vec2i(p),0);
+  let task=textureLoad(glassWinner,vec2i(p),0).x;
+  if task==0xffffffffu{eo_reject(p);return;}
+  `:`
+  // Unrepresented/cut-varying source fallback is a conservative demand only.
   if any(textureDimensions(glassMask)!=(dims+vec2u(7u))/8u){eo_reject(p);return;}
   let candidateZ=textureLoad(glassMask,vec2i(p/8u),0);
+  `}
   let opaqueZ=textureLoad(depth,vec2i(p),0);
   if !(candidateZ>=0.0&&candidateZ<=1.0&&opaqueZ>=0.0&&opaqueZ<=1.0){eo_reject(p);return;}
-  if candidateZ>0.0&&candidateZ>=opaqueZ{
+  if ${rasterPrimary?"task!=0u&&candidateZ>opaqueZ":"candidateZ>0.0&&candidateZ>=opaqueZ"}{
     let near=deferred_reconstruct_position(p,dims,1.0,settings.inverseVP);
     let farther=deferred_reconstruct_position(p,dims,0.5,settings.inverseVP);
     let v=farther-near;let v2=dot(v,v);
@@ -180,7 +191,13 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       if !(t>=0.0&&t+eps>0.0&&t+eps<=settings.rayMax){eo_reject(p);return;}
       far=t+eps;domain=9u;
     }
-    let ray=GiSceneRay(vec4f(near,0.0),vec4f(direction,far),vec4u(0u,domain,bitcast<u32>(-1.0),0u));
+    ${rasterPrimary?`
+    // This primary pixel is already a real hardware winner. Its true source
+    // task and pixel travel only until the direct canonical hit decode. The
+    // invalid interval prevents a redundant BVH walk if mixed with mirror
+    // requests; the direct hit producer restores the physical interval.
+    let ray=GiSceneRay(vec4f(near,-1.0),vec4f(direction,far),vec4u(1u+p.y*dims.x+p.x,domain,bitcast<u32>(-1.0),task));
+    `:`let ray=GiSceneRay(vec4f(near,0.0),vec4f(direction,far),vec4u(0u,domain,bitcast<u32>(-1.0),0u));`}
     // Store integer-valued f32 coordinates, not subnormal bitcasts which an
     // implementation may flush. The continuation owner must verify actual
     // closest hit and Native closure; a false-positive candidate is not a hit.

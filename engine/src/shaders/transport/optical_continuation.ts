@@ -85,7 +85,7 @@ export function opticalContinuationArenaBytes(capacity:number):number {
  * the original opaque/sky output; 4/5 represented partial mirror/glass contribution. This is not a claim of converged quality
  * or higher-order diffuse terminal illumination.
  */
-export function opticalContinuationWgsl(initial:boolean,hasExtended:boolean,glass:boolean=hasExtended,continuousDielectric=false):string{
+export function opticalContinuationWgsl(initial:boolean,hasExtended:boolean,glass:boolean=hasExtended,continuousDielectric=false,rasterPrimary=false):string{
   if(glass&&!hasExtended)throw new Error("Glass continuation needs the actual Native dielectric tail");
   return /* wgsl */`
 ${EXACT_OPTICAL_SECONDARY_WGSL}
@@ -126,7 +126,7 @@ ${glass?"@group(0) @binding(7) var<storage,read> volumeWords:array<u32>;":""}
 @group(0) @binding(9) var<storage,read_write> nextPaths:array<OpticalPathState>;
 @group(0) @binding(10) var<storage,read_write> nextHeader:array<atomic<u32>,4>;
 @group(0) @binding(11) var<storage,read_write> rootResults:array<vec4f>;
-${initial&&glass?"@group(0) @binding(12) var<storage,read> cameraBoundsHeader:array<u32,8>;":""}
+${initial&&glass&&!rasterPrimary?"@group(0) @binding(12) var<storage,read> cameraBoundsHeader:array<u32,8>;":""}
 
 fn oc_hash(x:u32)->u32 {
   var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;h^=h>>16u;return h;
@@ -375,12 +375,13 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   else if w.w==3.0{state.throughput=vec4f(1.0,1.0,1.0,0.0);}
   else{oc_unknown(root);return;}
   if !eo_rgb(state.throughput.rgb){oc_unknown(root);return;}
-  ${glass?`
-  // Source-derived actual camera/near-plane enclosing AABB is certified by
-  // the current glass mask producer. Pending/overflow invalidate vacuum.
-  // A proven all-thin scene has no enclosed medium at the camera.
+  ${glass?rasterPrimary?`
+  // The source publication admits this complete original camera raster only
+  // for actual continuous thin surfaces, which cannot enclose a medium.
+  if p.parameters.y!=1.0{oc_unknown(root);return;}
+  `:`
+  // The other optical domain still needs the actual enclosing camera bounds.
   // An AABB that contains the camera is not a solid-volume membership.
-  // Actual geometry misses/unknowns still belong to the full query.
   if p.parameters.y!=1.0&&(cameraBoundsHeader[5]!=0u||cameraBoundsHeader[6]!=0u){oc_unknown(root);return;}
   `:"if w.w==3.0{oc_unknown(root);return;}"}
   `:`

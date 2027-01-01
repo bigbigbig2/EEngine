@@ -5655,6 +5655,7 @@ export class Renderer {
         sharedShadowVolume:Boolean(world.physical!==null&&fogFrame?.froxelEnabled&&fogFrame.snapshot.height.shadows&&scene.physical_environment.solarEnabled),
         incidentTransport:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasOpaqueLit,
         glassOptical:hasResidentSurface&&worldTransport.incident!==null&&runtime.refractiveInstanceCount>0&&!runtime.nativeMaterials!.hasUnsupportedRefractiveTransport,
+        glassPrimaryRaster:hasResidentSurface&&worldTransport.incident?.usesRasterPrimary===true,
         exactOptical:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasDeferredDeltaDemand,
         fogRgbExtinction:fogFrame?.rgbExtinction===true,
         precipitationOcclusion: precipitationOcclusionEnabled,
