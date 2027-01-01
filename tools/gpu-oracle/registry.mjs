@@ -3873,10 +3873,75 @@ const entries = [
   })
 ];
 
+// Preserved historical fixtures whose static imports refer to deleted production
+// modules. Do not silently run them against substituted kernels or claim a current
+// oracle pass. This is a lower bound, not certification of the remaining entries.
+const missingProductionSource = new Set([
+  "breakthrough-sah",
+  "core-gv-local-pending-probe",
+  "core-gv-local-demand",
+  "core-gv-local-subgroup",
+  "card-endpoint-current",
+  "core-tc3-dynamic-local-shadow",
+  "transport-direct-demand",
+  "transport-direct-partition",
+  "transport-direct-estimator",
+  "core-gv-shader-variants",
+  "gi-sdf-trace-sponza",
+  "gi-card-c-cache-recovery",
+  "core8-alpha-trace",
+  "gi-g2-prep-oracle",
+  "transport-rect-endpoint",
+  "transport-reflection-adaptive-args",
+  "transport-exact-fused-mask",
+  "transport-closest-structural",
+  "transport-query-arena-budget",
+  "gi-b1-scene-query",
+  "r030-world-ray-context",
+  "gi-b1-scene-query-wide",
+  "r030-world-ray-context-wide",
+  "gi-b1-product-budget",
+  "gi-b1-exact-leaf",
+  "vsm-n3",
+  "vsm-resident-raster",
+  "vsm-resident-raster-timing",
+  "native-phase12",
+  "view-geometry-c",
+  "vsm-jitter-support",
+  "vsm-filter-loop",
+  "card-h-m5-cwbvh8-vbao",
+  "sssr-algorithm",
+  "sssr-secondary-cliff",
+  "final-pixel-solar",
+  "vsm-v4-r1",
+  "vsm-local-invalidation",
+  "vsm-receiver-aggregation",
+  "performance-diagnostics",
+  "native-raster-triangle-count",
+  "local-vsm",
+  "reflection-hit-rank",
+  "reflection-queue-addresses",
+  "sparse-closure-k04",
+  "sparse-closure-k04-reflection-input",
+  "sparse-closure-k04-half-gi-input",
+  "sparse-closure-k04-megalights-wave",
+  "sparse-closure-k04-megalights-dense-parity",
+  "sparse-closure-k04-closure-dense-parity",
+  "sparse-closure-k04-megalights-aniso",
+  "sparse-closure-k04-mixed-coat",
+  "sparse-closure-k04-water-coat",
+  "r215-vsm-tap-qualification",
+  "r209-overlay-quota",
+  "r201-world-scene-query",
+  "r202-addressed-triangle",
+  "r202-canonical-inline-source",
+  "r202-finite-stack-closest-hit",
+]);
+export const historicalOracles = Object.freeze(entries.filter(e => missingProductionSource.has(e.name)));
 export const oracles = Object.freeze(
-  entries.map((entry) => Object.freeze({ url: `/${entry.file}`, ...entry }))
+  entries.filter(entry => !missingProductionSource.has(entry.name))
+    .map((entry) => Object.freeze({ url: `/${entry.file}`, ...entry }))
 );
-
 export function findOracle(name) {
   return oracles.find((oracle) => oracle.name === name) ?? null;
 }

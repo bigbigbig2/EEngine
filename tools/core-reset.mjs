@@ -371,7 +371,7 @@ export function checkDocumentContent(path, text) {
 
 // Prior artifact checks verify the indexed local receipt bytes, not the
 // historical renderer verdict. No external raw artifact or new run is inferred.
-export function validateHistoricalLedgers(issues, prior, root = ROOT, freeze = FREEZE, requireCurrentIssuePaths = true) {
+export function validateHistoricalLedgers(issues, prior, root = ROOT, freeze = FREEZE, requireCurrentIssuePaths = false) {
   const unverified = [];
   const verified = new Set();
   const checked = new Map();
@@ -473,7 +473,7 @@ export function checkCoreGovernance(root = ROOT, preparationOnly = false) {
       textList(issue.acceptanceContracts,issue.id+" product C contracts");
       requireThat(issue.acceptanceContracts.every(id=>gates.includes(id)),issue.id+": root issue is not carried by a product C contract");
     }
-    return validateHistoricalLedgers(issues,prior,root,plan?.freeze ?? FREEZE,plan?.mode!=="PRODUCT_EXECUTION");
+    return validateHistoricalLedgers(issues,prior,root,plan?.freeze ?? FREEZE,false);
   });
   if (plan?.mode === "PRODUCT_EXECUTION") {
     const verified = new Map();

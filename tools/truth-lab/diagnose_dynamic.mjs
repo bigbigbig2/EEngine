@@ -1,5 +1,5 @@
 /**
- * Independent Dynamic Quality & Multi-System Forensic Diagnostic Runner.
+ * Pose-matched Dynamic Quality & Multi-System Forensic Diagnostic Runner.
  *
  * Unlike static screenshots or raw FPS benchmarks, this suite freezes the render loop
  * deterministically (1 frame at a time, fixed dt = 1/60s) and captures BOTH display PNGs
@@ -7,7 +7,7 @@
  * `indirect_diffuse`, `sun_shadow`, `velocity`, `depth_linear`) at the EXACT SAME target
  * camera pose P_target under:
  *
- *   1. `settled_1x`   : 64-frame converged native 1.0x reference at P_target (exact pose oracle)
+ *   1. `settled_1x`   : 64-frame settled current engine native 1.0x comparison (not independent optical truth)
  *   2. `motion_1x`    : Continuous 24-frame lateral strafe + yaw pan arriving at P_target (cut=false)
  *   3. `whip_f0/1/3/8`: Fast 40-deg whip-pan / disocclusion / first-reveal + sudden-stop convergence
  *   4. `shimmer_m0/1/2`: 3 consecutive slow-motion frames (0.5 px/frame) for aliasing/crawl/shimmer
@@ -23,6 +23,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { beginEvidence, endEvidence, claimFreshDirectory, sceneInput, runtimeEvidence } from "./evidence.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
 const imp = (p) => import(pathToFileURL(resolve(REPO, p)).href);
@@ -199,7 +200,7 @@ function makePose(basePose, { strafeM = 0, liftM = 0, yawRad = 0, pitchRad = 0, 
 async function captureSnapshot(session, outDir, tag, channels) {
   const t0 = Date.now();
   const pngPath = join(outDir, `${tag}.png`);
-  await session.page.screenshot({ path: pngPath });
+  await session.page.locator("canvas").first().screenshot({ path: pngPath });
   const meta = { tag, png: `${tag}.png`, channels: {} };
   for (const ch of channels) {
     const res = await session.ecp("visual", "capture_aov_float", {
@@ -230,7 +231,10 @@ async function captureSnapshot(session, outDir, tag, channels) {
       data = new Float32Array(bytes.byteLength / 4);
       new Uint8Array(data.buffer).set(bytes);
     }
-    const stride = Math.round(data.length / (c.width * c.height));
+    const stride = data.length / (c.width * c.height);
+    if (!Number.isInteger(stride) || stride < 1) throw new Error("Invalid AOV shape: " + ch);
+    let nonfinite = 0;
+    for (const sample of data) if (!Number.isFinite(sample)) nonfinite++;
     const fname = `${tag}__${ch}.f32`;
     writeFileSync(join(outDir, fname), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
     meta.channels[ch] = {
@@ -239,6 +243,9 @@ async function captureSnapshot(session, outDir, tag, channels) {
       width: c.width,
       height: c.height,
       stride,
+      sampleFormat: c.dtype,
+      diagnosticSampleMaxWidth: 960,
+      nonfinite,
       colorSpace: c.colorSpace ?? null
     };
   }
@@ -248,7 +255,8 @@ async function captureSnapshot(session, outDir, tag, channels) {
 
 const args = parseArgs(process.argv.slice(2));
 const outRoot = resolve(REPO, args.out);
-mkdirSync(outRoot, { recursive: true });
+claimFreshDirectory(outRoot);
+const evidence = beginEvidence(REPO, args);
 
 const lock = await acquireGpuLock({
   repoRoot: REPO,
@@ -257,7 +265,9 @@ const lock = await acquireGpuLock({
   command: "diagnose_dynamic"
 });
 
-const fullManifest = { timestamp: new Date().toISOString(), scenes: {} };
+const fullManifest = { timestamp: new Date().toISOString(), status: "INCOMPLETE", evidence,
+  reference: "SAME_ENGINE_SETTLED_NATIVE_NOT_INDEPENDENT_PHYSICAL_TRUTH",
+  diagnosticAovMaxWidth: 960, scenes: {} };
 const AOV_CORE = ["post_taa_hdr", "pre_taa_hdr", "sssr_raw", "indirect_diffuse", "sun_shadow", "velocity"];
 const AOV_HDR_ONLY = ["post_taa_hdr", "pre_taa_hdr", "velocity"];
 
@@ -338,6 +348,8 @@ try {
 
       const sceneRec = {
         scene: id,
+        input: sceneInput(REPO, id),
+        runtime: await runtimeEvidence(session),
         size,
         lockedExposure,
         hasAnim,
@@ -515,6 +527,14 @@ try {
       }
 
       sceneRec.consoleErrors = [...session.consoleErrors, ...fatalErrors];
+      const invalid = [];
+      for (const [tag, snap] of Object.entries(sceneRec.snapshots)) {
+        for (const [name, aov] of Object.entries(snap.channels)) {
+          if (!aov.available || aov.nonfinite !== 0) invalid.push({ tag, name, ...aov });
+        }
+      }
+      sceneRec.invalidChannels = invalid;
+      sceneRec.status = sceneRec.consoleErrors.length || invalid.length ? "INCOMPLETE" : "OBSERVED";
       writeFileSync(join(sceneDir, "manifest.json"), JSON.stringify(sceneRec, null, 2));
       fullManifest.scenes[id] = sceneRec;
       console.log(`[DIAG_DONE] ${id} snapshots=${Object.keys(sceneRec.snapshots).length} errors=${sceneRec.consoleErrors.length}`);
@@ -522,8 +542,15 @@ try {
       await session.close();
     }
   }
+  fullManifest.evidence = endEvidence(REPO, evidence);
+  fullManifest.status = fullManifest.evidence.sameSource && Object.values(fullManifest.scenes).every(s => s.status === "OBSERVED") ? "OBSERVED" : "INCOMPLETE";
   writeFileSync(join(outRoot, "manifest.json"), JSON.stringify(fullManifest, null, 2));
-  console.log("DIAGNOSE_DYNAMIC_DONE", outRoot);
+  console.log("DIAGNOSE_DYNAMIC_DONE", fullManifest.status, outRoot);
+} catch (error) {
+  fullManifest.failure = String(error?.stack ?? error);
+  fullManifest.evidence = endEvidence(REPO, evidence);
+  writeFileSync(join(outRoot, "manifest.json"), JSON.stringify(fullManifest, null, 2));
+  throw error;
 } finally {
   lock.release();
 }

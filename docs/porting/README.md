@@ -13,7 +13,7 @@ verifies:
 
 | 领域 | 账本 |
 | :--- | :--- |
-| Renderer、V6 管线、效果、资产与 GI | [Renderer](renderer.md) |
+| Renderer 历史移植与许可来源 | [Renderer（历史）](renderer.md)，现役消费见 [Shading](../domains/shading.md) 与 [Visibility](../domains/visibility.md) |
 | PBR / IBL / Specular AO / Visibility 基础数学 | [Shading](shading.md) |
 | Cooker、Meshlet、Nyx 层次与函数映射 | [Geometry](geometry.md) · [函数映射 JSON](geometry-function-map.json) |
 | GPU Work、VisibilityKey 与剔除参考 | [Visibility](visibility.md) |

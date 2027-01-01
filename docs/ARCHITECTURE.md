@@ -52,7 +52,9 @@ verifies:
 
 精确和近似不是模块名称。近似须先说明物理目标、完整支持和保证、失效/偏差方向、守恒与动态误差；使用独立真值和负控制证明，再比较同质量成本。间接高阶色溢允许有证渐进，但变化当帧必须撤旧资格并发布可追溯的当前响应，不能用无限延迟伪造收敛。
 
-**当前联合生产迁移（2026-12-28，用户批准设计与治理准备）：** 保留 v1.3 的物理产品、Admission/Direct/GI/Secondary/Natural 义务、资源安全和独立参考；不再将 W3/W4/W5 当作三个分别切换和整机测试的流水工序。按 [联合迁移执行细则](core-reset/transport-replan-v2.md) 同一候选完成紧凑真实查询、异构执行、按光学需求采样、各信号重建、直接光及全部终端消费者；一次 `CUTOVER_READY` / 完整切换 / 最小 smoke，集中取得当前源 C/P/X 原件，按原 T→E→I 依赖分别裁决，不跨级签发。
+**2027-01-01 现役实现（区别于目标合同）：** RendererCore 编排 ScenePublication、GpuScene、NativeSurface、WorldSceneQuery、FrameProgram/Lowering 和 FrameGraph。主光照 OpaqueDeferredLightingPass 使用源 LightDatabase/局部工作列表、SunShadowPass（CSM）及 LocalVsmDirector；GI 由 GiRenderer 组织 WorldRadianceField（三个固定尺寸体素级联的逐面辐射）与 ScreenProbeGi（屏幕近场/方向入射）。HybridReflectionsRuntime 消费屏幕、世界辐射与部分精确几何；SolidGlassRefractionPass 负责玻璃、透射及屏幕/世界查询，体积与合成由现役 fog/atmosphere/transparency owner 完成，NativeTaaRuntime 重建历史。
+
+**未证明的关键物理支持：** 粗体素几何与逐面辐射不能证明任意 Alpha、玻璃、镜面、非朗伯出射、远端/场外遮挡与离屏表面等价；GI 体素材质为有限分辨率近似、屏幕补充有观察依赖，非独立物理参考。当前无聚焦透射焦散生产者。性能显著改善的事实不允许转化为质量认可。后续优先恢复完整光学支持和真实动态一致性，而非增加旧架构层。
 
 **生产求解与参考分离：** 共享真实 Scene/Surface/Light/Incident/Medium、资格与贡献归属；普通密集路径紧凑融合，方向敏感路径保留真实光学支持，复杂稀有事件有界专用路径。不得因场景任一复杂闭包使普通路径都承担扩展记录或重核，不采用固定屏幕容量×固定多轮的完整通用求解链替代实际工作。真实精确补查是必要支持，不是每个接收点每帧独立全光路计算的强制算法；有证概率复用、合理误差与有效重建按完全相同的物理/视觉合同验证。参考模式与必要局部 fallback 保留，禁止重复全帧生产 owner。
 

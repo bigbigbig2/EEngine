@@ -1,6 +1,6 @@
 ---
 id: transport-replan-v2
-state: current
+state: history
 status: source-migration
 stage: TRANSPORT
 implementationStarted: true
@@ -23,7 +23,9 @@ verifies:
     - tools/diagnostics/short-bench.mjs
 ---
 
-# Transport × Execution/Temporal 联合生产迁移 · 唯一现役施工细则
+# Transport × Execution/Temporal 联合生产迁移 · 历史方案
+
+> 2027-01-01：此文是原迁移设计，不再代表现役源码或施工授权。现状见 [MASTER](../MASTER.md)，历史证据及物理验收合同保留。
 
 > 2026-12-28（UTC+08）用户认可《联合生产架构》并要求文档/治理准备。v1.3 继续作为真实物理与技术依据，原 [PRODUCT](../PRODUCT.md)、[ARCHITECTURE](../ARCHITECTURE.md)、[VALIDATION](../VALIDATION.md)、[plan](plan.json) 的全部产品硬合同和正式 T→E→I 准出依赖不变。停止旧 W3→W4→W5 分开实现、分开切换与整机测试的流水工序；将相交源码、生产求解器、GPU 执行和信号重建组成**一个完整因果迁移单元**。用户已明确“行，开工吧”，本轮联合实现进入 SOURCE_MIGRATION；准备与开工不代表 C/P/X 签发。
 

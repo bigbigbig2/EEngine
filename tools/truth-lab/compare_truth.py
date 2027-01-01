@@ -19,6 +19,7 @@ Usage:
   python tools/truth-lab/compare_truth.py --cycles <cycles.exr> --engine <engine_dir> [--out <report_dir>] [--exposure 1.0] [--roi name:x0,y0,x1,y1 ...]
 """
 import argparse
+import hashlib
 import json
 import os
 
@@ -41,7 +42,10 @@ def load_engine_channel(engine_dir, manifest, key):
     if not meta or not meta.get("available"):
         return None
     raw = np.fromfile(os.path.join(engine_dir, meta["file"]), dtype=np.float32)
-    return raw.reshape((meta["height"], meta["width"], meta["stride"]))
+    a = raw.reshape((meta["height"], meta["width"], meta["stride"]))
+    if not np.isfinite(a).all():
+        raise ValueError(f"Non-finite engine channel: {key}")
+    return a
 
 
 def rgb(a):
@@ -58,18 +62,18 @@ def to_u8(img_rgb, exposure):
 
 
 def save_strip(path, cyc_rgb, eng_rgb, exposure, diff_gain=4.0):
+    if eng_rgb.shape != cyc_rgb.shape:
+        raise ValueError(f"Native comparison shape mismatch: {eng_rgb.shape} vs {cyc_rgb.shape}")
     diff = np.abs(eng_rgb - cyc_rgb) * diff_gain
-    h, w, _ = cyc_rgb.shape
-    if eng_rgb.shape[:2] != (h, w):
-        eng_rgb = cv2.resize(eng_rgb, (w, h), interpolation=cv2.INTER_NEAREST)
-        diff = np.abs(eng_rgb - cyc_rgb) * diff_gain
     strip = np.concatenate([to_u8(cyc_rgb, exposure), to_u8(eng_rgb, exposure), to_u8(diff, exposure)], axis=1)
     cv2.imwrite(path, cv2.cvtColor(strip, cv2.COLOR_RGB2BGR))
 
 
 def pair_metrics(ref, est, mask=None):
     if ref.shape[:2] != est.shape[:2]:
-        est = cv2.resize(est, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_NEAREST)
+        raise ValueError(f"Native comparison shape mismatch: {ref.shape} vs {est.shape}")
+    if not np.isfinite(ref).all() or not np.isfinite(est).all():
+        raise ValueError("Non-finite physical signal; cannot compute a meaningful error")
     r = ref[..., :3]
     e = est[..., :3]
     if mask is not None:
@@ -115,10 +119,25 @@ def main():
     a = ap.parse_args()
 
     out_dir = a.out or a.engine
+    if os.path.exists(os.path.join(out_dir, "truth_report.json")):
+        raise FileExistsError("Refusing to replace an existing physical receipt")
     os.makedirs(out_dir, exist_ok=True)
     cyc = load_exr(a.cycles)
     with open(os.path.join(a.engine, "engine_manifest.json"), "r", encoding="utf-8") as f:
         man = json.load(f)
+
+    if man.get("status") != "OBSERVED" or not man.get("evidence", {}).get("sameSource"):
+        raise ValueError("Current engine observation must be complete and source-bound")
+    receipt_path = os.path.join(os.path.dirname(a.cycles), "cycles_receipt.json")
+    with open(receipt_path, "r", encoding="utf-8") as f:
+        reference_receipt = json.load(f)
+    scene_path = man["sourceScene"]["path"]
+    with open(scene_path, "rb") as f:
+        scene_bytes = f.read()
+    if hashlib.sha256(scene_bytes).hexdigest() != man["sourceScene"]["sha256"]:
+        raise ValueError("Scene source changed since engine capture")
+    if json.loads(scene_bytes) != reference_receipt["scene"]:
+        raise ValueError("Reference and production did not render the identical scene specification")
 
     def eng(k):
         return load_engine_channel(a.engine, man, k)
@@ -254,8 +273,16 @@ def main():
     if prod is not None and terms_comp is not None:
         save_strip(os.path.join(out_dir, "strip_prod_vs_terms.png"), rgb(terms_comp), rgb(prod), a.exposure)
 
+    with open(a.cycles, "rb") as f:
+        reference_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    with open(os.path.join(a.engine, "engine_manifest.json"), "rb") as f:
+        engine_sha = hashlib.file_digest(f, "sha256").hexdigest()
     report = {
         "scene": man["scene"],
+        "qualification": "INDEPENDENT_MATCHED_SCENE_OBSERVATION_NOT_FORMAL_C",
+        "reference": {"path": a.cycles, "sha256": reference_sha, "samples": reference_receipt.get("samples"), "bounces": reference_receipt.get("bounces"), "blender": reference_receipt.get("blender")},
+        "engine_manifest_sha256": engine_sha,
+        "comparison_exposure": a.exposure,
         "instrument_audit": instrument,
         "comparison": comparison,
         "gi_evidence": man.get("giEvidence"),
@@ -263,7 +290,7 @@ def main():
     }
     report_path = os.path.join(out_dir, "truth_report.json")
     with open(report_path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+        json.dump(report, f, indent=2, allow_nan=False)
 
     print(f"=== TRUTH AUDIT: {man['scene']} ===")
     print("-- Instrument Self-Check --")

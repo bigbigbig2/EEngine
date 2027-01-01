@@ -9,9 +9,10 @@
  * Usage:
  *   node tools/truth-lab/run_truth.mjs --scene tools/truth-lab/scenes/t0-sun-plane.json --out .local/validation/truth-lab/engine/t0-sun-plane [--settle 48] [--ablate]
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { beginEvidence, endEvidence, claimFreshDirectory, inputFile, runtimeEvidence } from "./evidence.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
 const imp = (p) => import(pathToFileURL(resolve(REPO, p)).href);
@@ -100,7 +101,11 @@ function saveChannel(outDir, filename, ch) {
 const args = parseArgs(process.argv.slice(2));
 const sceneSpec = JSON.parse(readFileSync(resolve(REPO, args.scene), "utf8"));
 const outDir = resolve(REPO, args.out);
-mkdirSync(outDir, { recursive: true });
+claimFreshDirectory(outDir);
+const evidence = beginEvidence(REPO, args);
+const sourceScene = inputFile(resolve(REPO, args.scene));
+let session;
+let manifest = { scene: sceneSpec.name, status: "INCOMPLETE", sourceScene, evidence, channels: {}, ablations: {} };
 
 const width = Math.max(320, Number(sceneSpec.camera?.width ?? 640));
 const height = Math.max(240, Number(sceneSpec.camera?.height ?? 360));
@@ -112,8 +117,8 @@ const lock = await acquireGpuLock({
   command: `run_truth ${sceneSpec.name}`
 });
 
-const session = await openSession({ viewport: [width, height] });
 try {
+  session = await openSession({ viewport: [width, height] });
   await session.page.addInitScript((sc) => {
     window.__TRUTH_SCENE__ = sc;
   }, sceneSpec);
@@ -177,7 +182,8 @@ try {
   // Arm ONLY physical.composite tap first (pure production shaders, NO lighting_terms variant).
   await session.ecp("visual", "set_capture_taps", { taps: ["physical.composite"] });
 
-  const manifest = {
+  manifest = {
+    ...manifest,
     scene: sceneSpec.name,
     width,
     height,
@@ -185,13 +191,15 @@ try {
     settleFrames: args.settle,
     readyFrame: readyStatus.frame,
     giEvidence: readyStatus.gi,
+    runtime: await runtimeEvidence(session),
+    resetCapture: args.f0 ? "WARM_IN_PAGE_GI_AND_TEMPORAL_RESET_AT_LEAST_TWO_READY_FRAMES; VSM_AND_EXPOSURE_RETAINED" : "NOT_REQUESTED",
     consoleErrors: [],
     channels: {},
     ablations: {}
   };
 
   if (args.f0) {
-    // Capture immediately after resetting temporal & GI caches (frame +2 after reset) to inspect cold/first-reveal.
+    // Warm in-page reset; waitSettled may advance beyond two frames. Not a cold launch.
     await session.ecp("visual", "reset_temporal_and_caches", { giCache: true, vsm: false, exposure: false });
     await waitSettled(session.page, { settle: 2 });
     const f0Cap = await captureFrozen(session, ["physical_composite", "gi_irradiance"]);
@@ -276,9 +284,18 @@ try {
   manifest.consoleErrors = session.consoleErrors;
   manifest.capturedFrame = await session.page.evaluate(() => globalThis.__EENGINE_ECP__.renderer.frame_count);
   manifest.wallMs = Date.now() - t0;
+  manifest.evidence = endEvidence(REPO, evidence);
+  manifest.status = manifest.evidence.sameSource && manifest.consoleErrors.length === 0 && manifest.channels.prod_composite?.available
+    ? "OBSERVED" : "INCOMPLETE";
   writeFileSync(join(outDir, "engine_manifest.json"), JSON.stringify(manifest, null, 2));
   console.log(`TRUTH_ENGINE_DONE ${sceneSpec.name} frame=${manifest.capturedFrame} wall=${manifest.wallMs}ms errors=${session.consoleErrors.length}`);
+  if (manifest.status !== "OBSERVED") throw new Error("Truth-lab observation incomplete");
+} catch (error) {
+  manifest.status = "INCOMPLETE";
+  manifest.failure = String(error?.stack ?? error);
+  manifest.evidence = endEvidence(REPO, evidence);
+  writeFileSync(join(outDir, "engine_manifest.json"), JSON.stringify(manifest, null, 2));
+  throw error;
 } finally {
-  await session.close();
-  lock.release();
+  try { await session?.close(); } finally { lock.release(); }
 }

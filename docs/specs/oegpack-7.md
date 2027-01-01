@@ -32,9 +32,8 @@ verifies:
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/src/render/GeometryTraversalPlanPages.ts
     - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/ShadowGeometryWork.ts
     - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/src/render/vsm/VsmGeometryRaster.ts
+    - engine/src/render/vsm/LocalVsmDirector.ts
     - engine/src/render/temporal/NativeTaaRuntime.ts
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/gpu/GeometryQueryDirectory.ts

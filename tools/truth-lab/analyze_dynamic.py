@@ -1,5 +1,5 @@
 """
-Independent Dynamic Quality, Reflection & TSR Super-Resolution Forensic Analyzer.
+Pose-matched Dynamic Quality, Reflection & TSR Super-Resolution Forensic Analyzer.
 
 Reads raw linear float32 AOVs and display PNGs captured by `diagnose_dynamic.mjs`
 at exact pose-matched P_target and computes:
@@ -62,7 +62,10 @@ def load_aov(scene_dir, snap_meta, ch):
     if not c or not c.get("available"):
         return None
     raw = np.fromfile(os.path.join(scene_dir, c["file"]), dtype=np.float32)
-    return raw.reshape((c["height"], c["width"], c["stride"]))
+    a = raw.reshape((c["height"], c["width"], c["stride"]))
+    if not np.isfinite(a).all():
+        raise ValueError(f"Non-finite diagnostic channel {ch} in {c['file']}")
+    return a
 
 
 def load_png_rgb(scene_dir, snap_meta):
@@ -113,8 +116,10 @@ def label_tile(img_u8, text):
 def compute_err_metrics(test_rgb, ref_rgb, threshold=0.04):
     if test_rgb.shape[:2] != ref_rgb.shape[:2]:
         test_rgb = cv2.resize(test_rgb, (ref_rgb.shape[1], ref_rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
-    t = np.nan_to_num(test_rgb[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
-    r = np.nan_to_num(ref_rgb[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+    t = test_rgb[..., :3]
+    r = ref_rgb[..., :3]
+    if not np.isfinite(t).all() or not np.isfinite(r).all():
+        raise ValueError("Non-finite dynamic input; cannot compute a meaningful error")
     diff = t - r
     abs_d = np.abs(diff)
     lum_t = 0.2126 * t[..., 0] + 0.7152 * t[..., 1] + 0.0722 * t[..., 2]
@@ -406,7 +411,10 @@ def main():
     with open(os.path.join(args.dir, "manifest.json"), "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
-    summary = {"timestamp": manifest.get("timestamp"), "scenes": {}}
+    summary = {"timestamp": manifest.get("timestamp"),
+               "qualification": "SAME_ENGINE_MOTION_COMPARISON_NOT_INDEPENDENT_PHYSICAL_TRUTH",
+               "source_manifest_status": manifest.get("status", "HISTORICAL_UNBOUND"),
+               "diagnostic_resampling": "linear_to_reference_extent_when_different", "scenes": {}}
     for sid, smeta in manifest["scenes"].items():
         rep = analyze_scene(args.dir, sid, smeta)
         summary["scenes"][sid] = rep
@@ -441,7 +449,7 @@ def main():
 
     out_json = os.path.join(args.dir, "dynamic_report.json")
     with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+        json.dump(summary, f, indent=2, allow_nan=False)
     print(f"\nDYNAMIC_REPORT_SAVED {out_json}")
 
 

@@ -25,7 +25,7 @@ verifies:
     - engine/src/render/passes/PackedVisibilityPass.ts
     - engine/src/render/surface/NativeExecutionBins.ts
     - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/vsm/VsmAtlasRasterPass.ts
+    - engine/src/render/vsm/LocalVsmDirector.ts
     - engine/src/render/temporal/NativeTaaRuntime.ts
     - engine/src/framegraph/FrameGraph.ts
     - engine/src/framegraph/GPUCommandContext.ts

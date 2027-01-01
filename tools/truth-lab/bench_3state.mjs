@@ -10,6 +10,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { beginEvidence, endEvidence, claimFreshDirectory, sceneInput, runtimeEvidence, validatePerfCapture } from "./evidence.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
 const imp = (p) => import(pathToFileURL(resolve(REPO, p)).href);
@@ -80,6 +81,12 @@ async function waitFrames(page, delta, timeoutMs = 120000) {
 
 function summarizeCapture(cap) {
   return {
+    state: cap.state,
+    reasons: cap.reasons,
+    hasTimestampQuery: cap.hasTimestampQuery,
+    timestampResolution: cap.timestampResolution,
+    elapsedMs: cap.elapsedMs,
+    warmupFrames: cap.warmupFrames,
     capturedFrames: cap.capturedFrames,
     completeGpuFrames: cap.completeGpuFrames,
     commandMs: cap.gpuCommandMs ?? null,
@@ -93,7 +100,8 @@ function summarizeCapture(cap) {
 
 const args = parseArgs(process.argv.slice(2));
 const outRoot = resolve(REPO, args.out);
-mkdirSync(outRoot, { recursive: true });
+claimFreshDirectory(outRoot);
+const evidence = beginEvidence(REPO, args);
 
 const lock = await acquireGpuLock({
   repoRoot: REPO,
@@ -102,7 +110,7 @@ const lock = await acquireGpuLock({
   command: "bench_3state"
 });
 
-const summary = { timestamp: new Date().toISOString(), scenes: {} };
+const summary = { timestamp: new Date().toISOString(), evidence, status: "IN_PROGRESS", scenes: {} };
 try {
   for (const id of args.scenes) {
     const outDir = join(outRoot, id);
@@ -132,6 +140,8 @@ try {
       session.page.on("pageerror", (e) => fatalErrors.push(e.message));
       await session.page.goto(`${session.origin}${route}?${q}`, { waitUntil: "domcontentloaded", timeout: 240000 });
       const ready = await waitReady(session.page, fatalErrors);
+      const initialRuntime = await runtimeEvidence(session);
+      const input = sceneInput(REPO, id);
 
       // Record original camera pose for exact restoration and smooth yaw motion.
       const basePose = await session.page.evaluate(() => {
@@ -173,21 +183,43 @@ try {
         globalThis.eengineSceneHost.apply({ position: pose.pos, target: pose.target, fov: pose.fov, shift: pose.shift }, true);
       }, basePose);
 
-      // 3. F0 / COLD FIRST-REVEAL (reset temporal + GI caches -> immediately capture 8 frames, warmup 0)
-      await session.ecp("visual", "reset_temporal_and_caches", { giCache: true, vsm: false, exposure: false });
+      // 3. Warm in-page GI/temporal reset. Not a cold start or proven exact first frame.
+      const beforeResetFrame = await session.page.evaluate(() => globalThis.__EENGINE_ECP__.renderer.frame_count);
+      const resetReceipt = await session.ecp("visual", "reset_temporal_and_caches", { giCache: true, vsm: false, exposure: false });
+      const afterResetFrame = await session.page.evaluate(() => globalThis.__EENGINE_ECP__.renderer.frame_count);
       const f0Cap = await session.ecp("perf", "capture", { frames: 8, warmup: 0, profile: "daily", timeoutMs: 120000 });
 
+      const finalRuntime = await runtimeEvidence(session);
+      const errors = [...session.consoleErrors, ...fatalErrors];
+      const captureFailures = {
+        static: validatePerfCapture(staticCap, 16),
+        motion: validatePerfCapture(motionCap, 20),
+        f0: validatePerfCapture(f0Cap, 8),
+      };
+      if (initialRuntime.dpr !== 1 || finalRuntime.dpr !== 1 || initialRuntime.renderScale !== 1 || finalRuntime.renderScale !== 1) errors.push("unexpected effective resolution scale/DPR");
       const result = {
         scene: id,
+        evidence,
+        input,
+        initialRuntime,
+        finalRuntime,
+        route,
+        query: q.toString(),
+        basePose,
+        reset: { kind: "warm-in-page-GI-temporal-reset", vsmRetained: true, exposureRetained: true, beforeResetFrame, afterResetFrame, resetReceipt },
+        captureFailures,
         size,
         readyFrame: ready.frame,
-        consoleErrors: session.consoleErrors,
+        consoleErrors: errors,
         static: summarizeCapture(staticCap),
         motion: summarizeCapture(motionCap),
         f0: summarizeCapture(f0Cap)
       };
       writeFileSync(join(outDir, "bench_3state.json"), JSON.stringify(result, null, 2));
       summary.scenes[id] = result;
+      if (errors.length || finalRuntime.deviceLost || Object.values(captureFailures).some(v => v.length)) {
+        throw new Error("Unqualified timing observation: " + JSON.stringify({ scene: id, errors, captureFailures }));
+      }
       const fmt = (s) => s?.commandMs ? `p50=${s.commandMs.p50.toFixed(2)}ms p95=${s.commandMs.p95.toFixed(2)}ms max=${s.commandMs.max.toFixed(2)}ms` : "n/a";
       console.log(`[3STATE] ${id} (${size[0]}x${size[1]}) | STATIC: ${fmt(result.static)} | MOTION: ${fmt(result.motion)} | F0: ${fmt(result.f0)}`);
       console.log(`  MOTION top5: ${result.motion.topScopes.slice(0, 6).map((x) => `${x.name}=${x.p50Ms.toFixed(2)}ms`).join(", ")}`);
@@ -196,8 +228,18 @@ try {
       await session.close();
     }
   }
-  writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
+  summary.status = "OBSERVED";
   console.log("BENCH_3STATE_DONE", outRoot);
+} catch (error) {
+  summary.status = "FAILED";
+  summary.error = String(error.stack ?? error);
+  throw error;
 } finally {
-  lock.release();
+  try {
+    summary.evidence = endEvidence(REPO, evidence);
+    if (!summary.evidence.sameSource) summary.status = "SOURCE_CHANGED";
+    writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summary, null, 2));
+  } finally {
+    lock.release();
+  }
 }

@@ -14,9 +14,7 @@ verifies:
     - engine/src/render/lighting/SunShadowPass.ts
     - engine/src/render/lighting/SharedShadowVolumePass.ts
     - engine/src/render/lighting/SolidGlassRefractionPass.ts
-    - engine/src/render/lighting/RefractiveCausticsPass.ts
     - engine/src/shaders/lighting/sun_shadow_v2.ts
-    - engine/src/shaders/lighting/megalights_v2.ts
     - engine/src/shaders/lighting/shared_shadow_volume.ts
     - engine/src/shaders/ao/inline_vbao.ts
     - engine/src/shaders/gi/gi_cwbvh8.ts
@@ -26,9 +24,10 @@ verifies:
     - engine/src/render/environment/FogView.ts
     - engine/src/render/environment/CloudView.ts
     - engine/src/render/gi/GiRenderer.ts
-    - engine/src/render/gi/GiWorldSdf.ts
-    - engine/src/render/gi/GiSurfaceCache.ts
-    - engine/src/render/gi/SrcGiRuntime.ts
+    - engine/src/render/gi/WorldRadianceField.ts
+    - engine/src/render/gi/ScreenProbeGi.ts
+    - engine/src/shaders/gi/world_radiance_field.ts
+    - engine/src/shaders/gi/screen_probe_gi.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
 ---
 
@@ -39,13 +38,13 @@ verifies:
 | 阶段 / Owner | 核心源码入口 | 当前 HEAD 真实实现状态 |
 | :--- | :--- | :--- |
 | **基础与稀疏闭包** | `NativeSurface.ts`、`deferred_surface_read.ts`、`SparseTileClosurePoolAbi.ts` | RT0/1/2 逻辑存储合计 16 B/px；attachment 计费另算。EON、薄膜、清漆等进入 Slab1，按需再取 Slab2。 |
-| **太阳直接光与阴影** | `VSM 2.0`、`SunShadowPass.ts`、`sun_shadow_v2.ts`、`SharedShadowVolumePass.ts` | `VSM_BORDER = 0` 单池 + 3 阶段混合光追（`groundCoverDepth` 预步进 + `Merged-CWBVH-8` 玻璃透射 + 去抖动时域与 `SIGMA-Pyramid`，原 `BendSSS` 已退出主链）；按需向 Froxel 雾输出 `64×36×32` `SharedShadowVolume`。 |
-| **局部直接光** | `LightDatabase.ts`、`GiLightGrid.ts`、`megalights_v2.ts`、`OpaqueDeferredLightingPass.ts` | 实际按 selectLocalLightRouting 选择 direct/随机灯。显式 fill 不进 rect 表，GI 又从源灯提取，不能假设所有路径等价。 |
+| **太阳直接光与阴影** | `SunShadowPass.ts`、`sun_shadow_v2.ts`、`UnifiedShadowSystem.ts` | 4级联 CSM、PCSS 单次解析；按需的共享体积阴影仍为单独消费者。透明/透射是否完整需实际验证。 |
+| **局部直接光** | `LightDatabase.ts`、`LocalLightWorkGenerator.ts`、`LocalVsmDirector.ts`、`OpaqueDeferredLightingPass.ts` | 实际局部源及工作列表、局部阴影，面积光积分在现役 ODL；旧 MegaLights shader 不再运行。需要同源/遮挡/材料与消费者一致核验。 |
 | **近场 AO** | `shaders/ao/inline_vbao.ts`、`AmbientOcclusionSettings.ts`、`OpaqueDeferredLightingPass.ts` | 独立超薄半分辨 `32-bit VBAO` Compute Pass（`Scope 377`，16-tap + HZB `< 0.35 m` + `2×2` Checkerboard + 双瓣 `Bitmask-GGX`），Pass 2B 复用 GI 6×6 LDS 双边权重与 `W_micro(ρ)`；原 `ContactAoPass` 已退役，关闭态严格 `0 Pass / 0 B`。 |
-| **全局光照 GI** | `GiRenderer.ts`、`GiWorldSdf.ts`、`GiSurfaceCache.ts`、`GiScreenProbes.ts`、`GiSceneQuery` (`gi_cwbvh8.ts`) | 三级稀疏 World SDF（`0.1 / 0.5 / 2.0 m`，L2 `±161 m`）+ `SHaRC 2.0`（`80 B/cell = 20 MiB` + 活跃位图间接派发 + 双窗重置 + `stepBurst`）+ `GiScreenProbes`（每 16 px 一探针，`octFiltered` 天光-反弹解耦）+ `GiSceneQuery`（`birthRays` 用 `Merged-CWBVH-8`）。 |
-| **混合反射** | `HybridReflectionsRuntime.ts`、`SssrAbi.ts`、`sssr_intersect.ts`、`refl_hit_light.ts` | 屏幕追踪、方向桶、普通/常量/混合分块与条件尾批；消费受 GI、VT 反馈、PSO 与预算影响。 |
+| **全局光照 GI** | `GiRenderer.ts`、`WorldRadianceField.ts`、`ScreenProbeGi.ts`、`GiSceneQuery.ts` | 三级 64×32×64、0.25/0.75/2.25 m 逐面体素辐射；屏幕探针消费近场和场辐射。粗体素并非精确表面传输，旧 SDF/SHaRC/SRC-GI 退役。 |
+| **混合反射** | `HybridReflectionsRuntime.ts`、`SssrAbi.ts`、`shaders/reflections` | 屏幕追踪、世界辐射及条件精确命中；方向、材料、屏幕外可见性和多瓣高频细节仍需独立验证。 |
 | **大气与天气** | `AtmosphereView.ts`、`CloudView.ts`、`FogView.ts`、`PrecipitationOcclusionPass.ts` | 云历史、Froxel 及解析高度雾是不同产品。仅开启高度雾不能证明执行了体积网格。 |
-| **实心玻璃与焦散** | `SolidGlassRefractionPass.ts`、`RefractiveCausticsPass.ts`、`solid_glass_refraction.ts`、`refractive_caustics.ts` | 按需折射与弯曲焦散，无折射物体时 `0 Pass / 0 B`。 |
+| **实心玻璃与焦散** | `SolidGlassRefractionPass.ts`、`solid_glass_refraction.ts` | 当前玻璃与折射有专用路径；RefractiveCausticsPass 已退役，聚焦透射焦散没有现役 producer，产品缺失，不是完整物理。 |
 | **独立透明** | `NativeTransparency.ts`、`native_transparency.ts` | Post-TSR Separate Translucency（间接光读背后不透明 GI 探针）+ 按需四近层 WBOIT。 |
 
 ## 当前路径的证据边界

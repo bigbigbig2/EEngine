@@ -229,7 +229,7 @@
         "engine/src/gpu/ScenePublication.ts",
         "engine/src/render/ViewGeometryExecution.ts",
         "engine/src/render/lighting/SunShadowPass.ts",
-        "engine/src/render/vsm/LocalVsmPass.ts"
+        "engine/src/render/vsm/LocalVsmDirector.ts"
       ],
       "productPaths": [
         "engine/src/gpu/FinalPixelAbi.ts",
@@ -445,24 +445,24 @@
         },
         {
           "id": "g-real-vsm",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "vsm-resident-raster"
+          "requirement": "Current production independent fixture replacing historical vsm-resident-raster (imports retired source); original physical obligation remains."
         },
         {
           "id": "g-real-alpha",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core8-alpha-trace"
+          "requirement": "Current production independent fixture replacing historical core8-alpha-trace (imports retired source); original physical obligation remains."
         },
         {
           "id": "g-real-local",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-gv-local-demand"
+          "requirement": "Current production independent fixture replacing historical core-gv-local-demand (imports retired source); original physical obligation remains."
         },
         {
           "id": "g-real-world-wpo",
@@ -480,10 +480,10 @@
         },
         {
           "id": "g-real-nearest",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "r202-finite-stack-closest-hit"
+          "requirement": "Current production independent fixture replacing historical r202-finite-stack-closest-hit (imports retired source); original physical obligation remains."
         },
         {
           "id": "g-proof-scaled",
@@ -511,10 +511,10 @@
         },
         {
           "id": "g-real-local-subgroup",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-gv-local-subgroup"
+          "requirement": "Current production independent fixture replacing historical core-gv-local-subgroup (imports retired source); original physical obligation remains."
         }
       ],
       "natural": [
@@ -556,12 +556,14 @@
         "GEOMETRY_VISIBILITY"
       ],
       "approved": true,
-      "product": "One physical transport product: actual light/material contributions and direct, indirect, reflection, glass, media consumers, with valid source and directional support. Current source implementation is a single joint Transport / Execution / Temporal migration (W3-W5), fully cut over before concentrated verification; independent T-C/P/X and formal T→E→I acceptance unchanged.",
+      "product": "One physical transport product: actual light/material contributions and direct, indirect, reflection, glass, media consumers, with valid source and directional support. Current implementation is WRF with screen probes, hybrid reflections, and solid-glass transport. No focused caustic producer is currently implemented. Stage-one source audit and real observations do not certify product gates; independent T-C/P/X and formal T→E→I acceptance unchanged.",
       "owners": [
         "engine/src/gpu/LightDatabase.ts",
         "engine/src/render/surface/NativeSurface.ts",
         "engine/src/render/lighting/LocalLightWorkGenerator.ts",
-        "engine/src/render/gi/SrcGiRuntime.ts",
+        "engine/src/render/gi/GiRenderer.ts",
+        "engine/src/render/gi/WorldRadianceField.ts",
+        "engine/src/render/gi/ScreenProbeGi.ts",
         "engine/src/render/reflections/HybridReflectionsRuntime.ts",
         "engine/src/render/lighting/SolidGlassRefractionPass.ts",
         "engine/src/gpu/GPUVolumetrics.ts",
@@ -569,14 +571,14 @@
         "engine/src/render/gi/GiExactTrace.ts",
         "engine/src/render/gi/GiSceneMaterials.ts",
         "engine/src/render/lighting/SunShadowPass.ts",
-        "engine/src/render/lighting/OpaqueDeferredLightingPass.ts",
-        "engine/src/render/lighting/RefractiveCausticsPass.ts"
+        "engine/src/render/lighting/OpaqueDeferredLightingPass.ts"
       ],
       "productPaths": [
         "engine/src/gpu/GpuLocalLightWorkAbi.ts",
-        "engine/src/render/gi/GiSurfaceCache.ts",
+        "engine/src/gpu/GiLightGridAbi.ts",
         "engine/src/render/reflections/SssrAbi.ts",
-        "engine/src/shaders/gi/src_gi.ts",
+        "engine/src/shaders/gi/world_radiance_field.ts",
+        "engine/src/shaders/gi/screen_probe_gi.ts",
         "engine/src/shaders/gi/gi_cwbvh8.ts",
         "engine/src/shaders/gi/gi_scene_query.ts"
       ],
@@ -1219,10 +1221,10 @@
         },
         {
           "id": "t-direct-estimator",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-direct-estimator"
+          "requirement": "Current production independent fixture replacing historical transport-direct-estimator (imports retired source); original physical obligation remains."
         },
         {
           "id": "t-ao",
@@ -1233,10 +1235,10 @@
         },
         {
           "id": "t-local-current",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "core-tc3-dynamic-local-shadow"
+          "requirement": "Current production independent fixture replacing historical core-tc3-dynamic-local-shadow (imports retired source); original physical obligation remains."
         },
         {
           "id": "t-medium",
@@ -1278,10 +1280,10 @@
         },
         {
           "id": "t-direct-demand",
-          "kind": "GPU_ORACLE",
-          "availability": "EXISTS",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
           "authorization": "STAGE_APPROVAL_REQUIRED",
-          "name": "transport-direct-demand"
+          "requirement": "Current production independent fixture replacing historical transport-direct-demand (imports retired source); original physical obligation remains."
         }
       ],
       "natural": [
@@ -1319,7 +1321,7 @@
         "engine/src/gpu/ResourceAccounting.ts",
         "engine/src/framegraph/CompiledFrameGraphCache.ts",
         "engine/src/render/temporal/GpuRadiometryPass.ts",
-        "engine/src/shaders/sssr/sssr_temporal.ts"
+        "engine/src/shaders/reflections/refl_temporal.ts"
       ],
       "physicalContracts": [
         {

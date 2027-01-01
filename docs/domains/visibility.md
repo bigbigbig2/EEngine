@@ -13,14 +13,9 @@ verifies:
     - engine/src/shaders/view_geometry_sw_raster.ts
     - engine/src/shaders/subgroup_primitives.ts
     - engine/src/shaders/native/native_packet_visibility.ts
-    - engine/src/render/vsm/VsmAllocatePagesPass.ts
-    - engine/src/render/vsm/VsmAtlasRasterPass.ts
-    - engine/src/render/vsm/VsmGeometryRaster.ts
-    - engine/src/render/vsm/VsmDepthBoundsPass.ts
-    - engine/src/render/vsm/VsmInvalidationPass.ts
-    - engine/src/shaders/vsm/vsm_allocate_pages.ts
-    - engine/src/shaders/vsm/vsm_caster_invalidation.ts
-    - engine/src/shaders/vsm/vsm_cull_aux.ts
+    - engine/src/render/vsm/LocalVsmDirector.ts
+    - engine/src/render/shadows/UnifiedShadowSystem.ts
+    - engine/src/render/lighting/SunShadowPass.ts
     - engine/src/shaders/vsm/vsm_geometry.ts
     - engine/src/shaders/vsm/vsm_foliage_wpo.ts
 ---
@@ -34,7 +29,7 @@ verifies:
 | **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | 三流分离常驻 80 B Cluster 描述符（`HotRasterCluster 32B` + `HotCullCluster 32B` + `ColdClusterMeta 16B`），包含 V5 量化位置原点、步长与保守法线锥。 |
 | **ViewGeometryExecution（Hybrid SW+HW）** | `ViewGeometryExecution.ts`、`view_geometry_selection.ts`、`view_geometry_route.ts`、`view_geometry_sw_raster.ts`、`native_packet_visibility.ts` | 两级遍历和 HZB 重查后按簇分流（`SW_CLUSTER_MAX_EXTENT_PX = 16`，SW 路径排除 MASK、hashed 与风动簇）。具备共面 Early-Z 身份守卫与 `hwIndices` 溢出零丢面回退；支持 `primitive-index` 或 provoking vertex 身份映射。 |
 | **HierarchicalZBuffer** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts`、`FrameProgramLowering.ts` | `rg16float` 保守深度金字塔。late recheck 路径先构建 HZB 供恢复，再按恢复工作条件更新最终 HZB。 |
-| **方向 / 局部阴影** | `VsmGeneration.ts`、`VsmDepthBoundsPass.ts`、`VsmReceiverDemandPass.ts`、`LocalVsmPass.ts` | 方向页与局部 face 分别维护；静态域复用同时受 scene/instance/caster、页投影与动态覆盖影响。 |
+| **方向 / 局部阴影** | `UnifiedShadowSystem.ts`、`LocalVsmDirector.ts`、`SunShadowPass.ts` | 共享阴影图集中的方向 CSM 与局部光面调度；不能把已退休方向虚拟页流水线当作现役。按真实光源、几何变化与使用域核验。 |
 
 ## 当前边界
 

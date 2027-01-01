@@ -11,7 +11,7 @@
 ## 唯一执行入口
 
 1. 先读 [MASTER](docs/MASTER.md)；`npm run core:status`、`npm run core:plan` 只读显示现役产品、依赖和证据。公共验收只见 [VALIDATION](docs/VALIDATION.md) 与 [机器计划](docs/core-reset/plan.json)。旧 R0–R8、M0–M7 和旧性能账本均为原件/查询索引，不授予施工或发布资格。
-2. 一个授权覆盖一个完整生产产品或实际依赖相交的联合迁移。当前按 [联合迁移](docs/core-reset/transport-replan-v2.md) 实现 Transport、Execution 与 Temporal 的同一生产候选；正式 T→E→I 依赖和 C/P/X 不变。先核 HEAD、工作树、近目录 AGENTS、直接消费者、真实 owner/fence；非重叠写域、一个集成 owner、GPU 全队串行；不覆盖/撤销/暂存他人未提交内容。
+2. 一个授权覆盖一个完整生产产品或实际依赖相交的联合迁移。当前按 [MASTER](docs/MASTER.md) 的真实源码、当前阶段与交付施工；历史施工方案不再驱动研发，正式 T→E→I 依赖和 C/P/X 不变。先核 HEAD、工作树、近目录 AGENTS、直接消费者、真实 owner/fence；非重叠写域、一个集成 owner、GPU 全队串行；不覆盖/撤销/暂存他人未提交内容。
 3. 从源码闭合 producer→真实数据/ABI→全部直接消费者→释放；统一物理事实而不是统一昂贵计算。普通热路径按实际事件特化，减少真正执行/采样工作；拒绝已证亏损路径。参考与生产分离，不把旧帧时线性外推为新架构；完整联合切换，不保留永久 A/B bridge、旧 owner adapter 或未使用资源。
 4. 普通可逆技术裁决自行推进。公共 ABI、产品硬约束与正式验收边界变动、真实交叠 owner 或未授权下一产品须明确协调/裁决；已授予合同内必要根因不反复请示。只在已授权完整迁移真正完成、用户要求暂停或真实外部不可逾越时停止；准备就绪不冒充开始施工或产品准出。
 5. 提交须有用户授权，只有自身连贯 hunks；未授权标 VERIFIED_UNCOMMITTED。禁止自动 push、整仓测试、恢复他人修改、为了清理删除历史原件。允许源内验证独立提交，不把提交当作产品准出。
