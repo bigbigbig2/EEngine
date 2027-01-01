@@ -17,7 +17,7 @@ import {IncidentTransportPass} from '../../.test-dist/render/transport/IncidentT
 import {INCIDENT_RECEIVER_DIRECTIONS,INCIDENT_RECEIVER_TILE_SIZE} from '../../.test-dist/shaders/transport/incident_receiver.js';
 import {evaluationImageKernels} from './texture-fixture.mjs';
 async function runEnclosure(mode){
- const repairMode=mode==="repair";if(repairMode)mode="lambert";
+ const repairMode=mode==="repair",mirrorMode=mode==="mirror";if(repairMode)mode="lambert";
  const W=96,H=64,Le=[.25,.5,.75],scene=new Scene(),errors=[],readiness=[];
  const renderer=new Renderer({enablePhysicalEnvironment:true,enableVsm:false,autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},imageTextureKernels:await evaluationImageKernels()});
  let device,target,capture=null,armed=false;
@@ -26,10 +26,10 @@ async function runEnclosure(mode){
  try{
   await renderer.initialize({context:new OffscreenCanvas(W,H).getContext('webgpu')});device=renderer.device;device.addEventListener('uncapturederror',e=>errors.push(e.error.message));renderer.resize(W,H);renderer.fsr3_enabled=false;renderer.bloom_enabled=false;renderer.temporal_jitter_enabled=false;
   target=device.createTexture({size:[W,H],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
-  scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic("all",false);scene.physical_environment.weather.configure({enabled:false});
+  scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);if(mirrorMode)scene.physical_environment.setCelestial({moonIntensity:0});scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic("all",false);scene.physical_environment.weather.configure({enabled:false});
   const receiverMat=new StandardMaterial();receiverMat.diffuse_color.set(.8,.8,.8,1);receiverMat.roughness_factor=mode==="glossy"?.45:1;receiverMat.specular_factor=mode==="glossy"?1:0;receiverMat.metallic_factor=mode==="glossy"?1:0;receiverMat.diffuse_roughness_factor=mode==="eon"?.65:0;
-  const independent=mode==="independent";
-  if(independent){const g=new AppearanceGraphBuilder();g.output("_eeClosureDiffuse",g.constant([.13,.19,.24]));g.output("_eeClosureGlossy",g.constant([.26,.17,.08]));g.output("_eeClosureRoughness",g.constant(.45));g.output("_eeClosureDistribution",g.constant(2));configureAuthoredIndependentClosure(receiverMat,g.build());}
+  const independent=mode==="independent"||mirrorMode;
+  if(independent){const g=new AppearanceGraphBuilder();g.output("_eeClosureDiffuse",g.constant(mirrorMode?[0,0,0]:[.13,.19,.24]));g.output("_eeClosureGlossy",g.constant([.26,.17,.08]));g.output("_eeClosureRoughness",g.constant(mirrorMode?0:.45));g.output("_eeClosureDistribution",g.constant(mirrorMode?1:2));configureAuthoredIndependentClosure(receiverMat,g.build());}
   scene.add(Mesh.from(new BoxGeometry(1.1,1.1,.1),receiverMat));
   if(repairMode){for(const [x,y] of [[-.92,.47],[-.84,-.45],[.83,.46],[.94,-.38]]){const small=Mesh.from(new BoxGeometry(.13,.13,.04),receiverMat);small.position.set(x,y,0);small.updateMatrices();scene.add(small);}}
   const terminal=new StandardMaterial();terminal.diffuse_color.set(...Le,1);terminal.is_unlit=true;terminal.draw_side=DrawSide.Double;
@@ -37,12 +37,14 @@ async function runEnclosure(mode){
   const camera=new PerspectiveCamera({aspect:W/H,near:.05,far:16});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
   proto.encode=function(input){encode.call(this,input);if(!armed)return;drop();const arena=this.current,tiles=Math.ceil(input.width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(input.height/INCIDENT_RECEIVER_TILE_SIZE),lanes=tiles*INCIDENT_RECEIVER_DIRECTIONS;
    if((input.width!==W||input.height!==H)||!arena)throw new Error('Actual incident domain unavailable');
-   const c=(src,size)=>{const dst=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});input.command.gpu_encoder.copyBufferToBuffer(src,0,dst,0,size);return dst;};
+   const c=(src,size,offset=0)=>{const dst=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});input.command.gpu_encoder.copyBufferToBuffer(src,offset,dst,0,size);return dst;};
    capture={rays:c(arena.rays,lanes*48),representatives:c(arena.receiver,tiles*64),received:c(arena.radiance,lanes*16),proposalPdf:c(arena.proposalPdf,lanes*4),summary:c(arena.summary,tiles*16),demand:c(arena.receiverDemand,32),allSummary:repairMode?c(arena.summary,arena.summary.size):null,capacity:arena.capacity/INCIDENT_RECEIVER_DIRECTIONS,actualFrameIndex:input.frameIndex,tiles,lanes,geometry:input.snapshot.support,serial:input.snapshot.generation?.serial??null};
+   if(mirrorMode&&arena.optical){capture.opticalCap=arena.opticalCapacity;capture.opticalHeader=c(arena.optical.header,16);capture.opticalRays=c(arena.optical.rays,arena.opticalCapacity*48);capture.opticalResult=c(arena.radiance,arena.opticalCapacity*16,arena.capacity*16);}
   };
   envProto.encode=function(encoder,frame){const result=envEncode.call(this,encoder,frame);if(capture&&frame.incidentSamples&&result){
    const origin=[W/2-2,H/2-2],copy=texture=>{const dst=device.createBuffer({size:4*256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});encoder.copyTextureToBuffer({texture,origin},{buffer:dst,bytesPerRow:256},[4,4]);return dst;};
    capture.hdr=copy(frame.hdr);capture.representativeMap=copy(frame.incidentSamples.representativeMap);capture.rt0=copy(frame.deferredGbuf.rt0);capture.rt1=copy(frame.deferredGbuf.rt1);capture.preExposure=frame.preExposure??1;
+   if(mirrorMode&&frame.incidentSamples.opticalMap)capture.opticalMap=copy(frame.incidentSamples.opticalMap);
    if(repairMode){const row=Math.ceil(W*4/256)*256,rt2row=Math.ceil(W*8/256)*256;capture.mapRow=row;capture.rt2Row=rt2row;
     const copyFull=(texture,bytesPerRow)=>{const buf=device.createBuffer({size:bytesPerRow*H,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});encoder.copyTextureToBuffer({texture},{buffer:buf,bytesPerRow},[W,H]);return buf;};
     capture.fullMap=copyFull(frame.incidentSamples.representativeMap,row);capture.fullRt2=copyFull(frame.deferredGbuf.rt2,rt2row);
@@ -53,6 +55,13 @@ async function runEnclosure(mode){
   const deadline=performance.now()+120000;let frames=0;
   while(performance.now()<deadline&&frames<12){const previous=renderer.frame_count;renderer.render(view);await new Promise(r=>setTimeout(r,8));if(errors.length)break;if(renderer.frame_count===previous)continue;await device.queue.onSubmittedWorkDone();if(!capture)continue;
    const geometry=capture.geometry,snap=renderer.worldStates.get(scene)?.worldQuery?.currentSnapshot;readiness.push({frame:renderer.frame_count,geometry,serial:capture.serial,missing:snap?.query?.missingFeedbackEvidence??null});frames++;
+   if(mirrorMode){
+    if(!capture.opticalHeader||!capture.opticalMap){readiness.at(-1).missingOptical=true;drop();await new Promise(r=>setTimeout(r,150));continue;}
+    await capture.opticalHeader.mapAsync(GPUMapMode.READ);const header=Array.from(new Uint32Array(capture.opticalHeader.getMappedRange()));capture.opticalHeader.unmap();
+    await capture.opticalResult.mapAsync(GPUMapMode.READ);const v=new Float32Array(capture.opticalResult.getMappedRange());let valid=0;for(let i=0;i<Math.min(header[0],capture.opticalCap);i++)if(v[i*4+3]===1)valid++;capture.opticalResult.unmap();
+    readiness.at(-1).optical={header,capacity:capture.opticalCap,valid};if(header[0]>0&&header[1]===0&&header[2]===0&&valid===header[0])break;
+    if(frames>=12)break;drop();await new Promise(r=>setTimeout(r,150));continue;
+   }
    // Only current actual endpoint readiness, not scene-wide completeness or
    // measured source energy, is permitted to decide which frame is qualified.
    await capture.received.mapAsync(GPUMapMode.READ);const current=new Float32Array(capture.received.getMappedRange());
@@ -70,6 +79,17 @@ async function runEnclosure(mode){
   }
   if(!capture)return{pass:false,reason:'actual representative source did not complete geometry precondition',readiness,errors};
   const floats=async buffer=>{await buffer.mapAsync(GPUMapMode.READ);const data=new Float32Array(buffer.getMappedRange().slice(0));buffer.unmap();return data;};
+  if(mirrorMode){
+   if(!capture.opticalHeader||!capture.opticalMap||!capture.hdr)return{pass:false,reason:"actual authored delta product missing",readiness,errors};
+   const rays=await floats(capture.opticalRays),result=await floats(capture.opticalResult);const uints=async b=>{await b.mapAsync(GPUMapMode.READ);const r=new Uint32Array(b.getMappedRange().slice(0));b.unmap();return r;};
+   const header=await uints(capture.opticalHeader),ordinary=await uints(capture.demand),map=await uints(capture.opticalMap);await capture.hdr.mapAsync(GPUMapMode.READ);let hdr=new Uint16Array(capture.hdr.getMappedRange().slice(0));capture.hdr.unmap();await capture.rt1.mapAsync(GPUMapMode.READ);let f0=new Uint8Array(capture.rt1.getMappedRange().slice(0));capture.rt1.unmap();
+   const refs=[],mat=[[.627404,.329283,.043313],[.069097,.919540,.011362],[.016391,.088013,.895595]];
+   for(let y=0;y<4;y++)for(let x=0;x<4;x++){
+    const idx=map[y*64+x],actual=Array.from(hdr.slice(y*128+x*4,y*128+x*4+3),decodeFloat16),wi=Array.from(rays.slice(idx*12+4,idx*12+7)),li=Array.from(result.slice(idx*4,idx*4+4)),weight=Array.from(f0.slice(y*256+x*4,y*256+x*4+3),a=>(a/255)**2),raw=Le.map((c,i)=>c*weight[i]),expected=mat.map(row=>row.reduce((sum,a,i)=>sum+a*raw[i],0)),px=W/2-2+x,py=H/2-2+y,v=[(px+.5-W/2)/(H/2)*Math.tan(camera.fovRadians/2),-(py+.5-H/2)/(H/2)*Math.tan(camera.fovRadians/2),1],len=Math.hypot(...v),direction=v.map(x=>x/len);
+    const ok=idx<capture.opticalCap&&li[3]===1&&raw.every((v,i)=>Math.abs(v-li[i])<.002)&&expected.every((v,i)=>Math.abs(v-actual[i]/capture.preExposure)<.004)&&direction.every((v,i)=>Math.abs(v-wi[i])<.004);refs.push({idx,li,actual,expected,wi,direction,ok});
+   }
+   return{mode,pass:errors.length===0&&header[0]>0&&header[1]===0&&header[2]===0&&ordinary[0]===0&&ordinary[1]===0&&ordinary[4]===0&&refs.every(r=>r.ok),header:Array.from(header),ordinary:Array.from(ordinary),refs,readiness,errors,scope:"actual authored delta reflection of known world terminal, sparse exact production; no virtual analytic emitter or multibounce proof"};
+  }
   const rays=await floats(capture.rays),rep=await floats(capture.representatives),li=await floats(capture.received),sums=await floats(capture.summary),proposal=await floats(capture.proposalPdf);
   // Interior central receiver tiles are unambiguously planar, one actual
   // surface, no arbitrary image selection by result. Each is completely
@@ -145,3 +165,5 @@ export async function runTransportIncidentGlossyActualGpu(){return runEnclosure(
 export async function runTransportIncidentRepairActualGpu(){return runEnclosure("repair");}
 
 export async function runTransportIncidentIndependentActualGpu(){return runEnclosure("independent");}
+
+export async function runTransportIncidentMirrorActualGpu(){return runEnclosure("mirror");}

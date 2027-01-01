@@ -26,6 +26,7 @@ import {
   OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_BINDING,
+  OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,
   OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,
   OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,
@@ -224,6 +225,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(hasThinFilm),
     Number(profile.hasIndependentSourceClosures === true),
     Number(profile.incidentTransport===true),
+    Number(profile.exactOptical===true),
     Number(profile.primaryVisibility===true),
     Number(inlineAerial),
     Number(inlineAnalyticFog),
@@ -1663,6 +1665,7 @@ export class OpaqueDeferredLightingPass {
       ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),
         read(OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING),read(OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING),
         read(OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING),read(OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING),read(OPAQUE_DEFERRED_INCIDENT_PDF_BINDING)]:[]),
+      ...(profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint")]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
@@ -2585,6 +2588,7 @@ export class OpaqueDeferredLightingPass {
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
       (frame.incidentSamples!==undefined)===(frame.profile.incidentTransport===true) &&
+      (frame.incidentSamples?.opticalMap!==undefined)===(frame.profile.exactOptical===true) &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
       effectiveAo === frame.profile.ambientOcclusion &&
@@ -2602,6 +2606,7 @@ export class OpaqueDeferredLightingPass {
             ...frame.profile,
             sunShadows: effectiveSunShadows,
             incidentTransport:frame.incidentSamples!==undefined,
+            exactOptical:frame.incidentSamples?.opticalMap!==undefined,
             primaryVisibility:primary!==undefined,
             clouds,
             ambientOcclusion: effectiveAo,
@@ -2652,7 +2657,8 @@ export class OpaqueDeferredLightingPass {
         {binding:OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,resource:{buffer:frame.incidentSamples.receiver}},
         {binding:OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received}},
         {binding:OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,resource:{buffer:frame.incidentSamples.summary}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,resource:{buffer:frame.incidentSamples.proposalPdf}}
+        {binding:OPAQUE_DEFERRED_INCIDENT_PDF_BINDING,resource:{buffer:frame.incidentSamples.proposalPdf}},
+        ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)}]:[])
       ]:[]),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },

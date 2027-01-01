@@ -23,7 +23,7 @@ export const INCIDENT_RECEIVER_HEADER_BYTES = 32;
  * Actual proposal density is one separate f32 per direction; negative means
  * geometric rejection (direction retained, no trace), zero inactive/unknown.
  */
-const INCIDENT_RECEIVER_COMMON_WGSL = /* wgsl */ `
+function incidentReceiverCommonWgsl(exact=false):string {return /* wgsl */ `
 ${DEFERRED_OCT_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${GI_SCENE_RAY_WGSL}
@@ -53,6 +53,15 @@ struct IncidentReceiverLane {
 @group(0) @binding(1) var receiverRT2: texture_2d<u32>;
 @group(0) @binding(2) var receiverDepth: texture_depth_2d;
 @group(0) @binding(3) var receiverVisibility: texture_2d<u32>;
+${exact?`@group(0) @binding(10) var receiverDiffuse:texture_2d<f32>;
+@group(0) @binding(11) var receiverExactLobes:texture_2d<u32>;`:""}
+fn ir_pure_delta(pixel:vec2u)->bool{
+ ${exact?`if all(pixel<textureDimensions(receiverExactLobes)){
+  let r=textureLoad(receiverExactLobes,vec2i(pixel),0).y;
+  return ((r>>24u)&${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)!=0u&&(r&128u)!=0u&&all(textureLoad(receiverDiffuse,vec2i(pixel),0).rgb==vec3f(0.0));
+ }`:""}
+ return false;
+}
 
 fn ir_finite3(v: vec3f) -> bool {
   return all(abs(v) <= vec3f(3.402823466e38));
@@ -76,7 +85,7 @@ fn ir_receiver(pixel: vec2u) -> IncidentReceiverLane {
   let key = textureLoad(receiverVisibility, vec2i(pixel), 0).xy;
   if !ir_valid_key(key) { return out; }
   let rt2 = textureLoad(receiverRT2, vec2i(pixel), 0).xy;
-  if !deferred_is_valid_pixel(rt2.y, settings.dimensions.z) { return out; }
+  if !deferred_is_valid_pixel(rt2.y, settings.dimensions.z) || ir_pure_delta(pixel) { return out; }
   let position = ir_unproject(pixel, depth);
   let farther = ir_unproject(pixel, depth * 0.5);
   if !ir_finite3(position) || !ir_finite3(farther) { return out; }
@@ -126,16 +135,16 @@ fn ir_direction(n: vec3f, seed: u32, stratum: u32, strata: u32) -> vec3f {
   let xy = sqrt(max(0.0, 1.0 - z * z));
   return normalize(tangent * (xy * cos(phi)) + bitangent * (xy * sin(phi)) + n * z);
 }
-`;
+`;}
 
 /** Header words, reset once before base/assign:
  * extraDemand, validBase, overflowRepCount, overflowPixels,
  * invalidCurrentNativeContext, maxExtrasPerTile, initiallyUnsupported, reserved.
  * The base namespace always reserves exactly ceil(width/16)*ceil(height/16)
  * slots even when the actual Native receiver is absent. */
-export function incidentReceiverBaseWgsl(): string {
+export function incidentReceiverBaseWgsl(exact=false): string {
   return /* wgsl */ `
-${INCIDENT_RECEIVER_COMMON_WGSL}
+${incidentReceiverCommonWgsl(exact)}
 @group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(8) var<storage, read_write> header: array<atomic<u32>, 8>;
 
@@ -179,7 +188,7 @@ fn base(@builtin(global_invocation_id) id: vec3u) {
  * Dispatch across capacity always zeros inactive tail rays and PDFs. */
 export function incidentReceiverGenerateWgsl(): string {
   return /* wgsl */ `
-${INCIDENT_RECEIVER_COMMON_WGSL}
+${incidentReceiverCommonWgsl()}
 @group(0) @binding(4) var<storage, read_write> receiverRays: array<GiSceneRay>;
 @group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
 
@@ -334,7 +343,7 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
  */
 export function incidentReceiverReduceWgsl(): string {
   return /* wgsl */ `
-${INCIDENT_RECEIVER_COMMON_WGSL}
+${incidentReceiverCommonWgsl()}
 @group(0) @binding(4) var<storage, read> receiverRays: array<GiSceneRay>;
 @group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(6) var<storage, read> received: array<vec4f>;
@@ -400,9 +409,9 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
  * two atomic u32 live-lane words + seed/slot/status + 64 B true seed <8.6 KiB.
  * Dispatch ceil(width/16),ceil(height/16),1; 64 threads each own four pixels.
  */
-export function incidentReceiverAssignWgsl(): string {
+export function incidentReceiverAssignWgsl(exact=false): string {
   return /* wgsl */ `
-${INCIDENT_RECEIVER_COMMON_WGSL}
+${incidentReceiverCommonWgsl(exact)}
 @group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(7) var receiverMap: texture_storage_2d<r32uint, write>;
 @group(0) @binding(8) var<storage, read_write> header: array<atomic<u32>, 8>;
@@ -498,7 +507,7 @@ fn assign(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) 
     if current.shadingValid.w != 1.0 {
       let depth = textureLoad(receiverDepth, vec2i(pixel), 0);
       let flags = textureLoad(receiverRT2, vec2i(pixel), 0).y;
-      let actualNative = depth > 0.0 && depth <= 1.0 && deferred_is_valid_pixel(flags, settings.dimensions.z);
+      let actualNative = depth > 0.0 && depth <= 1.0 && deferred_is_valid_pixel(flags, settings.dimensions.z) && !ir_pure_delta(pixel);
       if actualNative { atomicAdd(&header[4], 1u); }
       textureStore(receiverMap, vec2i(pixel), vec4u(select(0u, IR_UNKNOWN, actualNative), 0u, 0u, 0u));
       continue;

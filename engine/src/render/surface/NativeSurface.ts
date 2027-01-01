@@ -1446,6 +1446,7 @@ export class NativeSurface {
       readonly hasDeferredThinFilm?:boolean;
       readonly debugView?:boolean;
       readonly incidentTransport?:boolean;
+      readonly exactOptical?:boolean;
       readonly primaryVisibility?:boolean;
     }>
   ): Promise<void> {
@@ -1598,6 +1599,7 @@ export class NativeSurface {
       readonly hasDeferredThinFilm?:boolean;
       readonly debugView?:boolean;
       readonly incidentTransport?:boolean;
+      readonly exactOptical?:boolean;
       readonly primaryVisibility?:boolean;
     }>
   ): Promise<void> {
@@ -1609,6 +1611,7 @@ export class NativeSurface {
             ...profile,
             sunShadows: profile.physicalSun && sunShadows,
             incidentTransport:deferredFlags?.incidentTransport===true,
+            exactOptical:deferredFlags?.exactOptical===true,
             primaryVisibility:deferredFlags?.primaryVisibility===true,
             localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,
             ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.debugView===true||deferredFlags.hasDeferredCoat } : {}),

@@ -1269,7 +1269,7 @@ export function compileSceneFrameGraph(
     deferredSurfaceProduct = gbufferNode.write(deferredSurfaceProduct!);
   }
 
-  let incidentMap:ResourceId|undefined;
+  let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined;
   if(request.incidentTransport){
     if(!usesDeferred||deferredSurfaceProduct===undefined)throw new Error("Incident transport requires the actual lit Native receiver product");
     const incident=graph.add("Transport/current directional incident",nativeFrame,(data,resources,context)=>{
@@ -1286,11 +1286,14 @@ export function compileSceneFrameGraph(
         sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),
         inverseViewProjection:f.view.gpu_camera_state.view_projection_matrix_inverse,
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt1:mrt.rt1View,rt2:mrt.rt2View,reflectionLobes:mrt.reflectionLobesView,visibility:visible,representativeMap:output});
+        depth,rt0:mrt.rt0View,rt1:mrt.rt1View,rt2:mrt.rt2View,reflectionLobes:mrt.reflectionLobesView,visibility:visible,representativeMap:output,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined});
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
       if(id!==undefined&&id!==null)incident.read(id);
     incidentMap=incident.create("Transport/current geometric incident representative",{
+      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
+      usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
+    if(request.exactOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
   }
@@ -1589,7 +1592,7 @@ export function compileSceneFrameGraph(
     request.aerialPerspective !== false &&
     envInlineNoDebugView;
   const deferredLightingReads=()=>[
-    deferredSurfaceProduct,incidentMap,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
+    deferredSurfaceProduct,incidentMap,opticalMap,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
     surfaceEnvironment?.diffuse,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,
     sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,finalLighting,lightingRanges,
@@ -1666,7 +1669,7 @@ export function compileSceneFrameGraph(
     }
     return {
           lightingEntries: entries,
-          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap)):undefined,
+          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap),opticalMap!==undefined?texture(opticalMap):undefined):undefined,
           primaryVisibility:frame.transport.world.primaryVisibility&&frame.transport.world.query?{owner:frame.transport.world.primaryVisibility,snapshot:frame.transport.world.query}:undefined,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,

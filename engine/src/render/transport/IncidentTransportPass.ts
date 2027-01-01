@@ -14,6 +14,7 @@ import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GI_SECONDARY_MATERIAL_BYTES } from "../../shaders/gi/gi_secondary_material.js";
 import { giSourceHeightHitBytes } from "../../shaders/gi/gi_source_height_context.js";
 import { INCIDENT_RECEIVER_TILE_SIZE, INCIDENT_RECEIVER_DIRECTIONS, INCIDENT_RECEIVER_SETTINGS_BYTES, INCIDENT_RECEIVER_TILE_BYTES, INCIDENT_RECEIVER_RESULT_BYTES, incidentReceiverBaseWgsl,incidentReceiverAssignWgsl,incidentReceiverGenerateWgsl, incidentReceiverReduceWgsl } from "../../shaders/transport/incident_receiver.js";
+import { exactOpticalDemandWgsl, EXACT_OPTICAL_SETTINGS_BYTES, EXACT_OPTICAL_HEADER_BYTES, EXACT_OPTICAL_SPAN_DISPATCH_BYTES, EXACT_OPTICAL_DISPATCH_WGSL } from "../../shaders/transport/exact_optical_events.js";
 import { INCIDENT_ENDPOINT_PARAMS_BYTES, INCIDENT_ENDPOINT_STATE_BYTES, incidentEndpointWgsl } from "../../shaders/transport/incident_endpoint.js";
 
 interface IncidentPipelines {
@@ -23,24 +24,26 @@ interface IncidentPipelines {
   reduce:GPUComputePipeline;
   finalize:GPUComputePipeline;
   endpoint:GPUComputePipeline;
+  optical?:Readonly<{demand:GPUComputePipeline;dispatch:GPUComputePipeline;weight:GPUComputePipeline}>;
 }
 const programs=new WeakMap<GPUDevice,Map<string,Promise<IncidentPipelines>>>();
-function pipelines(device:GPUDevice,extended:boolean,physical:boolean):Promise<IncidentPipelines>{
+function pipelines(device:GPUDevice,extended:boolean,physical:boolean,mirror:boolean):Promise<IncidentPipelines>{
   let variants=programs.get(device);
   if(!variants){variants=new Map();programs.set(device,variants);}
-  const key=`${Number(extended)}/${Number(physical)}`;
+  const key=`${Number(extended)}/${Number(physical)}/${Number(mirror)}`;
   const cached=variants.get(key);if(cached)return cached;
   const compile=(label:string,code:string,entryPoint="main")=> PipelineCompilationQueue.forDevice(device).run(
     ()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint}}),
     label,PipelineCompilationPriority.Material);
   const result=Promise.all([
-    compile("Incident/base actual geometric representatives",incidentReceiverBaseWgsl(),"base"),
-    compile("Incident/repair only unsupported geometric receivers",incidentReceiverAssignWgsl(),"assign"),
+    compile("Incident/base actual geometric representatives",incidentReceiverBaseWgsl(mirror),"base"),
+    compile("Incident/repair only unsupported geometric receivers",incidentReceiverAssignWgsl(mirror),"assign"),
     compile("Incident/actual physical directions",incidentReceiverGenerateWgsl(),"generate"),
     compile("Incident/directional integral reduction",incidentReceiverReduceWgsl(),"reduce"),
     compile("Incident/actual source dispatch",INCIDENT_DISPATCH_WGSL),
-    compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical))
-  ]).then(([base,assign,generate,reduce,finalize,endpoint])=>({base,assign,generate,reduce,finalize,endpoint}));
+    compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical)),
+    mirror?Promise.all([compile("Optical/current authored delta demand",exactOpticalDemandWgsl()),compile("Optical/actual dispatch",EXACT_OPTICAL_DISPATCH_WGSL),compile("Optical/qualified actual incident weight",EXACT_MIRROR_WEIGHT_WGSL)]).then(([demand,dispatch,weight])=>({demand,dispatch,weight})):Promise.resolve(undefined)
+  ]).then(([base,assign,generate,reduce,finalize,endpoint,optical])=>({base,assign,generate,reduce,finalize,endpoint,optical}));
   variants.set(key,result);void result.catch(()=>{if(variants!.get(key)===result)variants!.delete(key);});return result;
 }
 // One actual GPU-generated dispatch record per physical reusable span.
@@ -55,11 +58,24 @@ struct Parameters {inverseVP:mat4x4f,dimensions:vec4u,rayMax:f32,repBase:u32,rep
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i*3u+2u>=arrayLength(&dispatch){return;}
  let base=p.dimensions.w*((p.dimensions.y+${INCIDENT_RECEIVER_TILE_SIZE-1}u)/${INCIDENT_RECEIVER_TILE_SIZE}u);
- let count=min(base+demand[0],p.repCapacity)*${INCIDENT_RECEIVER_DIRECTIONS}u;
+ let count=select(0u,min(base+demand[0],p.repCapacity)*${INCIDENT_RECEIVER_DIRECTIONS}u,demand[0]>0u||demand[1]>0u);
  let start=i*p.span;let n=min(p.span,count-min(start,count));
  dispatch[i*3u]=vec4u((n+31u)/32u,1u,1u,n);
  dispatch[i*3u+1u]=vec4u((n+63u)/64u,1u,1u,n);
  dispatch[i*3u+2u]=vec4u(select(0u,1u,n>0u),1u,1u,n);
+}`;
+// Optical results occupy a tail of the actual incident radiance buffer.
+// The material consumer needs only one additional sparse pixel index map,
+// not another RGB product, weight buffer or separate world-query owner.
+const EXACT_MIRROR_WEIGHT_WGSL=/* wgsl */`
+@group(0) @binding(0) var<storage,read> weights:array<vec4f>;
+@group(0) @binding(1) var<storage,read_write> received:array<vec4f>;
+@group(0) @binding(2) var<storage,read> header:array<u32>;
+@group(0) @binding(3) var<uniform> p:vec4u;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=min(header[0],arrayLength(&weights))||p.x+i>=arrayLength(&received){return;}
+ let a=weights[i];let b=received[p.x+i];let value=a.rgb*b.rgb;
+ received[p.x+i]=select(vec4f(0.0),vec4f(value,1.0),a.a==2.0&&b.a==1.0&&all(value>=vec3f(0.0))&&all(value<=vec3f(3.402823466e38)));
 }`;
 function laneCount(width:number,height:number):number{
   return Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE)*INCIDENT_RECEIVER_DIRECTIONS;
@@ -86,14 +102,15 @@ class IncidentScratch extends GiGpuOwner {
   readonly receiverParameters:GPUBuffer;
   readonly endpointParameters:GPUBuffer;
   readonly localTuples:GPUBuffer;
-  static bytes(capacity:number,span:number,lights:number,extended:boolean,sourceHeight:boolean):number{
+  readonly optical:Readonly<{rays:GPUBuffer;weights:GPUBuffer;header:GPUBuffer;args:GPUBuffer;params:GPUBuffer;weightParams:GPUBuffer}>|null;
+  static bytes(capacity:number,span:number,lights:number,extended:boolean,sourceHeight:boolean,optical:number):number{
     return capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES+4)+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+16)+
-      (span<capacity?span*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES):0)+
+      (span<capacity||optical>0?span*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES):0)+
       span*(GI_SCENE_RAY_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
-      giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_RECEIVER_SETTINGS_BYTES+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4)+INCIDENT_DEMAND_BYTES+Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES;
+      giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_RECEIVER_SETTINGS_BYTES+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4)+INCIDENT_DEMAND_BYTES+Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES+(optical>0?optical*80+EXACT_OPTICAL_SETTINGS_BYTES+EXACT_OPTICAL_HEADER_BYTES+16+Math.ceil(optical/span)*EXACT_OPTICAL_SPAN_DISPATCH_BYTES:0);
   }
-  constructor(device:GPUDevice,readonly capacity:number,readonly span:number,readonly lightCapacity:number,readonly extended:boolean,readonly sourceHeight:boolean,readonly trace:GiExactTrace,accounting:ResourceAccounting){
-    super(device,"Transport/directional incident",IncidentScratch.bytes(capacity,span,lightCapacity,extended,sourceHeight),accounting);
+  constructor(device:GPUDevice,readonly capacity:number,readonly span:number,readonly lightCapacity:number,readonly extended:boolean,readonly sourceHeight:boolean,readonly opticalCapacity:number,readonly trace:GiExactTrace,accounting:ResourceAccounting){
+    super(device,"Transport/directional incident",IncidentScratch.bytes(capacity,span,lightCapacity,extended,sourceHeight,opticalCapacity),accounting);
     const s=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
     this.rays=this.allocate("actual receiver rays",capacity*GI_SCENE_RAY_BYTES,s);
     this.receiver=this.allocate("actual base and needed repair representatives",capacity/INCIDENT_RECEIVER_DIRECTIONS*INCIDENT_RECEIVER_TILE_BYTES,s);
@@ -104,15 +121,23 @@ class IncidentScratch extends GiGpuOwner {
     this.material=this.allocate("actual outgoing Native closures",span*GI_SECONDARY_MATERIAL_BYTES*(extended?2:1),s);
     this.visibilityRays=this.allocate("one finite sampled-light connection per endpoint",span*GI_SCENE_RAY_BYTES,s);
     this.state=this.allocate("outgoing contribution and visibility demand",span*INCIDENT_ENDPOINT_STATE_BYTES,s);
-    this.radiance=this.allocate("directional incoming radiance samples",capacity*INCIDENT_RECEIVER_RESULT_BYTES,s);
+    this.radiance=this.allocate("directional incoming radiance and sparse exact optical tail",(capacity+opticalCapacity)*INCIDENT_RECEIVER_RESULT_BYTES,s);
     this.proposalPdf=this.allocate("actual directional proposal densities",capacity*4,s);
     this.receiverDemand=this.allocate("actual geometric representative demand",INCIDENT_DEMAND_BYTES,s);
     this.dispatchArgs=this.allocate("actual demand dispatch by physical span",Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES,s|GPUBufferUsage.INDIRECT);
-    this.localRays=span===capacity?this.rays:this.allocate("active trace span",span*GI_SCENE_RAY_BYTES,s);
-    this.localRadiance=span===capacity?this.radiance:this.allocate("active source span radiance",span*INCIDENT_RECEIVER_RESULT_BYTES,s);
+    this.localRays=span===capacity&&opticalCapacity===0?this.rays:this.allocate("active trace span",span*GI_SCENE_RAY_BYTES,s);
+    this.localRadiance=span===capacity&&opticalCapacity===0?this.radiance:this.allocate("active source span radiance",span*INCIDENT_RECEIVER_RESULT_BYTES,s);
     this.receiverParameters=this.allocate("receiver parameters",INCIDENT_RECEIVER_SETTINGS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     this.endpointParameters=this.allocate("endpoint parameters",INCIDENT_ENDPOINT_PARAMS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     this.localTuples=this.allocate("complete active local light tuple domain",Math.max(16,lightCapacity*4),s);
+    this.optical=opticalCapacity>0?Object.freeze({
+      rays:this.allocate("actual sparse delta world requests",opticalCapacity*GI_SCENE_RAY_BYTES,s),
+      weights:this.allocate("actual sparse delta spectral weights",opticalCapacity*16,s),
+      header:this.allocate("actual sparse delta demand",EXACT_OPTICAL_HEADER_BYTES,s),
+      args:this.allocate("actual sparse delta dispatch",Math.ceil(opticalCapacity/span)*EXACT_OPTICAL_SPAN_DISPATCH_BYTES,s|GPUBufferUsage.INDIRECT),
+      params:this.allocate("sparse delta parameters",EXACT_OPTICAL_SETTINGS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST),
+      weightParams:this.allocate("optical radiance tail base",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST)
+    }):null;
     this.releases.push(()=>{void trace.retire();});
   }
 }
@@ -126,6 +151,7 @@ export interface IncidentDirectionalProduct {
   readonly received:GPUBuffer;
   readonly summary:GPUBuffer;
   readonly proposalPdf:GPUBuffer;
+  readonly opticalMap?:GPUTexture;
 }
 export interface IncidentTransportInput {
   readonly command:GPUCommandContext;
@@ -143,9 +169,11 @@ export interface IncidentTransportInput {
   readonly depth:GPUTextureView;
   readonly rt2:GPUTextureView;
   readonly rt1:GPUTextureView;
+  readonly rt0:GPUTextureView;
   readonly reflectionLobes:GPUTextureView;
   readonly visibility:GPUTextureView;
   readonly representativeMap:GPUTextureView;
+  readonly opticalMap?:GPUTextureView;
 }
 
 /** Real finite sampled directional incident producer, not a recursive world
@@ -160,11 +188,15 @@ export class IncidentTransportPass {
   private readyKey="";
   private demandCapacity=0;
   private demandSequence=0;
+  private opticalDemandCapacity=0;
+  private opticalDemandRing:GpuGeometryDemandReadbackRingV1|null=null;
+  private lastOptical:Readonly<{requested:number;overflow:number;unknown:number}>|null=null;
   private demandRing:GpuGeometryDemandReadbackRingV1|null=null;
   private readonly demandInputs=new Map<number,Readonly<{base:number;capacity:number}>>();
   private lastDemand:Readonly<{requestedRepresentatives:number;residentRepresentatives:number;overflowRepresentatives:number;overflowPixels:number;nativeContextUnknown:number;maximumExtraPerTile:number;repairedPixels:number}>|null=null;
   constructor(private readonly device:GPUDevice,private readonly accounting:ResourceAccounting,private readonly governor:GpuVramGovernor,private readonly visibility:PrimaryVisibilityPass,private readonly wakeup?:()=>void){}
   get demandEvidence(){return this.lastDemand;}
+  get opticalDemandEvidence(){return this.lastOptical;}
   private observeDemand(command:GPUCommandContext,scratch:IncidentScratch,base:number):void{
     // The readback is asynchronously fenced in the existing command. A full
     // slot does not collapse the physical domain; this view still writes its
@@ -188,9 +220,23 @@ export class IncidentTransportPass {
       },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
     },aborted:()=>{ring.cancel(slot);this.demandInputs.delete(serial);},failed:()=>{ring.cancel(slot);this.demandInputs.delete(serial);}});
   }
+  private observeOpticalDemand(command:GPUCommandContext,scratch:IncidentScratch):void{
+    if(!scratch.optical)return;
+    const ring=this.opticalDemandRing??=new GpuGeometryDemandReadbackRingV1({device:this.device,bytesPerSlot:EXACT_OPTICAL_HEADER_BYTES});
+    const serial=++this.demandSequence,slot=ring.encode(command.gpu_encoder,scratch.optical.header,serial,EXACT_OPTICAL_HEADER_BYTES);if(slot===undefined)return;
+    command.observeSubmission({submitted:fence=>{
+      if(this.stopped){ring.cancel(slot);return;}ring.commit(slot);
+      void fence.then(()=>this.stopped?[]:ring.poll(serial+1)).then(rows=>{
+        if(this.stopped)return;
+        for(const row of rows){try{const h=new Uint32Array(row.bytes);this.lastOptical=Object.freeze({requested:h[0]!,overflow:h[1]!,unknown:h[2]!});
+          if(h[0]!>this.opticalDemandCapacity){this.opticalDemandCapacity=h[0]!;if(h[0]!>scratch.opticalCapacity)this.wakeup?.();}
+        }finally{ring.release(row.slotIndex);}}
+      },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
+    },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
+  }
   get pendingWork():Promise<void>|null{return this.pending;}
 
-  prepare(snapshot:WorldSceneQuerySnapshot,width:number,height:number,localCount:number,physical:boolean):boolean{
+  prepare(snapshot:WorldSceneQuerySnapshot,width:number,height:number,localCount:number,physical:boolean,mirror=false):boolean{
     if(this.stopped)return false;
     if(this.failure)throw this.failure;
     const query=snapshot.query,materials=snapshot.fullMaterials?.materials;
@@ -203,17 +249,20 @@ export class IncidentTransportPass {
     const maximumCapacity=Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)/(GI_SCENE_RAY_BYTES*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS;
     if(baseCount>maximumCapacity)throw new RangeError("Current geometric representative base exceeds WebGPU binding domain");
     const count=Math.min(maximumCapacity,Math.max(baseCount,this.demandCapacity));
+    const opticalCapacity=mirror?Math.min(width*height,Math.floor(this.device.limits.maxStorageBufferBindingSize/GI_SCENE_RAY_BYTES),Math.floor(this.device.limits.maxStorageBufferBindingSize/INCIDENT_RECEIVER_RESULT_BYTES)-count,Math.max(1,baseCount/4,this.opticalDemandCapacity)):0;
+    if(mirror&&opticalCapacity<1)throw new RangeError("Device cannot admit one true optical continuation");
     const availableSpan=Math.min(materials.secondaryDirectSpanCapacity,materials.coverageDirectSpanCapacity,
       Math.floor(this.device.limits.maxStorageBufferBindingSize/Math.max(GI_SECONDARY_MATERIAL_BYTES*(extended?2:1),giSourceHeightHitBytes(1,heightContext))));
     if(availableSpan<INCIDENT_RECEIVER_DIRECTIONS)throw new RangeError("Device cannot admit even one complete physical directional tile");
-    const key=`${Number(extended)}/${Number(physical)}`;
+    const key=`${Number(extended)}/${Number(physical)}/${Number(mirror)}`;
     const scratch=this.current;
-    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.capacity>=baseCount&&scratch.span<=availableSpan&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms);
-    if(availableCurrent&&scratch!.capacity>=count)return true;
+    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.capacity>=baseCount&&scratch.span<=availableSpan&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms&&(mirror===(scratch.opticalCapacity>0)));
+    if(availableCurrent&&scratch!.capacity>=count&&scratch!.opticalCapacity>=opticalCapacity)return true;
     if(this.pending)return availableCurrent;
     const capacity=Math.max(count,scratch?.capacity??0),lights=Math.max(localCount,scratch?.lightCapacity??0,4);
     let span=Math.floor(Math.min(capacity,availableSpan)/INCIDENT_RECEIVER_DIRECTIONS)*INCIDENT_RECEIVER_DIRECTIONS;
-    const quote=(n:number)=>IncidentScratch.bytes(capacity,n,lights,extended,heightContext)+GiExactTrace.allocationBytes(n,zeroAlpha);
+    const optical=mirror?Math.max(opticalCapacity,scratch?.opticalCapacity??0):0;
+    const quote=(n:number)=>IncidentScratch.bytes(capacity,n,lights,extended,heightContext,optical)+GiExactTrace.allocationBytes(n,zeroAlpha);
     // Classification counts the complete actual receiver domain even if
     // storage is temporarily insufficient. GPU feedback requests its real
     // capacity; no unsupported pixel can consume unrelated representative Li.
@@ -221,11 +270,11 @@ export class IncidentTransportPass {
       span=Math.max(INCIDENT_RECEIVER_DIRECTIONS,Math.floor(span/(2*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS);
     if(quote(span)>this.governor.transportAvailableBytes)return availableCurrent;
     const job=this.governor.createTransportOwner(quote(span),async()=>{
-      const built=await pipelines(this.device,extended,physical);
+      const built=await pipelines(this.device,extended,physical,mirror);
       const trace=await GiExactTrace.create(this.device,span,this.accounting,zeroAlpha);
       if(this.stopped){void trace.retire();return;}
       let next:IncidentScratch;
-      try{next=new IncidentScratch(this.device,capacity,span,lights,extended,heightContext,trace,this.accounting);}catch(error){void trace.retire();throw error;}
+      try{next=new IncidentScratch(this.device,capacity,span,lights,extended,heightContext,optical,trace,this.accounting);}catch(error){void trace.retire();throw error;}
         const old=this.current;this.current=next;this.readyPrograms=built;this.readyKey=key;
         if(old)void old.retire();
     });
@@ -257,7 +306,7 @@ export class IncidentTransportPass {
     if(tuples.length){const words=Uint32Array.from(tuples);command.writeBuffer(scratch.localTuples,0,words.buffer,0,words.byteLength);}
     const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
     const t=(binding:number,resource:GPUTextureView|GPUSampler):GPUBindGroupEntry=>({binding,resource});
-    const common=[b(0,scratch.receiverParameters),t(1,input.rt2),t(2,input.depth),t(3,input.visibility)];
+    const common=[b(0,scratch.receiverParameters),t(1,input.rt2),t(2,input.depth),t(3,input.visibility),...(scratch.optical?[t(10,input.rt0),t(11,input.reflectionLobes)]:[])];
     const dispatch=(label:string,pipeline:GPUComputePipeline,entries:GPUBindGroupEntry[],x:number,y=1)=>{
       const pass=command.beginComputePass({label},400);
       pass.setPipeline(pipeline);pass.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries}));pass.dispatchWorkgroups(x,y);pass.end();
@@ -269,32 +318,47 @@ export class IncidentTransportPass {
     dispatch("Incident/actual batch dispatch",psos.finalize,[b(0,scratch.receiverParameters),b(1,scratch.receiverDemand),b(2,scratch.dispatchArgs)],Math.ceil(count/scratch.span));
     dispatch("Incident/actual receiver directions",psos.generate,[b(0,scratch.receiverParameters),t(2,input.depth),b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf),b(8,scratch.receiverDemand),t(9,input.reflectionLobes)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const feedback=full.acquireVtQueryFeedback(command);
-    for(let first=0;first<count;first+=scratch.span){
-    const n=Math.min(scratch.span,count-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
-    eu[0]=n;eu[2]=(commandSeed+first)>>>0;command.writeBuffer(scratch.endpointParameters,0,ep,0,ep.byteLength);
-    if(scratch.localRays!==scratch.rays)command.copyBufferToBuffer(scratch.rays,first*GI_SCENE_RAY_BYTES,scratch.localRays,0,n*GI_SCENE_RAY_BYTES);
-    scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,"Incident geometry",scratch.dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:scratch.dispatchArgs,offset:argsOffset+32});
+    const resolve=(rays:GPUBuffer,rayCount:number,dispatchArgs:GPUBuffer,radianceBase:number,label:string)=>{
+    for(let first=0;first<rayCount;first+=scratch.span){
+    const n=Math.min(scratch.span,rayCount-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
+    eu[0]=n;eu[2]=(commandSeed+first+radianceBase)>>>0;command.writeBuffer(scratch.endpointParameters,0,ep,0,ep.byteLength);
+    if(scratch.localRays!==rays)command.copyBufferToBuffer(rays,first*GI_SCENE_RAY_BYTES,scratch.localRays,0,n*GI_SCENE_RAY_BYTES);
+    scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,label+" geometry",dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:dispatchArgs,offset:argsOffset+32});
     command.clearBuffer(scratch.compatibility,0,n*GI_SCENE_MATERIAL_BYTES);
     command.clearBuffer(scratch.material,0,n*materials.secondaryRecordBytes);
-    materials.encode(command,scratch.hits,scratch.compatibility,false,feedback,n,undefined,scratch.dispatchArgs,argsOffset,400,"Incident",undefined,0,0,scratch.dispatchArgs,argsOffset+32,materials.hasSourceHeight,scratch.material);
+    materials.encode(command,scratch.hits,scratch.compatibility,false,feedback,n,undefined,dispatchArgs,argsOffset,400,label,undefined,0,0,dispatchArgs,argsOffset+32,materials.hasSourceHeight,scratch.material);
     // Alpha replay's bounded partition still scans its admitted span; stale
     // un-dispatched endpoint states must never create a real visibility ray.
     if(query.hasAlphaTestedShadowCasters)command.clearBuffer(scratch.state,0,n*INCIDENT_ENDPOINT_STATE_BYTES);
-    const endpointPass=command.beginComputePass({label:"Incident/source BRDF, one sampled light"},400);
-    endpointPass.setPipeline(psos.endpoint);endpointPass.setBindGroup(0,this.device.createBindGroup({layout:psos.endpoint.getBindGroupLayout(0),entries:[b(0,scratch.endpointParameters),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,input.lights.buffer_data),b(5,scratch.localTuples),b(6,scratch.visibilityRays),b(7,scratch.state),t(8,envAtlas),t(9,sky.sampler),...(physical?[b(10,input.environment!.parameters)]:[])]}));endpointPass.dispatchWorkgroupsIndirect(scratch.dispatchArgs,argsOffset+16);endpointPass.end();
+    const endpointPass=command.beginComputePass({label:label+"/source BRDF, one sampled light"},400);
+    endpointPass.setPipeline(psos.endpoint);endpointPass.setBindGroup(0,this.device.createBindGroup({layout:psos.endpoint.getBindGroupLayout(0),entries:[b(0,scratch.endpointParameters),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,input.lights.buffer_data),b(5,scratch.localTuples),b(6,scratch.visibilityRays),b(7,scratch.state),t(8,envAtlas),t(9,sky.sampler),...(physical?[b(10,input.environment!.parameters)]:[])]}));endpointPass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);endpointPass.end();
     // Reuse the exact same finite-segment visibility/Alpha service as the
     // primary direct-light estimator. No second closest hit/attribute solve.
-    if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n,{buffer:scratch.dispatchArgs,offset:argsOffset+16}))
+    if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n,{buffer:dispatchArgs,offset:argsOffset+16}))
       throw new Error("Incident selected source visibility is not physically available");
-    if(scratch.localRadiance!==scratch.radiance)command.copyBufferToBuffer(scratch.localRadiance,0,scratch.radiance,first*INCIDENT_RECEIVER_RESULT_BYTES,n*INCIDENT_RECEIVER_RESULT_BYTES);
-    }
+    if(scratch.localRadiance!==scratch.radiance)command.copyBufferToBuffer(scratch.localRadiance,0,scratch.radiance,(radianceBase+first)*INCIDENT_RECEIVER_RESULT_BYTES,n*INCIDENT_RECEIVER_RESULT_BYTES);
+    }};
+    resolve(scratch.rays,count,scratch.dispatchArgs,0,"Incident");
     dispatch("Incident/reduce directional integral once per actual receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary),b(8,scratch.proposalPdf),b(9,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
+    if(input.opticalMap){
+      const o=scratch.optical,optical=psos.optical;
+      if(!o||!optical)throw new Error("Actual sparse delta transport missing current owner");
+      const p=new ArrayBuffer(EXACT_OPTICAL_SETTINGS_BYTES),pf=new Float32Array(p),pu=new Uint32Array(p);
+      pf.set(input.inverseViewProjection,0);pu.set([width,height,commandSeed,scratch.opticalCapacity],16);pf[20]=1e20;pu[21]=scratch.span;
+      command.writeBuffer(o.params,0,p,0,p.byteLength);const w=new Uint32Array([scratch.capacity,0,0,0]);command.writeBuffer(o.weightParams,0,w.buffer,0,w.byteLength);
+      command.clearBuffer(o.header);
+      dispatch("Optical/actual authored delta demand",optical.demand,[b(0,o.params),t(1,input.rt2),t(2,input.depth),t(3,input.visibility),t(4,input.rt1),t(5,input.reflectionLobes),t(6,input.opticalMap),b(7,o.rays),b(8,o.weights),b(9,o.header)],Math.ceil(width/8),Math.ceil(height/8));
+      this.observeOpticalDemand(command,scratch);
+      dispatch("Optical/actual sparse dispatch",optical.dispatch,[b(0,o.params),b(1,o.header),b(2,o.args),b(3,o.rays)],Math.ceil(scratch.opticalCapacity/scratch.span));
+      resolve(o.rays,scratch.opticalCapacity,o.args,scratch.capacity,"Optical delta");
+      dispatch("Optical/actual endpoint spectral weight",optical.weight,[b(0,o.weights),b(1,scratch.radiance),b(2,o.header),b(3,o.weightParams)],Math.ceil(scratch.opticalCapacity/64));
+    }
     command.diagnostics?.hostFact("transport.incidentAllocatedDirections",count);
     if(this.lastDemand){command.diagnostics?.hostFact("transport.incidentPreviousRequestedRepresentatives",this.lastDemand.requestedRepresentatives);command.diagnostics?.hostFact("transport.incidentPreviousOverflowPixels",this.lastDemand.overflowPixels);}
   }
-  product(representativeMap:GPUTexture):IncidentDirectionalProduct{
+  product(representativeMap:GPUTexture,opticalMap?:GPUTexture):IncidentDirectionalProduct{
     const current=this.current;if(!current?.valid)throw new Error("Current directional incident product unavailable");
-    return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary,proposalPdf:current.proposalPdf};
+    return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary,proposalPdf:current.proposalPdf,...(opticalMap?{opticalMap}:{})};
   }
-  retire():void{this.stopped=true;const current=this.current,ring=this.demandRing;this.current=null;this.demandRing=null;this.demandInputs.clear();if(current)void current.retire().then(()=>ring?.destroy());else ring?.destroy();this.readyPrograms=null;}
+  retire():void{this.stopped=true;const current=this.current,ring=this.demandRing,opticalRing=this.opticalDemandRing;this.current=null;this.demandRing=null;this.opticalDemandRing=null;this.demandInputs.clear();if(current)void current.retire().then(()=>{ring?.destroy();opticalRing?.destroy();});else{ring?.destroy();opticalRing?.destroy();}this.readyPrograms=null;}
 }

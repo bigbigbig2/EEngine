@@ -144,6 +144,7 @@ export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
 /** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass (disjoint from refl_secondary=17). */
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
+export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING=23;
 export const OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING=24;
 export const OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING=25;
@@ -3786,6 +3787,7 @@ struct CurrentIncidentReceiver {pointPdf:vec4f,geometricSupport:vec4f,shadingVal
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING}) var<storage,read> current_incident_radiance:array<vec4f>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING}) var<storage,read> current_incident_summary:array<vec4f>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_PDF_BINDING}) var<storage,read> current_incident_pdf:array<f32>;
+${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;`:""}
 `:""}
 ${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
@@ -4794,8 +4796,9 @@ fn main(
     let key=textureLoad(current_incident_representative,vec2i(pixel),0).x;
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
-    incident_complete=(!wants_diffuse&&!wants_specular)||(key!=0u&&key!=0xffffffffu);
-    if incident_complete&&(wants_diffuse||wants_specular){
+    let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
+    incident_complete=(!wants_diffuse&&!wants_continuous_specular)||(key!=0u&&key!=0xffffffffu);
+    if incident_complete&&(wants_diffuse||wants_continuous_specular){
       let index=key-1u;
       if index>=arrayLength(&current_incident_receivers)||index>=arrayLength(&current_incident_summary)||index>=arrayLength(&current_incident_radiance)/4u||index>=arrayLength(&current_incident_rays)/4u||index>=arrayLength(&current_incident_pdf)/4u {
         incident_complete=false;
@@ -4810,7 +4813,7 @@ fn main(
         if wants_diffuse&&!need_directional_diffuse {diffuse=summary.rgb*mat_diffuse*RECIPROCAL_PI;}
         let known_summary=summary.w==4.0&&rep.shadingValid.w==1.0;
         incident_complete=known_summary;
-        if known_summary&&(need_directional_diffuse||wants_specular){
+        if known_summary&&(need_directional_diffuse||wants_continuous_specular){
           var spec_comp=vec3f(1.0);
           if wants_specular&&${independentSource?"independent_kind==0u":"true"}{
             var dfg_inc=unpack2x16float(cached_dfg_u);
@@ -4821,7 +4824,8 @@ fn main(
           ${independentSource?`let indRough=f0_r.a*f0_r.a;
           let indA2=indRough*indRough*indRough*indRough;
           let indNv=dot(independent_glossy_n,direction);
-          if independent_kind!=0u&&wants_specular&&(independent_delta||(independent_kind!=1u&&independent_kind!=2u)||!(indA2>0.0)){incident_complete=false;}`:""}
+          if independent_kind!=0u&&wants_specular&&((independent_kind!=1u&&independent_kind!=2u)||(!independent_delta&&!(indA2>0.0))){incident_complete=false;}
+`:""}
           for(var d=0u;d<4u;d++){
             let lane=index*4u+d;
             let wi=current_incident_rays[lane].directionFar.xyz;
@@ -4863,6 +4867,20 @@ fn main(
         if !all(diffuse>=vec3f(0.0))||!all(diffuse<=vec3f(3.402823466e38))||!all(incident_specular>=vec3f(0.0))||!all(incident_specular<=vec3f(3.402823466e38)){incident_complete=false;}
       }
     }
+    ${independentSource?`    if independent_delta&&wants_specular{
+            ${profile.exactOptical?`let lane=textureLoad(exact_optical_map,vec2i(pixel),0).x;
+            let base=arrayLength(&current_incident_rays);
+            if lane>=0xfffffffeu||base+lane>=arrayLength(&current_incident_radiance){incident_complete=false;}
+            else {
+              let result=current_incident_radiance[base+lane];
+              if result.a==1.0 {incident_specular+=result.rgb;}else{incident_complete=false;}
+            }
+            // Virtual analytic emitters are not actual world intersection
+            // geometry. Until their delta response is solved this domain
+            // cannot be called complete; the finite old lobe is not a substitute.
+            if all(textureDimensions(local_direct_in)==dims){incident_complete=false;}
+            ${profile.physicalSun?`if (native_physical_sun.solar_disabled==0u&&any(native_physical_sun.sun_irradiance>vec3f(0.0)))||native_physical_sun.moon_intensity>0.0{incident_complete=false;}`:""}`:"incident_complete=false;"}
+          }`:""}
     ${T("diffuse_env=diffuse;")}
     `:`let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
     let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);

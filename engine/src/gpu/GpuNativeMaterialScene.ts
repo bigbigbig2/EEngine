@@ -1627,6 +1627,10 @@ export class GpuNativeMaterialScene {
     return (this.prepared??this.candidate??this.active)?.sources??[];
   }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
+  /** Constant finite authored lobes allocate no sparse exact scene product.
+   * Nonconstant source programs can produce a real zero; the winning pixel
+   * publishes its actual delta bit and positive weight before any request. */
+  get hasDeferredDeltaDemand():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true&&(!s.surfaceSummary?.exactConstant||(s.surfaceSummary.roughness===0&&s.surfaceSummary.f0?.some(x=>x>0))));}
   get hasDeferredFractionalF90():boolean {return this.deferredClosureSources.some(s=>s.raster?.fractionalF90===true);}
   get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}

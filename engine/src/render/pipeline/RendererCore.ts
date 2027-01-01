@@ -532,6 +532,7 @@ export class Renderer {
             hasDeferredThinFilm:native.hasDeferredThinFilm,
             debugView:debug!==RenderDebugViewValue.None&&isNativeSurfaceOverlay(debug),
             incidentTransport:this._globalIlluminationSettings.enabled&&native.hasOpaqueLit,
+            exactOptical:this._globalIlluminationSettings.enabled&&native.hasDeferredDeltaDemand,
             primaryVisibility:localLightDemand.localShadowCasters
           }
         ),
@@ -3710,6 +3711,8 @@ export class Renderer {
         const demand=this.worldStates.get(scene)?.incident?.demandEvidence;
         if(demand?.overflowPixels)pending.push(`current geometric incident capacity: ${demand.overflowPixels} unresolved receiver pixels`);
         if(demand?.nativeContextUnknown)pending.push(`current incident Native context: ${demand.nativeContextUnknown} unresolved pixels`);
+        const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
+        if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
         if(scene.physical_environment.weather.snapshot().enabled)missing.push("incident source cloud-modulated direct radiance");
         if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
@@ -4651,7 +4654,7 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical");
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",runtime.nativeMaterials!.hasDeferredDeltaDemand);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({
@@ -5619,6 +5622,7 @@ export class Renderer {
         fog: fogEnabled,
         sharedShadowVolume:Boolean(world.physical!==null&&fogFrame?.froxelEnabled&&fogFrame.snapshot.height.shadows&&scene.physical_environment.solarEnabled),
         incidentTransport:hasResidentSurface&&worldTransport.incident!==null,
+        exactOptical:hasResidentSurface&&worldTransport.incident!==null&&runtime.nativeMaterials!.hasDeferredDeltaDemand,
         fogRgbExtinction:fogFrame?.rgbExtinction===true,
         precipitationOcclusion: precipitationOcclusionEnabled,
         precipitation: precipitationEnabled,
