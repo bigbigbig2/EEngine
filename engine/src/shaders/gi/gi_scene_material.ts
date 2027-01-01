@@ -204,8 +204,10 @@ export const GI_SECONDARY_MATERIAL_QUEUE_WGSL=GI_SECONDARY_MATERIAL_WGSL+
     .replace("  let hit = gi_hits[id.x];",
       "  if(id.x < arrayLength(&gi_secondary_materials)){gi_secondary_materials[id.x].energy.w=0.0;}\n  let hit = gi_hits[id.x];");
 
-/** Exact point integration retains source mip0 rather than an available coarse
- * substitute. The ordinary raster and legacy cache shader source is untouched. */
+/** A world transport sample resolves the actual source footprint (mip0 for
+ * analytic point context); physical VT remapping is not a scene-content
+ * change. A coarser/missing tile is an unresolved query, not an immutable
+ * evaluated material or alpha fact. Raster streaming remains independent. */
 function giPointSourceProgram(program:NativeMaterialProgram):NativeMaterialProgram {
   let source=program.source;
   if(program.virtualTextures){
@@ -214,9 +216,16 @@ function giPointSourceProgram(program:NativeMaterialProgram):NativeMaterialProgr
     const marker="fn native_vt_sample_coord(";
     const i=VIRTUAL_TEXTURE_SAMPLE_WGSL.indexOf(marker),j=VIRTUAL_TEXTURE_SAMPLE_WGSL.indexOf(begin,i);
     if(i<0||j<0)throw new RangeError("Missing Native VT point route");
-    const vt=VIRTUAL_TEXTURE_SAMPLE_WGSL.slice(0,j+begin.length)+
+    let vt=VIRTUAL_TEXTURE_SAMPLE_WGSL.slice(0,j+begin.length)+
       "\n  if(native_gi_exact_point){let point=native_vt_lookup(table,material,metadata,0u,coord.uv);native_gi_point_valid=native_gi_point_valid&&point.generation!=0u&&point.level==0u;return native_vt_physical(atlas,filtering,point,vec2f(0.0),vec2f(0.0),linear);}" +
       VIRTUAL_TEXTURE_SAMPLE_WGSL.slice(j+begin.length);
+    // Both single-channel and grouped lookups publish desired-page feedback
+    // already. Reject the fallback as an authoritative persistent fact; a
+    // previous true value stays true even when the atlas tile is evicted.
+    vt=vt.replace("return native_vt_lookup_miss(table, vt_meta, target_level, target_info, entry, uv);",
+      "native_gi_point_valid=false;return native_vt_lookup_miss(table, vt_meta, target_level, target_info, entry, uv);")
+      .replace("return native_vt_lookup_group_miss(table, vt_meta, target_level, target_info, entry, uv);",
+      "native_gi_point_valid=false;return native_vt_lookup_group_miss(table, vt_meta, target_level, target_info, entry, uv);");
     source=source.replace(VIRTUAL_TEXTURE_SAMPLE_WGSL,vt);
   }
   const check=`let code=(sampler_class&EENGINE_MATERIAL_SAMPLER_MIP_MASK)>>EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
@@ -316,7 +325,7 @@ var<workgroup> routeBase:array<u32,${routes}>;
 
 export function giSceneMaterialWgsl(program: NativeMaterialProgram, coverage: boolean, secondaryExact = false,compactGeometry?:string,packetRoutes=0): string {
   const secondary=secondaryExact&&!coverage;
-  const pointTextures=(secondary||coverage)&&(program.textureQueries??[]).some(n=>n>0);
+  const pointTextures=(secondary||coverage)&&(program.virtualTextures===true||(program.textureQueries??[]).some(n=>n>0));
   if(pointTextures)program=giPointSourceProgram(program);
   const inputs=program.inputs??[];
   const productQueries=program.productQueries??[];
@@ -420,7 +429,7 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id:vec3u${packetRoutes>0?
   var inputs:NativeMaterialInputs;
   ${assignments.join("\n  ")}
   let full=gi_hit_material_secondary(base,inputs,hit,context);
-  ${pointTextures?`if native_gi_exact_point&&!native_gi_point_valid{${reportUnresolved("1u")}return;}`:""}
+  ${pointTextures?`if !native_gi_point_valid{${reportUnresolved("1u")}return;}`:""}
   ${program.secondaryExtended?`if full.energy.w==1.0&&bitcast<u32>(full.glossy.w)>=5u&&bitcast<u32>(full.glossy.w)<=7u{
     let ext=atomicAdd(&gi_extension_counter[0],1u);
     if !gi_compact_material_extension_store(index,ext,gi_secondary_extension){gi_compact_material_unknown(index,${GI_MATERIAL_UNRESOLVED_REASON.unsupportedInput}.0);return;}
@@ -519,11 +528,11 @@ fn gi_evaluate_material(@builtin(global_invocation_id) id: vec3u) {
   var inputs: NativeMaterialInputs;
   ${assignments.join("\n  ")}
   ${coverage ? `let outcome=gi_hit_coverage(base, inputs);
-  ${pointTextures?`if(native_gi_exact_point&&!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
+  ${pointTextures?`if(!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
   gi_materials[index].emission.w = f32(outcome + 1u);` : secondary ? `
   ${height?"":"var context:GiSceneHit;"}
   let full=gi_hit_material_secondary(base,inputs,hit,context);
-  ${pointTextures?`if(native_gi_exact_point&&!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
+  ${pointTextures?`if(!native_gi_point_valid){${reportUnresolved("1u")}return;}`:""}
   ${program.secondaryExtended?`if(full.energy.w==1.0&&bitcast<u32>(full.glossy.w)>=5u&&bitcast<u32>(full.glossy.w)<=7u){
     let logicalCount=arrayLength(&gi_materials);
     if(arrayLength(&gi_secondary_materials)<2u*logicalCount){${reportUnresolved("1u")}return;}

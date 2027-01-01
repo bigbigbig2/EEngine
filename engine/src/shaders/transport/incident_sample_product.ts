@@ -5,24 +5,24 @@ import { GI_SECONDARY_MATERIAL_WGSL } from "../gi/gi_secondary_material.js";
 // The ordinary transport product itself persists. Its source facts are not a
 // second cache behind a still-running full-domain query. Each dirty direction
 // is compacted once; an unchanged physical sample needs no geometry, Native
-// or light evaluation. An illumination-only change can reuse the true hit and
-// evaluated Native source. Optical high-frequency events remain separate.
-export const INCIDENT_PATH_FACT_BYTES=144;
+// or light evaluation. A source change can recover its actual Native attributes
+// from the retained hit; no duplicate persistent closure arena is required.
+export const INCIDENT_PATH_FACT_BYTES=128;
 export const INCIDENT_PRODUCT_PARAMS_BYTES=80;
 export const INCIDENT_WORK_PARAMS_BYTES=32;
 export const INCIDENT_DELTA_HEADER_BYTES=16;
 const TYPE_WGSL=`
 struct Receiver {pointPdf:vec4f,geometricSupport:vec4f,shadingValid:vec4f,identityPixel:vec4u}
 struct PathFact {
- identity:vec4u,geometry:vec4u,surface:vec4f,uvUnknown:vec4f,work:vec4u,geometric:vec4f,
+ identity:vec4u,geometry:vec4u,surface:vec4f,uvUnknown:vec4f,work:vec4u,
  shadowNear:vec4f,shadowFar:vec4f,
  qualification:vec4u, // next refresh time, actual source visibility demand, live true source fact, reserved
 }
 struct ProductParams {
  domain:vec4u, // directions, previous valid, now (monotonic ms), sample refresh interval
- flags:vec4u, // previous geometry usable, actual same illumination, same Native closure, moving box valid
+ flags:vec4u, // previous geometry usable, actual same illumination, same authored material, moving box valid
  dirtyMin:vec4f,dirtyMax:vec4f,
- counts:vec4u, // actual reserved base receiver count
+ counts:vec4u, // actual reserved base receiver count, same VT mapping, reserved
 
 }
 struct WorkParams{range:vec4u, // span base, span bound, whole directional product capacity, relight flag
@@ -61,21 +61,19 @@ fn ray_overlaps_dirty(originNear:vec4f,directionFar:vec4f,p:ProductParams)->bool
 }
 `;
 
-export function incidentProductSelectionWgsl(extended:boolean):string{return `
-${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${TYPE_WGSL}
+export function incidentProductSelectionWgsl():string{return `
+${GI_SCENE_RAY_WGSL}${TYPE_WGSL}
 @group(0) @binding(0) var<uniform> p:ProductParams;
 @group(0) @binding(1) var<storage,read_write> receivers:array<Receiver>;
 @group(0) @binding(2) var<storage,read_write> rays:array<GiSceneRay>;
 @group(0) @binding(3) var<storage,read_write> li:array<vec4f>;
 @group(0) @binding(4) var<storage,read_write> pdf:array<f32>;
 @group(0) @binding(5) var<storage,read_write> facts:array<PathFact>;
-@group(0) @binding(6) var<storage,read_write> material:array<GiSecondaryMaterial>;
 @group(0) @binding(7) var<storage,read> prevReceivers:array<Receiver>;
 @group(0) @binding(8) var<storage,read> prevRays:array<GiSceneRay>;
 @group(0) @binding(9) var<storage,read> prevLi:array<vec4f>;
 @group(0) @binding(10) var<storage,read> prevPdf:array<f32>;
 @group(0) @binding(11) var<storage,read> prevFacts:array<PathFact>;
-@group(0) @binding(12) var<storage,read> prevMaterial:array<GiSecondaryMaterial>;
 @group(0) @binding(13) var<storage,read> prevHash:array<u32>;
 @group(0) @binding(14) var<storage,read_write> requests:array<u32>;
 @group(0) @binding(15) var<storage,read_write> work:array<atomic<u32>,4>;
@@ -96,8 +94,7 @@ fn find_anchor(r:Receiver)->u32{
  return best;
 }
 fn copy_old(dst:u32,src:u32){
- rays[dst]=prevRays[src];pdf[dst]=prevPdf[src];li[dst]=prevLi[src];facts[dst]=prevFacts[src];material[dst]=prevMaterial[src];
- ${extended?'material[p.domain.x+dst]=prevMaterial[p.domain.x+src];':''}
+ rays[dst]=prevRays[src];pdf[dst]=prevPdf[src];li[dst]=prevLi[src];facts[dst]=prevFacts[src];
 }
 fn valid_direction(d:f32)->bool{return d>0.0&&d<=3.402823466e38;}
 fn append_actual(dst:u32,relight:bool){
@@ -116,27 +113,21 @@ fn append_actual(dst:u32,relight:bool){
   for(var i=0u;i<4u;i++){
    let j=prior+i;let q=prevPdf[j];let f=prevFacts[j];let rr=prevRays[j];
    if q>0.0 {
-    if f.qualification.z!=1u {geometryCurrent=false;}
-    else if ray_overlaps_dirty(rr.originNear,vec4f(rr.directionFar.xyz,f.surface.x),p){geometryCurrent=false;}
+    if f.qualification.z!=1u||ray_overlaps_dirty(rr.originNear,vec4f(rr.directionFar.xyz,f.surface.x),p){geometryCurrent=false;}
     if f.qualification.y!=0u&&ray_overlaps_dirty(f.shadowNear,f.shadowFar,p){lightCurrent=false;}
     if prevLi[j].w!=1.0{oldComplete=false;}
    }else if !(q<0.0){oldComplete=false;}
   }
  }
- // Keep the four stratified members of the same actual mixture together:
- // never mix old cosine/GGX strata with different view-generated proposals.
- // Work is driven by physical change and wall-clock refresh, not each frame.
- var refresh=true;var relight=false;
- if matched&&geometryCurrent&&p.flags.z!=0u{
-  let oldDue=prevFacts[prior].qualification.x;
-  let due=(p.domain.z-oldDue)<0x80000000u;
-  refresh=due;
-  relight=!due&&!lightCurrent;
+ // Independent refresh changes all strata of this actual angular mixture.
+ // An incomplete group is not discarded for a more convenient random draw.
+ // Retain its original ray and retry only the actually unresolved fact.
+ var refresh=!matched;
+ if matched&&oldComplete{
+  refresh=(p.domain.z-prevFacts[prior].qualification.x)<0x80000000u;
  }
  let nextTime=p.domain.z+p.domain.w+select(hash32(r.identityPixel.x^r.identityPixel.y^rep)%max(p.domain.w,1u),0u,matched);
- // Encode only a physically current anchor for the temporal integral. If a
- // material/light/occluder changed, its previous integral cannot propagate.
- let previousIntegral=select(0u,oldRep+1u,matched&&geometryCurrent&&lightCurrent&&p.flags.z!=0u&&oldComplete);
+ let previousIntegral=select(0u,oldRep+1u,matched&&geometryCurrent&&lightCurrent&&p.flags.z!=0u&&oldComplete&&p.flags.w==0u);
  var anchor=r.pointPdf.xyz;if matched{anchor=prevReceivers[oldRep].pointPdf.xyz;}
  let anchorDelta=anchor-r.pointPdf.xyz;
  receivers[rep].pointPdf=vec4f(anchor,bitcast<f32>(previousIntegral));
@@ -144,9 +135,16 @@ fn append_actual(dst:u32,relight:bool){
  for(var i=0u;i<4u;i++){
   let dst=base+i;
   if !refresh {
-   copy_old(dst,prior+i);facts[dst].qualification.w=select(0u,2u,relight);
-   if relight{li[dst]=vec4f(0.0);append_actual(dst,true);}
-   else if valid_direction(pdf[dst]){reused++;}
+   copy_old(dst,prior+i);let f=facts[dst];let rr=rays[dst];
+   facts[dst].qualification.w=0u;
+   if valid_direction(pdf[dst]){
+    let dirtyGeometry=f.qualification.z!=1u||ray_overlaps_dirty(rr.originNear,vec4f(rr.directionFar.xyz,f.surface.x),p);
+    let dirtySource=p.flags.z==0u||p.flags.y==0u||(f.qualification.y!=0u&&ray_overlaps_dirty(f.shadowNear,f.shadowFar,p))||
+      (li[dst].w!=1.0&&p.counts.y==0u);
+    if dirtyGeometry{li[dst]=vec4f(0.0);facts[dst].qualification.w=1u;append_actual(dst,false);}
+    else if dirtySource{li[dst]=vec4f(0.0);facts[dst].qualification.w=2u;append_actual(dst,true);}
+    else{if li[dst].w==1.0{reused++;}}
+   }
   }else{
    var ray=rays[dst];ray.originNear=vec4f(ray.originNear.xyz+anchorDelta,ray.originNear.w);rays[dst]=ray;
    li[dst]=vec4f(0.0);var zero:PathFact;zero.qualification=vec4u(nextTime,0u,0u,1u);facts[dst]=zero;
@@ -198,7 +196,6 @@ ${GI_SCENE_RAY_WGSL}${GI_SCENE_MATERIAL_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${TYPE
 @group(0) @binding(2) var<storage,read> work:array<u32>;
 @group(0) @binding(3) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(4) var<storage,read> facts:array<PathFact>;
-@group(0) @binding(5) var<storage,read> material:array<GiSecondaryMaterial>;
 @group(0) @binding(6) var<storage,read_write> localRays:array<GiSceneRay>;
 @group(0) @binding(7) var<storage,read_write> localHits:array<GiSceneHit>;
 @group(0) @binding(8) var<storage,read_write> localMaterial:array<GiSecondaryMaterial>;
@@ -208,34 +205,29 @@ ${GI_SCENE_RAY_WGSL}${GI_SCENE_MATERIAL_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${TYPE
  if i>=work[mode]{var empty:GiSceneRay;localRays[lane]=empty;return;}
  let dst=requests[mode*p.range.z+i];localRays[lane]=rays[dst];
  if mode==1u{
-  let f=facts[dst];var h:GiSceneHit;h.identity=f.identity;h.geometry=f.geometry;h.surface=f.surface;h.uvUnknown=f.uvUnknown;h.work=f.work;h.attributes.geometric=f.geometric;localHits[lane]=h;
-  localMaterial[lane]=material[dst];${extended?'localMaterial[p.range.y+lane]=material[p.range.z+dst];':''}
- }else{
-  var zero:GiSecondaryMaterial;var compat:GiSceneMaterial;localMaterial[lane]=zero;localCompatibility[lane]=compat;
-  ${extended?'localMaterial[p.range.y+lane]=zero;':''}
+  let f=facts[dst];var h:GiSceneHit;h.identity=f.identity;h.geometry=f.geometry;h.surface=f.surface;h.uvUnknown=f.uvUnknown;h.work=f.work;localHits[lane]=h;
  }
+ var zero:GiSecondaryMaterial;var compat:GiSceneMaterial;localMaterial[lane]=zero;localCompatibility[lane]=compat;
+ ${extended?'localMaterial[p.range.y+lane]=zero;':''}
 }
 `;}
-export function incidentProductScatterWgsl(extended:boolean):string{return `
-${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${TYPE_WGSL}
+export function incidentProductScatterWgsl():string{return `
+${GI_SCENE_RAY_WGSL}${TYPE_WGSL}
 struct EndpointState{base:vec4f,direct:vec4f}
 @group(0) @binding(0) var<uniform> p:WorkParams;
 @group(0) @binding(1) var<storage,read> requests:array<u32>;
 @group(0) @binding(2) var<storage,read> work:array<u32>;
 @group(0) @binding(3) var<storage,read> localHits:array<GiSceneHit>;
-@group(0) @binding(4) var<storage,read> localMaterial:array<GiSecondaryMaterial>;
 @group(0) @binding(5) var<storage,read> localRadiance:array<vec4f>;
 @group(0) @binding(6) var<storage,read> shadowRays:array<GiSceneRay>;
 @group(0) @binding(7) var<storage,read> states:array<EndpointState>;
 @group(0) @binding(8) var<storage,read_write> li:array<vec4f>;
 @group(0) @binding(9) var<storage,read_write> facts:array<PathFact>;
-@group(0) @binding(10) var<storage,read_write> material:array<GiSecondaryMaterial>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;let i=p.range.x+lane;let mode=p.range.w;if lane>=p.range.y||i>=work[mode]{return;}
  let dst=requests[mode*p.range.z+i];let hit=localHits[lane];let shadow=shadowRays[lane];let old=facts[dst];
  let valid=hit.identity.x<=1u;
- facts[dst]=PathFact(hit.identity,hit.geometry,hit.surface,hit.uvUnknown,hit.work,hit.attributes.geometric,shadow.originNear,shadow.directionFar,vec4u(old.qualification.x,select(0u,1u,states[lane].base.w==2.0),select(0u,1u,valid),select(1u,2u,mode==1u)));
- material[dst]=localMaterial[lane];${extended?'material[p.range.z+dst]=localMaterial[p.range.y+lane];':''}
+ facts[dst]=PathFact(hit.identity,hit.geometry,hit.surface,hit.uvUnknown,hit.work,shadow.originNear,shadow.directionFar,vec4u(old.qualification.x,select(0u,1u,states[lane].base.w==2.0),select(0u,1u,valid),select(1u,2u,mode==1u)));
  li[dst]=localRadiance[lane];
 }
 `;}

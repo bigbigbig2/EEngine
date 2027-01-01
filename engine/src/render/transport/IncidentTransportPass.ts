@@ -54,12 +54,12 @@ function pipelines(device:GPUDevice,extended:boolean,physical:boolean,mirror:boo
     compile("Incident/repair only unsupported geometric receivers",incidentReceiverAssignWgsl(mirror),"assign"),
     compile("Incident/actual physical directions",incidentReceiverGenerateWgsl(),"generate"),
     compile("Incident/directional integral reduction",incidentReceiverReduceWgsl(),"reduce"),
-    compile("Incident/current physical product and dirty requests",incidentProductSelectionWgsl(extended)),
+    compile("Incident/current physical product and dirty requests",incidentProductSelectionWgsl()),
     compile("Incident/current world anchors",INCIDENT_PRODUCT_HASH_WGSL),
     compile("Incident/accumulate physically current integral",INCIDENT_PRODUCT_ACCUMULATE_WGSL),
     compile("Incident/actual dirty transport dispatch",INCIDENT_PRODUCT_DISPATCH_WGSL),
     compile("Incident/gather only actual changed paths",incidentProductGatherWgsl(extended)),
-    compile("Incident/publish actual updated physical paths",incidentProductScatterWgsl(extended)),
+    compile("Incident/publish actual updated physical paths",incidentProductScatterWgsl()),
     compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical)),
     mirror||glass?Promise.all([compile("Optical/current actual demand",exactOpticalDemandWgsl(glass,mirror)),compile("Optical/actual dispatch",EXACT_OPTICAL_DISPATCH_WGSL),compile("Optical/qualified actual incident weight",EXACT_MIRROR_WEIGHT_WGSL)]).then(([demand,dispatch,weight])=>({demand,dispatch,weight})):Promise.resolve(undefined),
     shadow?Promise.resolve(undefined):compile("Incident/actual endpoint without shadow demand",ENDPOINT_NO_SHADOW_WGSL),
@@ -101,8 +101,8 @@ function laneCount(width:number,height:number):number{
 /** The scene owns one actual directional transport product with two generations.
  * Current consumers read its physical results. Only admitted dirty work enters
  * the existing precise geometry/material/visibility service. */
-type DirectionalBank=Readonly<{rays:GPUBuffer;receiver:GPUBuffer;summary:GPUBuffer;radiance:GPUBuffer;proposalPdf:GPUBuffer;facts:GPUBuffer;sourceMaterials:GPUBuffer;hash:GPUBuffer;statistics:GPUBuffer}>;
-type PhysicalEpoch=Readonly<{geometry:string;geometryRevision:number;casterRevision:number;material:string;light:string;wind:boolean}>;
+type DirectionalBank=Readonly<{rays:GPUBuffer;receiver:GPUBuffer;summary:GPUBuffer;radiance:GPUBuffer;proposalPdf:GPUBuffer;facts:GPUBuffer;hash:GPUBuffer;statistics:GPUBuffer}>;
+type PhysicalEpoch=Readonly<{geometry:string;geometryRevision:number;casterRevision:number;material:string;textureRevision:number;light:string;wind:boolean}>;
 const hashCapacity=(directions:number)=>2**Math.ceil(Math.log2(Math.max(16,directions)));
 class IncidentScratch extends GiGpuOwner {
   readonly banks:readonly DirectionalBank[];
@@ -144,7 +144,7 @@ class IncidentScratch extends GiGpuOwner {
   readonly optical:Readonly<{rays:GPUBuffer;weights:GPUBuffer;header:GPUBuffer;args:GPUBuffer;params:GPUBuffer;weightParams:GPUBuffer}>|null;
   readonly glass:Readonly<{bounds:GPUBuffer;boundsParams:GPUBuffer;emptyVolume:GPUBuffer;params:GPUBuffer;dispatchParams:GPUBuffer;feedback:GPUBuffer;path:readonly {rays:GPUBuffer;states:GPUBuffer;header:GPUBuffer;args:GPUBuffer}[]}>|null;
   static bytes(capacity:number,span:number,lights:number,extended:boolean,sourceHeight:boolean,optical:number,glassCount:number,pathCapacity:number,ordinary=true):number{
-    const bank=capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES+4+INCIDENT_PATH_FACT_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1))+optical*INCIDENT_RECEIVER_RESULT_BYTES+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+20)+hashCapacity(capacity)*4;
+    const bank=capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES+4+INCIDENT_PATH_FACT_BYTES)+optical*INCIDENT_RECEIVER_RESULT_BYTES+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+20)+hashCapacity(capacity)*4;
     return (ordinary?2:1)*bank + span*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES)+
       capacity*8+16+INCIDENT_PRODUCT_PARAMS_BYTES+INCIDENT_WORK_PARAMS_BYTES+16+Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES+
       span*(GI_SCENE_RAY_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
@@ -161,7 +161,6 @@ class IncidentScratch extends GiGpuOwner {
       radiance:this.allocate(`physical directional radiance ${i}`,(capacity+opticalCapacity)*INCIDENT_RECEIVER_RESULT_BYTES,s),
       proposalPdf:this.allocate(`actual directional proposal densities ${i}`,capacity*4,s),
       facts:this.allocate(`physical path facts ${i}`,capacity*INCIDENT_PATH_FACT_BYTES,s),
-      sourceMaterials:this.allocate(`physical source closures ${i}`,capacity*GI_SECONDARY_MATERIAL_BYTES*(extended?2:1),s),
       hash:this.allocate(`actual active world anchor index ${i}`,hashCapacity(capacity)*4,s),
       statistics:this.allocate(`current anchor sample counts ${i}`,capacity/INCIDENT_RECEIVER_DIRECTIONS*4,s),
     })));
@@ -337,7 +336,7 @@ export class IncidentTransportPass {
     const heightContext=materials.hasSourceHeight;
     if(heightContext&&!query.sourceHeightContextReady){void query.prepareSourceHeightContext();return false;}
     const baseCount=ordinary?laneCount(width,height):4,extended=materials.secondaryExtended;
-    const maximumCapacity=Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)/(Math.max(GI_SCENE_RAY_BYTES,INCIDENT_PATH_FACT_BYTES,GI_SECONDARY_MATERIAL_BYTES*(extended?2:1))*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS;
+    const maximumCapacity=Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)/(Math.max(GI_SCENE_RAY_BYTES,INCIDENT_PATH_FACT_BYTES)*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS;
     if(baseCount>maximumCapacity)throw new RangeError("Current geometric representative base exceeds WebGPU binding domain");
     const count=Math.min(maximumCapacity,Math.max(baseCount,ordinary?this.demandCapacity:4));
     const opticalCapacity=mirror||glass?Math.min(width*height,Math.floor(this.device.limits.maxStorageBufferBindingSize/GI_SCENE_RAY_BYTES),Math.floor(this.device.limits.maxStorageBufferBindingSize/INCIDENT_RECEIVER_RESULT_BYTES)-count,Math.max(1,laneCount(width,height)/4,this.opticalDemandCapacity)):0;
@@ -390,12 +389,13 @@ export class IncidentTransportPass {
     const commandSeed=input.frameIndex>>>0;
     scratch.observe(command);
     const previousEpoch=scratch.publishedEpoch;
-    const epoch:PhysicalEpoch={geometry:`${snapshot.epochs.leaseSerial}/${snapshot.epochs.addressEpoch}`,geometryRevision:snapshot.epochs.geometryRevision,casterRevision:input.physicalEpoch.casterRevision,material:`${input.physicalEpoch.materialIdentity}/${input.physicalEpoch.materialRevision}/${input.physicalEpoch.textureRevision}`,light:`${input.lights.publicationRevision}/${input.physicalEpoch.environmentRevision}/${input.physicalEpoch.sunRevision}/${input.physical}/${input.solarEnabled}/${input.sunDirection.join(",")}/${input.sunCosHalfAngle}`,wind:(snapshot.windQualification?.activeMaxDisplacement??0)>0};
+    const epoch:PhysicalEpoch={geometry:`${snapshot.epochs.leaseSerial}/${snapshot.epochs.addressEpoch}`,geometryRevision:snapshot.epochs.geometryRevision,casterRevision:input.physicalEpoch.casterRevision,material:`${input.physicalEpoch.materialIdentity}/${input.physicalEpoch.materialRevision}`,textureRevision:input.physicalEpoch.textureRevision,light:`${input.lights.publicationRevision}/${input.physicalEpoch.environmentRevision}/${input.physicalEpoch.sunRevision}/${input.physical}/${input.solarEnabled}/${input.sunDirection.join(",")}/${input.sunCosHalfAngle}`,wind:(snapshot.windQualification?.activeMaxDisplacement??0)>0};
     const epochSame=previousEpoch!==null&&previousEpoch.geometry===epoch.geometry&&!previousEpoch.wind&&!epoch.wind;
     const rigidMotion=epochSame&&previousEpoch!.geometryRevision!==epoch.geometryRevision&&previousEpoch!.casterRevision===epoch.casterRevision&&input.physicalEpoch.hasMovingInstances&&input.physicalEpoch.movingBounds!==null;
     const historyGeometry=epochSame&&previousEpoch!.casterRevision===epoch.casterRevision&&(previousEpoch!.geometryRevision===epoch.geometryRevision||rigidMotion);
     const historyMaterial=previousEpoch!==null&&previousEpoch.material===epoch.material;
     const historyLight=previousEpoch!==null&&previousEpoch.light===epoch.light;
+    const historyTextureMap=previousEpoch!==null&&previousEpoch.textureRevision===epoch.textureRevision;
     if(scratch.ordinary)scratch.beginProduct(command,epoch);
     const rp=new ArrayBuffer(INCIDENT_RECEIVER_SETTINGS_BYTES),rf=new Float32Array(rp),ru=new Uint32Array(rp);
     rf.set(input.inverseViewProjection,0);ru.set([width,height,commandSeed,Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)],16);rf[20]=1e20;ru[22]=scratch.capacity/INCIDENT_RECEIVER_DIRECTIONS;ru[23]=scratch.span;
@@ -421,12 +421,12 @@ export class IncidentTransportPass {
     pu.set([count,Number(previousEpoch!==null),Math.floor(performance.now())>>>0,101],0);
     pu.set([Number(historyGeometry),Number(historyLight),Number(historyMaterial),Number(rigidMotion)],4);
     if(rigidMotion){pf.set(input.physicalEpoch.movingBounds!.min,8);pf.set(input.physicalEpoch.movingBounds!.max,12);}
-    pu[16]=tiles;command.writeBuffer(scratch.productParameters,0,pp,0,pp.byteLength);
+    pu[16]=tiles;pu[17]=Number(historyTextureMap);command.writeBuffer(scratch.productParameters,0,pp,0,pp.byteLength);
     dispatch("Incident/base actual receivers",psos.base,[...common,b(5,scratch.receiver),b(8,scratch.receiverDemand)],Math.ceil(tiles/64));
     dispatch("Incident/repair only actual unsupported receivers",psos.assign,[...common,b(5,scratch.receiver),t(7,input.representativeMap!),b(8,scratch.receiverDemand)],Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE),Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE));
     dispatch("Incident/actual receiver directions",psos.generate,[b(0,scratch.receiverParameters),t(2,input.depth),b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1!),b(7,scratch.proposalPdf),b(8,scratch.receiverDemand),t(9,input.reflectionLobes!)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const old=scratch.previousBank,now=scratch.bank;
-    dispatch("Incident/retain physical results or compact actual changes",psos.select,[b(0,scratch.productParameters),b(1,now.receiver),b(2,now.rays),b(3,now.radiance),b(4,now.proposalPdf),b(5,now.facts),b(6,now.sourceMaterials),b(7,old.receiver),b(8,old.rays),b(9,old.radiance),b(10,old.proposalPdf),b(11,old.facts),b(12,old.sourceMaterials),b(13,old.hash),b(14,scratch.workQueue),b(15,scratch.workHeader),b(16,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
+    dispatch("Incident/retain physical results or compact actual changes",psos.select,[b(0,scratch.productParameters),b(1,now.receiver),b(2,now.rays),b(3,now.radiance),b(4,now.proposalPdf),b(5,now.facts),b(7,old.receiver),b(8,old.rays),b(9,old.radiance),b(10,old.proposalPdf),b(11,old.facts),b(13,old.hash),b(14,scratch.workQueue),b(15,scratch.workHeader),b(16,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const spans=Math.ceil(count/scratch.span),dp=Uint32Array.of(count,scratch.span,spans,0);
     command.writeBuffer(scratch.dispatchParameters,0,dp.buffer,0,dp.byteLength);
     dispatch("Incident/dispatch actual dirty paths only",psos.finalize,[b(0,scratch.dispatchParameters),b(1,scratch.workHeader),b(2,scratch.dispatchArgs),b(3,scratch.relightArgs)],Math.ceil(spans/64));
@@ -439,14 +439,20 @@ export class IncidentTransportPass {
     if(workMode!==undefined){
       const wp=Uint32Array.of(first,n,count,workMode,0,0,0,0);command.writeBuffer(scratch.workParameters,0,wp.buffer,0,wp.byteLength);
       const gather=command.beginComputePass({label:label+"/actual compact gather"},408),now=scratch.bank;
-      gather.setPipeline(psos.gather);gather.setBindGroup(0,this.device.createBindGroup({layout:psos.gather.getBindGroupLayout(0),entries:[b(0,scratch.workParameters),b(1,scratch.workQueue),b(2,scratch.workHeader),b(3,now.rays),b(4,now.facts),b(5,now.sourceMaterials),b(6,scratch.localRays),b(7,scratch.hits),b(8,scratch.material),b(9,scratch.compatibility)]}));gather.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);gather.end();
+      gather.setPipeline(psos.gather);gather.setBindGroup(0,this.device.createBindGroup({layout:psos.gather.getBindGroupLayout(0),entries:[b(0,scratch.workParameters),b(1,scratch.workQueue),b(2,scratch.workHeader),b(3,now.rays),b(4,now.facts),b(6,scratch.localRays),b(7,scratch.hits),b(8,scratch.material),b(9,scratch.compatibility)]}));gather.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);gather.end();
     }else if(rays&&scratch.localRays!==rays)command.copyBufferToBuffer(rays,first*GI_SCENE_RAY_BYTES,scratch.localRays,0,n*GI_SCENE_RAY_BYTES);
     if(workMode!==1){
-    scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,label+" geometry",dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:dispatchArgs,offset:argsOffset+32});
+      scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,label+" geometry",dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:dispatchArgs,offset:argsOffset+32});
+    }else{
+      // Material/lighting/residency change is not a geometric query. Decode
+      // the original hit on its current retained source, not another ray.
+      const pass=command.beginComputePass({label:label+"/retained true hit attributes"},409);
+      query.encodeHitAttributes(command,scratch.localRays,scratch.hits,n,pass,0,0,dispatchArgs,argsOffset+16,materials.hasSourceHeight);
+      pass.end();
+    }
     if(workMode===undefined){command.clearBuffer(scratch.compatibility,0,n*GI_SCENE_MATERIAL_BYTES);
       command.clearBuffer(scratch.material,0,n*materials.secondaryRecordBytes); }
     materials.encode(command,scratch.hits,scratch.compatibility,false,feedback,n,undefined,dispatchArgs,argsOffset,409,label,undefined,0,0,dispatchArgs,argsOffset+32,materials.hasSourceHeight,scratch.material);
-    }
     // Alpha replay's bounded partition still scans its admitted span; stale
     // un-dispatched endpoint states must never create a real visibility ray.
     const endpointPass=command.beginComputePass({label:label+"/source BRDF, one sampled light"},410);
@@ -462,10 +468,10 @@ export class IncidentTransportPass {
     }};
     if(scratch.ordinary&&input.representativeMap){
     const scatter=(args:GPUBuffer)=>(_first:number,_n:number,argsOffset:number)=>{
-      const now=scratch.bank,pass=command.beginComputePass({label:"Incident/publish changed physical results"},408);pass.setPipeline(psos.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:psos.scatter.getBindGroupLayout(0),entries:[b(0,scratch.workParameters),b(1,scratch.workQueue),b(2,scratch.workHeader),b(3,scratch.hits),b(4,scratch.material),b(5,scratch.localRadiance),b(6,scratch.visibilityRays),b(7,scratch.state),b(8,now.radiance),b(9,now.facts),b(10,now.sourceMaterials)]}));pass.dispatchWorkgroupsIndirect(args,argsOffset+16);pass.end();
+      const now=scratch.bank,pass=command.beginComputePass({label:"Incident/publish changed physical results"},408);pass.setPipeline(psos.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:psos.scatter.getBindGroupLayout(0),entries:[b(0,scratch.workParameters),b(1,scratch.workQueue),b(2,scratch.workHeader),b(3,scratch.hits),b(5,scratch.localRadiance),b(6,scratch.visibilityRays),b(7,scratch.state),b(8,now.radiance),b(9,now.facts)]}));pass.dispatchWorkgroupsIndirect(args,argsOffset+16);pass.end();
     };
     resolve(null,count,scratch.dispatchArgs,0,"Incident/actual changed geometry",scatter(scratch.dispatchArgs),0);
-    resolve(null,count,scratch.relightArgs,0,"Incident/actual changed source illumination",scatter(scratch.relightArgs),1);
+    resolve(null,count,scratch.relightArgs,0,"Incident/actual changed physical source",scatter(scratch.relightArgs),1);
     dispatch("Incident/reduce directional integral once per actual receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary),b(8,scratch.proposalPdf),b(9,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const old=scratch.previousBank,now=scratch.bank;
     dispatch("Incident/accumulate only physically current angular integral",psos.accumulate,[b(0,scratch.productParameters),b(1,now.receiver),b(2,now.facts),b(3,now.summary),b(4,now.statistics),b(5,old.summary),b(6,old.statistics),b(7,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
@@ -509,7 +515,7 @@ export class IncidentTransportPass {
             const cp=new ArrayBuffer(OPTICAL_CONTINUATION_SETTINGS_BYTES),cf=new Float32Array(cp),cu=new Uint32Array(cp);cf.set(input.inverseViewProjection,0);
             cu.set([first,n,sourceCapacity,scratch.opticalCapacity],16);cu.set([scratch.capacity,commandSeed,step,volume?.serial??0],20);cu.set([width,height,scratch.pathCapacity,OPTICAL_MAX_EVENTS],24);cf[28]=1e20;
             command.writeBuffer(g.params,0,cp,0,cp.byteLength);
-            const event=command.beginComputePass({label:"Optical/actual physical continuation"},412);event.setPipeline(pipeline);event.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[b(0,g.params),b(1,sourceHeader),b(2,scratch.localRays),b(3,scratch.hits),b(4,scratch.material),b(5,scratch.localRadiance),b(6,initial?o.weights:current!.states),b(7,volume?.buffer??g.emptyVolume),b(8,next.rays),b(9,next.states),b(10,next.header),b(11,scratch.radiance),...(initial?[b(12,g.bounds)]:[])]}));event.dispatchWorkgroupsIndirect(sourceArgs,argsOffset+16);event.end();
+            const event=command.beginComputePass({label:"Optical/actual physical continuation"},412);event.setPipeline(pipeline);event.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[b(0,g.params),b(1,sourceHeader),b(2,scratch.localRays),b(3,scratch.hits),b(5,scratch.localRadiance),b(6,initial?o.weights:current!.states),b(7,volume?.buffer??g.emptyVolume),b(8,next.rays),b(9,next.states),b(10,next.header),b(11,scratch.radiance),...(initial?[b(12,g.bounds)]:[])]}));event.dispatchWorkgroupsIndirect(sourceArgs,argsOffset+16);event.end();
           });
           command.copyBufferToBuffer(next.header,0,g.feedback,step*16,16);
           if(step+1<OPTICAL_MAX_EVENTS)dispatch("Optical/actual continuation dispatch",optical.dispatch,[b(0,g.dispatchParams),b(1,next.header),b(2,next.args),b(3,next.rays)],Math.ceil(scratch.pathCapacity/scratch.span));
