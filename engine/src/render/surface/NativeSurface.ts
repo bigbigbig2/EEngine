@@ -198,6 +198,8 @@ export interface NativeSurfaceFrame {
 }
 
 export interface NativeSurfaceDeferredResolveInput {
+  readonly incidentIrradiance?:GPUTexture;
+  readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
   readonly lightingEntries?: readonly GPUBindGroupEntry[];
   readonly depthPyramid?: GPUTexture;
   readonly sunShadowMask?: GPUTexture;
@@ -1448,6 +1450,8 @@ export class NativeSurface {
       readonly hasDeferredExtended?: boolean;
       readonly hasDeferredCoat?: boolean;
       readonly hasDeferredTranslucency?: boolean;
+      readonly incidentTransport?:boolean;
+      readonly primaryVisibility?:boolean;
     }>
   ): Promise<void> {
     const queue = PipelineCompilationQueue.forDevice(this.device);
@@ -1595,6 +1599,8 @@ export class NativeSurface {
       readonly hasDeferredExtended?: boolean;
       readonly hasDeferredCoat?: boolean;
       readonly hasDeferredTranslucency?: boolean;
+      readonly incidentTransport?:boolean;
+      readonly primaryVisibility?:boolean;
     }>
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
@@ -1604,6 +1610,9 @@ export class NativeSurface {
           {
             ...profile,
             sunShadows: profile.physicalSun && sunShadows,
+            incidentTransport:deferredFlags?.incidentTransport===true,
+            primaryVisibility:deferredFlags?.primaryVisibility===true,
+            localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,
             ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.hasDeferredCoat } : {}),
             ...(deferredFlags?.hasDeferredTranslucency !== undefined
               ? { hasTranslucency: deferredFlags.hasDeferredExtended !== false && deferredFlags.hasDeferredTranslucency }
@@ -3692,6 +3701,8 @@ export class NativeSurface {
       };
       const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
+        incidentIrradiance:resolve?.incidentIrradiance,
+        primaryVisibility:resolve?.primaryVisibility,
         width: state.width,
         height: state.height,
         settings: state.settings,

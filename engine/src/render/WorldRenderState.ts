@@ -1,3 +1,5 @@
+import type { PrimaryVisibilityPass } from "./transport/PrimaryVisibilityPass.js";
+import type { IncidentTransportPass } from "./transport/IncidentTransportPass.js";
 import type { WorldSceneQuery } from "./WorldSceneQuery.js";
 import type { PhysicalEnvironmentRuntime } from "./environment/PhysicalEnvironmentRuntime.js";
 import type { UnifiedShadowSystem } from "./shadows/UnifiedShadowSystem.js";
@@ -11,6 +13,8 @@ export class WorldRenderState {
   readonly identity = nextWorldState++;
   /** World-owned geometry/material query; actual requested visibility or surface support only. */
   worldQuery: WorldSceneQuery | null = null;
+  incident:IncidentTransportPass|null=null;
+  primaryVisibility:PrimaryVisibilityPass|null=null;
   /** Shadow IDs/plan belong to this scene, never whichever scene rendered last. */
   readonly localVsmDirector = new LocalVsmDirector();
   casterRevision = 0;
@@ -31,6 +35,8 @@ export class WorldRenderState {
   destroy(): void {
     this.worldQuery?.retire(this.lastFence);
     this.worldQuery = null;
+    this.incident?.retire();this.incident=null;
+    this.primaryVisibility?.destroy();this.primaryVisibility=null;
     this.unifiedShadows?.destroy();
     this.unifiedShadows = null;
     this.physical?.destroy();

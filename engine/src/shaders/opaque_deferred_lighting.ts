@@ -142,6 +142,9 @@ export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
 /** Card H/M7 sparse dual-sharp clearcoat base pool + packed sky_frac binding inside Group 0 (only when reflections != off). */
 /** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass (disjoint from refl_secondary=17). */
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
+export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
+export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
+export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
 export const OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING = 21;
 /** Wave 4.8D per-8x8-tile local-light active mask binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -322,7 +325,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${profile.primaryVisibility?`\n@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING}) var<storage,read_write> primary_visibility_requests:array<vec4u>;`:""}${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
 
 // Group 1: Local lighting (read-only lighting_directory -> Turing L1 RO cache) and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -446,6 +449,12 @@ ${
   let local_direct = local_sample.rgb * local_sample.a;
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
+  ${profile.primaryVisibility?`let selected=native_primary_visibility_demand;
+  let primary_index=pixel.y*dims.x+pixel.x;
+  if selected.valid==1u {
+    let weighted=(selected.diffuse+selected.specular)*local_sample.a*pre_exp;
+    primary_visibility_requests[primary_index]=vec4u(selected.tuple+1u,bitcast<vec3u>(weighted));
+  } else if selected.valid==2u {primary_visibility_requests[primary_index]=vec4u(0xffffffffu,0u,0u,0u);}`:""}
   textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), ${profile.localShadows ? "select(0.0,-1.0,native_local_visibility_pending)" : "0.0"}));${
     terms
       ? `
@@ -3565,7 +3574,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-/** Direct solar and authored analytical environment evaluation. World indirect transport has no implementation here. */
+/** Direct solar and environment evaluation; actual directional incident irradiance replaces diffuse sky when requested. */
 export function opaqueDeferredEnvironmentWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
   useF16 = false,
@@ -3761,6 +3770,8 @@ ${
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
+${profile.incidentTransport?`@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_irradiance: texture_2d<f32>;`:""}
+${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
 
 ${fastSplit || extSplit ? "const CLOSURE_WAVE_SPILL: bool = false;" : "override CLOSURE_WAVE_SPILL: bool = false;"}${
@@ -4309,6 +4320,7 @@ fn main(
   // Load RT3 locally inside rare ext branches so 4-VGPR rt3 + 6-VGPR diffuse/f0 never overlap Phases 1..3.
   var direct = vec3f(0.0);
   var local_visibility_complete=true;
+  var incident_complete=true;
   ${
     hasDebugView
       ? `var dbg_emit = vec3f(0.0);
@@ -4348,7 +4360,9 @@ fn main(
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
       let local_product=textureLoad(local_direct_in,vec2i(pixel),0);
       local_visibility_complete=local_product.a>=0.0;
-      let local_rad = local_product.rgb * inv_pre_exp;
+      ${profile.primaryVisibility?`let vis_result=primary_visibility_result[pixel.y*dims.x+pixel.x];
+      local_visibility_complete=vis_result.x==0u;
+      let local_rad=(local_product.rgb+select(vec3f(0.0),bitcast<vec3f>(vis_result.yzw),local_visibility_complete))*inv_pre_exp;`:`let local_rad = local_product.rgb * inv_pre_exp;`}
       direct += local_rad;${hasDebugView ? " dbg_local = max(local_rad, vec3f(0.0));" : ""}${T(`
       t_local = direct - t_emit;
       if (all(textureDimensions(local_terms_in) == dims)) {
@@ -4756,8 +4770,14 @@ fn main(
     }`
         : ""
     }
-    let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-    let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
+    ${profile.incidentTransport?`let incident_sample=textureLoad(current_irradiance,vec2i(pixel),0);
+    // The physical incoming sample already contains geometric visibility.
+    // Do not multiply macro screen AO again or retain unoccluded sky diffuse.
+    // A directional EON receiver needs more than a scalar irradiance integral.
+    incident_complete=all(mat_diffuse==vec3f(0.0))||(incident_sample.a>0.0&&cached_eon_rough<=1.0e-4);
+    let irradiance=incident_sample.rgb;
+    let diffuse_ao=native_diffuse_multi_bounce(mat_occ,mat_diffuse);`:`let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
+    let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);`}
     diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
     ${
       fastSplit
@@ -4868,7 +4888,8 @@ fn main(
         let e_fz_p2 = openpbr_fuzz_directional_albedo(n_dot_v, fr_p2);
         let fz_max_p2 = max(fc_p2.r, max(fc_p2.g, fc_p2.b));
         fuzz_atten_p3 = clamp(1.0 - fw_p2 * fz_max_p2 * e_fz_p2, 0.0, 1.0);
-        let fuzz_irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI;
+        ${profile.incidentTransport?"incident_complete=false;":""}
+      let fuzz_irr_env = ${profile.incidentTransport?"textureLoad(current_irradiance,vec2i(pixel),0).rgb":"sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u)"} * RECIPROCAL_PI;
         let fuzz_env_rad = ${"fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2)"};
         fuzz_ibl_p2 = fc_p2 * (fw_p2 * e_fz_p2) * fuzz_env_rad;
       }
@@ -4981,7 +5002,7 @@ fn main(
   var color = direct + env;
   // An unresolved local visibility result must not be accumulated as current.
   {
-    let final_reactive=select(1.0,0.0,local_visibility_complete);
+    let final_reactive=select(1.0,0.0,local_visibility_complete&&incident_complete);
     let motion_valid = (seed_meta & 1u) != 0u;
     let cov_code = (seed_meta >> 1u) & 3u;
     let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
@@ -5092,6 +5113,10 @@ fn main(
       : ""
   }
   var output_radiance = max(eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w, vec3f(0.0));
+  // A required estimate without actual supported samples is not black, sky,
+  // nor a complete physical pixel. Explicit visible invalid marker until its
+  // real adaptive/high-frequency solve exists; never accumulated as history.
+  if !local_visibility_complete || !incident_complete {output_radiance=vec3f(1.0,0.0,1.0);}
   ${
     profile.physicalSun && hasDebugView
       ? `if (vsm_debug_active) {
@@ -5211,7 +5236,7 @@ fn main(
   }`
       : ""
   }
-${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_sun_diff, t_sun_spec, t_env_diff, t_env_spec, select(0.0,1.0,local_visibility_complete));
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_sun_diff, t_sun_spec, t_env_diff, t_env_spec, select(0.0,1.0,local_visibility_complete&&incident_complete));
 `)}  // Display HDR is not an incident-lighting cache. Alpha retains opaque coverage.
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
   ${fastSplit ? "}" : ""}

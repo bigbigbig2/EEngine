@@ -1,3 +1,5 @@
+import { PrimaryVisibilityPass } from "../transport/PrimaryVisibilityPass.js";
+import { IncidentTransportPass } from "../transport/IncidentTransportPass.js";
 import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
@@ -381,10 +383,7 @@ export class Renderer {
       sunAboveHorizon &&
       this._shadowVisibilityEnabled &&
       world.unifiedShadows !== null;
-    const localShadowsReady =
-      native.hasLit &&
-      this._vsmSettings.localShadowsEnabled &&
-      world.unifiedShadows !== null;
+    const localShadowsReady=native.hasOpaqueLit&&this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled;
     const policy = frameTemporalPolicy({
       internalWidth: state.width,
       internalHeight: state.height,
@@ -470,7 +469,7 @@ export class Renderer {
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
     // Decoupled from `${state.width}x${state.height}` and native-vs-upscale policy so renderScale switches hit O(1) cache.
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${fogRgbExtinction}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${temporalPipelinesActive}/${this.bloom_enabled}/${this._lensFlareSettings.enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `incident-${Number(this._globalIlluminationSettings.enabled)}/cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${fogRgbExtinction}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${temporalPipelinesActive}/${this.bloom_enabled}/${this._lensFlareSettings.enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -528,7 +527,9 @@ export class Renderer {
           {
             hasDeferredExtended: native.hasDeferredExtended,
             hasDeferredCoat: native.hasDeferredCoat,
-            hasDeferredTranslucency: native.hasDeferredTranslucency
+            hasDeferredTranslucency: native.hasDeferredTranslucency,
+            incidentTransport:this._globalIlluminationSettings.enabled&&native.hasOpaqueLit,
+            primaryVisibility:localLightDemand.localShadowCasters
           }
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
@@ -763,7 +764,7 @@ export class Renderer {
     const facts = sceneLightFacts(scene.lights);
     return {
       ...facts,
-      localShadowCasters: localShadowsAllowed && facts.localShadowCasters,
+      localShadowCasters: localShadowsAllowed && (facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources),
       hasShadowedSpotCoverageRisk: this._shadowVisibilityEnabled && this._vsmSettings.localShadowsEnabled && facts.hasShadowedSpotCoverageRisk,
       authoredSourceShadowsRequired: this._shadowVisibilityEnabled && facts.authoredSourceShadowsRequired
     };
@@ -3661,7 +3662,6 @@ export class Renderer {
    * physics may enter the frame as an implicit visible/sky/zero result. */
   transportAvailability(scene?: Scene): Readonly<{complete:boolean;missing:readonly string[];pending:readonly string[]}> {
     const missing:string[]=[],pending:string[]=[];
-    if(this._globalIlluminationSettings.enabled)missing.push("indirect diffuse / shared directional incident radiance");
     if(this._screenSpaceReflectionsSettings.enabled)missing.push("directional reflection");
     if(scene){
       const runtime=this._graphics?.render_world_if_created?.runtime(scene);
@@ -3689,7 +3689,6 @@ export class Renderer {
         rawCaster;
       const solarShadow=scene.physical_environment.solarEnabled&&scene.physical_environment.sunDirectionWorld[1]!>-.15;
       if(this._shadowVisibilityEnabled&&hasLit){
-        if(facts.hasShadowedDirectionalSources)missing.push("authored directional light visibility");
         if(hasLitForward&&(facts.localSourceShadowCasters||solarShadow))missing.push("transparent receiver geometric light visibility");
         if(transparentCasters&&(solarShadow||facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources))
           missing.push("transparent-caster visibility / spectral transmission");
@@ -3700,6 +3699,11 @@ export class Renderer {
       if(!native&&(scene.instanceCount||scene.hasModelInstances||scene.sources.length))pending.push("current scene material publication");
       const activeQuery=this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
       if(activeQuery?.demand.visibility&&(!activeQuery.inlineReady||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
+      if(this._globalIlluminationSettings.enabled&&native?.hasOpaqueLit){
+        if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
+        if(scene.physical_environment.weather.snapshot().enabled)missing.push("incident source cloud-modulated direct radiance");
+        if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
+      }
     }
     const debug=this._render_debug_view;
     if(/(?:ssr|sssr|reflection|^gi-|refract|caustic)/i.test(String(debug))&&debug!==RenderDebugViewValue.None)
@@ -4588,8 +4592,7 @@ export class Renderer {
       this._lastLocalVsmPlan=prepared.plan;
       if(material.hasLit||mediaEnabled||scene.physical_environment.source==="authored"){
         environment.lights.update(command,prepared.shadowIdsChanged,scene.physical_environment.source==="authored");
-        if(this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&environment.lights.hasUnmappedShadowedLocalSources)
-          throw new Error("EEngine transport unavailable: exact visibility is required by "+environment.lights.unmappedShadowedLocalIds.length+" actual local light sources outside the raster atlas support");
+
       }
       const needWind=material.hasWindAnimated||(scene.groundCoverSurface!==null&&scene.groundCoverLayers.some(l=>l.enabled));
       group.windOwner=needWind?this._graphics.windFieldForScene(scene):null;
@@ -4600,7 +4603,13 @@ export class Renderer {
       // Geometry residency for these consumers is an exact per-segment fact.
       const mediumGeometry=world.physical!==null&&fogActive&&scene.volumetrics.heightFog.shadows&&
         (scene.physical_environment.solarEnabled||scene.volumetrics.heightFog.localLighting&&facts.localSourceShadowCasters);
-      const demand:WorldSceneQueryDemand={visibility:mediumGeometry,surface:false,standalone:false,materials:mediumGeometry?"coverage":"none"};
+      const primaryVisibilityWanted=material.hasOpaqueLit&&this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&
+        (facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources);
+      const incidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
+        runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
+      // Standalone sparse closest-surface transport does not ask for an inline
+      // shadow layout merely because its own finite connections use geometry.
+      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||incidentWanted,surface:false,standalone:incidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
       let query:WorldSceneQuerySnapshot|null=null;
       if(hasActiveWorldSceneQueryConsumer(demand)){
         const products=this._publications.get(scene)?.products??[];
@@ -4617,12 +4626,30 @@ export class Renderer {
           })
         );
       }
+      let primaryReady=!primaryVisibilityWanted;
+      if((primaryVisibilityWanted||incidentWanted)&&query){
+        if(query.hasTransparentCasters)throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
+        world.primaryVisibility??=new PrimaryVisibilityPass(this.device);
+        if(primaryVisibilityWanted)primaryReady=world.primaryVisibility.prepare(query);
+      }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}
+      let incidentReady=!incidentWanted;
+      if(incidentWanted&&query){
+        world.incident??=new IncidentTransportPass(this.device,this._graphics.resource_accounting,this._graphics.vram_governor,world.primaryVisibility!);
+        // World owner owns one scratch sized for largest actual View. Each
+        // graph consumes its directional result before the next reuse.
+        const width=Math.max(...group.observations.map(o=>o.state.width));
+        const height=Math.max(...group.observations.map(o=>o.state.height));
+        const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
+        if(failure)throw new Error("Native incident material publication unavailable: "+failure);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical");
+        if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
+      }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({
         frameIndex:this._frame_count,
-        runtime,lights:environment.lights,query,lightRevision:environment.lights.publicationRevision,
+        runtime,lights:environment.lights,query,incident:incidentWanted&&incidentReady?world.incident:null,primaryVisibility:primaryVisibilityWanted&&primaryReady?world.primaryVisibility:null,lightRevision:environment.lights.publicationRevision,
         materialIdentity:material.identity,materialRevision:material.revision
       });
-      return !hasActiveWorldSceneQueryConsumer(demand)||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedGeometry||query.coverageMaterials!==null));
+      return incidentReady&&primaryReady&&(!mediumGeometry||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedShadowCasters||query.coverageMaterials!==null)));
     }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}
   }
 
@@ -5581,6 +5608,7 @@ export class Renderer {
         clouds: cloudsEnabled,
         fog: fogEnabled,
         sharedShadowVolume:Boolean(world.physical!==null&&fogFrame?.froxelEnabled&&fogFrame.snapshot.height.shadows&&scene.physical_environment.solarEnabled),
+        incidentTransport:hasResidentSurface&&worldTransport.incident!==null,
         fogRgbExtinction:fogFrame?.rgbExtinction===true,
         precipitationOcclusion: precipitationOcclusionEnabled,
         precipitation: precipitationEnabled,

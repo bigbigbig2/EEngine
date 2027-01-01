@@ -14,6 +14,8 @@ export type WorldTransportFrame = Readonly<{
   runtime:GpuRenderWorldRuntime;
   lights:GPULightCollection;
   query:WorldSceneQuerySnapshot|null;
+  incident:import("./IncidentTransportPass.js").IncidentTransportPass|null;
+  primaryVisibility:import("./PrimaryVisibilityPass.js").PrimaryVisibilityPass|null;
   lightRevision:number;
   materialIdentity:number;
   materialRevision:number;
@@ -21,7 +23,7 @@ export type WorldTransportFrame = Readonly<{
 
 /** Each view consumes the common world product and produces its actual shared
  * direct lighting directory/work and view environment. Directional incident
- * radiance does not exist yet; no placeholder texture or fallback result. */
+ * is produced from current real receiver demands by the shared scene owner. */
 export type SceneTransportFrame = Readonly<{
   world:WorldTransportFrame;
   localLightWork: LocalLightWorkFrame | null;
