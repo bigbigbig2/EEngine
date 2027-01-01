@@ -4,6 +4,7 @@ import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js"
 import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL } from "./incident_source_math.js";
 import { INCIDENT_HEMISPHERE_TRANSFER_WGSL,INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./incident_hemisphere_transfer.js";
+import { PRIMARY_INCIDENT_DISPLAY_WGSL } from "./primary_incident_display.js";
 import { PRIMARY_PROBE_RECORD_WGSL,PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 
 /**
@@ -16,7 +17,7 @@ import { PRIMARY_PROBE_RECORD_WGSL,PRIMARY_PROBE_MAP_WGSL } from "./primary_inci
  * Uniform 32 B: width, height, actual probe capacity, sequence/history; camera xyz and current frame bits.
  * Bindings: b0 params; b1 current 48 B probes; b2 current adaptive subcells
  * (base*4+sub, index+1); b3 current header; b4 unfiltered 272 B field+four samples;
- * b5 distinct filtered output 272 B field+four samples. Dispatch indirect actual
+ * b5 distinct filtered output 112 B record+one actual sample. Dispatch indirect actual
  * header[7] extent, ceil(extent/64) workgroups. Output may reuse the
  * previous field bank only *after* every current history read finishes.
  * Only b4 is an independent estimator; b5 must never feed recurrence.
@@ -25,6 +26,7 @@ export const PRIMARY_PROBE_SPATIAL_SETTINGS_BYTES=32;
 export const PRIMARY_PROBE_SPATIAL_WGSL=/* wgsl */`
 ${PRIMARY_PROBE_RECORD_WGSL}${PRIMARY_PROBE_MAP_WGSL}
 ${WORLD_INCIDENT_FIELD_WGSL}
+${PRIMARY_INCIDENT_DISPLAY_WGSL}
 ${INCIDENT_BRDF_CONSTANTS_WGSL}
 struct GpuPrimitiveTypeTable{direction:vec3f,color:vec3f,radius:f32,distance:f32}
 ${LIGHTING_BRDF_TYPES_WGSL}
@@ -38,7 +40,7 @@ struct ProbeSpatialParams{dims:vec4u,camera:vec4f}
 @group(0) @binding(2) var<storage,read> subcellMap:array<vec4u>;
 @group(0) @binding(3) var<storage,read> header:array<u32>;
 @group(0) @binding(4) var<storage,read> source:array<ViewIncidentField>;
-@group(0) @binding(5) var<storage,read_write> display:array<ViewIncidentField>;
+@group(0) @binding(5) var<storage,read_write> display:array<PrimaryIncidentDisplay>;
 @group(0) @binding(6) var deferred_rt0:texture_2d<f32>;
 @group(0) @binding(7) var deferred_rt1:texture_2d<f32>;
 @group(0) @binding(8) var deferred_rt2:texture_2d<u32>;
@@ -94,8 +96,8 @@ fn ps_geometry(a:PrimaryProbeRecord,b:PrimaryProbeRecord)->f32{
 fn ps_count(f:WorldIncidentField)->f32{return clamp(f.coeff[0].w,0.0,32.0);}
 // Display-only actual history confidence controls the existing geometric TAA
 // correspondence. It never changes the physical completion/debt receipt.
-fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->ViewIncidentField{
- var out=f;
+fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->PrimaryIncidentDisplay{
+ var status=f.field.coeff[1].w;
  let n=select(0.0,ps_count(f.field),centerValid&&(p.dims.w&1u)!=0u);
  var projection:IncidentHemisphereTransferResult;
  var material:StandardMaterial;var geometry:SurfaceGeometry;var specValid=false;
@@ -169,21 +171,14 @@ fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->ViewIn
  }
  if !iht_finite(specular){specular=vec3f(0.0);allSamplesKnown=false;}
  if !iht_finite(diffuse){diffuse=vec3f(0.0);allSamplesKnown=false;}
- if !allSamplesKnown&&valid{out.field.coeff[1].w=2.0;}
- // Display-only ABI: complete representative response then actual chosen
- // Krep. Every other RGB is zero; no raw SH can be mistaken for a kernel.
- for(var j=0u;j<9u;j++){out.field.coeff[j]=vec4f(vec3f(0.0),out.field.coeff[j].w);}
- out.field.coeff[0]=vec4f(specular,out.field.coeff[0].w);
- out.field.coeff[1]=vec4f(diffuse,out.field.coeff[1].w);
- out.field.coeff[2]=vec4f(selectedSpec,r.positionRadius.x);
- out.field.coeff[3]=vec4f(selectedDiffuse,0.0,0.0,r.positionRadius.y);
- out.field.coeff[4].w=r.positionRadius.z;out.field.coeff[5].w=r.positionRadius.w;
- out.field.coeff[6].w=f32(normalBits);
- out.field.coeff[7].w=select(0.0,f32(r.identity.w),ps_probe_valid(r)&&r.identity.w<=16777216u);
- out.field.coeff[8].w=n/(1.0+n);
- var cleared:array<IncidentAngularSample,4>;
- out.samples=cleared;out.samples[0]=selected;
- return out;
+ if !allSamplesKnown&&valid{status=2.0;}
+ // Compact display carries the identical representative responses and one
+ // selected physical draw. No raw moments or unused probability strata.
+ let slot=select(0u,r.identity.w,ps_probe_valid(r)&&r.identity.w<=16777216u);
+ return PrimaryIncidentDisplay(
+  vec4f(specular,f.field.coeff[0].w),vec4f(diffuse,status),
+  vec4f(selectedSpec,selectedDiffuse),r.positionRadius,
+  vec4u(normalBits,slot,bitcast<u32>(n/(1.0+n)),0u),selected);
 }
 fn ps_confidence(f:WorldIncidentField)->f32{
  return sqrt(ps_count(f));

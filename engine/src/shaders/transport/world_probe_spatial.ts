@@ -43,10 +43,37 @@ export function worldProbeSpatialBindingsWgsl(group:number,firstBinding:number):
 fn wp_probe_count()->u32{return select(0u,min(spatial[3],arrayLength(&probeStates)),spatial[8]==1u);}
 fn wp_grid_coord(i:u32)->vec3u{return wp_coord(i,vec3u(spatial[0],spatial[1],spatial[2]));}
 fn wp_state(i:u32)->WorldProbeState{return probeStates[i];}
-fn wp_occlusion(cell:vec3u,corner:u32)->f32{
+struct WorldProbeVisibilityBlock{base:vec3u,upper:vec3u,fraction:vec3f,packed:array<u32,8>}
+fn wp_visibility_block(q:vec3f)->WorldProbeVisibilityBlock{
  let dims=vec3u(spatial[9],spatial[10],spatial[11]);
- if any(cell>=dims)||corner>=8u{return 0.0;}
- return f32((spatial[32u+wp_index(cell,dims)]>>(corner*4u))&15u)/15.0;
+ let pos=clamp(q*8.0-0.5,vec3f(0.0),vec3f(dims-1u));
+ let base=vec3u(floor(pos));let hi=min(dims-1u,base+1u);
+ var out:WorldProbeVisibilityBlock;out.base=base;out.upper=hi;out.fraction=fract(pos);
+ for(var k=0u;k<8u;k++){
+  let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
+  let cell=select(base,hi,corner!=vec3u(0u));
+  out.packed[k]=spatial[32u+wp_index(cell,dims)];
+ }
+ return out;
+}
+// Actual global parity and cell-centre trilinear lookup. The same eight
+// packed words carry all eight physical corner probe channels; load them
+// ONCE at the receiver. Clamping to each probe's own one-cell support is
+// exactly a redistribution of its edge interpolation weights.
+fn wp_occlusion_sample(block:WorldProbeVisibilityBlock,probe:vec3u)->f32{
+ let low=max(vec3i(0),vec3i(probe*8u)-vec3i(8));
+ let dims=vec3u(spatial[9],spatial[10],spatial[11]);
+ let high=min(vec3i(dims)-1,vec3i(probe*8u)+vec3i(7));
+ let below=vec3i(block.base)<low;let above=vec3i(block.upper)>high;
+ let f=select(select(block.fraction,vec3f(1.0),below),vec3f(0.0),above);
+ let parity=(probe.x&1u)+2u*(probe.y&1u)+4u*(probe.z&1u);
+ var value=0.0;
+ for(var k=0u;k<8u;k++){
+  let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
+  let a=select(vec3f(1.0)-f,f,corner!=vec3u(0u));
+  value+=a.x*a.y*a.z*f32((block.packed[k]>>(4u*parity))&15u)/15.0;
+ }
+ return value;
 }
 fn worldProbeInfluence(point:vec3f,normal:vec3f)->WorldProbeInfluence{
  var out:WorldProbeInfluence;
@@ -55,7 +82,7 @@ fn worldProbeInfluence(point:vec3f,normal:vec3f)->WorldProbeInfluence{
  let spacing=bitcast<f32>(spatial[7]);let d=vec3u(spatial[0],spatial[1],spatial[2]);
  let q=(point-origin)/spacing;
  if !all(abs(q)<vec3f(3.402823466e38))||any(q<vec3f(0.0))||any(q>=vec3f(d-1u)){return out;}
- let b=vec3u(floor(q));let a=fract(q);let cell=vec3u(floor(q*8.0));
+ let b=vec3u(floor(q));let a=fract(q);let block=wp_visibility_block(q);
  for(var k=0u;k<8u;k++){
   let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
   let i=wp_index(b+corner,d);out.index[k]=i;
@@ -63,7 +90,7 @@ fn worldProbeInfluence(point:vec3f,normal:vec3f)->WorldProbeInfluence{
   let delta=probeStates[i].position.xyz-point;let ds=dot(delta,delta);
   let n=select(1.0,max(0.0,dot(normal,delta*inverseSqrt(max(ds,1e-20)))),ds>1e-10);
   let tri=select(vec3f(1.0)-a,a,corner!=vec3u(0u));
-  out.weight[k]=tri.x*tri.y*tri.z*n*wp_occlusion(cell,k);
+  out.weight[k]=tri.x*tri.y*tri.z*n*wp_occlusion_sample(block,b+corner);
  }
  return out;
 }
@@ -235,10 +262,20 @@ fn wp_bounds(i:u32)->mat2x3f{
  for(var at=lane;at<total;at+=64u){let cell=vec3u(l)+wp_coord(at,n);atomicOr(&occ[wp_index(cell,dim)],WP_UNKNOWN);}
 }
 fn wp_read_occ(c:vec3i,d:vec3u)->u32{
- if any(c<vec3i(0))||any(c>=vec3i(d)){return WP_UNKNOWN;}
+ // Actual active scene AABBs, including unknown geometry, are enclosed.
+ // Exterior neighbour cells do not block a boundary anchor; this is
+ // not a physical sky-escape result.
+ if any(c<vec3i(0))||any(c>=vec3i(d)){return 0u;}
  let i=wp_index(vec3u(c),d);return staticOcc[i]|dynamicOcc[i];
 }
 var<workgroup> wave:array<f32,4096>;
+fn wp_wave_index(rel:vec3i)->u32{
+ if any(rel<vec3i(-8))||any(rel>vec3i(7)){return 0xffffffffu;}
+ let bit=select(vec3u(0u),vec3u(1u),rel>=vec3i(0));let a=vec3u(select(-rel-1,rel,rel>=vec3i(0)));
+ let oct=bit.x+2u*bit.y+4u*bit.z;
+ return oct*512u+a.x+8u*(a.y+8u*a.z);
+}
+fn wp_wave_read(rel:vec3i)->f32{let at=wp_wave_index(rel);if at==0xffffffffu{return 0.0;}return wave[at];}
 @compute @workgroup_size(64)fn sweep(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
  let i=group.x;let d=max(wp_dims(),vec3u(1));let fine=wp_fine_dims();let spacing=wp_spacing();
  let valid=atomicLoad(&grid[8])==1u&&i<atomicLoad(&grid[3])&&i<arrayLength(&states);
@@ -253,7 +290,7 @@ var<workgroup> wave:array<f32,4096>;
  var freeMask=0u;
  for(var k=0u;k<8u;k++){
   let off=vec3i(i32(k&1u),i32((k>>1u)&1u),i32((k>>2u)&1u))-1;let cc=center+off;
-  if all(cc>=vec3i(0))&&all(cc<vec3i(fine))&&wp_read_occ(cc,fine)==0u{freeMask|=1u<<k;}
+  if wp_read_occ(cc,fine)==0u{freeMask|=1u<<k;}
  }
  let anchorFree=freeMask!=0u;
  var actualPos=pos;var connected=freeMask;
@@ -268,35 +305,87 @@ var<workgroup> wave:array<f32,4096>;
  }
  if lane==0u{states[i]=WorldProbeState(vec4f(actualPos,select(0.0,1.0,anchorFree)),vec4u(select(0u,cfg.words.w>>1u,anchorFree),atomicLoad(&grid[13]),0u,0u));}
  let x=lane%8u;let y=lane/8u;
+ // Actual Godot SDFGI MODE_OCCLUSION major-axis predecessor solution.
+ // At a Cartesian plane, advance the major axis before reading across
+ // the plane. Every such read belongs to the previous wave step.
  for(var step=0u;step<22u;step++){
-  if step>=x+y&&step-x-y<8u {
-   let z=step-x-y;
+  if step>=x+y&&step-x-y<8u{
+   let z=step-x-y;let proc=vec3u(x,y,z);
    for(var oct=0u;oct<8u;oct++){
     let bits=vec3i(i32(oct&1u),i32((oct>>1u)&1u),i32((oct>>2u)&1u));
-    let coord=center+vec3i(i32(x),i32(y),i32(z))*(bits*2-1)-(vec3i(1)-bits);
-    let local=oct*512u+x+8u*(y+8u*z);
+    let direction=bits*2-1;let rel=vec3i(proc)*direction-(vec3i(1)-bits);
+    let at=oct*512u+x+8u*(y+8u*z);let facing=wp_read_occ(center+rel,fine);
     var inbound=select(0.0,1.0,(connected&(1u<<oct))!=0u);
     if step>0u{
+     var major:u32;
+     if proc.x<proc.y{major=select(2u,1u,proc.z<proc.y);}else{major=select(2u,0u,proc.z<proc.x);}
      var sum=0.0;var count=0.0;
-     if x>0u{sum+=max(0.0,wave[local-1u]);count+=1.0;}
-     if y>0u{sum+=max(0.0,wave[local-8u]);count+=1.0;}
-     if z>0u{sum+=max(0.0,wave[local-64u]);count+=1.0;}
+     for(var axis=0u;axis<3u;axis++){
+      var prev=rel;prev[axis]-=direction[axis];
+      if proc[axis]==0u{prev[major]-=direction[major];}
+      if wp_wave_index(prev)==0xffffffffu{continue;}
+      if wp_read_occ(center+prev,fine)==0u{sum+=wp_wave_read(prev);count+=1.0;}
+      else if proc[axis]!=0u{count+=1.0;}
+     }
      inbound=sum/max(1.0,count);
     }
-    let facing=wp_read_occ(coord,fine);wave[local]=select(inbound,0.0,facing!=0u);
-    var visible=wave[local];
-    if facing!=0u&&(facing&WP_UNKNOWN)==0u {
-     let face=(1u<<select(0u,3u,bits.x>0))|(1u<<select(1u,4u,bits.y>0))|(1u<<select(2u,5u,bits.z>0));
-     if (facing&face)!=0u{visible=inbound;}
-    }
-    if all(coord>=vec3i(0))&&all(coord<vec3i(fine)){
-     let at=32u+wp_index(vec3u(coord),fine);let shift=(oct^7u)*4u;
-     let value=u32(floor(clamp(visible,0.0,1.0)*15.0+1e-5));
-     atomicAnd(&grid[at],~(15u<<shift));atomicOr(&grid[at],value<<shift);
-    }
+    wave[at]=select(inbound,0.0,facing!=0u);
    }
   }
   workgroupBarrier();
+ }
+ let parity=(pc.x&1u)+2u*(pc.y&1u)+4u*(pc.z&1u);
+ let shift=parity*4u;
+ // Godot's physical solid-face reconstruction: only actually free
+ // facing sides/edges/corners contribute to a solid receiver voxel.
+ for(var z=0u;z<8u;z++){
+  let proc=vec3u(x,y,z);
+  for(var oct=0u;oct<8u;oct++){
+   let bits=vec3i(i32(oct&1u),i32((oct>>1u)&1u),i32((oct>>2u)&1u));
+   let direction=bits*2-1;let rel=vec3i(proc)*direction-(vec3i(1)-bits);
+   let coord=center+rel;if any(coord<vec3i(0))||any(coord>=vec3i(fine)){continue;}
+   let facing=wp_read_occ(coord,fine);var visible=wp_wave_read(rel);
+   if facing!=0u{
+    visible=0.0;
+    if (facing&WP_UNKNOWN)==0u{
+     var mask=0u;
+     for(var axis=0u;axis<3u;axis++){
+      let face=1u<<(axis+select(0u,3u,bits[axis]>0));
+      if (facing&face)!=0u{mask|=1u<<axis;}
+     }
+     var sum=0.0;var count=0.0;
+     for(var subset=1u;subset<8u;subset++){
+      if (subset&~mask)!=0u{continue;}
+      var prev=rel;
+      for(var axis=0u;axis<3u;axis++){if (subset&(1u<<axis))!=0u{prev[axis]-=direction[axis];}}
+      if wp_wave_index(prev)!=0xffffffffu&&wp_read_occ(center+prev,fine)==0u{sum+=wp_wave_read(prev);count+=1.0;}
+     }
+     visible=sum/max(1.0,count);
+    }
+   }else{
+    // Preserve actual neighboring surface orientation for free voxels
+    // next to occluders. Unknown coverage is never a visible face.
+    var faces=0.0;var good=0.0;
+    for(var axis=0u;axis<3u;axis++){
+     let d=direction[axis];var next=rel;next[axis]+=d;
+     if wp_wave_index(next)!=0xffffffffu{
+      let near=wp_read_occ(center+next,fine);
+      if near!=0u{faces+=1.0;let face=1u<<(axis+select(0u,3u,d>0));if (near&WP_UNKNOWN)==0u&&(near&face)!=0u{good+=1.0;}}
+     }
+     if proc[axis]==0u{
+      next=rel;next[axis]-=d;
+      if wp_wave_index(next)!=0xffffffffu{
+       let near=wp_read_occ(center+next,fine);
+       if near!=0u{faces+=1.0;let face=1u<<(axis+select(0u,3u,d<0));if (near&WP_UNKNOWN)==0u&&(near&face)!=0u{good+=1.0;}}
+      }
+     }
+    }
+    if faces>0.0{visible*=good/faces;}
+   }
+   let at=32u+wp_index(vec3u(coord),fine);
+   let value=u32(floor(clamp(visible,0.0,1.0)*15.0+0.5));
+   atomicAnd(&grid[at],~(15u<<shift));atomicOr(&grid[at],value<<shift);
+  }
  }
 }
 `;

@@ -82,6 +82,7 @@ import {
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/incident_directional_field.js";
 import { INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
+import { PRIMARY_INCIDENT_DISPLAY_WGSL } from "./transport/primary_incident_display.js";
 import { primaryProbeReconstructWgsl } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
@@ -3679,7 +3680,7 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${OPENPBR_CLOSURE_MATH_WGSL}
-${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
+${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+PRIMARY_INCIDENT_DISPLAY_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
 ${independentSource||profile.incidentTransport?AUTHORED_INDEPENDENT_CLOSURE_WGSL:""}
 ${independentSource?AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL:""}
 ${ENVIRONMENT_BRDF_WGSL}
@@ -3782,7 +3783,7 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
 ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<ViewIncidentField>;
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<PrimaryIncidentDisplay>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
 ${primaryProbeReconstructWgsl(!extSplit)}
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
@@ -4824,7 +4825,7 @@ fn main(
         if key==0u||weight<=0.0{continue;}
         geometricWeight+=weight;if key-1u>=pp_count(){continue;}
         let index=key-1u;
-        let specProbe=primary_probe_coeff(index,0u);let diffuseProbe=primary_probe_coeff(index,1u);
+        let specProbe=primary_probe_specular(index);let diffuseProbe=primary_probe_diffuse(index);
         let count=specProbe.w;
         let lowSpec=specProbe.rgb;let lowDiffuse=diffuseProbe.rgb;
         if !(count>0.0&&count<=16777214.0)||!deferred_finite_vec3(lowSpec)||!deferred_finite_vec3(lowDiffuse){continue;}
@@ -4835,7 +4836,7 @@ fn main(
         let nextWeight=represented+weight;
         let random=incident_sample_rand((pixel.y*dims.x+pixel.x)^incident_sample_hash(shading_view.frame_index)^incident_sample_hash(tap));
         if represented==0.0||random<weight/nextWeight{sampledProbe=index;}
-        represented=nextWeight;temporalSupport+=weight*clamp(primary_probe_coeff(index,8u).w,0.0,1.0);
+        represented=nextWeight;temporalSupport+=weight*clamp(bitcast<f32>(primary_probe_identity(index).z),0.0,1.0);
         if diffuseProbe.w==1.0{completeWeight+=weight;}
         diffuseBaseline+=weight*lowDiffuse;specularBaseline+=weight*lowSpec;
       }
@@ -4852,7 +4853,7 @@ fn main(
         if wants_diffuse&&angular.weightedLi.w==1.0{
           let wi=angular.directionState.xyz;
           let actualCosine=select(0.0,max(dot(normal,wi),0.0),dot(currentNg,wi)>0.0);
-          let representativeCosine=primary_probe_coeff(sampledProbe,3u).x;
+          let representativeCosine=primary_probe_kernel(sampledProbe).w;
           irradiance+=angular.weightedLi.xyz*(actualCosine-representativeCosine);
           if angular.directionState.w!=1.0{incident_complete=false;}
         }else if wants_diffuse{incident_complete=false;}
@@ -4882,7 +4883,7 @@ fn main(
             // high-band kernel remainder. No second light path or duplicate
             // finite reflection history, and no roughness-based omission.
             let physical=incident_base_projected_kernel(m,g,wi);
-            incident_specular+=angular.weightedLi.xyz*(physical-primary_probe_coeff(sampledProbe,2u).rgb);
+            incident_specular+=angular.weightedLi.xyz*(physical-primary_probe_kernel(sampledProbe).rgb);
             if angular.directionState.w!=1.0{incident_complete=false;}
           }else{incident_complete=false;}
           // The residual is intentionally signed until physical composition;

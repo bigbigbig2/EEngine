@@ -2654,7 +2654,7 @@ export class OpaqueDeferredLightingPass {
       ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,resource:{buffer:primaryBuffer}}]:[]),
       ...(frame.incidentSamples?[
         {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
-        {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field,size:frame.incidentSamples.fieldBytes}},
         {binding:OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,resource:createNativeTextureView(frame.incidentSamples.visibility)},
         ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)},
           {binding:OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received!}}]:[])

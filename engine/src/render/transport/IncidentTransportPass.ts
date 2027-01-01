@@ -142,6 +142,7 @@ export interface IncidentDirectionalProduct {
   readonly representativeMap:GPUTexture; // actual tile adaptive indices
   readonly visibility:GPUTexture;
   readonly field:GPUBuffer;
+  readonly fieldBytes:number;
   readonly received?:GPUBuffer;
   readonly opticalMap?:GPUTexture;
 }
@@ -194,6 +195,7 @@ export class IncidentTransportPass {
 
   private readonly source:WorldProbeTransport;
   private currentField:GPUBuffer|null=null;
+  private currentFieldBytes=0;
   private demandSequence=0;
   private opticalDemandCapacity=0;
   private opticalDemandRing:GpuGeometryDemandReadbackRingV1|null=null;
@@ -287,7 +289,7 @@ export class IncidentTransportPass {
   }
   encode(input:IncidentTransportInput):void{
     const {command,snapshot,width,height}=input;
-    this.currentField=null;
+    this.currentField=null;this.currentFieldBytes=0;
     const scratch=this.current,psos=this.readyPrograms,query=snapshot.query,full=snapshot.fullMaterials;
     if(!scratch?.valid||!psos||!query||!full||snapshot.command!==command||!snapshot.standaloneReady||!snapshot.epochsConsistent||!full.materials.secondaryExact)
       throw new Error("Current true optical producer unavailable");
@@ -370,7 +372,7 @@ export class IncidentTransportPass {
       if(!input.primaryGather)throw new Error("Current View primary incident owner unavailable");
       const gathered=input.primaryGather.encode({...sourceInput,representativeMap:input.representativeMap},this.source,resolveDirection);
       if(!gathered)throw new Error("Actual geometry-adaptive primary incident gather unavailable");
-      this.currentField=gathered.field;
+      this.currentField=gathered.field;this.currentFieldBytes=gathered.fieldBytes;
     }
     if(input.opticalMap){
       const o=scratch.optical,optical=psos.optical;
@@ -424,7 +426,7 @@ export class IncidentTransportPass {
     if(!this.currentField)throw new Error("Current world incident product unavailable");
     const received=opticalMap?this.current?.radiance??undefined:undefined;
     if(opticalMap&&!received)throw new Error("Current necessary optical product unavailable");
-    return {representativeMap,visibility,field:this.currentField,...(opticalMap?{opticalMap,received}: {})};
+    return {representativeMap,visibility,field:this.currentField,fieldBytes:this.currentFieldBytes,...(opticalMap?{opticalMap,received}: {})};
   }
   compositeGlass(command:GPUCommandContext,map:GPUTexture,hdr:GPUTexture,response:GPUTexture,preExposure:GPUBuffer):void{
     const s=this.current,glass=this.readyPrograms?.glass;if(!s?.optical||!s.radiance||!glass)throw new Error("No true current optical composite");
@@ -432,7 +434,7 @@ export class IncidentTransportPass {
     pass.setPipeline(glass.composite);pass.setBindGroup(0,this.device.createBindGroup({layout:glass.composite.getBindGroupLayout(0),entries:[{binding:0,resource:createNativeTextureView(map)},{binding:1,resource:{buffer:s.radiance}},{binding:2,resource:{buffer:s.optical.weightParams}},{binding:3,resource:{buffer:preExposure}}]}));pass.draw(3);pass.end();
   }
   retire():void{
-    this.stopped=true;this.source.destroy();this.currentField=null;
+    this.stopped=true;this.source.destroy();this.currentField=null;this.currentFieldBytes=0;
     const current=this.current,opticalRing=this.opticalDemandRing,pathRing=this.pathDemandRing;
     this.current=null;this.opticalDemandRing=null;this.pathDemandRing=null;
     if(current)void current.retire().then(()=>{opticalRing?.destroy();pathRing?.destroy();});else{opticalRing?.destroy();pathRing?.destroy();}

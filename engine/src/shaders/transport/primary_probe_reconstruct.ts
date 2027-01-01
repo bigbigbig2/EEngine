@@ -5,12 +5,11 @@ import { PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
  * existing opaque consumer. No full-resolution probe index texture/pass.
  *
  * Requires current_incident_representative: texture_2d<u32> (8x8 tile,
- * six packed actual hierarchical indices), current_incident_field: array<ViewIncidentField>
+ * six packed actual hierarchical indices), current_incident_field: array<PrimaryIncidentDisplay>
  * (filtered DISPLAY bank), and deferred_unpack_oct8(). The coarse/fine/child indices are real compact
- * anchors, not implicit tile identities. The DISPLAY metadata is deliberately NOT estimator state:
- * w0 valid count, w1 completion, w2..4 world position, w5 measured support
- * radius, w6 numeric oct8x2, w7 numeric physical visibility slot+1, w8
- * temporal support. No full SH record is read by this helper.
+ * anchors, not implicit tile identities. The 112 B output product carries
+ * representative response/count/status, physical position/radius and identity,
+ * temporal support, and one true angular draw. No raw SH is read.
  *
  * Output words: lower 18 bits index+1, upper 14 bits normalized geometric
  * weight; accepted geometric weights sum exactly 16383. An admitted probe
@@ -25,18 +24,17 @@ import { PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 const PRIMARY_PROBE_TILE_CACHE_WGSL=/* wgsl */`
 // Display consumers need only the actual selected draw, not the three
 // other historical estimator draws (only raw bank and spatial pass own).
-struct ProbeDisplayCache{field:WorldIncidentField,sample:IncidentAngularSample}
-var<workgroup> pp_cache:array<ProbeDisplayCache,54>;
+var<workgroup> pp_cache:array<PrimaryIncidentDisplay,54>;
 var<workgroup> pp_origin:vec2i;
 fn primary_probe_prefetch(tile:vec2u,lane:u32){
  let origin=vec2i(tile)-vec2i(1);if lane==0u{pp_origin=origin;}
  if lane<54u{
   let t=lane/6u;let j=lane%6u;let cell=origin+vec2i(i32(t%3u),i32(t/3u));
   let grid=textureDimensions(current_incident_representative);
-  var f:ProbeDisplayCache;
+  var f:PrimaryIncidentDisplay;
   if all(cell>=vec2i(0))&&all(cell<vec2i(grid)){
    let index=primary_probe_map_index(textureLoad(current_incident_representative,cell,0),j);
-   if index>0u&&index-1u<arrayLength(&current_incident_field){f.field=current_incident_field[index-1u].field;f.sample=current_incident_field[index-1u].samples[0];}
+   if index>0u&&index-1u<arrayLength(&current_incident_field){f=current_incident_field[index-1u];}
   }
   pp_cache[lane]=f;
  }
@@ -47,38 +45,42 @@ fn pp_index(tile:vec2u,j:u32)->u32{
  if any(rel<vec2i(0))||any(rel>=vec2i(3)){return 0u;}
  return (u32(rel.y)*3u+u32(rel.x))*6u+j+1u;
 }
-fn primary_probe_coeff(index:u32,j:u32)->vec4f{return pp_cache[index].field.coeff[j];}
+fn primary_probe_specular(index:u32)->vec4f{return pp_cache[index].specularCount;}
+fn primary_probe_diffuse(index:u32)->vec4f{return pp_cache[index].diffuseStatus;}
+fn primary_probe_kernel(index:u32)->vec4f{return pp_cache[index].representativeKernel;}
+fn primary_probe_position(index:u32)->vec4f{return pp_cache[index].positionRadius;}
+fn primary_probe_identity(index:u32)->vec4u{return pp_cache[index].identityTemporal;}
 fn primary_probe_sample(index:u32)->IncidentAngularSample{return pp_cache[index].sample;}
 fn pp_count()->u32{return 54u;}
 `;
 const PRIMARY_PROBE_DIRECT_WGSL=/* wgsl */ `
-fn primary_probe_coeff(index:u32,j:u32)->vec4f{return current_incident_field[index].field.coeff[j];}
-fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].samples[0];}
+fn primary_probe_specular(index:u32)->vec4f{return current_incident_field[index].specularCount;}
+fn primary_probe_diffuse(index:u32)->vec4f{return current_incident_field[index].diffuseStatus;}
+fn primary_probe_kernel(index:u32)->vec4f{return current_incident_field[index].representativeKernel;}
+fn primary_probe_position(index:u32)->vec4f{return current_incident_field[index].positionRadius;}
+fn primary_probe_identity(index:u32)->vec4u{return current_incident_field[index].identityTemporal;}
+fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].sample;}
 fn pp_count()->u32{return arrayLength(&current_incident_field);}
 `;
 export function primaryProbeReconstructWgsl(shared=false):string{return PRIMARY_PROBE_MAP_WGSL+(shared?PRIMARY_PROBE_TILE_CACHE_WGSL:PRIMARY_PROBE_DIRECT_WGSL)+/* wgsl */`
 struct PrimaryProbeTap{
  index:u32,
  support:f32,
- available:bool,
 }
-fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0,false);}
+fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0);}
 // Scalar component loads only: no aggregate WorldIncidentField load or SH
 // arithmetic in the geometric support test; display taps are preintegrated.
 fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32,spacing:f32)->PrimaryProbeTap{
  if index==0u||index>0x3ffffu||index-1u>=pp_count(){return pp_reconstruct_empty();}
  let i=index-1u;
- let key=primary_probe_coeff(i,7u).w;
- if !(key>=1.0&&key<=16777216.0)||u32(key)!=slot{return pp_reconstruct_empty();}
- let oct=primary_probe_coeff(i,6u).w;
- if !(oct>=0.0&&oct<=65535.0){return pp_reconstruct_empty();}
- let pn=deferred_unpack_oct8(u32(oct));
+ let identity=primary_probe_identity(i);
+ if identity.y==0u||identity.y>16777216u||identity.y!=slot||identity.x>65535u{return pp_reconstruct_empty();}
+ let pn=deferred_unpack_oct8(identity.x);
  let normal=dot(ng,pn);
  if normal<0.97{return pp_reconstruct_empty();}
- let radius=primary_probe_coeff(i,5u).w;
+ let position=primary_probe_position(i);let radius=position.w;
  if !(radius>0.0&&radius<3.402823466e38){return pp_reconstruct_empty();}
- let point=vec3f(primary_probe_coeff(i,2u).w,
-  primary_probe_coeff(i,3u).w,primary_probe_coeff(i,4u).w);
+ let point=position.xyz;
  if !all(abs(point)<vec3f(3.402823466e38)){return pp_reconstruct_empty();}
  let delta=point-worldPos;
  let span=length(delta);
@@ -106,8 +108,7 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32,s
  let radial=max(0.0,1.0-extra*extra);
  let support=plane*plane*n*n*radial*radial;
  if !(support>0.0){return pp_reconstruct_empty();}
- let count=primary_probe_coeff(i,0u).w;
- return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
+ return PrimaryProbeTap(index,support);
 }
 fn pp_reconstruct_index(tile:vec2u,j:u32)->u32{
  ${shared?"return pp_index(tile,j);":"return primary_probe_map_index(textureLoad(current_incident_representative,vec2i(tile),0),j);"}
@@ -120,14 +121,26 @@ fn pp_reconstruct_tile(tile:vec2u,preferredChild:u32,level:u32,worldPos:vec3f,ng
  // Use the requested actual lattice first. Cross-level fallback is only
  // admissible after the same real geometry qualification, never because
  // its angular estimate happens to be brighter or already accumulated.
- let coarse=pp_slot_tap(tile,0u,worldPos,ng,footprint,slot);
- if level==0u&&coarse.support>0.0{return coarse;}
- let fine=pp_slot_tap(tile,1u,worldPos,ng,footprint,slot);
- if level<=1u&&fine.support>0.0{return fine;}
+ // Exact previous preference ordering, but evaluate only the geometry
+ // actually needed by the chosen lattice and its fallback.
+ if level==0u{
+  let coarse=pp_slot_tap(tile,0u,worldPos,ng,footprint,slot);
+  if coarse.support>0.0{return coarse;}
+ }
+ if level<=1u{
+  let fine=pp_slot_tap(tile,1u,worldPos,ng,footprint,slot);
+  if fine.support>0.0{return fine;}
+ }
  let preferred=pp_slot_tap(tile,preferredChild+2u,worldPos,ng,footprint,slot);
  if preferred.support>0.0{return preferred;}
- if level==2u&&fine.support>0.0{return fine;}
- if coarse.support>0.0{return coarse;}
+ if level==2u{
+  let fine=pp_slot_tap(tile,1u,worldPos,ng,footprint,slot);
+  if fine.support>0.0{return fine;}
+ }
+ if level!=0u{
+  let coarse=pp_slot_tap(tile,0u,worldPos,ng,footprint,slot);
+  if coarse.support>0.0{return coarse;}
+ }
  var best=pp_reconstruct_empty();
  for(var j=0u;j<4u;j++){
   if j==preferredChild{continue;}

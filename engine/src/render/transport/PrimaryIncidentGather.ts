@@ -9,6 +9,7 @@ import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { VIEW_INCIDENT_FIELD_BYTES,WORLD_PROBE_DISPATCH_WGSL } from "../../shaders/transport/incident_directional_field.js";
 import { PRIMARY_INCIDENT_GATHER_WGSL,PRIMARY_PROBE_BYTES } from "../../shaders/transport/primary_incident_gather.js";
 import { PRIMARY_PROBE_FIELD_WGSL } from "../../shaders/transport/primary_probe_field.js";
+import { PRIMARY_INCIDENT_DISPLAY_BYTES } from "../../shaders/transport/primary_incident_display.js";
 import { PRIMARY_PROBE_SPATIAL_WGSL } from "../../shaders/transport/primary_probe_spatial.js";
 
 const PROBE_BYTES=PRIMARY_PROBE_BYTES;
@@ -169,7 +170,7 @@ export class PrimaryIncidentGather{
    },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
   },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
  }
- encode(input:PrimaryIncidentGatherInput,source:WorldProbeTransport,resolveLocal:(work:WorldProbeWork)=>void):{field:GPUBuffer}|undefined{
+ encode(input:PrimaryIncidentGatherInput,source:WorldProbeTransport,resolveLocal:(work:WorldProbeWork)=>void):{field:GPUBuffer;fieldBytes:number}|undefined{
   const {command,width,height}=input;
   if(this.stopped||command.closed||input.snapshot.command!==command||input.viewProjection.length!==16||input.inverseViewProjection.length!==16)return undefined;
   const a=this.allocation,p=this.programs;if(!a?.valid||a.width!==width||a.height!==height||!p||this.pending)return undefined;
@@ -222,7 +223,7 @@ export class PrimaryIncidentGather{
   su.set([width,height,a.capacity,((sequence<<1)>>>0)|Number(history&&!provisional)],0);
   sf.set(input.cameraPosition.slice(0,3),4);su[7]=input.frameIndex>>>0;
   const sp=command.allocateTransientBufferAndLoad(spatialSettings,GPUBufferUsage.UNIFORM);
-  dispatch("geometry-compatible directional spatial reconstruction",p.spatial,[b(0,sp),b(1,cur.probes),b(2,cur.subcells),b(3,cur.header),b(4,cur.field),b(5,old.field),t(6,input.rt0),t(7,input.rt1),t(8,input.rt2),b(9,input.closurePool),t(10,source.transferView),t(11,sky.sampler)],0,1,extent);
+  dispatch("geometry-compatible directional spatial reconstruction",p.spatial,[b(0,sp),b(1,cur.probes),b(2,cur.subcells),b(3,cur.header),b(4,cur.field),{binding:5,resource:{buffer:old.field,size:a.capacity*PRIMARY_INCIDENT_DISPLAY_BYTES}},t(6,input.rt0),t(7,input.rt1),t(8,input.rt2),b(9,input.closurePool),t(10,source.transferView),t(11,sky.sampler)],0,1,extent);
   this.observeDemand(command,a,cur.header);
 
 
@@ -233,7 +234,7 @@ export class PrimaryIncidentGather{
    aborted:()=>{if(this.encoding===receipt)this.encoding=null;},
    failed:()=>{if(this.encoding===receipt){this.published=null;this.encoding=null;}}
   });
-  return{field:old.field};
+  return{field:old.field,fieldBytes:a.capacity*PRIMARY_INCIDENT_DISPLAY_BYTES};
  }
  destroy():void{
   if(this.stopped)return;this.stopped=true;const a=this.allocation,ring=this.ring;
