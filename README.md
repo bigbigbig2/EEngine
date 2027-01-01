@@ -10,7 +10,7 @@ GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度�
 - `site/`：独立的双语官网与示例画廊，当前为首批视觉评审实现，见 [site/README.md](site/README.md)；不加载引擎或复制本地模型产物。
 - `validation/`：独立浏览器验证、性能 workload 与诊断 artifact 协议。
 - `tools/`：构建、格式化、真实 GPU oracle 与可复现的上游 shader 移植工具。
-- `docs/`：架构、模块设计/执行记录、来源、合同与选定历史，见 [当前架构](docs/ARCHITECTURE.md)。
+- `docs/`：[唯一全引擎重构设计](docs/ARCHITECTURE.md)（含现役源码事实与目标架构）、[产品目标](docs/PRODUCT.md)、稳定技术合同/来源；archive 内母稿仅为原始历史资料，不是施工入口。
 
 生产链以源码为准：Scene / Asset → Content / Cook / Product → GPU Scene / Residency → Virtual Geometry → Visibility → FrameProgram / FrameGraph → Surface / Lighting → Temporal / Presentation。
 
