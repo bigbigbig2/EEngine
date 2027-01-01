@@ -1450,6 +1450,9 @@ export class NativeSurface {
       readonly hasDeferredExtended?: boolean;
       readonly hasDeferredCoat?: boolean;
       readonly hasDeferredTranslucency?: boolean;
+      readonly hasDeferredSlab2?:boolean;
+      readonly hasDeferredThinFilm?:boolean;
+      readonly debugView?:boolean;
       readonly incidentTransport?:boolean;
       readonly primaryVisibility?:boolean;
     }>
@@ -1599,6 +1602,9 @@ export class NativeSurface {
       readonly hasDeferredExtended?: boolean;
       readonly hasDeferredCoat?: boolean;
       readonly hasDeferredTranslucency?: boolean;
+      readonly hasDeferredSlab2?:boolean;
+      readonly hasDeferredThinFilm?:boolean;
+      readonly debugView?:boolean;
       readonly incidentTransport?:boolean;
       readonly primaryVisibility?:boolean;
     }>
@@ -1613,7 +1619,12 @@ export class NativeSurface {
             incidentTransport:deferredFlags?.incidentTransport===true,
             primaryVisibility:deferredFlags?.primaryVisibility===true,
             localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,
-            ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.hasDeferredCoat } : {}),
+            ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.debugView===true||deferredFlags.hasDeferredCoat } : {}),
+            ...(deferredFlags?.hasDeferredSlab2!==undefined&&deferredFlags?.hasDeferredThinFilm!==undefined?{
+              hasSlab2:deferredFlags.debugView===true||(deferredFlags.hasDeferredExtended!==false&&(deferredFlags.hasDeferredSlab2||deferredFlags.hasDeferredThinFilm)),
+              hasThinFilm:deferredFlags.debugView===true||(deferredFlags.hasDeferredExtended!==false&&deferredFlags.hasDeferredThinFilm)
+            }:{}),
+            debugView:deferredFlags?.debugView===true,
             ...(deferredFlags?.hasDeferredTranslucency !== undefined
               ? { hasTranslucency: deferredFlags.hasDeferredExtended !== false && deferredFlags.hasDeferredTranslucency }
               : {})

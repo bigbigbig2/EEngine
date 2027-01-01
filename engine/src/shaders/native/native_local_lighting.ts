@@ -312,7 +312,7 @@ fn native_sample_half_local_shadow_mask(pixel_u: vec2u, dims: vec2u, rz: f32) ->
   let dz3=abs(rz-z3);
   let n3=(textureLoad(deferred_rt2,p3,0).y>>8u)&0xffffu;
   if(rz>0.0&&z3>0.0&&n3==target_geom&&dz3<=max(rz,z3)*0.04&&dz3<best_dz){best_dz=dz3;best_hc=c3;}
-  if(best_dz==1e30)return vec4u(0xffffffffu);
+  if(best_dz==1e30){return vec4u(0xffffffffu);}
   return textureLoad(local_shadow_mask,vec2i(best_hc),0);
 }` : ""}` : "";
   const exactPrimary = usePrecomputedMask && !assumeBaseRoute;

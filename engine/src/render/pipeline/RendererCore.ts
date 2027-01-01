@@ -409,7 +409,7 @@ export class Renderer {
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
     const revision = native.revision;
-    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${Number(native.hasDeferredExtended)}/${Number(native.hasDeferredCoat)}/${Number(native.hasDeferredTranslucency)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}/${profile.ambientOcclusion}`).join(",")}`;
+    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${Number(native.hasDeferredExtended)}/${Number(native.hasDeferredCoat)}/${Number(native.hasDeferredTranslucency)}/${Number(native.hasDeferredSlab2)}/${Number(native.hasDeferredThinFilm)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}/${profile.ambientOcclusion}`).join(",")}`;
     const precipFlags = this.scenePrecipitationFlags(scene);
     const precipOcclusionEnabled = precipFlags.occlusionEnabled;
     const precipEnabled = precipFlags.precipitationEnabled;
@@ -528,6 +528,9 @@ export class Renderer {
             hasDeferredExtended: native.hasDeferredExtended,
             hasDeferredCoat: native.hasDeferredCoat,
             hasDeferredTranslucency: native.hasDeferredTranslucency,
+            hasDeferredSlab2:native.hasDeferredSlab2,
+            hasDeferredThinFilm:native.hasDeferredThinFilm,
+            debugView:debug!==RenderDebugViewValue.None&&isNativeSurfaceOverlay(debug),
             incidentTransport:this._globalIlluminationSettings.enabled&&native.hasOpaqueLit,
             primaryVisibility:localLightDemand.localShadowCasters
           }

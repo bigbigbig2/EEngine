@@ -80,6 +80,7 @@ export interface OpaqueDeferredWaveSpillContext {
   readonly opticalSun: boolean;
   readonly opticalLocal: GPUTexture | null;
   readonly opticalLocalWorld: boolean;
+  readonly opticalLocalSelected:GPUBuffer|null;
   readonly env?: Readonly<{
     readonly pipeline: GPUComputePipeline;
     readonly g0: GPUBindGroup;
@@ -2024,13 +2025,12 @@ export class OpaqueDeferredLightingPass {
       if(bytes>this.device.limits.maxStorageBufferBindingSize||bytes>this.device.limits.maxBufferSize)throw new RangeError("Physical primary visibility product exceeds device storage domain");
       if(this.primaryVisibilityBuffer===null||this.primaryVisibilityBuffer.size!==bytes){
         this.releaseTracked(this.primaryVisibilityBuffer);
-        this.primaryVisibilityBuffer=this.trackBuffer(this.device.createBuffer({label:"Primary visibility/sample then resolved contribution",size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),bytes,"Primary visibility compact product","LocalLights","work-cache");
+        this.primaryVisibilityBuffer=this.trackBuffer(this.device.createBuffer({label:"Primary visibility/sample then resolved contribution",size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC}),bytes,"Primary visibility compact product","LocalLights","work-cache");
       }
       primaryBuffer=this.primaryVisibilityBuffer;
       encoder.clearBuffer(primaryBuffer);
     }else if(this.primaryVisibilityBuffer){this.releaseTracked(this.primaryVisibilityBuffer);this.primaryVisibilityBuffer=null;}
     let ranLocalPass = false;
-    let ranLocalWorld = false;
 
     // Pass 2A: Deterministic ClusteredLocalDirect + Cached Local Shadow Atlas (MegaLightsV2 & LocalVsmMask retired).
     if (
@@ -2906,7 +2906,8 @@ export class OpaqueDeferredLightingPass {
       replayEnvironment,
       opticalSun: effectiveSunShadows,
       opticalLocal: ranLocalPass ? (frame.deferredLocalDirect ?? null) : null,
-      opticalLocalWorld: ranLocalWorld && ranLocalPass,
+      opticalLocalWorld: primaryBuffer!==null&&ranLocalPass,
+      opticalLocalSelected:primaryBuffer,
       ...(waveEnv !== undefined ? { env: waveEnv } : {})
     };
   }

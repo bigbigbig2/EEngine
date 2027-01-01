@@ -23,10 +23,12 @@ export async function runTransportIncidentGpu(device){
   ];
   const errors=[];let reduce=null;
   for(const [label,code] of variants){
+    device.pushErrorScope("validation");
     const module=device.createShaderModule({label,code});
     const info=await module.getCompilationInfo();
+    const validation=await device.popErrorScope();
     const fail=info.messages.filter(m=>m.type==="error");
-    if(fail.length)errors.push({label,messages:fail.map(m=>({line:m.lineNum,offset:m.offset,message:m.message,source:code.split("\n")[m.lineNum-1]}))});
+    if(fail.length||validation)errors.push({label,validation:validation?.message??null,messages:fail.map(m=>({line:m.lineNum,offset:m.offset,message:m.message,source:code.split("\n")[m.lineNum-1]}))});
     if(label==="receiver reduce")reduce=module;
   }
   assert.equal(errors.length,0,JSON.stringify(errors));
