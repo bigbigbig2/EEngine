@@ -15,6 +15,8 @@ import {
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import { glassAccelLayout, glassGeometryAccelWgsl } from "../../shaders/lighting/glass_geometry_accel.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { WRF_PARAMS_BYTES } from "../../shaders/gi/world_radiance_field.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -61,6 +63,7 @@ export interface SolidGlassRefractionEncodeInput {
   readonly primarySource?: {
     readonly incident: GPUTexture;
     readonly rt0: GPUTexture;
+    readonly rt1?: GPUTexture;
     readonly rt2: GPUTexture;
     readonly identity: GPUTexture;
     readonly closurePool: GPUBuffer;
@@ -71,6 +74,7 @@ export interface SolidGlassRefractionEncodeInput {
     readonly atlasView: GPUTextureView;
     readonly compareSampler: GPUSampler;
   } | null;
+  readonly temporal?: {readonly view:object;readonly epoch:readonly number[]}|null;
   readonly transmissionTermsBuffer?: GPUBuffer | null;
   /** Target half-res virtual motion texture (either `HybridReflectionsRuntime.virtualMotion` in-place or standalone). */
   readonly opticalVirtualMotionOut?: GPUTexture | null;
@@ -97,6 +101,9 @@ const INDIRECT_INIT = new Uint32Array([0, 1, 1, 0]);
 
 export class SolidGlassRefractionPass {
   private readonly shadePipelines = new Map<string, GlassShadePipelineEntry>();
+  private readonly accelPipelines = new Map<boolean, GlassShadePipelineEntry>();
+  private accelResource: {query:GiSceneQuery;addressEpoch:number;buffer:GPUBuffer;count:number;listKey:string;map:Uint32Array<ArrayBuffer>;dispatch:Uint32Array<ArrayBuffer>}|null=null;
+  private readonly temporalPublication=new WeakMap<object,{frame:number;key:string}>();
   private auxPipelines: GlassAuxPipelines | null = null;
   private readonly bindGroups = new GpuBindGroupCache(96);
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
@@ -297,7 +304,8 @@ export class SolidGlassRefractionPass {
     }
     const aux = this.ensureAuxPipelines(priority);
     const shade = this.ensureShadePipeline(false, priority);
-    return Promise.all([aux.ready, shade.ready]).then(() => undefined);
+    const accel = this.ensureAccelPipeline(false,priority);
+    return Promise.all([aux.ready, shade.ready,accel.ready]).then(() => undefined);
   }
 
   private ensureAuxPipelines(priority = PipelineCompilationPriority.Normal): GlassAuxPipelines {
@@ -423,6 +431,51 @@ export class SolidGlassRefractionPass {
     return entry;
   }
 
+  private ensureAccelPipeline(withWpo:boolean,priority:PipelineCompilationPriority):GlassShadePipelineEntry {
+    const existing=this.accelPipelines.get(withWpo);if(existing)return existing;
+    const entry:GlassShadePipelineEntry={ready:Promise.resolve()};
+    const g0=this.device.createBindGroupLayout({label:"Glass/current geometry product",entries:[{binding:0,visibility:COMPUTE,buffer:{type:"storage"}}]});
+    const g1=this.device.createBindGroupLayout({label:"Glass/Core8 retained geometry",entries:[
+      ...[0,1,2,3].map(binding=>({binding,visibility:COMPUTE,buffer:{type:"read-only-storage" as const}})),
+      {binding:4,visibility:COMPUTE,buffer:{type:"uniform"}},
+      ...(withWpo?[{binding:11,visibility:COMPUTE,buffer:{type:"uniform" as const}},{binding:12,visibility:COMPUTE,texture:{sampleType:"float" as const}},{binding:13,visibility:COMPUTE,sampler:{type:"filtering" as const}}]:[])
+    ]});
+    const layout=this.device.createPipelineLayout({bindGroupLayouts:[g0,g1]});
+    const ready=PipelineCompilationQueue.forDevice(this.device).run(async()=>{
+      const module=this.device.createShaderModule({label:`Glass/quantized cap & overlap ${Number(withWpo)}`,code:glassGeometryAccelWgsl(withWpo)});
+      return this.device.createComputePipelineAsync({label:"Glass/current geometry product",layout,compute:{module,entryPoint:"main"}});
+    },"Glass/current geometry product",priority).then(p=>{entry.pipeline=p;}).catch(e=>{if(this.accelPipelines.get(withWpo)===entry)this.accelPipelines.delete(withWpo);throw e;});
+    Object.assign(entry,{ready});this.accelPipelines.set(withWpo,entry);return entry;
+  }
+
+  private encodeAccel(command:GPUCommandContext,query:GiSceneQuery):GPUBuffer|null{
+    const entry=this.ensureAccelPipeline(query.hasWindGeometry,PipelineCompilationPriority.Material);
+    const pipe=entry.pipeline,source=query.instanceSource,flags=source.instanceFlags;
+    if(!pipe||!flags||flags.length!==source.count||source.count<=0)return null;
+    const list:number[]=[];for(let i=0;i<flags.length;i++)if((flags[i]!&(GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.Transparent))===(GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.Transparent))list.push(i);
+    if(list.length===0)return null;
+    const layout=glassAccelLayout(source.count,list.length);
+    if(layout.bytes>this.device.limits.maxStorageBufferBindingSize||layout.bytes>this.device.limits.maxBufferSize)return null;
+    const key=list.join(",");let a=this.accelResource;
+    if(!a||a.query!==query||a.addressEpoch!==query.addressEpoch||a.count!==source.count||a.listKey!==key){
+      const old=a?.buffer;
+      if(old){const h=this.tracked.get(old);this.tracked.delete(old);command.retireAfterGpuDone(()=>{old.destroy();if(h)this.accounting?.destroyed(h);});}
+      const buffer=this.trackBuffer(this.device.createBuffer({label:"Glass/certified local caps + actual overlap candidates",size:layout.bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC}),"Glass/certified local caps + actual overlap candidates",layout.bytes);
+      const map=new Uint32Array(Math.ceil(source.count/4)*4);map.fill(0xffffffff);for(let i=0;i<list.length;i++)map[list[i]!]=i;
+      const dispatch=new Uint32Array(Math.ceil(list.length/4)*4);dispatch.set(list);
+      a={query,addressEpoch:query.addressEpoch,buffer,count:source.count,listKey:key,map,dispatch};this.accelResource=a;
+    }
+    // Ordered per-command uploads make the current map valid even if a
+    // prior frame recording was aborted before its staging writes executed.
+    command.writeBuffer(a.buffer,0,new Uint32Array([source.count,list.length,0,0]).buffer,0,16);
+    command.writeBuffer(a.buffer,layout.mapByteOffset,a.map.buffer,0,a.map.byteLength);
+    command.writeBuffer(a.buffer,layout.listByteOffset,a.dispatch.buffer,0,a.dispatch.byteLength);
+    const core=query.encodeInlineCore8ShadowGroup(command,pipe.getBindGroupLayout(1),{smoothNormals:false});if(!core)return null;
+    const bg=this.bindGroups.create(this.device,{layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:a.buffer}}]});
+    const pass=beginNativeComputePass(command,386,{label:"Glass/current cap & overlap precursor"});pass.setPipeline(pipe);pass.setBindGroup(0,bg);pass.setBindGroup(1,core);
+    const groups=list.length+1;pass.dispatchWorkgroups(Math.min(65535,groups),Math.ceil(groups/65535));pass.end();return a.buffer;
+  }
+
   encode(input: SolidGlassRefractionEncodeInput): boolean {
     if (this.destroyed || input.width <= 0 || input.height <= 0) {
       this._lastOpticalVirtualMotionPopulated = false;
@@ -452,12 +505,17 @@ export class SolidGlassRefractionPass {
       this._lastOpticalVirtualMotionPopulated = false;
       return false;
     }
+    const acceleration=this.encodeAccel(input.command,query);
     const source = input.primarySource?.frameIndex === (input.frameIndex ?? 0) &&
       input.primarySource.rt0.width===input.width&&input.primarySource.rt0.height===input.height&&
       input.primarySource.rt2.width===input.width&&input.primarySource.rt2.height===input.height&&
       input.primarySource.identity.width===input.width&&input.primarySource.identity.height===input.height&&
       input.primarySource.incident.width===Math.ceil(input.width/2)&&input.primarySource.incident.height===Math.ceil(input.height/2)
       ? input.primarySource : null;
+    const sourceRt1=source?.rt1&&source.rt1.width===input.width&&source.rt1.height===input.height?source.rt1:null;
+    const temporal=input.temporal;const temporalKey=temporal?.epoch.join("/");const last=temporal?this.temporalPublication.get(temporal.view):undefined;
+    const temporalStable=!!(temporal&&last&&temporalKey===last.key&&(input.frameIndex??0)===last.frame+1);
+    if(temporal&&temporalKey!==undefined)this.temporalPublication.set(temporal.view,{frame:input.frameIndex??0,key:temporalKey});
     const hasWrf = input.wrf !== null && input.wrf !== undefined;
     const hasSunCsm = input.sunCsm !== null && input.sunCsm !== undefined;
     const hasVmOut = input.opticalVirtualMotionOut !== null && input.opticalVirtualMotionOut !== undefined;
@@ -483,7 +541,10 @@ export class SolidGlassRefractionPass {
         writeVirtualMotion: hasVmOut,
         clearStandaloneVirtualMotion: clearStandaloneVm,
         solarRadius: input.solarRadius,
-        hasPrimarySource: source !== null
+        hasPrimarySource: source !== null,
+        hasPrimaryRt1: sourceRt1 !== null,
+        hasGlassAccel: acceleration !== null,
+        temporalStable
       },
       this.paramsData
     );
@@ -518,6 +579,7 @@ export class SolidGlassRefractionPass {
         { binding: 2, resource: glassDepthView },
         { binding: 3, resource: createNativeTextureView(input.opaqueHdr) },
         { binding: 4, resource: input.opaqueDepth.createView({ aspect: "depth-only" }) },
+        { binding: 5, resource: {buffer:acceleration??this.dummyWrfStorageBuf!} },
         { binding: 6, resource: input.skySpecIbl ?? this.dummySkyView! },
         { binding: 7, resource: this.linearSampler! },
         { binding: 8, resource: { buffer: this.indirectArgsBuf! } },
@@ -534,11 +596,11 @@ export class SolidGlassRefractionPass {
       entries: [
         { binding: 0, resource: { buffer: input.wrf?.params ?? this.dummyWrfParamsBuf! } },
         { binding: 1, resource: { buffer: input.wrf?.occArena ?? this.dummyWrfStorageBuf! } },
-        { binding: 2, resource: { buffer: input.wrf?.totalRadiance ?? this.dummyWrfStorageBuf! } },
+        { binding: 2, resource: { buffer: input.wrf?.surfaceArena ?? this.dummyWrfStorageBuf! } },
         { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf! } },
         { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView! },
         { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler! },
-        { binding: 6, resource: { buffer: input.wrf?.directRadiance ?? this.dummyWrfStorageBuf! } },
+        { binding: 6, resource: sourceRt1 ? createNativeTextureView(sourceRt1) : this.dummySkyView! },
         { binding: 7, resource: source ? createNativeTextureView(source.incident) : this.dummySkyView! },
         { binding: 8, resource: source ? createNativeTextureView(source.rt0) : this.dummySkyView! },
         { binding: 9, resource: source ? createNativeTextureView(source.rt2) : this.dummyPrimaryUIntView! },
@@ -598,6 +660,8 @@ export class SolidGlassRefractionPass {
     }
     this.destroyed = true;
     this.bindGroups.clear();
+    if(this.accelResource&&!this.tracked.has(this.accelResource.buffer))this.accelResource.buffer.destroy();
+    this.accelResource=null;
     for (const [res, handle] of this.tracked) {
       res.destroy();
       this.accounting?.destroyed(handle);

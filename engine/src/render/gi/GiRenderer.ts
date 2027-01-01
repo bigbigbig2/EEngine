@@ -494,7 +494,7 @@ export class GiRenderer {
       readonly gbufRt1?: GPUTexture;
       readonly gbufRt2?: GPUTexture;readonly closurePool?:GPUBuffer;
       readonly gbufFrameIndex?: number;
-      readonly previousReceiverIdentity?: unknown;
+      readonly receiverRevisions?:{readonly buffer:GPUBuffer;readonly base:number;readonly capacity:number};
       readonly sunCsm?: {
         readonly constants: GPUBuffer;
         readonly atlasView: GPUTextureView;
@@ -621,9 +621,10 @@ export class GiRenderer {
           authoredEnvironment: input.authoredEnvironment,
           lightGrid: this.lightGrid.resources,
           lightCount: this.lightGrid.lightCount,
+          actualMaterials:activeMaterials?.materials,acquireMaterialFeedback:activeMaterials?.acquireVtQueryFeedback,materialContentEpoch:activeMaterials?.contentRevision,
           frameIndex: frame.sampleFrameIndex,
-          forceRevoxelize,
-          dirtyGeometryBounds,
+          forceRevoxelize:forceRevoxelize||events.materials,
+          dirtyGeometryBounds,directLightDirtyBounds:lightSync.dirtyBoxes,forceDirectRefresh:forceBootstrap||lightSync.fullReset||events.sunDirection||events.sunIntensity||events.environment,forceMaterialRefresh:events.materials,
           forceBootstrap,
           hasSceneChange,
           sunCsm: resources.sunCsm,
@@ -633,7 +634,7 @@ export class GiRenderer {
                   camera: resources.camera,
                   depth: resources.depth,
                   rt0: resources.gbufRt0,
-                  rt2: resources.gbufRt2,
+                  rt2: resources.gbufRt2,identity:resources.instanceId,primaryIncident:this.currentPrimaryIncident(frame),closurePool:resources.closurePool,
                   width: input.width,
                   height: input.height,
                   frameIndex: resources.gbufFrameIndex ?? 0,
@@ -663,7 +664,7 @@ export class GiRenderer {
         frameIndex: frame.sampleFrameIndex,
         resetHistory: frame.resetHistory || forceBootstrapProbe,
         lightingResponse:this.probeDirty?.command===command&&this.probeDirty.lightingChanged?1:frame.lightingResponse,
-        geometryDirty:this.probeDirty?.command===command?this.probeDirty:undefined,
+        geometryDirty:this.probeDirty?.command===command?this.probeDirty:undefined,receiverRevisions:resources.receiverRevisions,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
         cameraPosition: [camMat[12]!, camMat[13]!, camMat[14]!],
         depth: resources.depth,

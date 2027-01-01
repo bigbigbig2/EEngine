@@ -8,7 +8,7 @@ import {giCwbvh8RefractTraceCore8InlineWgsl} from "./gi_cwbvh8.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "./world_radiance_field.js";
+import { WRF_COMMON_WGSL, WRF_CASCADE_INFO_WGSL,wrfSourceSurfaceLookupWgsl,wrfSourceDemandWgsl,wrfSourceReadWgsl } from "./world_radiance_field.js";
 
 /** Surface-anchored low-frequency illumination estimator. Current visible
  * source incidence is physically independent of the primary outgoing view.
@@ -34,6 +34,9 @@ export function probeOctSolidAngles():number[]{
   }return out;
 }
 export const SCREEN_PROBE_GEOMETRY_BYTES = 32;
+export const SCREEN_PROBE_ANCHOR_BYTES=48;
+export const SCREEN_PROBE_SAMPLE_BYTES=56;
+export const SCREEN_PROBE_RAY_FACT_BYTES=80;
 export const SCREEN_PROBE_PARAMS_BYTES = 160;
 
 export interface ScreenProbeGridDims {
@@ -66,6 +69,16 @@ struct ScreenProbeGeometry {
   positionDepth: vec4f, // xyz=worldPos, w=linearViewDepth
   normalValid: vec4f,   // xyz=worldNormal, w=valid (>0.5 valid surface)
 }
+struct ScreenProbeAnchor{geometry:ScreenProbeGeometry,key:vec4u}
+// Stable anchor slots: per-frame scratch only contains tile election/free list.
+// Observation geometry and angular samples never move between storage slots.
+fn sp_count(p:ScreenProbeParams)->u32{return p.dims.z*p.dims.w;}
+fn sp_candidate_at(c:u32,i:u32)->u32{return 4u+i;}
+fn sp_used_at(c:u32,i:u32)->u32{return 4u+c+i;}
+fn sp_free_at(c:u32,i:u32)->u32{return 4u+2u*c+i;}
+fn sp_tile_at(c:u32,i:u32)->u32{return 4u+3u*c+i;}
+fn sp_fresh_at(c:u32,i:u32)->u32{return 4u+4u*c+i;}
+
 
 fn sp_oct_encode(nIn: vec3f) -> vec2f {
   let n = normalize(nIn);
@@ -116,14 +129,15 @@ fn sp_sample_local_direction(lid:u32,coord:vec2u,frame:u32)->vec3f{
   let xi=vec2f(f32(sp_hash32(seed)>>8u),f32(sp_hash32(seed^0x68bc21ebu)>>8u))*(1.0/16777216.0);
   return sp_hemi_oct_decode(((vec2f(xy)+xi)/8.0)*2.0-1.0);
 }
+fn sp_ray_origin(probe:ScreenProbeGeometry)->vec3f{let p=probe.positionDepth.xyz;return p+probe.normalValid.xyz*max(.0001,max(abs(p.x),max(abs(p.y),abs(p.z)))*4.768371582e-7);}
 fn sp_sample_direction(lid:u32,probe:ScreenProbeGeometry,coord:vec2u,frame:u32)->vec3f {
   return normalize(sp_probe_basis(probe.normalValid.xyz)*sp_sample_local_direction(lid,coord,frame));
 }
 // One compact observed radiance sample and its actual geometric connection.
 // The connection is independently invalidated; no radiometric qualification
 // ever forces another identical geometric query.
-struct ScreenProbeSample{color:u32,packedAux:u32,direction:u32,px:u32,py:u32,pz:u32,normalKind:u32,identity:u32,emission:u32}
-fn sp_missing_sample()->ScreenProbeSample{return ScreenProbeSample(SP_OCT_INVALID,0u,0u,0u,0u,0u,0u,0u,0u);}
+struct ScreenProbeSample{color:u32,packedAux:u32,direction:u32,px:u32,py:u32,pz:u32,normalKind:u32,identity:u32,emission:u32,source:u32,generation:u32,material:u32,frame:u32,triangle:u32}
+fn sp_missing_sample()->ScreenProbeSample{return ScreenProbeSample(SP_OCT_INVALID,0u,0u,0u,0u,0u,0u,0u,0u,0xffffffffu,0u,0xffffffffu,0u,0xffffffffu);}
 fn sp_sample_pos(s:ScreenProbeSample)->vec3f{return bitcast<vec3f>(vec3u(s.px,s.py,s.pz));}
 fn sp_sample_kind(s:ScreenProbeSample)->u32{return s.normalKind>>16u;}
 
@@ -192,6 +206,92 @@ fn sp_pack_sh1(shB: vec4f, skyVis: f32, confidence: f32, reactivity: f32, histor
 }
 `;
 
+// The retained radiometric connection belongs to its original real world
+// point, never to a different receiver merely because it is spatially near.
+// The temporal instance journal is the actual lifetime/material/geometry identity.
+const PROBE_ANCHOR_REV_WGSL=/* wgsl */ `
+fn sp_anchor_key(id:u32)->vec4u{
+ if id==0u||id>=0xfffffffdu||sp_params.layoutCtrl.w==0u{return vec4u(0u);}
+ let slot=id-1u;let at=sp_params.layoutCtrl.y+slot;
+ if slot>=sp_params.layoutCtrl.z||at>=arrayLength(&sp_revisions){return vec4u(0u);}
+ let rev=sp_revisions[at];
+ return select(vec4u(0u),vec4u(id,rev.xyz),(rev.w&1u)!=0u);
+}
+fn sp_anchor_static(id:u32)->bool{
+ if id==0u||id>=0xfffffffdu||sp_params.layoutCtrl.w==0u{return false;}
+ let slot=id-1u;let at=sp_params.layoutCtrl.y+slot;
+ if slot>=sp_params.layoutCtrl.z||at>=arrayLength(&sp_revisions){return false;}
+ return (sp_revisions[at].w&7u)==1u;
+}
+`;
+
+/** Forward project actual old samples into the current probe tiles. A current
+ * raster surface with identical complete instance revision, compatible actual
+ * plane and normal must own the old point. Empty/disoccluded tiles receive
+ * fresh native geometry instead. One deterministic winner per destination. */
+export function screenProbeRetainAnchorsWgsl():string{return /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${SCREEN_PROBE_COMMON_WGSL}
+@group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
+@group(0) @binding(1) var<uniform> sp_camera:CommandEncoder;
+@group(0) @binding(2) var<storage,read> anchors:array<ScreenProbeAnchor>;
+@group(0) @binding(4) var sp_identity:texture_2d<u32>;
+@group(0) @binding(5) var sp_depth:texture_depth_2d;
+@group(0) @binding(6) var sp_rt2:texture_2d<u32>;
+@group(0) @binding(7) var<storage,read> sp_revisions:array<vec4u>;
+@group(0) @binding(8) var<storage,read_write> anchor_map:array<atomic<u32>>;
+${PROBE_ANCHOR_REV_WGSL}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3u){
+ let i=gid.x;let count=sp_params.dims.z*sp_params.dims.w;
+ if i>=count||i>=0x1000000u||sp_params.flags.w!=0u||i>=arrayLength(&anchors){return;}
+ let old=anchors[i].geometry;let key=anchors[i].key;
+ if old.normalValid.w<=.5||key.x==0u||!sp_anchor_static(key.x)||any(sp_anchor_key(key.x)!=key){return;}
+ let clip=sp_camera.view_projection_matrix*vec4f(old.positionDepth.xyz,1.0);
+ if clip.w<=0.0||clip.z<0.0||clip.z>clip.w{return;}
+ let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
+ if any(uv<vec2f(0.0))||any(uv>=vec2f(1.0))||any(textureDimensions(sp_identity)!=sp_params.dims.xy){return;}
+ let fp=uv*vec2f(sp_params.dims.xy);let px=vec2i(fp);
+ let rz=textureLoad(sp_depth,px,0);let rr=textureLoad(sp_rt2,px,0).xy;
+ if rz<=0.0||textureLoad(sp_identity,px,0).x!=key.x||!deferred_is_valid_pixel(rr.y,u32(sp_params.exposureCtrl.z)){return;}
+ let n=deferred_unpack_oct8((rr.y>>8u)&65535u);
+
+ let p=deferred_reconstruct_position(vec2u(px),sp_params.dims.xy,rz,sp_camera.view_projection_matrix_inverse);
+ let toCam=sp_camera.view_matrix_inverse[3].xyz-p;let camLen2=dot(toCam,toCam);
+ let facing=normalize(select(n,-n,camLen2>1e-8&&dot(n,toCam)<-.04*sqrt(camLen2)));
+ if dot(facing,old.normalValid.xyz)<.995{return;}
+ // A raster pixel centre and an arbitrary projected point differ tangentially.
+ // Compare their actual surface plane (roundoff allowance only), not a loose
+ // world position radius or depth heuristic that crosses thin parallel shells.
+ let tol=max(.0002,max(abs(p.x),max(abs(p.y),abs(p.z)))*4.768371582e-7);
+ if abs(dot(p-old.positionDepth.xyz,n))>tol{return;}
+ let tile=vec2u(fp)/16u;let targetTile=tile.y*sp_params.dims.z+tile.x;
+ if targetTile>=count{return;}
+ let delta=fp-(vec2f(tile)*16.0+8.0);let score=u32(clamp(dot(delta,delta)*1.5,0.0,254.0));
+ atomicMax(&anchor_map[sp_candidate_at(count,targetTile)],((255u-score)<<24u)|(0xffffffu-i));
+}
+`; }
+
+/** Elect already-retained slots, then enumerate precisely the unused slots.
+ * Both passes are scalar, one invocation per anchor rather than its 64 cells. */
+export function screenProbeAnchorAllocationWgsl():string{return /* wgsl */ `
+${SCREEN_PROBE_COMMON_WGSL}
+@group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
+@group(0) @binding(1) var<storage,read_write> anchor_map:array<atomic<u32>>;
+@compute @workgroup_size(64)
+fn elect(@builtin(global_invocation_id) id:vec3u){let c=sp_count(sp_params);let i=id.x;if i>=c{return;}
+ let a=atomicLoad(&anchor_map[sp_candidate_at(c,i)]);
+ if a!=0u{let slot=0xffffffu-(a&0xffffffu);if slot<c{atomicStore(&anchor_map[sp_tile_at(c,i)],slot);atomicStore(&anchor_map[sp_used_at(c,slot)],1u);return;}}
+ atomicStore(&anchor_map[sp_tile_at(c,i)],0xffffffffu);atomicStore(&anchor_map[sp_fresh_at(c,i)],1u);
+}
+@compute @workgroup_size(64)
+fn free_slots(@builtin(global_invocation_id) id:vec3u){let c=sp_count(sp_params);let i=id.x;if i>=c{return;}
+ if atomicLoad(&anchor_map[sp_used_at(c,i)])==0u{let j=atomicAdd(&anchor_map[0],1u);if j<c{atomicStore(&anchor_map[sp_free_at(c,j)],i);}}
+}
+`;}
+
 /** Pass 1: Surface-anchored placement for the 16x16 screen probe grid. */
 export function screenProbePlaceWgsl(): string {
   return /* wgsl */ `
@@ -206,6 +306,12 @@ ${SCREEN_PROBE_COMMON_WGSL}
 @group(0) @binding(3) var sp_gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(4) var<storage, read_write> out_probes: array<ScreenProbeGeometry>;
 @group(0) @binding(5) var out_meta: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var<storage,read_write> anchors:array<ScreenProbeAnchor>;
+@group(0) @binding(7) var<storage,read_write> anchor_map:array<atomic<u32>>;
+@group(0) @binding(8) var sp_identity:texture_2d<u32>;
+@group(0) @binding(9) var<storage,read> sp_revisions:array<vec4u>;
+${PROBE_ANCHOR_REV_WGSL}
+
 
 fn sp_depth_normal_fallback(pixel: vec2u, extent: vec2u, centerPos: vec3f, centerDepth: f32) -> vec3f {
   let maxP = vec2i(extent) - vec2i(1);
@@ -280,6 +386,19 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let dims = sp_params.dims.xy;
+  let pIdx=gid.y*probeDims.x+gid.x;
+  let count=sp_count(sp_params);var slot=atomicLoad(&anchor_map[sp_tile_at(count,pIdx)]);
+  if slot<count&&atomicLoad(&anchor_map[sp_fresh_at(count,pIdx)])==0u{
+    let old=anchors[slot].geometry;
+    let viewDepth=-(sp_camera.view_matrix*vec4f(old.positionDepth.xyz,1.0)).z;
+    out_probes[pIdx]=ScreenProbeGeometry(vec4f(old.positionDepth.xyz,viewDepth),old.normalValid);
+    textureStore(out_meta,vec2i(gid.xy),vec4f(sp_oct_encode(old.normalValid.xyz),viewDepth,1.0));
+    return;
+  }
+  let take=atomicAdd(&anchor_map[1],1u);
+  if take>=atomicLoad(&anchor_map[0]){var invalid:ScreenProbeGeometry;out_probes[pIdx]=invalid;textureStore(out_meta,vec2i(gid.xy),vec4f(0.0));return;}
+  slot=atomicLoad(&anchor_map[sp_free_at(count,take)]);if slot>=count{return;}
+  atomicStore(&anchor_map[sp_tile_at(count,pIdx)],slot);
   let basePx = gid.xy * ${SCREEN_PROBE_TILE_SIZE}u;
   let offs = array<vec2u, 5>(
     vec2u(8u, 8u),
@@ -306,10 +425,10 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
       candZ[k] = -1.0;
     }
   }
-  var chosen: ScreenProbeGeometry;
+  var chosen: ScreenProbeGeometry;var chosenPixel=vec2u(0u);
   if (validCnt == 1u) {
     let winPx = min(basePx + offs[singleIdx], dims - vec2u(1u));
-    chosen = sp_read_surface_pixel(winPx, dims);
+    chosenPixel=winPx;chosen = sp_read_surface_pixel(winPx, dims);
   } else if (validCnt > 1u) {
     let zMean = zSum / f32(validCnt);
     var bestIdx = singleIdx;
@@ -325,10 +444,12 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
     let winPx = min(basePx + offs[bestIdx], dims - vec2u(1u));
-    chosen = sp_read_surface_pixel(winPx, dims);
+    chosenPixel=winPx;chosen = sp_read_surface_pixel(winPx, dims);
   }
-  let pIdx = gid.y * probeDims.x + gid.x;
   out_probes[pIdx] = chosen;
+  var anchorKey=vec4u(0u);
+  if chosen.normalValid.w>.5&&all(textureDimensions(sp_identity)==dims){anchorKey=sp_anchor_key(textureLoad(sp_identity,vec2i(chosenPixel),0).x);}
+  anchors[slot]=ScreenProbeAnchor(chosen,anchorKey);
   if (chosen.normalValid.w > 0.5) {
     let octN = sp_oct_encode(chosen.normalValid.xyz);
     textureStore(out_meta, vec2i(gid.xy), vec4f(octN, chosen.positionDepth.w, 1.0));
@@ -339,24 +460,19 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
 `;
 }
 
-/**
- * Pass 2a: Ultra-lean (~22 VGPR, 100% occupancy) History Reprojection + Active-Probe Compaction.
- * Uses merged 8 B/cell `oct_buf` (rgb9e5 + sky/near/conf/passW — deletes separate `nearBuf`, -4.18 MB VRAM!).
- * Storage buffers: 5 (<= 8 WebGPU Core limit).
- */
-export function screenProbeReprojectCompactWgsl(): string {
-  return /* wgsl */ `
+/** Every retained sample keeps its actual original world direction and
+ * receiver. Swept geometry invalidates only true affected segments; radiance
+ * is re-evaluated by a separate consumer each frame. No approximate backward
+ * reassignment of old directions to a different physical receiver. */
+export function screenProbeReprojectCompactWgsl():string{return /* wgsl */ `
 ${SCREEN_PROBE_COMMON_WGSL}
-
-@group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
-@group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
-@group(0) @binding(2) var prev_meta_tex: texture_2d<f32>;
-@group(0) @binding(3) var<storage, read> prev_oct_buf: array<ScreenProbeSample>;
-@group(0) @binding(4) var<storage, read_write> out_oct_buf: array<ScreenProbeSample>;
-@group(0) @binding(5) var<storage, read_write> active_probes: array<u32>;
-@group(0) @binding(6) var<storage, read_write> active_args: array<atomic<u32>>;
-@group(0) @binding(7) var<storage,read> previous_probe_geometry:array<ScreenProbeGeometry>;
-struct ProbeDirtyGeometry { ctrl:vec4u,bounds:array<vec4f,64> }
+@group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
+@group(0) @binding(1) var<storage,read> sp_probes:array<ScreenProbeGeometry>;
+@group(0) @binding(2) var<storage,read> anchor_map:array<u32>;
+@group(0) @binding(4) var<storage,read_write> out_oct_buf:array<ScreenProbeSample>;
+@group(0) @binding(5) var<storage,read_write> active_probes:array<vec2u>;
+@group(0) @binding(6) var<storage,read_write> active_args:array<atomic<u32>>;
+struct ProbeDirtyGeometry{ctrl:vec4u,bounds:array<vec4f,64>}
 @group(0) @binding(8) var<uniform> dirty:ProbeDirtyGeometry;
 fn sp_segment_dirty(a:vec3f,b:vec3f)->bool{
  if dirty.ctrl.y!=0u{return true;}
@@ -372,164 +488,35 @@ fn sp_segment_dirty(a:vec3f,b:vec3f)->bool{
  }
  return false;
 }
-
-var<workgroup> wg_hist_pc: array<u32, 4>;
-var<workgroup> wg_hist_w: array<f32, 4>;
-var<workgroup> wg_hist_snap: u32;
-var<workgroup> wg_hist_any: u32;
-var<workgroup> wg_any_trace: atomic<u32>;
-
-@compute @workgroup_size(8, 8, 1)
-fn screen_probe_reproject_compact(
-  @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u
-) {
-  let probeDims = sp_params.dims.zw;
-  let inBounds = all(wgId.xy < probeDims);
-  let pCoord = wgId.xy;
-  let lid = localId.y * 8u + localId.x;
-  let probeIdx = select(0u, pCoord.y * probeDims.x + pCoord.x, inBounds);
-  let cellIdx = probeIdx * 64u + lid;
-
-  let probe = sp_probes[probeIdx];
-  let probeValid = inBounds && probe.normalValid.w > 0.5;
-  let p0 = probe.positionDepth.xyz;
-  let n0 = probe.normalValid.xyz;
-  let resetHist = sp_params.flags.w != 0u || dirty.ctrl.y!=0u;
-
-  if (lid < 4u) {
-    wg_hist_w[lid] = 0.0;
-    wg_hist_pc[lid] = 0u;
-    if (lid == 0u) {
-      wg_hist_any = 0u;
-      wg_hist_snap = 4u;
-      atomicStore(&wg_any_trace, 0u);
-    }
-    if (probeValid && !resetHist) {
-      let prevClip = sp_params.prevViewProj * vec4f(p0, 1.0);
-      if (prevClip.w > 0.05) {
-        let prevNdc = prevClip.xyz / prevClip.w;
-        let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-        if (all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0))) {
-          let prevMetaDims = vec2i(textureDimensions(prev_meta_tex, 0));
-          // Exact pixel-to-probe grid scale (fixes 68 vs 1080/16=67.5 vertical 8-px drift at 1080p!).
-          let prevGrid = prevUv * vec2f(sp_params.dims.xy) * (1.0 / 16.0) - vec2f(0.5);
-          let pBase = vec2i(floor(prevGrid));
-          let pFrac = prevGrid - floor(prevGrid);
-          if (lid == 0u) {
-            let rFrac = round(pFrac);
-            if (all(abs(pFrac - rFrac) < vec2f(0.08))) {
-              wg_hist_snap = (u32(rFrac.y) << 1u) | u32(rFrac.x);
-            }
-          }
-          let dx = i32(lid & 1u);
-          let dy = i32(lid >> 1u);
-          let pc = clamp(pBase + vec2i(dx, dy), vec2i(0), prevMetaDims - vec2i(1));
-          let hbw = select(1.0 - pFrac.x, pFrac.x, dx == 1) * select(1.0 - pFrac.y, pFrac.y, dy == 1);
-          wg_hist_pc[lid] = (u32(pc.y) * u32(prevMetaDims.x) + u32(pc.x)) * 64u;
-          if (hbw > 1.0e-4) {
-            let pm = textureLoad(prev_meta_tex, pc, 0);
-            if (pm.a > 0.5 && pm.b > 0.0) {
-              let relD = abs(pm.b - prevClip.w) / max(prevClip.w, 0.1);
-              let prevN = sp_oct_decode(pm.xy);
-              let nDot = dot(prevN, n0);
-              if (relD <= 0.10 && nDot >= 0.82) {
-                wg_hist_w[lid] = hbw * exp(-relD * 12.0) * saturate((nDot - 0.82) * (1.0 / 0.18));
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  workgroupBarrier();
-  if (lid == 0u) {
-    let snapIdx = wg_hist_snap;
-    if (snapIdx < 4u && wg_hist_w[snapIdx] > 0.5) {
-      // Exact aligned static/rigid match: collapse to 1-tap lookup (-75% prev_oct_buf DRAM + zero static blur!).
-      for (var k = 0u; k < 4u; k++) {
-        if (k != snapIdx) {
-          wg_hist_w[k] = 0.0;
-        }
-      }
-      wg_hist_any = 1u;
-    } else {
-      let anyH = (wg_hist_w[0] + wg_hist_w[1] + wg_hist_w[2] + wg_hist_w[3]) > 1.0e-4;
-      wg_hist_any = select(0u, 1u, anyH);
-    }
-  }
-  workgroupBarrier();
-
-  if (!inBounds) {
-    return;
-  }
-  if (!probeValid) {
-    out_oct_buf[cellIdx] = sp_missing_sample();
-    return;
-  }
-
-  let preExp = sp_params.exposureCtrl.x;
-  let isImpulse = sp_params.flags.z != 0u;
-  var histRad = vec3f(0.0);
-  var histSky = 0.0;
-  var histNear = 0.0;
-  var histW = 0.0;var histConf=0.0;var histSample=sp_missing_sample();var histSource=probe;
-  if (wg_hist_any != 0u) {
-    let expRatio = preExp / max(sp_params.exposureCtrl.y, 1.0e-5);
-    for (var k = 0u; k < 4u; k++) {
-      let w = wg_hist_w[k];
-      if (w <= 1.0e-4) {
-        continue;
-      }
-      let packed = prev_oct_buf[wg_hist_pc[k] + lid];
-      if packed.color==SP_OCT_INVALID||w<=histW{continue;}
-      let poMeta=unpack4x8unorm(packed.packedAux);
-      histRad=sp_unpack_rgb9e5(packed.color)*expRatio;histSky=poMeta.x;histNear=poMeta.y;histW=w;histConf=poMeta.z;histSample=packed;histSource=previous_probe_geometry[wg_hist_pc[k]/64u];
-    }
-  }
-  let kind=sp_sample_kind(histSample);
-  let oldOrigin=histSource.positionDepth.xyz;
-  let oldDir=normalize(sp_probe_basis(histSource.normalValid.xyz)*sp_oct_decode(unpack2x16snorm(histSample.direction)));
-  let endpoint=select(sp_sample_pos(histSample),oldOrigin+oldDir*1e6,kind==3u);
-  let sameOrigin=length(oldOrigin-p0)<=max(.0001,length(p0)*1e-7)&&dot(histSource.normalValid.xyz,n0)>.99999;
-  let changedGeometry=(kind==0u&&dirty.ctrl.x>0u)||sp_segment_dirty(oldOrigin,endpoint)||sp_segment_dirty(p0,endpoint);
-  let hasHist=histW>1e-3&&sameOrigin&&!changedGeometry&&(!isImpulse||kind>0u);
-  if !sameOrigin{histSample.normalKind=0u;}
-  let hRad = select(vec3f(0.0), histRad, hasHist);
-  let hSky = select(0.0, histSky, hasHist);
-  let hNear = select(1.0, histNear, hasHist);
-
-  let fIdx = sp_params.flags.x;
-  let probeActiveThisFrame =
-    ((pCoord.x & 1u) == (fIdx & 1u)) &&
-    ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
-  let selected=sp_sample_bin(sp_stratum(lid),probeIdx,fIdx)==lid;
-  let needsGeometry=selected&&(!hasHist||resetHist||(!isImpulse&&probeActiveThisFrame));
-  if needsGeometry{atomicOr(&wg_any_trace,1u<<sp_stratum(lid));}
-  let geometryMask=workgroupUniformLoad(&wg_any_trace);
-  let anyGeometry=geometryMask!=0u;
-  // Lighting-only changes activate radiometric re-evaluation of retained facts,
-  // never require a fresh geometric traversal of those facts.
-  let anyTrace=anyGeometry||isImpulse;
-
-  let realHistConf=select(0.0,min(histConf,select(.25,1.0,sameOrigin)),hasHist);
-  let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
-  // Active probes carry per-lane histW in .w for Pass 2b; inactive probes carry final reactivity in .w.
-  let outW = select(realHistRej, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
-  out_oct_buf[cellIdx]=sp_missing_sample();
-  if hasHist&&!resetHist{
-    let packed=sp_pack_oct_cell(hRad,hSky,hNear,realHistConf,outW);histSample.color=packed.x;histSample.packedAux=packed.y;out_oct_buf[cellIdx]=histSample;
-  }
-
-  if (anyTrace && lid == 0u) {
-    let slot = atomicAdd(&active_args[0], 1u);
-    if (slot < arrayLength(&active_probes)) {
-      active_probes[slot]=(pCoord.x&4095u)|((pCoord.y&4095u)<<12u)|(geometryMask<<24u);
-    }
-  }
+var<workgroup> wg_any_trace:atomic<u32>;var<workgroup> wg_retained:atomic<u32>;
+@compute @workgroup_size(8,8)
+fn screen_probe_reproject_compact(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32){
+ let pi=wg.y*sp_params.dims.z+wg.x;let count=sp_count(sp_params);let slot=anchor_map[sp_tile_at(count,pi)];let validSlot=slot<count;let at=select(0u,slot*64u+lid,validSlot);let probe=sp_probes[pi];let origin=sp_ray_origin(probe);
+ if lid==0u{atomicStore(&wg_any_trace,0u);atomicStore(&wg_retained,0u);}
+ workgroupBarrier();
+ let valid=probe.normalValid.w>.5&&validSlot;let fresh=anchor_map[sp_fresh_at(count,pi)]!=0u;
+ var sample=sp_missing_sample();var kept=false;
+ if valid&&!fresh&&sp_params.flags.w==0u&&dirty.ctrl.y==0u{
+   let prev=out_oct_buf[at];let kind=sp_sample_kind(prev);
+   // Only genuine world hit/escape geometry is reusable. Approximate screen
+   // connections, unresolved and transmissive unfinished paths are not proof.
+   if prev.color!=SP_OCT_INVALID&&(kind==1u||kind==2u||kind==3u){
+     let oldDir=normalize(sp_probe_basis(probe.normalValid.xyz)*sp_oct_decode(unpack2x16snorm(prev.direction)));
+     let endpoint=select(sp_sample_pos(prev),origin+oldDir*1e6,kind==3u);
+     if !sp_segment_dirty(origin,endpoint){sample=prev;kept=true;atomicAdd(&wg_retained,1u);}
+   }
+ }
+ if validSlot&&!kept{out_oct_buf[at]=sample;}
+ let frame=sp_params.flags.x;let refresh=(slot&3u)==(frame&3u);
+ let selected=sp_sample_bin(sp_stratum(lid),slot,frame)==lid;
+ if valid&&selected&&(sample.color==SP_OCT_INVALID||refresh){atomicOr(&wg_any_trace,1u<<sp_stratum(lid));}
+ let mask=workgroupUniformLoad(&wg_any_trace);
+ if lid==0u{
+   atomicAdd(&active_args[3],atomicLoad(&wg_retained));
+   if mask!=0u{let activeOrdinal=atomicAdd(&active_args[0],1u);if activeOrdinal<arrayLength(&active_probes){active_probes[activeOrdinal]=vec2u((wg.x&4095u)|((wg.y&4095u)<<12u)|(mask<<24u),slot);}}
+ }
 }
-`;
-}
+`; }
 
 /**
  * Pass 2b: Indirect Active-Probe Near-Field Hi-Z Screen Trace + Seamless 3-Cascade WRF DDA.
@@ -550,26 +537,26 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(32,1,8,false,withWpo)}
 @group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
 @group(0) @binding(1) var<uniform> sp_camera:CommandEncoder;
 @group(0) @binding(2) var<storage,read> sp_probes:array<ScreenProbeGeometry>;
-@group(0) @binding(3) var<storage,read> active_probes:array<u32>;
+@group(0) @binding(3) var<storage,read> active_probes:array<vec2u>;
 @group(0) @binding(4) var<storage,read> active_args:array<u32>;
 @group(0) @binding(5) var sp_depth:texture_depth_2d;
 @group(0) @binding(6) var sp_nearest:texture_2d<f32>;
 @group(0) @binding(7) var sp_rt2:texture_2d<u32>;
 @group(0) @binding(8) var sp_identity:texture_2d<u32>;
-struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u}
+struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u,source:vec4u,bary:vec4u}
 @group(0) @binding(9) var<storage,read_write> ray_facts:array<ProbeRayFact>;
 fn sp_screen_key(pixel:vec2i)->u32{return u32(pixel.x)|(u32(pixel.y)<<16u);}
 @compute @workgroup_size(32)
 fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32){
   let activeIndex=wg.x*4u+(lid>>3u);let stratum=lid&7u;
   if activeIndex>=active_args[0]||activeIndex>=arrayLength(&active_probes){return;}
-  let pc=active_probes[activeIndex];let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
-  let probe=sp_probes[pi];let bin=sp_sample_bin(stratum,pi,sp_params.flags.x);let at=activeIndex*8u+stratum;
-  var fact=ProbeRayFact(vec4u(0u,bin,0u,0u),vec4u(0u),vec4u(0u));
+  let entry=active_probes[activeIndex];let pc=entry.x;let anchorSlot=entry.y;let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
+  let probe=sp_probes[pi];let bin=sp_sample_bin(stratum,anchorSlot,sp_params.flags.x);let at=pi*8u+stratum;
+  var fact=ProbeRayFact(vec4u(0u,bin,0u,0u),vec4u(0u),vec4u(0u),vec4u(0xffffffffu,0u,0u,0u),vec4u(0u));
   if ((pc>>24u)&(1u<<stratum))==0u{fact.key.y=0xffffffffu;ray_facts[at]=fact;return;}
   if probe.normalValid.w<=0.5{ray_facts[at]=fact;return;}
-  let dir=sp_sample_direction(bin,probe,xy,sp_params.flags.x);
-  let origin=probe.positionDepth.xyz+probe.normalValid.xyz*max(0.0001,probe.positionDepth.w*0.00001);
+  let dir=sp_sample_direction(bin,probe,vec2u(anchorSlot&65535u,anchorSlot>>16u),sp_params.flags.x);
+  let origin=sp_ray_origin(probe);
   let row=vec3f(sp_camera.view_matrix[0].z,sp_camera.view_matrix[1].z,sp_camera.view_matrix[2].z);
   if dot(row,dir)<=0.0{
     let scr=gi_screen_trace(origin,dir,110.0,sp_params.dims.xy,i32(sp_params.flags.y),sp_camera.view_matrix,sp_camera.view_projection_matrix,sp_camera.view_projection_matrix_inverse,sp_camera.projection_matrix_inverse,sp_depth,sp_nearest,false);
@@ -590,11 +577,11 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
   let q=rfr_trace_with_alpha_candidate(origin,dir,.0001,1e6,7u,0xffffffffu,false,false,false,lid,vec3u(0u));
   if q.status==RFR_QUERY_MISS{fact.key.x=3u;ray_facts[at]=fact;return;}
   if q.status!=RFR_QUERY_HIT{ray_facts[at]=fact;return;}
-  let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1e6),dir,q.barycentric,false,false);
+  let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1e6),dir,q.barycentric,true,false);
   if !h.hit||h.matSlot>=shi_optics_count(){ray_facts[at]=fact;return;}
   let n=select(h.worldGeomNormal,-h.worldGeomNormal,dot(h.worldGeomNormal,dir)>0.0);
   let pos=origin+dir*h.hitT;let opt=shi_load_optics(h.matSlot);
-  fact.key=vec4u(2u,bin,pack2x16snorm(deferred_oct_encode(n)),0u);fact.data=vec4u(bitcast<u32>(h.hitT),0u,opt.surfaceMeta.y,0u);fact.position=vec4u(bitcast<vec3u>(pos),1u);
+  fact.key=vec4u(2u,bin,pack2x16snorm(deferred_oct_encode(n)),q.directoryBase);let phys=shi_ord_to_phys(h.ordinal);let id=select(0u,phys+1u,phys!=0xffffffffu);fact.data=vec4u(bitcast<u32>(h.hitT),0u,opt.surfaceMeta.y,id);fact.position=vec4u(bitcast<vec3u>(pos),1u);fact.source=vec4u(h.origTriIdx,h.matSlot,opt.surfaceMeta.x,shi_inst_flags(h.ordinal));fact.bary=vec4u(bitcast<vec2u>(q.barycentric),(q.leafRow<<7u)|(q.key.z&127u),pack2x16snorm(deferred_oct_encode(dir)));
   if bitcast<f32>(opt.optMeta.w)>0.0{fact.key.x=4u;ray_facts[at]=fact;return;}
   let clip=sp_camera.view_projection_matrix*vec4f(pos,1.0);
   if clip.w>0.0{
@@ -604,7 +591,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
       let rr=textureLoad(sp_rt2,px,0).xy;let exactN=deferred_unpack_oct8((rr.y>>8u)&65535u);
       if z>0.0&&id>0u&&id!=0xffffffffu&&shi_phys_to_ord(id-1u)==h.ordinal&&deferred_is_valid_pixel(rr.y,u32(sp_params.exposureCtrl.z))&&dot(n,exactN)>.97{
         let p=gi_screen_unproject((vec2f(px)+.5)/vec2f(sp_params.dims.xy),z,sp_camera.view_projection_matrix_inverse);
-        if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){fact.key.x=1u;fact.key.w=sp_screen_key(px);fact.data.y=bitcast<u32>(z);fact.data.w=id;}
+        if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){fact.key.x=1u;fact.data.y=bitcast<u32>(z);fact.data.w=id;}
       }
     }
   }
@@ -612,6 +599,9 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32
 }
 `;}
 
+/** Bind only genuinely new geometry observations to their shared source record.
+ * This dispatch consumes the compact receiver list; the 64-cell current radiance
+ * re-evaluation pass is gone. ProjectSH consumes the current source directly. */
 export function screenProbeTraceActiveWgsl(_useSubgroups=false):string{return /* wgsl */ `
 ${DEFERRED_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
@@ -621,41 +611,37 @@ ${SCREEN_PROBE_COMMON_WGSL}
 ${WRF_COMMON_WGSL}
 @group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
 @group(0) @binding(1) var<uniform> sp_camera:CommandEncoder;
-@group(0) @binding(2) var<storage,read> sp_probes:array<ScreenProbeGeometry>;
-@group(0) @binding(3) var<storage,read> active_probes:array<u32>;
+@group(0) @binding(3) var<storage,read> anchor_map:array<u32>;
 @group(0) @binding(4) var sp_depth:texture_depth_2d;
 @group(0) @binding(6) var sp_gbuf_rt2:texture_2d<u32>;
 @group(0) @binding(7) var<storage,read_write> out_oct_buf:array<ScreenProbeSample>;
-struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u}
+struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u,source:vec4u,bary:vec4u}
 @group(0) @binding(8) var<storage,read> ray_facts:array<ProbeRayFact>;
-@group(1) @binding(0) var<uniform> wrf_params:WrfParams;
-@group(1) @binding(1) var<storage,read> wrf_occ:array<u32>;
-@group(1) @binding(2) var<storage,read> wrf_total:array<u32>;
-@group(1) @binding(3) var<storage,read> wrf_direct:array<u32>;
+@group(0) @binding(9) var<storage,read> active_probes:array<vec2u>;
+@group(0) @binding(10) var<storage,read> active_args:array<u32>;
+@group(1) @binding(2) var<storage,read_write> wrf_surface:array<atomic<u32>>;
 @group(2) @binding(0) var primary_incident:texture_2d<f32>;
 @group(2) @binding(1) var primary_source_rt0:texture_2d<f32>;
 @group(2) @binding(2) var primary_source_identity:texture_2d<u32>;
 @group(2) @binding(3) var<storage,read> deferred_closure_pool:array<vec4u>;
 ${SPARSE_CLOSURE_POOL_READ_WGSL}
-${wrfDdaHelpersWgsl("wrf_occ","wrf_total",false,"wrf_direct")}
+${wrfSourceSurfaceLookupWgsl("wrf_occ","wrf_surface",true)}
+${wrfSourceDemandWgsl("wrf_surface")}
 ${PRIMARY_SURFACE_LOOKUP_WGSL.replaceAll("primary_source_depth","sp_depth").replaceAll("primary_source_rt2","sp_gbuf_rt2")}
-@compute @workgroup_size(8,8)
-fn screen_probe_trace_active(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32){
-  let activeIndex=wg.x;if activeIndex>=arrayLength(&active_probes){return;}
-  let pc=active_probes[activeIndex];let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
-  let probe=sp_probes[pi];let idx=pi*64u+lid;let fact=ray_facts[activeIndex*8u+sp_stratum(lid)];
-  var obs=out_oct_buf[idx];let selected=fact.key.y==lid;
-  if selected{
-    let sd=sp_sample_local_direction(lid,xy,sp_params.flags.x);
-    let norm8=deferred_pack_oct8(deferred_oct_decode(unpack2x16snorm(fact.key.z)));
-    obs=ScreenProbeSample(0u,0u,pack2x16snorm(sp_oct_encode(sd)),fact.position.x,fact.position.y,fact.position.z,(fact.key.x<<16u)|norm8,fact.data.w,fact.data.z);
-  }else if obs.color==SP_OCT_INVALID||sp_sample_kind(obs)==0u{return;}
-  let status=sp_sample_kind(obs);var rad=vec3f(0.0);var sky=0.0;var nearV=1.0;var conf=0.0;
+@compute @workgroup_size(32)
+fn screen_probe_trace_active(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lidIn:u32){
+  let ix=wg.x*4u+(lidIn>>3u);let k=lidIn&7u;if ix>=active_args[0]{return;}let activeEntry=active_probes[ix];let pc=activeEntry.x;if ((pc>>24u)&(1u<<k))==0u{return;}
+  let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
+  let slot=anchor_map[sp_tile_at(sp_count(sp_params),pi)];if slot>=sp_count(sp_params){return;}
+  let fact=ray_facts[pi*8u+k];let lid=fact.key.y;if lid>=64u{return;}
+  let idx=slot*64u+lid;let sd=sp_sample_local_direction(lid,vec2u(slot&65535u,slot>>16u),sp_params.flags.x);
+  let norm8=deferred_pack_oct8(deferred_oct_decode(unpack2x16snorm(fact.key.z)));
+  let status=fact.key.x;var obs=ScreenProbeSample(0u,0u,pack2x16snorm(sp_oct_encode(sd)),fact.position.x,fact.position.y,fact.position.z,(status<<16u)|norm8,fact.data.w,fact.data.z,0xffffffffu,0u,0xffffffffu,sp_params.flags.x,fact.source.x);
+  var conf=0.0;var sky=0.0;let nearV=select(1.0,clamp(bitcast<f32>(fact.data.x)/.45,0.0,1.0),status==1u||status==2u||status==5u);
   if status==3u{sky=1.0;conf=1.0;}
   else if status==1u||status==2u||status==5u{
-    let n=deferred_unpack_oct8(obs.normalKind&65535u);let pos=sp_sample_pos(obs);
-    nearV=clamp(length(pos-probe.positionDepth.xyz)/.45,0.0,1.0);
-    var source=vec4f(0.0);
+    let n=deferred_oct_decode(unpack2x16snorm(fact.key.z));let pos=sp_sample_pos(obs);
+    var source=vec4f(0.0);var diffuse=vec3f(0.0);var rawDiffuse=fact.source.z;
     if obs.identity>0u&&obs.identity!=0xffffffffu{
       let clip=sp_camera.view_projection_matrix*vec4f(pos,1.0);
       if clip.w>0.0{
@@ -664,20 +650,23 @@ fn screen_probe_trace_active(@builtin(workgroup_id) wg:vec3u,@builtin(local_invo
           let px=vec2i(uv*vec2f(sp_params.dims.xy));let z=textureLoad(sp_depth,px,0);
           if z>0.0&&textureLoad(primary_source_identity,px,0).x==obs.identity{
             let p=gi_screen_unproject((vec2f(px)+.5)/vec2f(sp_params.dims.xy),z,sp_camera.view_projection_matrix_inverse);
-            if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){source=primary_source_at_pixel(px,p,n,sp_camera.view_projection_matrix_inverse,sp_params.dims.xy,u32(sp_params.exposureCtrl.z));}
+            if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){source=primary_source_at_pixel(px,p,n,sp_camera.view_projection_matrix_inverse,sp_params.dims.xy,u32(sp_params.exposureCtrl.z));let rt0=textureLoad(primary_source_rt0,px,0);diffuse=rt0.rgb*rt0.rgb;}
           }
         }
       }
+      var a=0xffffffffu;
+      if fact.source.x!=0xffffffffu&&status!=5u{
+        if source.a!=0.0{rawDiffuse=pack4x8unorm(vec4f(diffuse,1.0));}
+        a=wrf_source_request(pos,n,obs.identity,fact.source.x,bitcast<vec2f>(fact.bary.xy),fact.source.y,rawDiffuse,obs.emission,fact.source.w,fact.key.w,fact.bary.z,fact.bary.w);
+      }
+      else{a=wrf_find_source_anchor(pos,n,obs.identity);}
+      if a!=0xffffffffu{obs.source=a;obs.generation=wrf_source_generation_at(a);}
     }
-    let indirect=wrf_lookup_surface_indirect(pos,n);let total=wrf_lookup_surface_radiance(pos,n);
-    if source.a>0.0{rad=source.rgb+indirect.rgb;conf=select(.25,select(.5,.375,status==5u),indirect.a>0.0);}
-    else if total.a>0.0{rad=total.rgb;conf=.25;}
-    else if source.a<0.0{rad=source.rgb;conf=.125;}
-    else{rad=wrf_unpack_rgb9e5(obs.emission);}
-  }else if status==4u{rad=wrf_unpack_rgb9e5(obs.emission);}
-  // The cached connection contains a true captured hit or an actual world
-  // escape. Re-evaluating its current incident light needs no new traversal.
-  let packed=sp_pack_oct_cell(rad*sp_params.exposureCtrl.x,sky,nearV,conf,1.0-conf);obs.color=packed.x;obs.packedAux=packed.y;out_oct_buf[idx]=obs;
+    // The actual camera-visible material is retained as a scene-linear sample.
+    // The direct RGB is only an immediate current observation, not a stale world source.
+    if source.a!=0.0{obs.color=sp_pack_rgb9e5(source.rgb);obs.material=sp_pack_rgb9e5(diffuse);conf=.125;}
+  }
+  obs.packedAux=pack4x8unorm(vec4f(sky,nearV,conf,1.0-conf));out_oct_buf[idx]=obs;
 }
 `;}
 
@@ -698,6 +687,11 @@ ${envWgsl}
 @group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
 @group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
 @group(0) @binding(2) var<storage, read> cur_oct_buf: array<ScreenProbeSample>;
+@group(0) @binding(8) var<storage,read> anchor_map:array<u32>;
+@group(2) @binding(0) var<storage,read> wrf_surface:array<u32>;
+${WRF_COMMON_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
+${wrfSourceReadWgsl("wrf_surface")}
 @group(0) @binding(3) var out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(4) var out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(5) var out_oct_filtered: texture_storage_2d<rgba16float, write>;${
@@ -730,13 +724,14 @@ fn screen_probe_project_sh(
   let probeCoord = vec2i(wgId.xy);
   let lid = localId.y * 8u + localId.x;
   let probeIdx = select(0u, wgId.y * probeDims.x + wgId.x, inBounds);
+  let anchorSlot=anchor_map[sp_tile_at(sp_count(sp_params),probeIdx)];
   let octOutCoord = probeCoord * ${SCREEN_PROBE_OCT_SIZE} + vec2i(localId.xy);
 
   if(lid<8u){atomicStore(&wg_stratum_count[lid],0u);}
   if lid==0u{atomicStore(&wg_confidence_sum,0u);}
   if (lid == 0u) {
     let cGeom = sp_probes[probeIdx];
-    let pValid = inBounds && cGeom.normalValid.w > 0.5;
+    let pValid = inBounds && anchorSlot<sp_count(sp_params) && cGeom.normalValid.w > 0.5;
     wg_probe_valid = select(0u, 1u, pValid);${fused ? "" : "\n    atomicStore(&wg_any_sky, 0u);"}
     if (pValid) {
       let basis = sp_probe_basis(cGeom.normalValid.xyz);
@@ -749,8 +744,8 @@ fn screen_probe_project_sh(
   workgroupBarrier();
 
   let probeValid = wg_probe_valid != 0u;
-  let actualTap=cur_oct_buf[probeIdx*64u+lid];
-  if probeValid&&actualTap.color!=SP_OCT_INVALID{atomicAdd(&wg_stratum_count[sp_stratum(lid)],1u);atomicAdd(&wg_confidence_sum,(actualTap.packedAux>>16u)&255u);}
+  let actualTap=cur_oct_buf[min(anchorSlot,sp_count(sp_params)-1u)*64u+lid];
+  if probeValid&&actualTap.color!=SP_OCT_INVALID{atomicAdd(&wg_stratum_count[sp_stratum(lid)],1u);}
   workgroupBarrier();
   let stratumCount=atomicLoad(&wg_stratum_count[sp_stratum(lid)]);
   var octOutVal = vec4f(0.0, 0.0, 0.0, -1.0);
@@ -771,12 +766,27 @@ fn screen_probe_project_sh(
     dCenter=normalize(wg_probe_t*localDir.x+wg_probe_b*localDir.y+wg_probe_n*localDir.z);
 
     // Single coalesced 8-byte read per lane (512-byte contiguous burst per probe workgroup).
-    let tapPacked = cur_oct_buf[probeIdx * 64u + lid];
+    let tapPacked=actualTap;
     if (tapPacked.color != SP_OCT_INVALID) {
       centerMeta = unpack4x8unorm(tapPacked.packedAux);
-      let sampleKind=sp_sample_kind(tapPacked);
-      let resolved=(sampleKind==1u||sampleKind==2u||sampleKind==3u||sampleKind==5u)&&centerMeta.z>0.0;
-      let diffRad = clamp(sp_unpack_rgb9e5(tapPacked.color), vec3f(0.0), vec3f(65000.0));
+      let sampleKind=sp_sample_kind(tapPacked);var linearRadiance=sp_unpack_rgb9e5(tapPacked.emission);
+      var current=false;
+      if sampleKind==3u{linearRadiance=vec3f(0.0);centerMeta.z=1.0;current=true;}
+      else if sampleKind==1u||sampleKind==2u||sampleKind==5u{
+        // Stable source address: direct reads, no per-frame geometric/normal/texture lookup.
+        // Source lifecycle generations prevent an evicted/reborn face from being mistaken for the old source.
+        if wrf_source_handle_valid(tapPacked.source,tapPacked.generation){
+          let di=wrf_source_incident_direct_at(tapPacked.source);let ii=wrf_source_incident_at(tapPacked.source);
+          if tapPacked.frame==sp_params.flags.x&&tapPacked.material!=0xffffffffu{linearRadiance=sp_unpack_rgb9e5(tapPacked.color)+sp_unpack_rgb9e5(tapPacked.material)*ii.rgb;current=true;centerMeta.z=select(.125,.5,ii.a!=0.0);}
+          else if tapPacked.material!=0xffffffffu&&di.a!=0.0{
+            linearRadiance=sp_unpack_rgb9e5(tapPacked.material)*(di.rgb+ii.rgb)+sp_unpack_rgb9e5(tapPacked.emission);current=true;centerMeta.z=select(.25,.5,ii.a!=0.0);
+          }else{let total=wrf_source_surface_at(tapPacked.source);if total.a!=0.0{linearRadiance=total.rgb;current=true;centerMeta.z=.25;}}
+          if !current&&tapPacked.frame==sp_params.flags.x&&tapPacked.material!=0xffffffffu{linearRadiance=sp_unpack_rgb9e5(tapPacked.color)+sp_unpack_rgb9e5(tapPacked.material)*ii.rgb;current=true;centerMeta.z=.125;}
+        }else if tapPacked.frame==sp_params.flags.x&&tapPacked.material!=0xffffffffu{linearRadiance=sp_unpack_rgb9e5(tapPacked.color);current=true;centerMeta.z=.125;}
+      }
+      if !current{centerMeta.z=0.0;}else{atomicAdd(&wg_confidence_sum,u32(clamp(centerMeta.z,0.0,1.0)*255.0));}
+      let resolved=current;
+      let diffRad=clamp(linearRadiance*sp_params.exposureCtrl.x,vec3f(0.0),vec3f(65000.0));
       diffSky = clamp(centerMeta.x, 0.0, 1.0);${
         fused
           ? `

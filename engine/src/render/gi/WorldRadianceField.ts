@@ -1,72 +1,50 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import {
-  PipelineCompilationPriority,
-  PipelineCompilationQueue,
-  lazyPipelineShaderModule,
-} from "../../gpu/PipelineCompilationQueue.js";
-import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { PipelineCompilationPriority,PipelineCompilationQueue,lazyPipelineShaderModule } from "../../gpu/PipelineCompilationQueue.js";
+import type { ResourceAccounting,ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { GI_WORLD_ENVIRONMENT_BINDINGS } from "../../shaders/gi/gi_world_environment.js";
 import {
-  WRF_CASCADES,
-  WRF_CASCADE_VOXELS,
-  WRF_DIM_X,
-  WRF_DIM_Y,
-  WRF_DIM_Z,
-  WRF_FACES,
-  WRF_MAX_ACTIVE_FACES,
-  WRF_OCC_ARENA_WORDS,
-  WRF_PARAMS_BYTES,
-  WRF_TOTAL_COARSE_WORDS,
-  WRF_TOTAL_MASK,
-  WRF_TOTAL_VOXELS,
-  WRF_VOXEL_SIZES,
-  wrfBuildMipsAndCompactWgsl,
-  wrfClearRegionWgsl,
-  wrfInjectDirectWgsl,
-  wrfInjectGbufWgsl,
-  wrfPropagateBounceWgsl,
-  wrfShiftCascadeWgsl,
-  wrfVoxelizeWgsl,
+ WRF_CASCADES,WRF_CASCADE_VOXELS,WRF_DIM_X,WRF_DIM_Y,WRF_DIM_Z,WRF_FACES,WRF_MAX_ACTIVE_FACES,
+ WRF_OCC_ARENA_WORDS,WRF_PARAMS_BYTES,WRF_TOTAL_COARSE_WORDS,WRF_TOTAL_MASK,WRF_TOTAL_VOXELS,WRF_VOXEL_SIZES,
+ WRF_SOURCE_ARENA_WORDS,WRF_NATIVE_SOURCE_CAPACITY,WRF_SOURCE_DIRTY_BYTES,WRF_SOURCE_DIRTY_MAX,WRF_SOURCE_FACE_OFFSET,
+ wrfBuildMipsAndCompactWgsl,wrfClearRegionWgsl,wrfInjectDirectWgsl,wrfInjectGbufWgsl,
+ wrfPropagateBounceWgsl,wrfVoxelizeWgsl,wrfSourceLifecycleWgsl,wrfSourceCleanFacesWgsl,wrfSourceRayGeometryWgsl,wrfSourceNativeEventsWgsl,
 } from "../../shaders/gi/world_radiance_field.js";
-import type { GiDirtyBox } from "./GiDynamicClassifier.js";
-import type { GiLightGridResources } from "./GiLightGrid.js";
-import type { GiSceneQuery } from "./GiSceneQuery.js";
+import type {GiDirtyBox} from "./GiDynamicClassifier.js";
+import type {GiLightGridResources} from "./GiLightGrid.js";
+import type {GiSceneQuery} from "./GiSceneQuery.js";
+import type {GiSceneMaterials} from "./GiSceneMaterials.js";
+import {GI_SCENE_RAY_BYTES,GI_SCENE_HIT_BYTES} from "../../shaders/gi/gi_scene_query.js";
+import {GI_SCENE_MATERIAL_BYTES} from "../../shaders/gi/gi_scene_material.js";
 
 export interface WrfStepInput {
-  readonly query: GiSceneQuery;
-  readonly referenceCamera: readonly [number, number, number];
-  readonly referenceForward?: readonly [number, number, number];
-  readonly sunDirection: readonly [number, number, number];
-  readonly sunIrradiance: readonly [number, number, number];
-  readonly physical: PhysicalEnvironmentView | null;
-  readonly authoredEnvironment: GPUTextureView | null;
-  readonly lightGrid: GiLightGridResources;
-  readonly lightCount: number;
-  readonly frameIndex: number;
-  readonly forceRevoxelize: boolean;
-  /** Actual geometry/material swept bounds, independent of camera or frame modulo. */
-  readonly dirtyGeometryBounds?: readonly GiDirtyBox[];
-  readonly forceBootstrap: boolean;
-  /** True whenever lighting, environment, materials, or scene transforms changed this frame. */
-  readonly hasSceneChange?: boolean;
-  readonly sunCsm?: {
-    readonly constants: GPUBuffer;
-    readonly atlasView: GPUTextureView;
-    readonly compareSampler: GPUSampler;
-  };
-  readonly gbuf?: {
-    readonly camera: GPUBuffer;
-    readonly depth: GPUTexture;
-    readonly rt0: GPUTexture;
-    readonly rt2: GPUTexture;
-    readonly width: number;
-    readonly height: number;
-    readonly frameIndex: number;
-  };
+ readonly query:GiSceneQuery;
+ readonly actualMaterials?:GiSceneMaterials;
+ readonly acquireMaterialFeedback?:(command:GPUCommandContext)=>GPUBuffer|undefined;
+ readonly materialContentEpoch?:number;
+ readonly referenceCamera:readonly [number,number,number];
+ readonly referenceForward?:readonly [number,number,number];
+ readonly sunDirection:readonly [number,number,number];
+ readonly sunIrradiance:readonly [number,number,number];
+ readonly physical:PhysicalEnvironmentView|null;
+ readonly authoredEnvironment:GPUTextureView|null;
+ readonly lightGrid:GiLightGridResources;
+ readonly lightCount:number;
+ readonly frameIndex:number;
+ readonly forceRevoxelize:boolean;
+ readonly dirtyGeometryBounds?:readonly GiDirtyBox[];
+ readonly directLightDirtyBounds?:readonly GiDirtyBox[];
+ readonly forceDirectRefresh?:boolean;
+ readonly forceMaterialRefresh?:boolean;
+ readonly forceBootstrap:boolean;
+ readonly hasSceneChange?:boolean;
+ readonly sunCsm?:{readonly constants:GPUBuffer;readonly atlasView:GPUTextureView;readonly compareSampler:GPUSampler};
+ readonly gbuf?:{readonly camera:GPUBuffer;readonly depth:GPUTexture;readonly rt0:GPUTexture;readonly rt2:GPUTexture;
+  readonly identity?:GPUTexture;readonly primaryIncident?:GPUTexture;readonly closurePool?:GPUBuffer;
+  readonly width:number;readonly height:number;readonly frameIndex:number};
 }
 
 export interface WrfRegion {
@@ -103,932 +81,202 @@ export function wrfRegionWork(region: WrfRegion): { voxels: number; rays: number
 }
 
 export interface WrfReadResources {
-  readonly params: GPUBuffer;
-  readonly occArena: GPUBuffer;
-  readonly totalRadiance: GPUBuffer;
-  readonly directRadiance: GPUBuffer;
+ readonly params:GPUBuffer;
+ readonly occArena:GPUBuffer;
+ /** Single stable sparse source owner, directly read or atomically requested by actual consumers. */
+ readonly surfaceArena:GPUBuffer;
 }
-
-interface WrfSharedPipelines {
-  readonly clearRegion: GPUComputePipeline;
-  readonly clearRegionG0: GPUBindGroupLayout;
-  readonly shiftCascade: GPUComputePipeline;
-  readonly shiftCascadeG0: GPUBindGroupLayout;
-  readonly voxelize: GPUComputePipeline;
-  readonly voxelizeG0: GPUBindGroupLayout;
-  readonly voxelizeG1: GPUBindGroupLayout;
-  readonly buildMip1: GPUComputePipeline;
-  readonly buildMip2: GPUComputePipeline;
-  readonly compactActive: GPUComputePipeline;
-  readonly finalizeArgs: GPUComputePipeline;
-  readonly mipCompactG0: GPUBindGroupLayout;
-  readonly injectGbuf: GPUComputePipeline;
-  readonly injectGbufG0: GPUBindGroupLayout;
-  readonly injectDirect: GPUComputePipeline;
-  readonly injectDirectG0: GPUBindGroupLayout;
-  readonly injectDirectG1: GPUBindGroupLayout;
+type WrfMode="atlas"|"phys-fallback";
+type Pipeline=GPUComputePipeline;
+interface Shared {clear:Pipeline; voxel:Pipeline; mip1:Pipeline;mip2:Pipeline;compact:Pipeline;finalize:Pipeline;
+  invalidate:Pipeline;prepare:Pipeline;cleanFaces:Pipeline;gbuf:Pipeline;classify:Pipeline;direct:Pipeline;ray:Pipeline;nativeCollect:Pipeline;nativeFinish:Pipeline;nativePublish:Pipeline; mipLayout:GPUBindGroupLayout;}
+interface Wpo {voxel:Pipeline;ray:Pipeline;}
+interface Resolve {resolve:Pipeline;publish:Pipeline;}
+const sharedCache=new WeakMap<GPUDevice,Promise<Shared>>();const wpoCache=new WeakMap<GPUDevice,Promise<Wpo>>();const resolveCache=new WeakMap<GPUDevice,Map<WrfMode,Promise<Resolve>>>();
+function compiler(device:GPUDevice,priority:PipelineCompilationPriority){
+ const queue=PipelineCompilationQueue.forDevice(device);
+ return (label:string,module:()=>GPUShaderModule,entryPoint:string,layout:"auto"|GPUPipelineLayout="auto")=>queue.run(()=>device.createComputePipelineAsync({label,layout,compute:{module:module(),entryPoint}}),label,priority);
 }
-
-interface WrfVoxelizeEntry {
-  readonly pipeline: GPUComputePipeline;
-  readonly g0: GPUBindGroupLayout;
-  readonly g1: GPUBindGroupLayout;
+function compileShared(device:GPUDevice,priority=PipelineCompilationPriority.Normal):Promise<Shared>{
+ let pending=sharedCache.get(device);if(pending!==undefined)return pending;
+ const run=compiler(device,priority);const module=(label:string,code:()=>string)=>lazyPipelineShaderModule(device,()=>({label,code:code()}));
+ const clear=module("WRF/clear",wrfClearRegionWgsl),voxel=module("WRF/voxel",()=>wrfVoxelizeWgsl(false)),mips=module("WRF/mips",wrfBuildMipsAndCompactWgsl);
+ const life=module("WRF/source lifecycle",wrfSourceLifecycleWgsl),clean=module("WRF/source dead faces",wrfSourceCleanFacesWgsl),gbuf=module("WRF/current raster source",wrfInjectGbufWgsl),direct=module("WRF/direct events",wrfInjectDirectWgsl),ray=module("WRF/source angular connection",()=>wrfSourceRayGeometryWgsl(false));
+ const nativeEvents=module("WRF/source Native material events",wrfSourceNativeEventsWgsl);
+ const mipLayout=device.createBindGroupLayout({label:"WRF/mipCompact",entries:[0,1,2].map(binding=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}}))});
+ const ml=device.createPipelineLayout({label:"WRF/mipCompact",bindGroupLayouts:[mipLayout]});
+ pending=Promise.all([run("WRF/clear",clear,"wrf_clear_region"),run("WRF/voxel",voxel,"wrf_voxelize"),run("WRF/mip1",mips,"wrf_build_mip1",ml),run("WRF/mip2",mips,"wrf_build_mip2",ml),run("WRF/compact",mips,"wrf_compact_active",ml),run("WRF/finalize",mips,"wrf_finalize_active_args",ml),run("WRF/retire sources",life,"wrf_source_invalidate"),run("WRF/prepare source domain",life,"wrf_source_prepare"),run("WRF/clean dead faces",clean,"wrf_clean_faces"),run("WRF/primary source",gbuf,"wrf_inject_gbuf"),run("WRF/direct event classify",direct,"wrf_classify_direct"),run("WRF/direct event resolve",direct,"wrf_inject_direct"),run("WRF/actual source rays",ray,"wrf_source_ray_geometry"),run("WRF/Native event collect",nativeEvents,"wrf_native_collect"),run("WRF/Native event finalize",nativeEvents,"wrf_native_finish"),run("WRF/Native event publish",nativeEvents,"wrf_native_publish")]).then(([clear,voxel,mip1,mip2,compact,finalize,invalidate,prepare,cleanFaces,gbuf,classify,direct,ray,nativeCollect,nativeFinish,nativePublish])=>({clear,voxel,mip1,mip2,compact,finalize,invalidate,prepare,cleanFaces,gbuf,classify,direct,ray,nativeCollect,nativeFinish,nativePublish,mipLayout}));
+ sharedCache.set(device,pending);void pending.catch(()=>sharedCache.delete(device));return pending;
 }
-
-interface WrfPropagateEntry {
-  readonly pipeline: GPUComputePipeline;
-  readonly g0: GPUBindGroupLayout;
-  readonly g2: GPUBindGroupLayout;
+function compileWpo(device:GPUDevice,priority=PipelineCompilationPriority.Normal):Promise<Wpo>{
+ let p=wpoCache.get(device);if(p!==undefined)return p;const run=compiler(device,priority);
+ const v=lazyPipelineShaderModule(device,()=>({label:"WRF/voxel wpo",code:wrfVoxelizeWgsl(true)}));const r=lazyPipelineShaderModule(device,()=>({label:"WRF/source rays wpo",code:wrfSourceRayGeometryWgsl(true)}));
+ p=Promise.all([run("WRF/voxel wpo",v,"wrf_voxelize"),run("WRF/source rays wpo",r,"wrf_source_ray_geometry")]).then(([voxel,ray])=>({voxel,ray}));wpoCache.set(device,p);void p.catch(()=>wpoCache.delete(device));return p;
 }
-
-type WrfEnvMode = "atlas" | "phys-fallback";
-
-const sharedPipelinesCache = new WeakMap<GPUDevice, Promise<WrfSharedPipelines>>();
-const voxelizeWpoCache = new WeakMap<GPUDevice, Promise<WrfVoxelizeEntry>>();
-const propagateCache = new WeakMap<GPUDevice, Map<WrfEnvMode, Promise<WrfPropagateEntry>>>();
-
-function compileSharedPipelines(
-  device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
-): Promise<WrfSharedPipelines> {
-  let pending = sharedPipelinesCache.get(device);
-  if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const clearMod = lazyPipelineShaderModule(device, () => ({ label: "WRF/clear-region", code: wrfClearRegionWgsl() }));
-    const shiftMod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/shift-cascade",
-      code: wrfShiftCascadeWgsl(),
-    }));
-    const voxMod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/voxelize",
-      code: wrfVoxelizeWgsl(false),
-    }));
-    const mipMod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/mips-compact",
-      code: wrfBuildMipsAndCompactWgsl(),
-    }));
-    const gbufMod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/inject-gbuf",
-      code: wrfInjectGbufWgsl(),
-    }));
-    const dirMod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/inject-direct",
-      code: wrfInjectDirectWgsl(),
-    }));
-    const mipCompactG0 = device.createBindGroupLayout({
-      label: "WRF/mipCompactG0",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      ],
-    });
-    const mipCompactLayout = device.createPipelineLayout({
-      label: "WRF/mipCompactLayout",
-      bindGroupLayouts: [mipCompactG0],
-    });
-    const run = (
-      label: string,
-      mod: () => GPUShaderModule,
-      entryPoint: string,
-      layout: "auto" | GPUPipelineLayout = "auto"
-    ) =>
-      queue.run(
-        () =>
-          device.createComputePipelineAsync({
-            label,
-            layout,
-            compute: { module: mod(), entryPoint },
-          }),
-        label,
-        priority
-      );
-    pending = Promise.all([
-      run("WRF/clearRegion", clearMod, "wrf_clear_region"),
-      run("WRF/shiftCascade", shiftMod, "wrf_shift_cascade"),
-      run("WRF/voxelize", voxMod, "wrf_voxelize"),
-      run("WRF/buildMip1", mipMod, "wrf_build_mip1", mipCompactLayout),
-      run("WRF/buildMip2", mipMod, "wrf_build_mip2", mipCompactLayout),
-      run("WRF/compactActive", mipMod, "wrf_compact_active", mipCompactLayout),
-      run("WRF/finalizeArgs", mipMod, "wrf_finalize_active_args", mipCompactLayout),
-      run("WRF/injectGbuf", gbufMod, "wrf_inject_gbuf"),
-      run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
-    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
-      clearRegion,
-      clearRegionG0: clearRegion.getBindGroupLayout(0),
-      shiftCascade,
-      shiftCascadeG0: shiftCascade.getBindGroupLayout(0),
-      voxelize,
-      voxelizeG0: voxelize.getBindGroupLayout(0),
-      voxelizeG1: voxelize.getBindGroupLayout(1),
-      buildMip1,
-      buildMip2,
-      compactActive,
-      finalizeArgs,
-      mipCompactG0,
-      injectGbuf,
-      injectGbufG0: injectGbuf.getBindGroupLayout(0),
-      injectDirect,
-      injectDirectG0: injectDirect.getBindGroupLayout(0),
-      injectDirectG1: injectDirect.getBindGroupLayout(1),
-    }));
-    sharedPipelinesCache.set(device, pending);
-    void pending.catch(() => {
-      sharedPipelinesCache.delete(device);
-    });
-  }
-  return pending;
+function compileResolve(device:GPUDevice,mode:WrfMode,priority=PipelineCompilationPriority.Normal):Promise<Resolve>{
+ let map=resolveCache.get(device);if(map===undefined){map=new Map();resolveCache.set(device,map);}let p=map.get(mode);if(p!==undefined)return p;
+ const run=compiler(device,priority);const m=lazyPipelineShaderModule(device,()=>({label:`WRF/source transport ${mode}`,code:wrfPropagateBounceWgsl(mode)}));
+ p=Promise.all([run(`WRF/source resolve ${mode}`,m,"wrf_propagate_bounce"),run(`WRF/source publish ${mode}`,m,"wrf_publish_bounce")]).then(([resolve,publish])=>({resolve,publish}));map.set(mode,p);void p.catch(()=>map!.delete(mode));return p;
 }
-
-function compileVoxelizeWpoPipeline(
-  device: GPUDevice,
-  priority = PipelineCompilationPriority.Normal
-): Promise<WrfVoxelizeEntry> {
-  let pending = voxelizeWpoCache.get(device);
-  if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const mod = lazyPipelineShaderModule(device, () => ({
-      label: "WRF/voxelize/wpo",
-      code: wrfVoxelizeWgsl(true),
-    }));
-    pending = queue
-      .run(
-        () =>
-          device.createComputePipelineAsync({
-            label: "WRF/voxelize/wpo",
-            layout: "auto",
-            compute: { module: mod(), entryPoint: "wrf_voxelize" },
-          }),
-        "WRF/voxelize/wpo",
-        priority
-      )
-      .then((pipeline) => ({
-        pipeline,
-        g0: pipeline.getBindGroupLayout(0),
-        g1: pipeline.getBindGroupLayout(1),
-      }));
-    voxelizeWpoCache.set(device, pending);
-    void pending.catch(() => {
-      voxelizeWpoCache.delete(device);
-    });
-  }
-  return pending;
-}
-
-function compilePropagatePipeline(
-  device: GPUDevice,
-  mode: WrfEnvMode,
-  priority = PipelineCompilationPriority.Normal
-): Promise<WrfPropagateEntry> {
-  let byMode = propagateCache.get(device);
-  if (byMode === undefined) {
-    byMode = new Map();
-    propagateCache.set(device, byMode);
-  }
-  let pending = byMode.get(mode);
-  if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const mod = lazyPipelineShaderModule(device, () => ({
-      label: `WRF/propagate/${mode}`,
-      code: wrfPropagateBounceWgsl(mode),
-    }));
-    pending = queue
-      .run(
-        () =>
-          device.createComputePipelineAsync({
-            label: `WRF/propagate/${mode}`,
-            layout: "auto",
-            compute: { module: mod(), entryPoint: "wrf_propagate_bounce" },
-          }),
-        `WRF/propagate/${mode}`,
-        priority
-      )
-      .then((pipeline) => ({
-        pipeline,
-        g0: pipeline.getBindGroupLayout(0),
-        g2: pipeline.getBindGroupLayout(GI_WORLD_ENVIRONMENT_BINDINGS.group),
-      }));
-    byMode.set(mode, pending);
-    void pending.catch(() => {
-      byMode!.delete(mode);
-    });
-  }
-  return pending;
-}
-
-const ZERO_ACTIVE_ARGS = new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]);
-
-/**
- * Unified 3-Cascade 6-Face World Radiance Field GPU owner.
- * Consumed by ScreenProbeGi (Cutover 1) and shared with Reflections & Glass (Cutover 3).
- */
+const ZERO_ACTIVE_ARGS=new Uint32Array([0,1,1,0,0,1,1,0]);
+const be=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
+/** Stable source slots are owned once, independent of moving camera receiver tiles and clipmap face addresses. */
 export class WorldRadianceField {
-  private readonly handles: ResourceHandle[] = [];
-  private readonly bindGroups = new GpuBindGroupCache(64);
-  private readonly paramsData = new ArrayBuffer(WRF_PARAMS_BYTES);
-  private readonly paramsF32 = new Float32Array(this.paramsData);
-  private readonly paramsU32 = new Uint32Array(this.paramsData);
+ private readonly handles:ResourceHandle[]=[];private readonly bindGroups=new GpuBindGroupCache(128);
+ private readonly paramsData=new ArrayBuffer(WRF_PARAMS_BYTES);private readonly paramsF32=new Float32Array(this.paramsData);private readonly paramsU32=new Uint32Array(this.paramsData);
+ private readonly dirtyData=new ArrayBuffer(WRF_SOURCE_DIRTY_BYTES);private readonly dirtyF32=new Float32Array(this.dirtyData);private readonly dirtyU32=new Uint32Array(this.dirtyData);
+ private readonly paramsBuf:GPUBuffer;private readonly dirtyBuf:GPUBuffer;private readonly occArenaBuf:GPUBuffer;private readonly surfaceArenaBuf:GPUBuffer;
+ private readonly nativeRays:GPUBuffer;private readonly nativeHits:GPUBuffer;private readonly nativeOutput:GPUBuffer;private readonly nativeMap:GPUBuffer;private readonly nativeArgs:GPUBuffer;private readonly nativeDispatch:GPUBuffer;
+ private nativeStatus="not-started";private boundAddressEpoch=-1;private boundMaterialEpoch=-1;
+ private readonly activeVoxelsBuf:GPUBuffer;private readonly activeArgsBuf:GPUBuffer;private readonly sourceArgsBuf:GPUBuffer;
+ private readonly linearSampler:GPUSampler;private readonly dummyEnvTex:GPUTexture;private readonly dummyEnvView:GPUTextureView;
+ private readonly dummyCsmConstantsBuf:GPUBuffer;private readonly dummyCsmAtlasTex:GPUTexture;private readonly dummyCsmAtlasView:GPUTextureView;private readonly dummyCsmCompareSampler:GPUSampler;
+ private shared:Shared|null=null;private wpo:Wpo|null=null;private wpoPending=false;
+ private readonly resolves=new Map<WrfMode,Resolve>();private readonly resolvePending=new Set<WrfMode>();
+ private readonly cascadeOriginVoxel:[number,number,number][]=[[NaN,NaN,NaN],[NaN,NaN,NaN],[NaN,NaN,NaN]];
+ private lastCamera:readonly number[]=[];private boundQuery:GiSceneQuery|null=null;private sourceReset=true;private voxelizedOnce=false;private bootstrapped=false;private stopped=false;private stepsCount=0;private environmentVersion=0;private hadSunCsm=false;
+ private lastGeometryRefresh={fullCascades:0,partialCascades:0,voxels:0,rayColumns:0};
+ private constructor(private readonly device:GPUDevice,private readonly accounting?:ResourceAccounting){
+  const rw=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
+  const alloc=(label:string,size:number,usage:GPUBufferUsageFlags)=>{const b=device.createBuffer({label,size,usage});if(accounting)this.handles.push(accounting.created({kind:"buffer",category:"resident",owner:"GI/WRF",label,bytes:size},b));return b;};
+  this.paramsBuf=alloc("WRF/params",WRF_PARAMS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+  this.dirtyBuf=alloc("WRF/actual source event bounds",WRF_SOURCE_DIRTY_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+  this.occArenaBuf=alloc("WRF/geometric occupancy",WRF_OCC_ARENA_WORDS*4,rw);
+  this.surfaceArenaBuf=alloc("WRF/sparse actual source arena",WRF_SOURCE_ARENA_WORDS*4,rw);
+  this.activeVoxelsBuf=alloc("WRF/active geometry faces",(WRF_MAX_ACTIVE_FACES+1)*4,rw);
+  this.activeArgsBuf=alloc("WRF/geometric face args",32,rw|GPUBufferUsage.INDIRECT);
+  this.sourceArgsBuf=alloc("WRF/live source highwater args",32,rw|GPUBufferUsage.INDIRECT);
+  this.nativeRays=alloc("WRF/Native source sample directions",WRF_NATIVE_SOURCE_CAPACITY*GI_SCENE_RAY_BYTES,rw);
+  this.nativeHits=alloc("WRF/Native source actual hit witness",WRF_NATIVE_SOURCE_CAPACITY*GI_SCENE_HIT_BYTES,rw);
+  this.nativeOutput=alloc("WRF/Native source ordinary closure capture",WRF_NATIVE_SOURCE_CAPACITY*GI_SCENE_MATERIAL_BYTES*3,rw);
+  this.nativeMap=alloc("WRF/Native source lifecycle tokens",WRF_NATIVE_SOURCE_CAPACITY*8,rw);
+  this.nativeArgs=alloc("WRF/Native source actual batch counters",48,rw);
+  this.nativeDispatch=alloc("WRF/Native source actual indirect domain",48,rw|GPUBufferUsage.INDIRECT);
+  this.linearSampler=device.createSampler({label:"WRF/envLinear",magFilter:"linear",minFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge"});
+  this.dummyEnvTex=device.createTexture({label:"WRF/dummyEnv",size:[1,1],format:"rgba16float",usage:GPUTextureUsage.TEXTURE_BINDING});this.dummyEnvView=this.dummyEnvTex.createView();
+  this.dummyCsmConstantsBuf=alloc("WRF/dummySunCsmConstants",VSM_PROJECTION_CONSTANT_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+  this.dummyCsmAtlasTex=device.createTexture({label:"WRF/dummySunCsmAtlas",size:[1,1],format:"depth32float",usage:GPUTextureUsage.TEXTURE_BINDING});this.dummyCsmAtlasView=this.dummyCsmAtlasTex.createView({aspect:"depth-only"});
+  this.dummyCsmCompareSampler=device.createSampler({label:"WRF/dummySunCsmCompare",magFilter:"linear",minFilter:"linear",compare:"greater-equal"});
+  if(accounting)this.handles.push(accounting.created({kind:"texture",category:"resident",owner:"GI/WRF",label:"WRF/dummyEnv",bytes:8},this.dummyEnvTex),accounting.created({kind:"texture",category:"resident",owner:"GI/WRF",label:"WRF/dummySunCsmAtlas",bytes:4},this.dummyCsmAtlasTex));
+ }
+ static prewarm(device:GPUDevice,_physical:boolean,priority=PipelineCompilationPriority.Background):Promise<void>{return Promise.all([compileShared(device,priority),compileResolve(device,"atlas",priority)]).then(()=>undefined);}
+ static async create(device:GPUDevice,accounting:ResourceAccounting|undefined,_initialPhysical:boolean,priority=PipelineCompilationPriority.Normal):Promise<WorldRadianceField>{const owner=new WorldRadianceField(device,accounting);const [p,r]=await Promise.all([compileShared(device,priority),compileResolve(device,"atlas",priority)]);owner.shared=p;owner.resolves.set("atlas",r);return owner;}
+ ensureMode(physical:boolean,hasPhysicalIbl=true):void{const mode:WrfMode=physical&&!hasPhysicalIbl?"phys-fallback":"atlas";if(this.stopped||this.resolves.has(mode)||this.resolvePending.has(mode))return;this.resolvePending.add(mode);void compileResolve(this.device,mode).then(r=>{if(!this.stopped)this.resolves.set(mode,r);}).catch(()=>undefined).finally(()=>this.resolvePending.delete(mode));}
+ isReadyFor(physical:boolean,hasPhysicalIbl=true):boolean{return !this.stopped&&this.shared!==null&&this.resolves.has(physical&&!hasPhysicalIbl?"phys-fallback":"atlas");}
+ get ready():boolean{return !this.stopped&&this.shared!==null;}
+ get geometryRefreshEvidence(){return {...this.lastGeometryRefresh};}
+ get hasPublishedField():boolean{return this.ready&&this.voxelizedOnce&&this.bootstrapped;}
+ get steps():number{return this.stepsCount;}
+ get byteLength():number{return this.paramsBuf.size+this.dirtyBuf.size+this.occArenaBuf.size+this.surfaceArenaBuf.size+this.activeVoxelsBuf.size+this.activeArgsBuf.size+this.sourceArgsBuf.size+this.nativeRays.size+this.nativeHits.size+this.nativeOutput.size+this.nativeMap.size+this.nativeArgs.size+this.nativeDispatch.size;}
+ /** Optional explicit post-frame diagnostic; no per-frame GPU readback. Words:
+  * requested/selected/resolved/rejected, 64-thread args, invalidWitness,
+  * 32-thread args, admitted capacity. */
+ nativeSourceEvidence():Readonly<{buffer:GPUBuffer,status:string,capacity:number}>{return {buffer:this.nativeArgs,status:this.nativeStatus,capacity:WRF_NATIVE_SOURCE_CAPACITY};}
+ get readResources():WrfReadResources{return {params:this.paramsBuf,occArena:this.occArenaBuf,surfaceArena:this.surfaceArenaBuf};}
+ requestFullReset():void{this.sourceReset=true;this.voxelizedOnce=false;this.bootstrapped=false;this.hadSunCsm=false;for(const c of this.cascadeOriginVoxel)c.fill(NaN);}
+ private writeParams(command:GPUCommandContext,input:WrfStepInput,c:number,screenRefresh:boolean,region?:WrfRegion):void{
+  this.paramsF32.fill(0);for(let i=0;i<WRF_CASCADES;i++){const s=WRF_VOXEL_SIZES[i]!,q=this.cascadeOriginVoxel[i]!;this.paramsF32.set([q[0]*s,q[1]*s,q[2]*s,s],i*4);}
+  const sun=input.sunIrradiance.some(x=>x>1e-5);this.paramsF32.set([...input.sunDirection,sun?1:0],12);this.paramsF32.set([...input.sunIrradiance,1],16);this.paramsF32.set([...input.referenceCamera,1],20);
+  this.paramsU32.set([input.frameIndex>>>0,0,c>>>0,input.lightCount>>>0],24);this.paramsU32.set([input.gbuf?.width??0,input.gbuf?.height??0,input.gbuf?.frameIndex??0,1|(screenRefresh?2:0)],28);
+  if(region){this.paramsU32.set(region.min,33);this.paramsU32.set(region.max,36);this.paramsU32[39]=1;}
+  command.writeBuffer(this.paramsBuf,0,this.paramsData,0,WRF_PARAMS_BYTES);
+ }
+ private packDirty(command:GPUCommandContext,input:WrfStepInput,forceDirect:boolean,fullGeometry:boolean):void{
+  this.dirtyF32.fill(0);const g=input.dirtyGeometryBounds??[],l=input.directLightDirtyBounds??[];
+  const valid=(b:GiDirtyBox)=>b.min.every(Number.isFinite)&&b.max.every(Number.isFinite)&&b.min.every((v,i)=>v<=b.max[i]!);
+  const geomValid=!fullGeometry&&g.length<=WRF_SOURCE_DIRTY_MAX&&g.every(valid);const lightValid=l.length<=WRF_SOURCE_DIRTY_MAX&&l.every(valid);
+  this.dirtyU32.set([geomValid?g.length:0,lightValid?l.length:0,(forceDirect||!lightValid?1:0)|(!geomValid?4:0),input.frameIndex>>>0],0);
+  if(geomValid)g.forEach((b,i)=>{this.dirtyF32.set([...b.min,0],4+i*8);this.dirtyF32.set([...b.max,0],8+i*8);});
+  if(lightValid)l.forEach((b,i)=>{const at=4+WRF_SOURCE_DIRTY_MAX*8+i*8;this.dirtyF32.set([...b.min,Math.max(0,b.influenceRadius)],at);this.dirtyF32.set([...b.max,0],at+4);});
+  command.writeBuffer(this.dirtyBuf,0,this.dirtyData,0,this.dirtyData.byteLength);
+ }
+ private group(p:Pipeline,g:number,entries:GPUBindGroupEntry[]):GPUBindGroup{return this.bindGroups.create(this.device,{layout:p.getBindGroupLayout(g),entries});}
+ private dispatch(command:GPUCommandContext,scope:number,label:string,p:Pipeline,groups:readonly [number,GPUBindGroup][],count:number|GPUBuffer,offset=0):void{const pass=beginNativeComputePass(command,scope,{label});pass.setPipeline(p);for(const [i,b] of groups)pass.setBindGroup(i,b);if(typeof count==="number")pass.dispatchWorkgroups(count);else pass.dispatchWorkgroupsIndirect(count,offset);pass.end();}
+ private currentPrimary(input:WrfStepInput):boolean{const g=input.gbuf;return !!g&&g.width>0&&g.height>0&&g.identity!==undefined&&g.primaryIncident!==undefined&&g.closurePool!==undefined&&g.identity.width===g.width&&g.identity.height===g.height&&g.primaryIncident.width===Math.ceil(g.width/2)&&g.primaryIncident.height===Math.ceil(g.height/2);}
+ step(command:GPUCommandContext,input:WrfStepInput):boolean{
+  const sh=this.shared;if(this.stopped||!sh)return false;const query=input.query;const physical=input.physical!==null,hasIbl=physical&&input.physical!.ibl!==null;const mode:WrfMode=physical&&!hasIbl?"phys-fallback":"atlas";const pr=this.resolves.get(mode);if(!pr){this.ensureMode(physical,hasIbl);return false;}
+  if(!query.shadowInlineReady)return false;
+  if(this.boundQuery!==query||this.boundAddressEpoch!==query.addressEpoch){this.boundQuery=query;this.boundAddressEpoch=query.addressEpoch;this.requestFullReset();}
+  if(input.materialContentEpoch!==undefined&&this.boundMaterialEpoch!==input.materialContentEpoch){if(this.boundMaterialEpoch>=0)this.requestFullReset();this.boundMaterialEpoch=input.materialContentEpoch;}
 
-  private readonly paramsBuf: GPUBuffer;
-  private readonly occArenaBuf: GPUBuffer;
-  private readonly albedoBuf: GPUBuffer;
-  private readonly emissiveBuf: GPUBuffer;
-  private readonly directBuf: GPUBuffer;
-  private readonly totalBuf: GPUBuffer;
-  private readonly previousTotalBuf: GPUBuffer;
-  private readonly activeVoxelsBuf: GPUBuffer;
-  private readonly activeArgsBuf: GPUBuffer;
-  private readonly linearSampler: GPUSampler;
-  private readonly dummyEnvTex: GPUTexture;
-  private readonly dummyEnvView: GPUTextureView;
-  private readonly dummyCsmConstantsBuf: GPUBuffer;
-  private readonly dummyCsmAtlasTex: GPUTexture;
-  private readonly dummyCsmAtlasView: GPUTextureView;
-  private readonly dummyCsmCompareSampler: GPUSampler;
-
-  private shared: WrfSharedPipelines | null = null;
-  private voxelizeWpo: WrfVoxelizeEntry | null = null;
-  private voxelizeWpoPending = false;
-  private readonly propagate = new Map<WrfEnvMode, WrfPropagateEntry>();
-  private readonly propagatePending = new Set<WrfEnvMode>();
-
-  private readonly cascadeOriginVoxel: [number, number, number][] = [
-    [Number.NaN, Number.NaN, Number.NaN],
-    [Number.NaN, Number.NaN, Number.NaN],
-    [Number.NaN, Number.NaN, Number.NaN],
-  ];
-  private readonly lastCamPos = new Float32Array([Number.NaN, Number.NaN, Number.NaN]);
-  private readonly lastCamFwd = new Float32Array([Number.NaN, Number.NaN, Number.NaN]);
-  private dirtySweeps = 32;
-  private sliceCounter = 0;
-  private hadSunCsm = false;
-  private voxelizedOnce = false;
-  private bootstrapped = false;
-  private stepsCount = 0;
-  private lastGeometryRefresh = { fullCascades: 0, partialCascades: 0, voxels: 0, rayColumns: 0 };
-  private stopped = false;
-
-  private constructor(
-    private readonly device: GPUDevice,
-    private readonly accounting?: ResourceAccounting
-  ) {
-    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-      const buf = device.createBuffer({ label, size, usage });
-      if (accounting) {
-        this.handles.push(
-          accounting.created({ kind: "buffer", category: "resident", owner: "GI/WRF", label, bytes: size }, buf)
-        );
-      }
-      return buf;
-    };
-
-    this.paramsBuf = alloc("WRF/params", WRF_PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.occArenaBuf = alloc("WRF/occArena", WRF_OCC_ARENA_WORDS * 4, rw);
-    this.albedoBuf = alloc("WRF/albedo", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
-    this.emissiveBuf = alloc("WRF/emissive", WRF_TOTAL_VOXELS * 4, rw);
-    this.directBuf = alloc("WRF/direct", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
-    this.totalBuf = alloc("WRF/total", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
-    this.previousTotalBuf = alloc("WRF/previous sweep / shift scratch", this.totalBuf.size, rw);
-    this.activeVoxelsBuf = alloc("WRF/activeFaces", (WRF_MAX_ACTIVE_FACES + 1) * 4, rw);
-    this.activeArgsBuf = alloc(
-      "WRF/activeArgs",
-      32,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
-    );
-    this.linearSampler = device.createSampler({
-      label: "WRF/envLinear",
-      magFilter: "linear",
-      minFilter: "linear",
-      addressModeU: "clamp-to-edge",
-      addressModeV: "clamp-to-edge",
-    });
-
-    this.dummyEnvTex = device.createTexture({
-      label: "WRF/dummyEnv",
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING,
-    });
-    this.dummyEnvView = this.dummyEnvTex.createView();
-    this.dummyCsmConstantsBuf = alloc(
-      "WRF/dummySunCsmConstants",
-      VSM_PROJECTION_CONSTANT_BYTES,
-      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    );
-    this.dummyCsmAtlasTex = device.createTexture({
-      label: "WRF/dummySunCsmAtlas",
-      size: [1, 1],
-      format: "depth32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING,
-    });
-    this.dummyCsmAtlasView = this.dummyCsmAtlasTex.createView({ aspect: "depth-only" });
-    this.dummyCsmCompareSampler = device.createSampler({
-      label: "WRF/dummySunCsmCompare",
-      magFilter: "linear",
-      minFilter: "linear",
-      compare: "greater-equal",
-    });
-    if (accounting) {
-      this.handles.push(
-        accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/WRF", label: "WRF/dummyEnv", bytes: 8 },
-          this.dummyEnvTex
-        ),
-        accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/WRF", label: "WRF/dummySunCsmAtlas", bytes: 4 },
-          this.dummyCsmAtlasTex
-        )
-      );
-    }
+  if(query.hasWindGeometry&&!this.wpo){if(!this.wpoPending){this.wpoPending=true;void compileWpo(this.device).then(p=>{if(!this.stopped)this.wpo=p;}).catch(()=>undefined).finally(()=>this.wpoPending=false);}return false;}
+  const voxel=query.hasWindGeometry?this.wpo!.voxel:sh.voxel;const ray=query.hasWindGeometry?this.wpo!.ray:sh.ray;
+  const invalidate=()=>{if(!this.stopped)this.requestFullReset();};command.observeSubmission({submitted:f=>{void f.catch(invalidate);},aborted:invalidate,failed:invalidate});
+  let globalReset=this.sourceReset||input.forceRevoxelize||input.forceMaterialRefresh===true;
+  const gb=input.dirtyGeometryBounds;if(gb!==undefined&&(!gb.length||gb.length>WRF_SOURCE_DIRTY_MAX||gb.some(b=>!b.min.every(Number.isFinite)||!b.max.every(Number.isFinite)||b.min.some((v,i)=>v>b.max[i]!))))globalReset=true;
+  if(globalReset)this.requestFullReset();
+  const fwd=input.referenceForward??[0,0,0],fl=Math.hypot(fwd[0],fwd[2]),fx=fl>1e-4?fwd[0]/fl:0,fz=fl>1e-4?fwd[2]/fl:0;
+  const cam=[...input.referenceCamera,...fwd];const screenRefresh=cam.some((v,i)=>Math.abs(v-(this.lastCamera[i]??Infinity))>1e-5);this.lastCamera=cam;
+  const regions:{c:number;region:WrfRegion;partial:boolean}[]=[];
+  for(let c=0;c<WRF_CASCADES;c++){const s=WRF_VOXEL_SIZES[c]!,snap=c===1?12:c===2?8:4,p=this.cascadeOriginVoxel[c]!,bias=c===1?6:0;const center=[input.referenceCamera[0]+fx*bias,input.referenceCamera[1],input.referenceCamera[2]+fz*bias];const halves=[WRF_DIM_X>>1,WRF_DIM_Y>>1,WRF_DIM_Z>>1];
+   const shift=!this.voxelizedOnce||center.some((v,i)=>!Number.isFinite(p[i])||Math.abs(v-(p[i]!+halves[i]!)*s)>0.85*snap*s);
+   const local=gb!==undefined?wrfDirtyRegion(p,s,gb):null;if(!shift&&!local)continue;
+   if(shift)for(let i=0;i<3;i++)p[i]=Math.round(center[i]!/(snap*s))*snap-halves[i]!;
+   const region=shift?WRF_FULL_REGION:local!;regions.push({c,region,partial:wrfRegionWork(region).voxels<WRF_CASCADE_VOXELS});
   }
-
-  static prewarm(
-    device: GPUDevice,
-    _physical: boolean,
-    priority = PipelineCompilationPriority.Background
-  ): Promise<void> {
-    return Promise.all([
-      compileSharedPipelines(device, priority),
-      compilePropagatePipeline(device, "atlas", priority),
-    ]).then(() => undefined);
+  const sunReady=!!input.sunCsm;const forceDirect=globalReset||input.forceBootstrap||input.forceDirectRefresh===true||(!this.hadSunCsm&&sunReady);this.hadSunCsm=sunReady;
+  if(globalReset||input.forceBootstrap)this.environmentVersion=(this.environmentVersion+1)>>>0;
+  this.packDirty(command,input,forceDirect,globalReset);
+  this.writeParams(command,input,0,screenRefresh);
+  if(globalReset){
+   // Preserve monotonic lifecycle generation in header word2 across full resets; old handles cannot alias new sources.
+   command.clearBuffer(this.surfaceArenaBuf,0,8);command.clearBuffer(this.surfaceArenaBuf,12,this.surfaceArenaBuf.size-12);command.clearBuffer(this.occArenaBuf);command.clearBuffer(this.activeVoxelsBuf);
+   command.writeBuffer(this.activeArgsBuf,0,ZERO_ACTIVE_ARGS.buffer,ZERO_ACTIVE_ARGS.byteOffset,ZERO_ACTIVE_ARGS.byteLength);this.sourceReset=false;
   }
-
-  static async create(
-    device: GPUDevice,
-    accounting: ResourceAccounting | undefined,
-    _initialPhysical: boolean,
-    priority = PipelineCompilationPriority.Normal
-  ): Promise<WorldRadianceField> {
-    const owner = new WorldRadianceField(device, accounting);
-    const [shared, prop] = await Promise.all([
-      compileSharedPipelines(device, priority),
-      compilePropagatePipeline(device, "atlas", priority),
-    ]);
-    owner.shared = shared;
-    owner.propagate.set("atlas", prop);
-    return owner;
+  const head=new Uint32Array([input.frameIndex>>>0,0,this.environmentVersion,0,0,0,0,0,0,0,query.addressEpoch>>>0,(input.materialContentEpoch??this.boundMaterialEpoch)>>>0]);command.writeBuffer(this.surfaceArenaBuf,24,head.buffer,0,head.byteLength);
+  const surf=be(2,this.surfaceArenaBuf),par=be(0,this.paramsBuf),dirty=be(3,this.dirtyBuf),occ=be(1,this.occArenaBuf);
+  const prepare=()=>this.dispatch(command,318,"WRF/source live domain",sh.prepare,[[0,this.group(sh.prepare,0,[surf,be(4,this.sourceArgsBuf)])]],1);
+  prepare();
+  if(!globalReset){
+   this.dispatch(command,316,"WRF/retire actual dirty sources",sh.invalidate,[[0,this.group(sh.invalidate,0,[surf,dirty])]],this.sourceArgsBuf);
+   this.dispatch(command,316,"WRF/retire dead face references",sh.cleanFaces,[[0,this.group(sh.cleanFaces,0,[par,occ,surf,be(4,this.activeVoxelsBuf)])]],this.activeArgsBuf);
   }
-
-  ensureMode(physical: boolean, hasPhysicalIbl = true): void {
-    const mode: WrfEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    if (this.stopped || this.propagate.has(mode) || this.propagatePending.has(mode)) {
-      return;
-    }
-    this.propagatePending.add(mode);
-    void compilePropagatePipeline(this.device, mode, PipelineCompilationPriority.Normal)
-      .then((entry) => {
-        if (!this.stopped) {
-          this.propagate.set(mode, entry);
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        this.propagatePending.delete(mode);
-      });
+  this.lastGeometryRefresh={fullCascades:0,partialCascades:0,voxels:0,rayColumns:0};
+  query.ensureTopLevelBuilt(command);
+  if(regions.length){
+   const vg1=query.encodeInlineCore8ShadowGroup(command,voxel.getBindGroupLayout(1),{smoothNormals:false});if(vg1===null){invalidate();return false;}
+   const vg0=this.group(voxel,0,[par,occ,surf]);
+   for(const {c,region,partial} of regions){const work=wrfRegionWork(region);if(partial){this.writeParams(command,input,c,screenRefresh,region);this.dispatch(command,316,`WRF/dirty geometry c${c}`,sh.clear,[[0,this.group(sh.clear,0,[par,occ,surf])]],Math.ceil(work.voxels/64));}
+    else{command.clearBuffer(this.occArenaBuf,c*WRF_CASCADE_VOXELS*4,WRF_CASCADE_VOXELS*4);command.clearBuffer(this.surfaceArenaBuf,(WRF_SOURCE_FACE_OFFSET+c*WRF_CASCADE_VOXELS*WRF_FACES)*4,WRF_CASCADE_VOXELS*WRF_FACES*4);}
+    this.writeParams(command,input,c,screenRefresh,partial?region:undefined);this.dispatch(command,316,`WRF/actual geometry columns c${c}`,voxel,[[0,vg0],[1,vg1]],Math.ceil(work.rays/64));this.lastGeometryRefresh[partial?"partialCascades":"fullCascades"]++;this.lastGeometryRefresh.voxels+=work.voxels;this.lastGeometryRefresh.rayColumns+=work.rays;
+   }
+   command.writeBuffer(this.activeArgsBuf,0,ZERO_ACTIVE_ARGS.buffer,ZERO_ACTIVE_ARGS.byteOffset,ZERO_ACTIVE_ARGS.byteLength);
+   const mg=this.bindGroups.create(this.device,{layout:sh.mipLayout,entries:[be(0,this.occArenaBuf),be(1,this.activeVoxelsBuf),be(2,this.activeArgsBuf)]});
+   const pass=beginNativeComputePass(command,316,{label:"WRF/geometric occupancy and faces"});pass.setBindGroup(0,mg);pass.setPipeline(sh.mip1);pass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MASK/64));pass.setPipeline(sh.mip2);pass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_COARSE_WORDS/64));pass.setPipeline(sh.compact);pass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_VOXELS/64));pass.setPipeline(sh.finalize);pass.dispatchWorkgroups(1);pass.end();this.voxelizedOnce=true;
+   prepare(); // publish allocations made by this frame's actual geometry columns
   }
-
-  isReadyFor(physical: boolean, hasPhysicalIbl = true): boolean {
-    const mode: WrfEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    return !this.stopped && this.shared !== null && this.propagate.has(mode);
-  }
-
-  get ready(): boolean {
-    return !this.stopped && this.shared !== null;
-  }
-
-  get geometryRefreshEvidence() { return { ...this.lastGeometryRefresh }; }
-
-  get hasPublishedField(): boolean {
-    return this.ready && this.voxelizedOnce && this.bootstrapped;
-  }
-
-  get steps(): number {
-    return this.stepsCount;
-  }
-
-  get byteLength(): number {
-    return (
-      WRF_PARAMS_BYTES +
-      WRF_OCC_ARENA_WORDS * 4 +
-      WRF_TOTAL_VOXELS * WRF_FACES * 4 * 4 +
-      WRF_TOTAL_VOXELS * 4 +
-      (WRF_MAX_ACTIVE_FACES + 1) * 4 +
-      32
-    );
-  }
-
-  get readResources(): WrfReadResources {
-    return {
-      params: this.paramsBuf,
-      occArena: this.occArenaBuf,
-      totalRadiance: this.totalBuf,
-      directRadiance: this.directBuf,
-    };
-  }
-
-  requestFullReset(): void {
-    this.voxelizedOnce = false;
-    this.bootstrapped = false;
-    this.dirtySweeps = 32;
-    this.hadSunCsm = false;
-    for (let c = 0; c < WRF_CASCADES; c++) {
-      this.cascadeOriginVoxel[c] = [Number.NaN, Number.NaN, Number.NaN];
-    }
-  }
-
-  private writeParams(
-    command: GPUCommandContext,
-    input: WrfStepInput,
-    bounceAlpha: number,
-    bouncePassIdx: number,
-    activeCascade: number,
-    fullUpdate: boolean,
-    shiftInfo?: readonly [number, number, number, number],
-    region?: WrfRegion
-  ): void {
-    this.paramsF32.fill(0);
-    for (let c = 0; c < WRF_CASCADES; c++) {
-      const s = WRF_VOXEL_SIZES[c]!;
-      const orig = this.cascadeOriginVoxel[c]!;
-      this.paramsF32[c * 4 + 0] = orig[0] * s;
-      this.paramsF32[c * 4 + 1] = orig[1] * s;
-      this.paramsF32[c * 4 + 2] = orig[2] * s;
-      this.paramsF32[c * 4 + 3] = s;
-    }
-    const hasSun =
-      input.sunIrradiance[0] > 1e-5 || input.sunIrradiance[1] > 1e-5 || input.sunIrradiance[2] > 1e-5;
-    this.paramsF32[12] = input.sunDirection[0];
-    this.paramsF32[13] = input.sunDirection[1];
-    this.paramsF32[14] = input.sunDirection[2];
-    this.paramsF32[15] = hasSun ? 1.0 : 0.0;
-
-    this.paramsF32[16] = input.sunIrradiance[0];
-    this.paramsF32[17] = input.sunIrradiance[1];
-    this.paramsF32[18] = input.sunIrradiance[2];
-    this.paramsF32[19] = bounceAlpha;
-
-    this.paramsF32[20] = input.referenceCamera[0];
-    this.paramsF32[21] = input.referenceCamera[1];
-    this.paramsF32[22] = input.referenceCamera[2];
-    this.paramsF32[23] = 1.0;
-
-    this.paramsU32[24] = this.sliceCounter >>> 0;
-    this.paramsU32[25] = bouncePassIdx >>> 0;
-    this.paramsU32[26] = activeCascade >>> 0;
-    this.paramsU32[27] = input.lightCount >>> 0;
-
-    this.paramsU32[28] = (input.gbuf?.width ?? 0) >>> 0;
-    this.paramsU32[29] = (input.gbuf?.height ?? 0) >>> 0;
-    this.paramsU32[30] = (input.gbuf?.frameIndex ?? 0) >>> 0;
-    this.paramsU32[31] = fullUpdate ? 1 : 0;
-
-    if (shiftInfo !== undefined) {
-      this.paramsU32[32] = shiftInfo[0] >>> 0;
-      this.paramsU32[33] = (shiftInfo[1] | 0) >>> 0;
-      this.paramsU32[34] = (shiftInfo[2] | 0) >>> 0;
-      this.paramsU32[35] = (shiftInfo[3] | 0) >>> 0;
-    }
-
-    if (region !== undefined) {
-      this.paramsU32.set(region.min, 33);
-      this.paramsU32.set(region.max, 36);
-      this.paramsU32[39] = 1;
-    }
-    command.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, WRF_PARAMS_BYTES);
-  }
-
-  step(command: GPUCommandContext, input: WrfStepInput): boolean {
-    if (this.stopped || this.shared === null) {
-      return false;
-    }
-    const physical = input.physical !== null;
-    const hasPhysicalIbl = physical && input.physical.ibl !== null;
-    const envMode: WrfEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    const propEntry = this.propagate.get(envMode);
-    if (propEntry === undefined) {
-      this.ensureMode(physical, hasPhysicalIbl);
-      return false;
-    }
-    const query = input.query;
-    if (!query.shadowInlineReady) {
-      return false;
-    }
-
-    const invalidate = () => {
-      if (this.stopped) return;
-      this.voxelizedOnce = false;
-      this.bootstrapped = false;
-      this.hadSunCsm = false;
-      this.dirtySweeps = 32;
-    };
-    command.observeSubmission({ submitted: fence => { void fence.catch(invalidate); }, aborted: invalidate, failed: invalidate });
-
-    // 1. Determine which cascades need voxelization.
-    // Cascade 0 (0.25 m, +-8 m) stays camera-centered (0 revoxelize on any 360 deg rotation).
-    // Cascade 1 (0.75 m, 48x24x48 m) shifts forward +12 m along horizontal view direction on a coarse
-    // 16-voxel (12 m) snap grid so distant hero buildings (e.g. Barcelona pavilion @ 25 m) stay inside
-    // crisp 0.75 m C1 instead of collapsing into 2.25 m C2, with 0 revoxelize on +-8 deg yaw motion!
-    const fwd = input.referenceForward;
-    const hLen = fwd !== undefined ? Math.hypot(fwd[0], fwd[2]) : 0;
-    const fx = hLen > 1e-4 ? fwd![0] / hLen : 0;
-    const fz = hLen > 1e-4 ? fwd![2] / hLen : 0;
-    const dirtyCascades: Array<{
-      readonly c: number;
-      readonly canShift: boolean;
-      readonly dx: number;
-      readonly dy: number;
-      readonly dz: number;
-      readonly region: WrfRegion;
-      readonly partial: boolean;
-    }> = [];
-    for (let c = 0; c < WRF_CASCADES; c++) {
-      const s = WRF_VOXEL_SIZES[c]!;
-      const snap = c === 1 ? 12 : c === 2 ? 8 : 4;
-      // Modest +6 m C1 forward bias reaches +30 m (covers Barcelona pavilion) while avoiding
-      // unnecessary C1 revoxelization on 36-deg whip-pans (6*sin(36deg)=3.5m < 7.65m deadband).
-      const fwdBias = c === 1 ? 6.0 : 0.0;
-      const cx = input.referenceCamera[0] + fx * fwdBias;
-      const cy = input.referenceCamera[1];
-      const cz = input.referenceCamera[2] + fz * fwdBias;
-      const prev = this.cascadeOriginVoxel[c]!;
-      const hasPrev = this.voxelizedOnce && !input.forceRevoxelize && Number.isFinite(prev[0]);
-      // Schmitt-trigger hysteresis deadband: only shift cascade anchor when desired center moves
-      // more than 0.85 * snap * s from the current cascade center -> 0 boundary chatter during yaw/pan!
-      let needShift = !hasPrev;
-      if (hasPrev) {
-        const curCenterX = (prev[0] + (WRF_DIM_X >> 1)) * s;
-        const curCenterY = (prev[1] + (WRF_DIM_Y >> 1)) * s;
-        const curCenterZ = (prev[2] + (WRF_DIM_Z >> 1)) * s;
-        const deadband = 0.85 * snap * s;
-        needShift =
-          Math.abs(cx - curCenterX) > deadband ||
-          Math.abs(cy - curCenterY) > deadband ||
-          Math.abs(cz - curCenterZ) > deadband;
-      }
-      const dirtyRegion = input.dirtyGeometryBounds !== undefined
-        ? wrfDirtyRegion(prev, s, input.dirtyGeometryBounds) : null;
-      const geometryDirty = dirtyRegion !== null;
-      if (needShift || geometryDirty) {
-        const nx = needShift ? Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1) : prev[0];
-        const ny = needShift ? Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1) : prev[1];
-        const nz = needShift ? Math.round(cz / (snap * s)) * snap - (WRF_DIM_Z >> 1) : prev[2];
-        const dx = hasPrev ? nx - prev[0] : 0;
-        const dy = hasPrev ? ny - prev[1] : 0;
-        const dz = hasPrev ? nz - prev[2] : 0;
-        this.cascadeOriginVoxel[c] = [nx, ny, nz];
-        const region = needShift ? WRF_FULL_REGION : dirtyRegion!;
-        const partial = wrfRegionWork(region).voxels < WRF_CASCADE_VOXELS;
-        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !geometryDirty, dx, dy, dz, region, partial });
-      }
-    }
-
-    const hasSunCsmNow = input.sunCsm !== null && input.sunCsm !== undefined;
-    const sunCsmBecameReady = hasSunCsmNow && !this.hadSunCsm;
-    if (hasSunCsmNow) {
-      this.hadSunCsm = true;
-    }
-
-    const needRevoxelize = dirtyCascades.length > 0;
-    this.lastGeometryRefresh = { fullCascades: 0, partialCascades: 0, voxels: 0, rayColumns: 0 };
-    const coldBootstrap = !this.bootstrapped || input.forceBootstrap || (!this.voxelizedOnce && needRevoxelize);
-    const doBootstrap = coldBootstrap || sunCsmBecameReady;
-    const fullDirectBounce = doBootstrap || needRevoxelize || input.hasSceneChange === true;
-
-    // 2. Voxelize dirty cascade(s) using coherent 6-axis Core8 triangle rays.
-    if (needRevoxelize) {
-      query.ensureTopLevelBuilt(command);
-      const wantWpo = query.hasWindGeometry === true;
-      if (wantWpo && this.voxelizeWpo === null && !this.voxelizeWpoPending) {
-        this.voxelizeWpoPending = true;
-        void compileVoxelizeWpoPipeline(this.device)
-          .then((entry) => {
-            if (!this.stopped) {
-              this.voxelizeWpo = entry;
-            }
-          })
-          .catch(() => undefined)
-          .finally(() => {
-            this.voxelizeWpoPending = false;
-          });
-      }
-      const useWpo = wantWpo && this.voxelizeWpo !== null;
-      const voxPipeline = useWpo ? this.voxelizeWpo!.pipeline : this.shared.voxelize;
-      const voxG0Layout = useWpo ? this.voxelizeWpo!.g0 : this.shared.voxelizeG0;
-      const voxG1Layout = useWpo ? this.voxelizeWpo!.g1 : this.shared.voxelizeG1;
-      const voxG1 = query.encodeInlineCore8ShadowGroup(command, voxG1Layout, { smoothNormals: false });
-      if (voxG1 === null) {
-        invalidate();
-        return false;
-      }
-      const voxG0 = this.bindGroups.create(this.device, {
-        layout: voxG0Layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: this.occArenaBuf } },
-          { binding: 2, resource: { buffer: this.albedoBuf } },
-          { binding: 3, resource: { buffer: this.emissiveBuf } },
-        ],
-      });
-      const cFaceBytes = WRF_CASCADE_VOXELS * WRF_FACES * 4;
-      // One scratch is shared by clipmap shifts and immutable bounce snapshots.
-      // Direct light is physical data, not disposable scratch.
-      const shiftGroup = (buffer: GPUBuffer) => this.bindGroups.create(this.device, {
-        layout: this.shared!.shiftCascadeG0,
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer } },
-          { binding: 2, resource: { buffer: this.previousTotalBuf } },
-        ],
-      });
-      const shiftBuffers = [this.totalBuf, this.directBuf, this.albedoBuf];
-      for (const dirty of dirtyCascades) {
-        const { c, canShift, dx, dy, dz, region, partial } = dirty;
-        const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
-        const occBytes = (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
-        const emBytes = occBytes;
-        const cFaceOff = c * cFaceBytes;
-        if (canShift && (dx !== 0 || dy !== 0 || dz !== 0)) {
-          // Preserve all three fields at the same world-space addresses.
-          this.writeParams(command, input, 1.0, 0, c, true, [c, dx, dy, dz]);
-          for (const buffer of shiftBuffers) {
-            const shift = beginNativeComputePass(command, 316, { label: `WRF/shift ${buffer.label} c${c}` });
-            shift.setPipeline(this.shared.shiftCascade);
-            shift.setBindGroup(0, shiftGroup(buffer));
-            shift.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
-            shift.end();
-            command.copyBufferToBuffer(this.previousTotalBuf, cFaceOff, buffer, cFaceOff, cFaceBytes);
-          }
-        }
-        if (partial) {
-          this.writeParams(command, input, 1.0, 0, c, true, undefined, region);
-          const clear = beginNativeComputePass(command, 316, { label: `WRF/clear dirty region c${c}` });
-          clear.setPipeline(this.shared.clearRegion);
-          clear.setBindGroup(0, this.bindGroups.create(this.device, {
-            layout: this.shared.clearRegionG0,
-            entries: [this.paramsBuf, this.occArenaBuf, this.albedoBuf,
-              this.emissiveBuf, this.directBuf, this.totalBuf].map((buffer, binding) => ({ binding, resource: { buffer } })),
-          }));
-          clear.dispatchWorkgroups(Math.ceil(wrfRegionWork(region).voxels / 64));
-          clear.end();
-        } else {
-          if (!canShift) for (const buffer of shiftBuffers) command.clearBuffer(buffer, cFaceOff, cFaceBytes);
-          command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
-          command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
-        }
-        this.writeParams(command, input, 1.0, 0, c, true, undefined, partial ? region : undefined);
-        const pass = beginNativeComputePass(command, 316, { label: `WRF/voxelize c${c}` });
-        pass.setPipeline(voxPipeline);
-        pass.setBindGroup(0, voxG0);
-        pass.setBindGroup(1, voxG1);
-        const work = wrfRegionWork(region);
-        pass.dispatchWorkgroups(Math.ceil(work.rays / 64));
-        pass.end();
-        this.lastGeometryRefresh[partial ? "partialCascades" : "fullCascades"]++;
-        this.lastGeometryRefresh.voxels += work.voxels;
-        this.lastGeometryRefresh.rayColumns += work.rays;
-      }
-
-      // Build occupancy mips + compact active voxels.
-      command.writeBuffer(
-        this.activeArgsBuf,
-        0,
-        ZERO_ACTIVE_ARGS.buffer,
-        ZERO_ACTIVE_ARGS.byteOffset,
-        ZERO_ACTIVE_ARGS.byteLength
-      );
-      const mipG0 = this.bindGroups.create(this.device, {
-        layout: this.shared.mipCompactG0,
-        entries: [
-          { binding: 0, resource: { buffer: this.occArenaBuf } },
-          { binding: 1, resource: { buffer: this.activeVoxelsBuf } },
-          { binding: 2, resource: { buffer: this.activeArgsBuf } },
-        ],
-      });
-      const mipPass = beginNativeComputePass(command, 316, { label: "WRF/mips & compact" });
-      mipPass.setBindGroup(0, mipG0);
-      mipPass.setPipeline(this.shared.buildMip1);
-      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_MASK / 64));
-      mipPass.setPipeline(this.shared.buildMip2);
-      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_COARSE_WORDS / 64));
-      mipPass.setPipeline(this.shared.compactActive);
-      mipPass.dispatchWorkgroups(Math.ceil(WRF_TOTAL_VOXELS / 64));
-      mipPass.setPipeline(this.shared.finalizeArgs);
-      mipPass.dispatchWorkgroups(1);
-      mipPass.end();
-      this.voxelizedOnce = true;
-    }
-
-    // Event-driven dirty tracking: full 8-sweep convergence on bootstrap/light/env/material/structural
-    // change; 3-sweep bounce settle after actual cascade shift; 2-sweep
-    // albedo refinement when camera translates (>0.08m) or rotates (>6 deg); gentle 16-frame heartbeat
-    // when completely converged & idle so settled static scenes do not pay redundant WRF passes.
-    const camMoved =
-      !Number.isFinite(this.lastCamPos[0]) ||
-      Math.hypot(
-        input.referenceCamera[0] - this.lastCamPos[0]!,
-        input.referenceCamera[1] - this.lastCamPos[1]!,
-        input.referenceCamera[2] - this.lastCamPos[2]!
-      ) > 0.25;
-    let camTurned = false;
-    if (fwd !== undefined) {
-      const fLen = Math.hypot(fwd[0], fwd[1], fwd[2]);
-      if (fLen > 1e-4) {
-        const ux = fwd[0] / fLen;
-        const uy = fwd[1] / fLen;
-        const uz = fwd[2] / fLen;
-        if (!Number.isFinite(this.lastCamFwd[0])) {
-          this.lastCamFwd[0] = ux;
-          this.lastCamFwd[1] = uy;
-          this.lastCamFwd[2] = uz;
-        } else {
-          const cosTurn = ux * this.lastCamFwd[0]! + uy * this.lastCamFwd[1]! + uz * this.lastCamFwd[2]!;
-          if (cosTurn < 0.9945) {
-            camTurned = true;
-            this.lastCamFwd[0] = ux;
-            this.lastCamFwd[1] = uy;
-            this.lastCamFwd[2] = uz;
-          }
-        }
-      }
-    }
-    if (camMoved) {
-      this.lastCamPos[0] = input.referenceCamera[0];
-      this.lastCamPos[1] = input.referenceCamera[1];
-      this.lastCamPos[2] = input.referenceCamera[2];
-    }
-
-    if (doBootstrap) {
-      this.dirtySweeps = 12;
-    } else if (input.hasSceneChange === true) {
-      this.dirtySweeps = Math.max(this.dirtySweeps, 8);
-    } else if (needRevoxelize) {
-      this.dirtySweeps = Math.max(this.dirtySweeps, 4);
-    }
-
-    // Pure camera translation/rotation without a clipmap shift or scene/light change only refines
-    // newly visible C0 surface albedo via G-Buffer injection (~0.015 ms); world-space direct &
-    // multi-bounce radiance are view-independent and already converged across all 3 cascades!
-    const runDirectBounce = fullDirectBounce || this.dirtySweeps > 0 || (input.frameIndex & 31) === 0;
-    const runGbufOnly = !runDirectBounce && (camTurned || camMoved);
-    if (!runDirectBounce && !runGbufOnly) {
-      this.bootstrapped = true;
-      this.stepsCount++;
-      return true;
-    }
-    if (runDirectBounce) {
-      this.sliceCounter = (this.sliceCounter + 1) >>> 0;
-      if (this.dirtySweeps > 0 && !fullDirectBounce) {
-        this.dirtySweeps--;
-      }
-    }
-
-    // 3. Lightweight screen G-Buffer albedo refinement (exact textured albedo on visible surfaces).
-    if (input.gbuf !== undefined && input.gbuf.width > 0 && input.gbuf.height > 0) {
-      this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
-      const gbufG0 = this.bindGroups.create(this.device, {
-        layout: this.shared.injectGbufG0,
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: input.gbuf.camera } },
-          { binding: 2, resource: input.gbuf.depth.createView({ aspect: "depth-only" }) },
-          { binding: 3, resource: input.gbuf.rt0.createView() },
-          { binding: 4, resource: input.gbuf.rt2.createView() },
-          { binding: 5, resource: { buffer: this.occArenaBuf } },
-          { binding: 6, resource: { buffer: this.albedoBuf } },
-        ],
-      });
-      const pass = beginNativeComputePass(command, 318, { label: "WRF/inject gbuf albedo" });
-      pass.setPipeline(this.shared.injectGbuf);
-      pass.setBindGroup(0, gbufG0);
-      pass.dispatchWorkgroups(
-        Math.ceil(Math.ceil(input.gbuf.width / 4) / 8),
-        Math.ceil(Math.ceil(input.gbuf.height / 4) / 8)
-      );
-      pass.end();
-    }
-    if (!runDirectBounce) {
-      this.bootstrapped = true;
-      this.stepsCount++;
-      return true;
-    }
-
-    // 4. Direct Sun + Local + Emissive injection (instant F0, zero PENDING deadlock!).
-    this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
-    const dirG0 = this.bindGroups.create(this.device, {
-      layout: this.shared.injectDirectG0,
-      entries: [
-        { binding: 0, resource: { buffer: this.paramsBuf } },
-        { binding: 1, resource: { buffer: this.occArenaBuf } },
-        { binding: 2, resource: { buffer: this.albedoBuf } },
-        { binding: 3, resource: { buffer: this.emissiveBuf } },
-        { binding: 4, resource: { buffer: this.activeVoxelsBuf } },
-        { binding: 5, resource: { buffer: this.directBuf } },
-        { binding: 6, resource: { buffer: this.totalBuf } },
-      ],
-    });
-    const dirG1 = this.bindGroups.create(this.device, {
-      layout: this.shared.injectDirectG1,
-      entries: [
-        { binding: 0, resource: { buffer: input.lightGrid.uniform } },
-        { binding: 1, resource: { buffer: input.lightGrid.records } },
-        { binding: 2, resource: { buffer: input.lightGrid.gridData } },
-        { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstantsBuf } },
-        { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
-        { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmCompareSampler },
-      ],
-    });
-    const activeArgsOffset = fullDirectBounce ? 0 : 16;
-    const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
-    dirPass.setPipeline(this.shared.injectDirect);
-    dirPass.setBindGroup(0, dirG0);
-    dirPass.setBindGroup(1, dirG1);
-    dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
-    dirPass.end();
-
-    if (coldBootstrap) {
-      // Seed Total = Direct on cold Frame-0 bootstrap so Bounce 1 immediately sees exact direct light everywhere!
-      command.copyBufferToBuffer(this.directBuf, 0, this.totalBuf, 0, this.directBuf.size);
-    }
-
-    // 5. Each sweep samples only the completed previous field.
-    const B = GI_WORLD_ENVIRONMENT_BINDINGS;
-    const envEntries: GPUBindGroupEntry[] =
-      envMode === "atlas"
-        ? [
-            {
-              binding: B.environment,
-              resource:
-                physical && input.physical?.ibl !== null && input.physical?.ibl !== undefined
-                  ? input.physical.ibl.views.specular
-                  : (input.authoredEnvironment ?? this.dummyEnvView),
-            },
-            { binding: B.atmosphereSampler, resource: this.linearSampler },
-          ]
-        : [
-            { binding: B.environment, resource: this.dummyEnvView },
-            { binding: B.atmosphere, resource: { buffer: input.physical!.parameters } },
-            { binding: B.transmittance, resource: input.physical!.luts.views.transmittance },
-            { binding: B.skyView, resource: input.physical!.luts.views.worldSkyView },
-            { binding: B.atmosphereSampler, resource: input.physical!.luts.sampler },
-          ];
-    const envG2 = this.bindGroups.create(this.device, {
-      layout: propEntry.g2,
-      entries: envEntries,
-    });
-    const propG0 = this.bindGroups.create(this.device, {
-      layout: propEntry.g0,
-      entries: [
-        { binding: 0, resource: { buffer: this.paramsBuf } },
-        { binding: 1, resource: { buffer: this.occArenaBuf } },
-        { binding: 2, resource: { buffer: this.albedoBuf } },
-        { binding: 3, resource: { buffer: this.activeVoxelsBuf } },
-        { binding: 4, resource: { buffer: this.directBuf } },
-        { binding: 5, resource: { buffer: this.totalBuf } },
-        { binding: 6, resource: { buffer: this.previousTotalBuf } },
-      ],
-    });
-
-    // Fixed bootstrap budget is not a guarantee of convergence.
-    const sweeps = coldBootstrap ? 12 : doBootstrap ? 8 : needRevoxelize ? 2 : 1;
-    for (let sweep = 0; sweep < sweeps; sweep++) {
-      const alpha = doBootstrap ? 1.0 : 0.30;
-      this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
-      command.copyBufferToBuffer(this.totalBuf, 0, this.previousTotalBuf, 0, this.totalBuf.size);
-      const pass = beginNativeComputePass(command, 318, { label: `WRF/propagate bounce ${sweep}` });
-      pass.setPipeline(propEntry.pipeline);
-      pass.setBindGroup(0, propG0);
-      pass.setBindGroup(GI_WORLD_ENVIRONMENT_BINDINGS.group, envG2);
-      pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
-      pass.end();
-    }
-
-    this.bootstrapped = true;
-    this.stepsCount++;
-    return true;
-  }
-
-  async retire(): Promise<void> {
-    if (this.stopped) {
-      return;
-    }
-    this.stopped = true;
-    this.paramsBuf.destroy();
-    this.occArenaBuf.destroy();
-    this.albedoBuf.destroy();
-    this.emissiveBuf.destroy();
-    this.directBuf.destroy();
-    this.totalBuf.destroy();
-    this.previousTotalBuf.destroy();
-    this.activeVoxelsBuf.destroy();
-    this.activeArgsBuf.destroy();
-    this.dummyEnvTex.destroy();
-    this.dummyCsmConstantsBuf.destroy();
-    this.dummyCsmAtlasTex.destroy();
-    if (this.accounting) {
-      for (const h of this.handles) {
-        this.accounting.destroyed(h);
-      }
-    }
-  }
+  this.writeParams(command,input,0,screenRefresh);
+  this.dispatch(command,318,"WRF/classify local source light events",sh.classify,[[0,this.group(sh.classify,0,[par,surf,dirty])],[1,this.group(sh.classify,1,[be(0,input.lightGrid.uniform),be(1,input.lightGrid.records)])]],this.sourceArgsBuf);
+  if(this.currentPrimary(input)){const g=input.gbuf!;this.dispatch(command,318,"WRF/current exact raster source events",sh.gbuf,[[0,this.group(sh.gbuf,0,[par,be(1,g.camera),{binding:2,resource:g.depth.createView({aspect:"depth-only"})},{binding:3,resource:g.rt0.createView()},{binding:4,resource:g.rt2.createView()},be(6,this.surfaceArenaBuf),{binding:9,resource:g.identity!.createView()},{binding:10,resource:g.primaryIncident!.createView()},be(11,g.closurePool!)])]],this.sourceArgsBuf);}
+  this.encodeNativeBirth(command,input,sh);
+  this.dispatch(command,318,"WRF/resolve dirty direct source events",sh.direct,[[0,this.group(sh.direct,0,[par,occ,surf])],[1,this.group(sh.direct,1,[be(0,input.lightGrid.uniform),be(1,input.lightGrid.records),be(2,input.lightGrid.gridData),be(3,input.sunCsm?.constants??this.dummyCsmConstantsBuf),{binding:4,resource:input.sunCsm?.atlasView??this.dummyCsmAtlasView},{binding:5,resource:input.sunCsm?.compareSampler??this.dummyCsmCompareSampler}])]],this.sourceArgsBuf);
+  const rg1=query.encodeInlineCore8ShadowGroup(command,ray.getBindGroupLayout(1),{smoothNormals:false});if(rg1===null){invalidate();return false;}
+  this.dispatch(command,318,"WRF/actual source angular geometry events",ray,[[0,this.group(ray,0,[surf,dirty])],[1,rg1]],this.sourceArgsBuf);
+  const B=GI_WORLD_ENVIRONMENT_BINDINGS,envEntries:GPUBindGroupEntry[]=mode==="atlas"?[{binding:B.environment,resource:hasIbl?input.physical!.ibl!.views.specular:(input.authoredEnvironment??this.dummyEnvView)},{binding:B.atmosphereSampler,resource:this.linearSampler}]:[{binding:B.environment,resource:this.dummyEnvView},be(B.atmosphere,input.physical!.parameters),{binding:B.transmittance,resource:input.physical!.luts.views.transmittance},{binding:B.skyView,resource:input.physical!.luts.views.worldSkyView},{binding:B.atmosphereSampler,resource:input.physical!.luts.sampler}];
+  this.dispatch(command,318,"WRF/resolve changed physical source connections",pr.resolve,[[0,this.group(pr.resolve,0,[surf])],[B.group,this.group(pr.resolve,B.group,envEntries)]],this.sourceArgsBuf);
+  this.dispatch(command,318,"WRF/publish independent indirect source events",pr.publish,[[0,this.group(pr.publish,0,[surf])]],this.sourceArgsBuf);
+  this.bootstrapped=true;this.stepsCount++;return true;
+ }
+ private encodeNativeBirth(command:GPUCommandContext,input:WrfStepInput,sh:Shared):void{
+  const materials=input.actualMaterials,query=input.query;
+  const cap=Math.min(WRF_NATIVE_SOURCE_CAPACITY,materials?.capacity??0);
+  const args=new Uint32Array(12);args[11]=cap;
+  command.writeBuffer(this.nativeArgs,0,args.buffer,0,args.byteLength);
+  if(!materials?.valid||!materials.lease.isCurrent(command)||cap<1){this.nativeStatus="current Native full material lease unavailable";return;}
+  if(!query.hitAttributesReady){this.nativeStatus="current post-hit attributes unavailable";return;}
+  const feedback=materials.virtual?input.acquireMaterialFeedback?.(command):undefined;
+  if(materials.virtual&&!feedback){this.nativeStatus="current Native VT feedback unavailable";return;}
+  const meta=query.encodeCore8SourceMetaGroup(command,sh.nativeCollect.getBindGroupLayout(1));
+  if(meta===null){this.nativeStatus="actual query source metadata unavailable";return;}
+  this.nativeStatus="actual source birth batch encoded";
+  const surf=be(0,this.surfaceArenaBuf),argsEntry=be(4,this.nativeArgs),rays=be(1,this.nativeRays),hits=be(2,this.nativeHits),map=be(3,this.nativeMap);
+  this.dispatch(command,318,"WRF/finite Native source births",sh.nativeCollect,[[0,this.group(sh.nativeCollect,0,[surf,rays,hits,map,argsEntry,be(5,this.nativeOutput)])],[1,meta]],this.sourceArgsBuf,16);
+  this.dispatch(command,318,"WRF/actual Native birth dispatch domain",sh.nativeFinish,[[0,this.group(sh.nativeFinish,0,[hits,argsEntry,be(6,this.nativeDispatch)])]],1);
+  const pass=beginNativeComputePass(command,318,{label:"WRF/source actual geometry attributes"});
+  query.encodeHitAttributes(command,this.nativeRays,this.nativeHits,cap,pass,0,0,this.nativeDispatch,0,false);
+  pass.end();
+  materials.encode(command,this.nativeHits,this.nativeOutput,false,feedback,cap,undefined,this.nativeDispatch,16,318,"WRF/source Native birth",undefined,0,0,this.nativeDispatch,32,false,undefined,0,cap);
+  this.dispatch(command,318,"WRF/publish actual Native source material",sh.nativePublish,[[0,this.group(sh.nativePublish,0,[surf,hits,map,argsEntry,be(5,this.nativeOutput)])]],this.nativeDispatch,0);
+ }
+ async retire():Promise<void>{if(this.stopped)return;this.stopped=true;for(const b of [this.paramsBuf,this.dirtyBuf,this.occArenaBuf,this.surfaceArenaBuf,this.activeVoxelsBuf,this.activeArgsBuf,this.sourceArgsBuf,this.nativeRays,this.nativeHits,this.nativeOutput,this.nativeMap,this.nativeArgs,this.nativeDispatch,this.dummyCsmConstantsBuf])b.destroy();this.dummyEnvTex.destroy();this.dummyCsmAtlasTex.destroy();this.bindGroups.clear();if(this.accounting)for(const h of this.handles)this.accounting.destroyed(h);}
 }

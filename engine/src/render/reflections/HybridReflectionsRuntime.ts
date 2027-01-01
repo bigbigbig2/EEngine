@@ -1010,8 +1010,7 @@ export class HybridReflectionsRuntime {
 
     const wrfParamsBuf = input.wrf?.params ?? this.dummyWrfParamsBuf;
     const wrfOccBuf = input.wrf?.occArena ?? this.dummyWrfStorageBuf;
-    const wrfTotalBuf = input.wrf?.totalRadiance ?? this.dummyWrfStorageBuf;
-    const wrfDirectBuf = input.wrf?.directRadiance ?? this.dummyWrfStorageBuf;
+    const wrfSourceBuf = input.wrf?.surfaceArena ?? this.dummyWrfStorageBuf;
 
     const groupsX = Math.ceil(cap.workWidth / 8);
     const groupsY = Math.ceil(cap.workHeight / 8);
@@ -1042,9 +1041,8 @@ export class HybridReflectionsRuntime {
       entries: [
         { binding: 0, resource: { buffer: wrfParamsBuf } },
         { binding: 1, resource: { buffer: wrfOccBuf } },
-        { binding: 2, resource: { buffer: wrfTotalBuf } },
+        { binding: 2, resource: { buffer: wrfSourceBuf } },
         { binding: 3, resource: { buffer: sparseTileListBuf } },
-        { binding: 4, resource: { buffer: wrfDirectBuf } },
         { binding: 5, resource: { buffer: primaryClosurePool } },
         { binding: 6, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf } },
         { binding: 7, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
@@ -1101,10 +1099,7 @@ export class HybridReflectionsRuntime {
       const mShadeG1 = this.bindGroups.create(this.device, {
         layout: this.programs.mirrorShade.g1,
         entries: [
-          { binding: 0, resource: { buffer: wrfParamsBuf } },
-          { binding: 1, resource: { buffer: wrfOccBuf } },
-          { binding: 2, resource: { buffer: wrfTotalBuf } },
-          { binding: 3, resource: { buffer: wrfDirectBuf } },
+          { binding: 2, resource: { buffer: wrfSourceBuf } },
           { binding: 4, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf } },
           { binding: 5, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
           { binding: 6, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler },
