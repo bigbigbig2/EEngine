@@ -3937,9 +3937,11 @@ const missingProductionSource = new Set([
   "r202-canonical-inline-source",
   "r202-finite-stack-closest-hit",
 ]);
-export const historicalOracles = Object.freeze(entries.filter(e => missingProductionSource.has(e.name)));
+const retiredContract = new Set(["r214-gi-alpha-replay"]);
+export const historicalOracles = Object.freeze(entries.filter(e => missingProductionSource.has(e.name) || retiredContract.has(e.name))
+  .map(e => Object.freeze({ ...e, historicalReason: missingProductionSource.has(e.name) ? "imports retired source" : "requires retired exact optical startup receipt producer" })));
 export const oracles = Object.freeze(
-  entries.filter(entry => !missingProductionSource.has(entry.name))
+  entries.filter(entry => !missingProductionSource.has(entry.name) && !retiredContract.has(entry.name))
     .map((entry) => Object.freeze({ url: `/${entry.file}`, ...entry }))
 );
 export function findOracle(name) {

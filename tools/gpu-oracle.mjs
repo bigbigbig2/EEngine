@@ -214,7 +214,7 @@ if (options.list) {
       `${oracle.name}\n  file        ${oracle.file}\n  entry       ${oracle.entry}(device)\n  description ${oracle.description}\n${oracle.note ? `  note        ${oracle.note}\n` : ""}`
     );
   }
-  process.stdout.write(`\nHistorical/non-runnable (missing production source): ${historicalOracles.map(o => o.name).join(", ")}\n`);
+  process.stdout.write(`\nHistorical/non-runnable (retired source or contract): ${historicalOracles.map(o => o.name).join(", ")}\n`);
   process.exit(0);
 }
 if (options.name === null) {
@@ -224,7 +224,7 @@ if (options.name === null) {
 const oracle = findOracle(options.name);
 if (!oracle) {
   if (historicalOracles.some(entry => entry.name === options.name)) {
-    process.stderr.write(`Historical oracle '${options.name}' imports retired production source; build a current independent fixture.\n`);
+    process.stderr.write(`Historical oracle '${options.name}' requires retired source or contract; build a current independent fixture.\n`);
     process.exit(2);
   }
   process.stderr.write(

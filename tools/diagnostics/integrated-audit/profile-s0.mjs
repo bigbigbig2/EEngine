@@ -53,6 +53,7 @@ async function waitFirstFrameAndStartupEvidence(page, url) {
       const pipes = init.pipelines ?? null;
       const fullMat = init.firstFullMaterialCompletedAtMs != null;
       const fullOpt = init.firstFullOpticalCompletedAtMs != null;
+      const opticalUnverified = init.lastOpticalReceipt?.reasons?.includes("current optical producer/consumer qualification unavailable") === true;
       const queueIdle = pipes ? pipes.queued === 0 && pipes.active === 0 : true;
       const nav = performance.getEntriesByType("navigation")[0];
       return {
@@ -62,13 +63,15 @@ async function waitFirstFrameAndStartupEvidence(page, url) {
         domContentLoadedMs: nav ? nav.domContentLoadedEventEnd : null,
         fullMat,
         fullOpt,
+        opticalUnverified,
         queueIdle,
         init
       };
     });
-    if (sample && sample.fullMat && sample.fullOpt && sample.queueIdle) {
+    if (sample && sample.fullMat && (sample.fullOpt || sample.opticalUnverified) && sample.queueIdle) {
       drainedAt ??= Date.now();
-      // Give 400ms settle so all first-use GPU pass bindings on the first full optical frame settle cleanly.
+      // Observe startup drainage even when actual optical qualification is unavailable.
+      // Do not hang waiting for a timestamp that the current producer cannot certify.
       if (Date.now() - drainedAt >= 400) {
         ready = sample;
         break;
@@ -78,7 +81,7 @@ async function waitFirstFrameAndStartupEvidence(page, url) {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  if (!ready) throw new Error(`Timed out waiting for full material + optical + background drain on ${url}`);
+  if (!ready) throw new Error(`Timed out waiting for material + optical qualification status + background drain on ${url}`);
   const navWallHostMs = performance.now() - navStartHostMs;
   return { ...ready, navWallHostMs };
 }

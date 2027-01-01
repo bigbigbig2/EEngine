@@ -5519,9 +5519,6 @@ export class Renderer {
     const camera = state.camera;
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
-      if (batch.observations[0] === observation && this.startup.firstFullOpticalCompletedAtMs === null) {
-        // Pending startup view aborted before submission.
-      }
       return this.renderEmptyScene(observation, batch, timeDeltaSeconds);
     }
     let fb = state.activeFallbackHotToggles;
@@ -7538,9 +7535,11 @@ export class Renderer {
         motionBlurEnabled: effectivePostProcess.motionBlur.enabled,
         debugView: this._render_debug_view
       });
+      const materialFrameReady = !bootstrapShading && fb === null && !materialSwitchDeferred;
       const isStartupOpticalAttempt =
         batch.observations[0] === observation &&
-        this.startup.firstFullOpticalCompletedAtMs === null;
+        (this.startup.lastOpticalReceipt === null ||
+          (materialFrameReady && this.startup.lastOpticalReceipt.reasons.includes("material/publication pending")));
       assertFrameProgramBindings(program, graphBindings);
       // The compiled Surface recipe captures immutable code/layout ownership.
       // Numeric edits remain late-bound; a replacement publication must never
@@ -7587,13 +7586,21 @@ export class Renderer {
         this.startup.firstEncodeMs = performance.now() - firstEncodeStartedAt;
       }
       state.seed.assertCompleteFrame();
-      const opticalFrameComplete = !bootstrapShading && fb === null && !materialSwitchDeferred;
+      // Encoding a material-ready view cannot certify physical optical completeness.
+      // The previous exact secondary-domain receipt producer has been retired;
+      // WRF/reflect/glass coverage and focused caustics are not yet qualified.
+      // Do not resurrect old empty receipts as GPU or startup acceptance.
+      const opticalReasons = Object.freeze([
+        ...(!materialFrameReady ? ["material/publication pending"] : []),
+        "current optical producer/consumer qualification unavailable",
+        ...(hasRefractiveTransmission ? ["focused refractive caustics has no current producer"] : []),
+      ]);
       const initialQualification = Object.freeze({
         commandId: command.id,
         frameIndex,
-        gpuQualified: true,
-        opticalComplete: opticalFrameComplete,
-        opticalReasons: opticalFrameComplete ? ([] as readonly string[]) : (["material/publication pending"] as readonly string[]),
+        gpuQualified: false,
+        opticalComplete: materialFrameReady ? null : false,
+        opticalReasons,
         caustics: null,
         giGapStats:
           state.surface.deferredLighting?.lastGiGapStats?.commandId === command.id
@@ -7660,17 +7667,15 @@ export class Renderer {
         if (isStartupOpticalAttempt) {
           this.startup.lastOpticalReceipt = {
             frameIndex,
-            complete: opticalFrameComplete,
-            reasons: opticalFrameComplete ? [] : ["material/publication pending"],
-            demanded: [],
+            complete: false,
+            reasons: opticalReasons,
+            // The graph declares requested work, not a fulfilled GPU receipt.
+            demanded: program.stages.filter(stage => ["surface", "global-illumination", "sssr",
+              "transparency", "separate-translucency", "local-light-work", "vsm", "clouds",
+              "environment-resolve"].includes(stage)).map(stage => "program:" + stage),
             produced: [],
             consumed: []
           };
-          if (opticalFrameComplete) {
-            void fence.then(() => {
-              this.startup.firstFullOpticalCompletedAtMs ??= performance.now();
-            }, () => undefined);
-          }
         }
         if (firstFrame) {
           this.startup.firstFinishMs = command.finishCpuMs;
@@ -7688,15 +7693,9 @@ export class Renderer {
             },
             (error) => this.devtools.endObservedJob(firstCompletionJob, "failed", String(error))
           );
-        } else if (
-          !bootstrapShading &&
-          ((firstWorldView && this.startup.firstFullMaterialCompletedAtMs === null) ||
-            (opticalFrameComplete && this.startup.firstFullOpticalCompletedAtMs === null))
-        ) {
+        } else if (!bootstrapShading && firstWorldView && this.startup.firstFullMaterialCompletedAtMs === null) {
           void fence.then(() => {
-            const now = performance.now();
-            if (firstWorldView) this.startup.firstFullMaterialCompletedAtMs ??= now;
-            if (opticalFrameComplete) this.startup.firstFullOpticalCompletedAtMs ??= now;
+            this.startup.firstFullMaterialCompletedAtMs ??= performance.now();
           }, () => undefined);
         }
         // Domain retirement happens only after the replacement command submits.

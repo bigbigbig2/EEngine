@@ -1192,11 +1192,17 @@
             "engine/tests/unit/authored-sphere-sample.test.mjs",
             "engine/tests/contract/material-closure-v2.test.mjs",
             "engine/tests/contract/local-light-work.test.mjs",
-            "engine/tests/contract/sssr.test.mjs",
-            "engine/tests/unit/src-gi.test.mjs",
-            "engine/tests/unit/gi-surface-cache-key.test.mjs",
-            "tools/tests/transport-proof.test.mjs"
+            "engine/tests/unit/gi-dynamic-classifier-current.test.mjs",
+            "engine/tests/unit/wrf-dirty-region.test.mjs",
+            "tools/tests/truth-lab-evidence.test.mjs"
           ]
+        },
+        {
+          "id": "t-current-reflection-transport-fixture",
+          "kind": "FIXTURE_REQUIRED",
+          "availability": "NOT_IMPLEMENTED",
+          "authorization": "STAGE_APPROVAL_REQUIRED",
+          "requirement": "Independent current hybrid reflection, actual surface transport and optical endpoint coverage replacing removed SRC-GI/SHaRC/old SSSR CPU fixtures and the historical shared-secondary receipt; original C obligations remain."
         },
         {
           "id": "t-furnace",
