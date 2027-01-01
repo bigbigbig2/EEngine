@@ -440,6 +440,7 @@ fn screen_probe_reproject_compact(
       }
       let poRad = sp_unpack_rgb9e5(packed.x);
       let poMeta = unpack4x8unorm(packed.y);
+      if poMeta.z<=0.0{continue;} // unqualified transport cannot become valid history
       histRad += (poRad * expRatio) * w;
       histSky += poMeta.x * w;
       histNear += poMeta.y * w;
@@ -459,12 +460,11 @@ fn screen_probe_reproject_compact(
   let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
 
   if (traceThisRay) {
-    qualified=true;
     atomicStore(&wg_any_trace, 1u);
   }
   let anyTrace = workgroupUniformLoad(&wg_any_trace) != 0u;
 
-  let realHistConf = select(0.0,select(0.5,clamp(max(histW,0.5),0.0,1.0),hasHist&&!isImpulse&&!resetHist),qualified);
+  let realHistConf = select(0.0,clamp(max(histW,0.5),0.0,1.0),hasHist&&!isImpulse&&!resetHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
   // Active probes carry per-lane histW in .w for Pass 2b; inactive probes carry final reactivity in .w.
   let outW = select(realHistRej, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
