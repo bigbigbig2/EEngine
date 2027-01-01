@@ -1286,7 +1286,7 @@ export function compileSceneFrameGraph(
         sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),
         inverseViewProjection:f.view.gpu_camera_state.view_projection_matrix_inverse,
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt1:mrt.rt1View,rt2:mrt.rt2View,visibility:visible,representativeMap:output});
+        depth,rt1:mrt.rt1View,rt2:mrt.rt2View,reflectionLobes:mrt.reflectionLobesView,visibility:visible,representativeMap:output});
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
       if(id!==undefined&&id!==null)incident.read(id);

@@ -95,7 +95,7 @@ fn sssr_decode_independent_lobe(record:vec2u,base_normal:vec3f)->SssrIndependent
   if (((record.y >> 24u) & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)==0u) {
     return SssrIndependentLobe(base_normal,0u);
   }
-  return SssrIndependentLobe(deferred_oct_decode(unpack2x16snorm(record.x)),record.y&255u);
+  return SssrIndependentLobe(deferred_oct_decode(unpack2x16snorm(record.x)),record.y&127u);
 }
 
 fn sssr_read_anisotropy(pixel: vec2u) -> SssrAnisotropy {

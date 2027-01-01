@@ -4023,7 +4023,7 @@ fn main(
   }
   var fast_s1_f90 = -1.0;
   var fast_emit_packed = 0u;
-  ${independentSource ? "var fast_ind_kind = 0u;\n  var fast_ind_n_oct = 0u;" : ""}
+  ${independentSource ? "var fast_ind_kind = 0u;\n  var fast_ind_delta = false;\n  var fast_ind_n_oct = 0u;" : ""}
   ${useFastSubgroups ? "var need_ext_px = false;" : "var my_ext_slot = 0xffffffffu;"}
   if (run_env_px) {
     let flags_chk = rt2.y;
@@ -4044,7 +4044,7 @@ fn main(
                   fast_emit_packed = env_s1_chk.slab1.x;
                 }
                 fast_s1_f90 = closure_slab1_f90(env_s1_chk, -1.0);
-                ${independentSource ? "fast_ind_kind = closure_slab1_independent_kind(env_s1_chk);\n                fast_ind_n_oct = env_s1_chk.slab1.w;" : ""}
+                ${independentSource ? "fast_ind_kind = closure_slab1_independent_kind(env_s1_chk);\n                fast_ind_delta = closure_slab1_independent_delta(env_s1_chk);\n                fast_ind_n_oct = env_s1_chk.slab1.w;" : ""}
               }
             }
           }
@@ -4264,7 +4264,7 @@ fn main(
   let mat_roughness = deferred_decode_base_roughness(f0_r.a);
   var base_f90 = select(deferred_base_f90(f0_r.a), fast_s1_f90, fast_s1_f90 >= 0.0);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
-  ${independentSource ? "let independent_kind = fast_ind_kind;\n  let independent_glossy_n = select(normal, deferred_oct_decode(unpack2x16snorm(fast_ind_n_oct)), independent_kind != 0u && fast_ind_n_oct != rt2.x);" : ""}
+  ${independentSource ? "let independent_kind = fast_ind_kind;\n  let independent_delta = fast_ind_delta;\n  let independent_glossy_n = select(normal, deferred_oct_decode(unpack2x16snorm(fast_ind_n_oct)), independent_kind != 0u && fast_ind_n_oct != rt2.x);" : ""}
   let revert_m1_openpbr = ${prodConstFlags ? "false" : "(settings.source_payload.x & 256u) != 0u"};
   let has_ext = false;
   let has_coat = false;
@@ -4319,6 +4319,7 @@ fn main(
   base_f90=closure_slab1_f90(env_s1,base_f90);
   let has_ext = env_s1.valid;
   ${independentSource ? `let independent_kind = closure_slab1_independent_kind(env_s1);
+  let independent_delta = closure_slab1_independent_delta(env_s1);
   let independent_glossy_n = select(normal, closure_slab1_independent_normal(env_s1, normal), independent_kind != 0u && env_s1.slab1.w != rt2.x);` : ""}
   let has_coat = HAS_COAT && (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u &&
     (env_s1.valid || deferred_is_water_coat(flags));
@@ -4791,8 +4792,8 @@ fn main(
     // Actual shared directional source product, not camera RGB and not a
     // scalar irradiance masquerading as directional material response.
     let key=textureLoad(current_incident_representative,vec2i(pixel),0).x;
-    let wants_diffuse=any(mat_diffuse>vec3f(0.0));
-    let wants_specular=base_f90>0.0${independentSource?" || (independent_kind!=0u&&any(mat_f0>vec3f(0.0)))":""};
+    let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
+    let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     incident_complete=(!wants_diffuse&&!wants_specular)||(key!=0u&&key!=0xffffffffu);
     if incident_complete&&(wants_diffuse||wants_specular){
       let index=key-1u;
@@ -4810,11 +4811,17 @@ fn main(
         let known_summary=summary.w==4.0&&rep.shadingValid.w==1.0;
         incident_complete=known_summary;
         if known_summary&&(need_directional_diffuse||wants_specular){
-          var dfg_inc=unpack2x16float(cached_dfg_u);
-          if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
-          let spec_comp=environment_dfg_energy_compensation(dfg_inc,mat_f0);
+          var spec_comp=vec3f(1.0);
+          if wants_specular&&${independentSource?"independent_kind==0u":"true"}{
+            var dfg_inc=unpack2x16float(cached_dfg_u);
+            if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
+            spec_comp=environment_dfg_energy_compensation(dfg_inc,mat_f0);
+          }
           let alpha=mat_roughness*mat_roughness;
-          ${independentSource?"if independent_kind!=0u&&wants_specular{incident_complete=false;}":""}
+          ${independentSource?`let indRough=f0_r.a*f0_r.a;
+          let indA2=indRough*indRough*indRough*indRough;
+          let indNv=dot(independent_glossy_n,direction);
+          if independent_kind!=0u&&wants_specular&&(independent_delta||(independent_kind!=1u&&independent_kind!=2u)||!(indA2>0.0)){incident_complete=false;}`:""}
           for(var d=0u;d<4u;d++){
             let lane=index*4u+d;
             let wi=current_incident_rays[lane].directionFar.xyz;
@@ -4830,11 +4837,17 @@ fn main(
             if sample_li.w!=1.0||!(density>0.0)||!all(sample_li.rgb>=vec3f(0.0))||!all(sample_li.rgb<=vec3f(3.402823466e38)){
               incident_complete=false;continue;
             }
+            if dot(receiver_geom,wi)<=0.0 {continue;}
             let no_l=max(dot(normal,wi),0.0);
-            if no_l<=0.0||dot(receiver_geom,wi)<=0.0 {continue;}
             let incoming=sample_li.rgb*(no_l/(4.0*density));
-            if need_directional_diffuse {diffuse+=incoming*openpbr_eon_diffuse_brdf_pi(mat_diffuse,cached_eon_rough,no_l,n_dot_v,dot(wi,direction))*RECIPROCAL_PI;}
-            if wants_specular&&${independentSource?"independent_kind==0u":"true"}&&n_dot_v>0.0 {
+            if need_directional_diffuse&&no_l>0.0 {diffuse+=incoming*openpbr_eon_diffuse_brdf_pi(mat_diffuse,cached_eon_rough,no_l,n_dot_v,dot(wi,direction))*RECIPROCAL_PI;}
+            ${independentSource?`if wants_specular&&independent_kind!=0u&&!independent_delta&&indA2>0.0&&(independent_kind==1u||independent_kind==2u){
+              // Independent source response contains the glossy normal's projected cosine.
+              // Reuse the same measured incoming radiance and the exact proposal PDF.
+              let projected=authored_independent_specular_a2(independent_kind,mat_f0,indA2,independent_glossy_n,indNv,direction,wi);
+              incident_specular+=sample_li.rgb*(projected/(4.0*density));
+            }`:""}
+            if wants_specular&&${independentSource?"independent_kind==0u":"true"}&&n_dot_v>0.0&&no_l>0.0 {
               let hraw=wi+direction;
               if dot(hraw,hraw)>1.0e-20&&alpha>0.0 {
                 let h=normalize(hraw);let no_h=max(dot(normal,h),0.0);let vo_h=max(dot(direction,h),0.0);

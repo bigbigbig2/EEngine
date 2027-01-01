@@ -292,7 +292,7 @@ fn deferred_pack_mrt(
     (geom_oct8 << 8u);
 
   let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
-  let rt1 = vec4f(f0_enc, deferred_encode_base_roughness(material.roughness,material.specularF90));
+  let rt1 = vec4f(f0_enc, deferred_encode_base_roughness(material.roughness,select(material.specularF90,1.0,has_independent&&any(material.specularF0>vec3f(0.0)))));
   let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
   var tile_flags = 0u;
   var slab1 = vec4u(0u);
@@ -336,7 +336,7 @@ fn deferred_pack_mrt(
       (coat_ior_clamped - 1.0) * (1.0 / 1.5)
     ));
     let coat_oct = select(deferred_pack_oct8(material.coatNormal), 0u, coat_same_n);
-    var source_selector=material.independentKind;
+    var source_selector=material.independentKind | select(0u,128u,has_independent&&material.roughness==0.0);
     if has_f90{
       if !has_emissive{source_selector=1u;w0=bitcast<u32>(material.specularF90);}
       else if !has_coat{source_selector=2u;w1=bitcast<u32>(material.specularF90);}

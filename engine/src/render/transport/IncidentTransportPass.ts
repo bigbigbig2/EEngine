@@ -143,6 +143,7 @@ export interface IncidentTransportInput {
   readonly depth:GPUTextureView;
   readonly rt2:GPUTextureView;
   readonly rt1:GPUTextureView;
+  readonly reflectionLobes:GPUTextureView;
   readonly visibility:GPUTextureView;
   readonly representativeMap:GPUTextureView;
 }
@@ -266,7 +267,7 @@ export class IncidentTransportPass {
     dispatch("Incident/repair only actual unsupported receivers",psos.assign,[...common,b(5,scratch.receiver),t(7,input.representativeMap),b(8,scratch.receiverDemand)],Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE),Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE));
     this.observeDemand(command,scratch,tiles);
     dispatch("Incident/actual batch dispatch",psos.finalize,[b(0,scratch.receiverParameters),b(1,scratch.receiverDemand),b(2,scratch.dispatchArgs)],Math.ceil(count/scratch.span));
-    dispatch("Incident/actual receiver directions",psos.generate,[b(0,scratch.receiverParameters),t(2,input.depth),b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf),b(8,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
+    dispatch("Incident/actual receiver directions",psos.generate,[b(0,scratch.receiverParameters),t(2,input.depth),b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf),b(8,scratch.receiverDemand),t(9,input.reflectionLobes)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const feedback=full.acquireVtQueryFeedback(command);
     for(let first=0;first<count;first+=scratch.span){
     const n=Math.min(scratch.span,count-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;

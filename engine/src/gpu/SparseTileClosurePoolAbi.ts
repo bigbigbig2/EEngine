@@ -645,7 +645,10 @@ fn closure_slab1_f90(s1:ClosureSlab1Load,fallback:f32)->f32{
 }
 fn closure_slab1_independent_kind(s1: ClosureSlab1Load) -> u32 {
   if (!s1.valid || (s1.pixel_flags & ${CLOSURE_PIXEL_FLAG_INDEPENDENT}u) == 0u) { return 0u; }
-  return (s1.slab1.z >> 16u) & 255u;
+  return (s1.slab1.z >> 16u) & 127u;
+}
+fn closure_slab1_independent_delta(s1: ClosureSlab1Load) -> bool {
+  return closure_slab1_independent_kind(s1)!=0u && (s1.slab1.z & 0x00800000u)!=0u;
 }
 fn closure_slab1_independent_normal(s1: ClosureSlab1Load, fallback:vec3f) -> vec3f {
   if closure_slab1_independent_kind(s1)==0u { return fallback; }

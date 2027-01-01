@@ -113,7 +113,7 @@ fn authored_independent_specular_a2_h(
   nl: f32
 ) -> vec3f {
   let nh = max(dot(nGlossy, h), 0.0);
-  if (nh <= 0.0) {
+  if (!(nh>0.0&&nv>0.0&&nl>0.0&&a2>0.0)) {
     return vec3f(0.0);
   }
   let nh2 = min(nh * nh, 1.0);
@@ -125,17 +125,18 @@ fn authored_independent_specular_a2_h(
   if (kind == 1u) {
     let denom = tangential2 + a2 * nh2;
     let ll_coeff = sqrt(fma(nl * nl, 1.0 - a2, a2));
-    // Fused Smith-GGX D * (0.25 * G / nv): 1 reciprocal instead of 2 divisions.
-    let d_g_over_4nv = (0.5 * a2 * inv_pi * nl) / max((denom * denom) * max(nl * lv_coeff + nv * ll_coeff, 1.0e-8), 1.0e-30);
+    // Smith-GGX projected response; divide before squaring to preserve narrow finite lobes.
+    let d_root=sqrt(a2)/denom;
+    let d_g_over_4nv = (0.5 * inv_pi * d_root * d_root) * (nl/(nl*lv_coeff+nv*ll_coeff));
     return glossy * d_g_over_4nv;
   }
   let nh2_a2 = nh2 * a2;
+  if !(nh2_a2>0.0) {return vec3f(0.0);}
   let exp_arg = tangential2 / nh2_a2;
-  if (exp_arg > 18.0) {
-    return vec3f(0.0);
-  }
+  let distribution=exp(-exp_arg);
+  if distribution==0.0 {return vec3f(0.0);}
   let g_denom = 1.0 + lv_coeff + authored_independent_lambda_beckmann(a2, nl);
-  return glossy * ((0.25 * exp(-exp_arg) * inv_pi) / max(nh2_a2 * nh2 * nv * g_denom, 1.0e-30));
+  return glossy * ((0.25 * inv_pi * (distribution/nh2_a2)/nh2) / (nv*g_denom));
 }
 fn authored_independent_specular_a2_fast(
   kind: u32,
@@ -166,7 +167,7 @@ fn authored_independent_specular_a2(
   l: vec3f
 ) -> vec3f {
   let nl = dot(nGlossy, l);
-  if (!any(glossy > vec3f(1.0e-5)) || (kind != 1u && kind != 2u) || nv <= 0.0 || nl <= 0.0 || a2 <= 2e-10) {
+  if (!any(glossy > vec3f(0.0)) || (kind != 1u && kind != 2u) || nv <= 0.0 || nl <= 0.0 || !(a2>0.0)) {
     return vec3f(0.0);
   }
   var lv_coeff = 0.0;
@@ -818,7 +819,8 @@ fn D_GGX(alpha_squared: f32, no_h_squared: f32) -> f32 {
 fn D_GGX_Projected(alpha_squared:f32,n:vec3f,h:vec3f,no_h:f32)->f32{
   let tangent=h-n*no_h;
   let denominator=dot(tangent,tangent)+alpha_squared*no_h*no_h;
-  return alpha_squared/(PI*denominator*denominator);
+  let root=sqrt(alpha_squared)/denominator;
+  return (root*root)/PI;
 }
 
 fn V_GGX_SmithCorrelated(alpha: f32, no_l: f32, no_v: f32) -> f32 {

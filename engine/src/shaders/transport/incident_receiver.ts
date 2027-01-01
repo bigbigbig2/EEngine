@@ -1,5 +1,6 @@
 import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
+import { CLOSURE_PIXEL_FLAG_INDEPENDENT } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { LIGHTING_GGX_WGSL } from "../lighting_brdf.js";
 
 export const INCIDENT_RECEIVER_TILE_SIZE = 16;
@@ -185,6 +186,7 @@ ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(6) var receiverRT1: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> proposalPdf: array<f32>;
 @group(0) @binding(8) var<storage, read> header: array<u32, 8>;
+@group(0) @binding(9) var receiverLobes: texture_2d<u32>;
 
 const PI: f32 = IR_PI;
 const EPSILON: f32 = 1.0e-20;
@@ -251,6 +253,7 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
   let seed = ir_hash(seedIdentity ^ ir_hash(settings.dimensions.z));
   var mixed = false;
   var alpha = 1.0;
+  var specNormal = rep.shadingValid.xyz;
   var wo = vec3f(0.0);
   if valid {
     let pixel = rep.identityPixel.zw;
@@ -262,9 +265,22 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
       wo = viewDelta * inverseSqrt(v2);
       // RT1 alpha zero is the actual authored zero base-specular code.
       // F0 may be zero while F90 remains positive: never gate on RGB F0.
-      mixed = deferred_base_f90(rt1.a) > 0.0 && dot(rep.shadingValid.xyz, wo) > 0.0;
+      mixed = deferred_base_f90(rt1.a) > 0.0 && dot(specNormal, wo) > 0.0;
       let roughness = deferred_decode_base_roughness(rt1.a);
       alpha = roughness * roughness;
+      if all(pixel<textureDimensions(receiverLobes)) {
+        let rec=textureLoad(receiverLobes,vec2i(pixel),0).xy;
+        if ((rec.y>>24u)&${CLOSURE_PIXEL_FLAG_INDEPENDENT}u)!=0u {
+          let kind=rec.y&127u;
+          let delta=(rec.y&128u)!=0u;
+          specNormal=deferred_oct_decode(unpack2x16snorm(rec.x));
+          // For an independent Beckmann surface the GGX proposal still has
+          // full support. Its actual GGX density is used by every consumer.
+          mixed=(kind==1u||kind==2u)&&!delta&&any(rt1.rgb>vec3f(0.0))&&dot(specNormal,wo)>0.0;
+          let sourceRough=rt1.a*rt1.a;
+          alpha=sourceRough*sourceRough;
+        }
+      }
     }
   }
   for (var d = 0u; d < IR_DIRECTIONS; d++) {
@@ -274,7 +290,7 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
     if valid {
       let p = rep.pointPdf.xyz;
       let n = rep.geometricSupport.xyz;
-      let ns = rep.shadingValid.xyz;
+      let ns = specNormal;
       var wi: vec3f;
       if mixed {
         if d < 2u { wi = ir_direction(n, seed, d, 2u); }

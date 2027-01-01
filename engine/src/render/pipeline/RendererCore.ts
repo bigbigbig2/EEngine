@@ -3706,7 +3706,7 @@ export class Renderer {
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating
         // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("one-bounce incident with Lambert/EON and ordinary finite GGX; narrow/delta and extended closures, dynamic convergence and multibounce still incomplete");
+        limited.push("one-bounce incident with Lambert/EON, finite GGX and finite independent authored glossy response; delta and other extended closures, dynamic convergence and multibounce still incomplete");
         const demand=this.worldStates.get(scene)?.incident?.demandEvidence;
         if(demand?.overflowPixels)pending.push(`current geometric incident capacity: ${demand.overflowPixels} unresolved receiver pixels`);
         if(demand?.nativeContextUnknown)pending.push(`current incident Native context: ${demand.nativeContextUnknown} unresolved pixels`);

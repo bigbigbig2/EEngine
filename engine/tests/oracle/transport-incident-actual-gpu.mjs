@@ -8,6 +8,8 @@ import {PerspectiveCamera} from '../../.test-dist/camera/PerspectiveCamera.js';
 import {Mesh} from '../../.test-dist/scene/Mesh.js';
 import {BoxGeometry} from '../../.test-dist/geometry/BoxGeometry.js';
 import {StandardMaterial} from '../../.test-dist/material/StandardMaterial.js';
+import {AppearanceGraphBuilder} from '../../.test-dist/material/AppearanceGraph.js';
+import {configureAuthoredIndependentClosure} from '../../.test-dist/material/InternalAuthoredSourceGraph.js';
 import {DrawSide} from '../../.test-dist/material/enums.js';
 import {OpaqueDeferredLightingPass} from '../../.test-dist/render/lighting/OpaqueDeferredLightingPass.js';
 import {decodeFloat16} from '../../.test-dist/core/Float16.js';
@@ -26,6 +28,8 @@ async function runEnclosure(mode){
   target=device.createTexture({size:[W,H],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
   scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic("all",false);scene.physical_environment.weather.configure({enabled:false});
   const receiverMat=new StandardMaterial();receiverMat.diffuse_color.set(.8,.8,.8,1);receiverMat.roughness_factor=mode==="glossy"?.45:1;receiverMat.specular_factor=mode==="glossy"?1:0;receiverMat.metallic_factor=mode==="glossy"?1:0;receiverMat.diffuse_roughness_factor=mode==="eon"?.65:0;
+  const independent=mode==="independent";
+  if(independent){const g=new AppearanceGraphBuilder();g.output("_eeClosureDiffuse",g.constant([.13,.19,.24]));g.output("_eeClosureGlossy",g.constant([.26,.17,.08]));g.output("_eeClosureRoughness",g.constant(.45));g.output("_eeClosureDistribution",g.constant(2));configureAuthoredIndependentClosure(receiverMat,g.build());}
   scene.add(Mesh.from(new BoxGeometry(1.1,1.1,.1),receiverMat));
   if(repairMode){for(const [x,y] of [[-.92,.47],[-.84,-.45],[.83,.46],[.94,-.38]]){const small=Mesh.from(new BoxGeometry(.13,.13,.04),receiverMat);small.position.set(x,y,0);small.updateMatrices();scene.add(small);}}
   const terminal=new StandardMaterial();terminal.diffuse_color.set(...Le,1);terminal.is_unlit=true;terminal.draw_side=DrawSide.Double;
@@ -80,7 +84,7 @@ async function runEnclosure(mode){
    const norm=Array.from(rep.slice(tile*16+8,tile*16+11)),pdf=rep[tile*16+3],valid=rep[tile*16+11],expected=[0,0,0],radiance=[];
    for(let d=0;d<INCIDENT_RECEIVER_DIRECTIONS;d++){
     const lane=tile*INCIDENT_RECEIVER_DIRECTIONS+d,wi=Array.from(rays.slice(lane*12+4,lane*12+7)),sample=Array.from(li.slice(lane*4,lane*4+4));radiance.push({wi,sample,actualPdf:proposal[lane]});
-    const cos=Math.max(0,dot(norm,wi)),geom=Array.from(rep.slice(tile*16+4,tile*16+7)),geomCos=dot(geom,wi),cosPdf=Math.max(geomCos,0)/Math.PI,words=new Uint32Array(rep.buffer),rp=tile*16+12,wo=woAt(words[rp+2],words[rp+3]),r=Math.pow(Math.round(Math.sqrt(.45)*255)/255,2),density=mode==="glossy"?.5*(cosPdf+ggx(norm,wo,wi,r*r,.8).pdf):cosPdf;
+    const cos=Math.max(0,dot(norm,wi)),geom=Array.from(rep.slice(tile*16+4,tile*16+7)),geomCos=dot(geom,wi),cosPdf=Math.max(geomCos,0)/Math.PI,words=new Uint32Array(rep.buffer),rp=tile*16+12,wo=woAt(words[rp+2],words[rp+3]),r=Math.pow(Math.round(Math.sqrt(.45)*255)/255,2),density=(mode==="glossy"||independent)?.5*(cosPdf+ggx(norm,wo,wi,r*r,.8).pdf):cosPdf;
     radiance[radiance.length-1].expectedPdf=geomCos<=0?-density:density;
     if(geomCos>0&&density>0){for(let c=0;c<3;c++)expected[c]+=Le[c]*cos/(INCIDENT_RECEIVER_DIRECTIONS*density);}
    }
@@ -105,6 +109,11 @@ async function runEnclosure(mode){
    if(mode==="lambert"){authoredDomain&&=rt1Pixels[p][3]===0&&base.every(c=>Math.abs(c-.8)<.009);for(let c=0;c<3;c++)rgb[c]=Le[c]*.8;}
    else if(mode==="eon"){
     authoredDomain&&=rt1Pixels[p][3]===0&&base.every(c=>Math.abs(c-.8)<.009);for(const q of row.radiance){if(q.actualPdf<=0)continue;const nl=Math.max(dot(norm,q.wi),0),nv=Math.max(dot(norm,wo),0);for(let c=0;c<3;c++)rgb[c]+=Le[c]*eon(base[c],Math.round(.65*255)/255,nl,nv,dot(q.wi,wo))*nl/(4*Math.PI*q.actualPdf);}
+   }else if(independent){
+    authoredDomain&&=rt1Pixels[p][3]>0&&base.every((c,i)=>Math.abs(c-[.13,.19,.24][i])<.008)&&f0.every((c,i)=>Math.abs(c-[.26,.17,.08][i])<.008);
+    // Independent projected Beckmann response, no base Fresnel or DFG weight.
+    const a2=r**4,lambda=mu=>{const t=a2*Math.max(1/(mu*mu)-1,0);if(t<.39)return 0;const a=1/Math.sqrt(t);return ((.396*a-1.259)*a+1)/((2.181*a+3.535)*a);};
+    for(const q of row.radiance){if(q.actualPdf<=0)continue;let nl=Math.max(dot(norm,q.wi),0),nv=Math.max(dot(norm,wo),0),nh=Math.max(dot(norm,normalize(wo.map((x,i)=>x+q.wi[i]))),0);if(!nl||!nv||!nh)continue;let D=Math.exp(-(1-nh*nh)/(a2*nh*nh))/(Math.PI*a2*nh**4),projected=D/(4*nv*(1+lambda(nv)+lambda(nl)));for(let c=0;c<3;c++)rgb[c]+=Le[c]*(base[c]*nl/Math.PI+f0[c]*projected)/(4*q.actualPdf);}
    }else{
     authoredDomain&&=rt1Pixels[p][3]>0&&base.every(c=>c<.005)&&f0.every(c=>Math.abs(c-.8)<.009);
     // Independent midpoint quadrature integrates unit-Fresnel single-scatter
@@ -116,7 +125,7 @@ async function runEnclosure(mode){
    }
    expectedHdr.push(color2020(rgb));
   }
-  const materialConsumer=authoredDomain&&hdrPixels.length===16&&expectedHdr.length===16&&hdrPixels.every((p,at)=>expectedHdr[at].every((v,i)=>Math.abs(p[i]/capture.preExposure-v)<(mode==="glossy"?.015:mode==="eon"?.008:.004)));
+  const materialConsumer=authoredDomain&&hdrPixels.length===16&&expectedHdr.length===16&&hdrPixels.every((p,at)=>expectedHdr[at].every((v,i)=>Math.abs(p[i]/capture.preExposure-v)<((mode==="glossy"||independent)?.015:mode==="eon"?.008:.004)));
   let repair=null;
   if(repairMode&&capture.fullMap&&capture.fullRt2){
    await capture.fullMap.mapAsync(GPUMapMode.READ);await capture.fullRt2.mapAsync(GPUMapMode.READ);const map=new Uint32Array(capture.fullMap.getMappedRange()),rt2=new Uint32Array(capture.fullRt2.getMappedRange());let native=0,mapped=0,uncovered=0,invalid=0;const used=new Set();
@@ -124,7 +133,7 @@ async function runEnclosure(mode){
    capture.fullMap.unmap();capture.fullRt2.unmap();const header=readiness.at(-1).demand,grew=readiness.some(r=>r.demand[2]>0)&&readiness.at(-1).capacity>readiness[0].capacity;
    repair={native,mapped,uncovered,invalid,usedRepresentatives:used.size,header,grew,overflowSeen:readiness.some(r=>r.demand[2]>0),pass:native>0&&mapped===native&&uncovered===0&&invalid===0&&header[0]>0&&header[2]===0&&header[3]===0&&readiness.at(-1).pendingReceiverSamples===0&&grew};
   }
-  const pass=(!repairMode||repair?.pass===true)&&materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&(mode==="glossy"||r.constantError<.003));
+  const pass=(!repairMode||repair?.pass===true)&&materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&(mode==="glossy"||independent||r.constantError<.003));
   return{mode,repair,pass,rows,readiness,errors,materialConsumer,hdrPixels,mapValues,expectedHdr,rt0Pixels,rt1Pixels,preExposure:capture.preExposure,scope:'actual production closest geometry+Native terminal Le+sampled receiver integration, one constant source scene; no ordinary performance or full-quality claim'};
  }finally{proto.encode=encode;envProto.encode=envEncode;drop();target?.destroy();renderer.destroy();}
 }
@@ -134,3 +143,5 @@ export async function runTransportIncidentEonActualGpu(){return runEnclosure("eo
 export async function runTransportIncidentGlossyActualGpu(){return runEnclosure("glossy");}
 
 export async function runTransportIncidentRepairActualGpu(){return runEnclosure("repair");}
+
+export async function runTransportIncidentIndependentActualGpu(){return runEnclosure("independent");}
