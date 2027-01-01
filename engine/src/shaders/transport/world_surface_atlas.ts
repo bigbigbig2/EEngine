@@ -137,6 +137,7 @@ fn ws_primary(ordinal:u32,worldPos:vec3f,direction:vec3f,normalHint:vec3f,hasNor
  if !ws_usable(ordinal,worldPos,direction){return ws_result(best);}
  let coord=ws_coordinates(ordinal,worldPos,direction);if !ws_finite(coord.local){return ws_result(best);}
  let mapBase=world_surface_index[5];let count=min(world_surface_index[2],arrayLength(&world_surfaces));
+ if count==0u{return ws_result(best);}
  let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
  // Geometry normal is the actual primary face normal (oct8 in NativeSurface).
  // Conservatively bound its quantization error after an arbitrary affine;
@@ -169,7 +170,20 @@ fn ws_primary(ordinal:u32,worldPos:vec3f,direction:vec3f,normalHint:vec3f,hasNor
    let ix=ws_record_index(mapBase,texelBase+u32(q.y)*dims.x+u32(q.x),ordinal,count);if ix==0xffffffffu{continue;}
    let r=world_surfaces[ix];if r.identity.x!=ordinal||r.geometric.w!=1.0||!(r.positionSupport.w>0.0){continue;}
    if useNormal&&select(dot(r.geometric.xyz,normal),abs(dot(r.geometric.xyz,normal)),facingUncertain)<0.998{continue;}
-   _=ws_consider(ix,r,coord,worldPos,direction,true,vec2f(0.0),epsilon,false,&memo,&best);
+   if useNormal{
+    // This point and its geometric normal are independently established by
+    // the actual current raster or exact hit. Neighboring coplanar triangles
+    // on the same true side may share a low-frequency incident signal.
+    // Repeating triangle intersection per pixel is neither necessary nor a
+    // visibility proof. Different depth layers/normal/material still reject.
+    let ng=r.geometric.xyz;let plane=dot(ng,r.positionSupport.xyz-worldPos);
+    if abs(plane)>epsilon||dot(ng,direction)>=-1e-5{continue;}
+    let projected=worldPos+ng*plane;let delta=projected-r.positionSupport.xyz;let distanceSq=dot(delta,delta);
+    if distanceSq>r.positionSupport.w*r.positionSupport.w*1.0201{continue;}
+    let ambiguous=best.ambiguous||(best.index!=0xffffffffu&&r.identity.y!=best.primitive&&
+      (abs(plane-best.t)>epsilon||dot(ng,best.normal)<0.9995||r.identity.z!=best.material));
+    if distanceSq<best.score{best=WsChoice(ix,r.identity.y,r.identity.z,ng,plane,projected,distanceSq,ambiguous);}else{best.ambiguous=ambiguous;}
+   }else{_=ws_consider(ix,r,coord,worldPos,direction,true,vec2f(0.0),epsilon,false,&memo,&best);}
   }}
  }
  return ws_result(best);
@@ -567,4 +581,3 @@ fn ws_move_valid(ordinal:u32)->bool{
  for(var k=0u;k<12u;k++){atlas[at+k]=bitcast<u32>(tr.objectToWorld[k]);atlas[at+12u+k]=bitcast<u32>(tr.worldToObject[k]);}
 }
 `;
-

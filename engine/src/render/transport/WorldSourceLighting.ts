@@ -354,4 +354,3 @@ export class WorldSourceLighting{
     await pending?.catch(()=>undefined);await Promise.all([this.retiring,this.distance.retire()]);
   }
 }
-

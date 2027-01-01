@@ -7,6 +7,7 @@ import { GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES, GEOMETRY_QUERY_DIRECTORY_CLUSTER
 import { geometryQueryIndex, GEOMETRY_QUERY_CLUSTER_BYTES } from "../../assets/geometry-product/GeometryQueryProduct.js";
 import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
+import { sourceSurfaceEligible } from "../gi/GiSceneLease.js";
 import { GI_SCENE_RAY_BYTES, GI_SCENE_HIT_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GI_SECONDARY_MATERIAL_BYTES } from "../../shaders/gi/gi_secondary_material.js";
@@ -35,12 +36,6 @@ function programsFor(device:GPUDevice,banks:number):Promise<Programs>{
   compile(material,"compact"),compile(material,"active_args"),compile(material,"prepare"),compile(material,"gather"),compile(material,"publish"),compile(motion,"move_cards"),compile(motion,"move_transforms")]).then(([init,cards,cardLayout,depth,winner,capture,compact,activeArgs,prepare,gather,publish,moveCards,moveTransforms])=>
    Object.freeze({init:init!,cards:cards!,cardLayout:cardLayout!,depth:depth!,winner:winner!,capture:capture!,compact:compact!,activeArgs:activeArgs!,prepare:prepare!,gather:gather!,publish:publish!,moveCards:moveCards!,moveTransforms:moveTransforms!}));
  cache.set(banks,p);void p.catch(()=>cache!.delete(banks));return p;
-}
-
-const excluded=GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated|
- GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
-function ordinarySource(flags:number):boolean{
- return (flags&(GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry))===(GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry)&&(flags&excluded)===0;
 }
 
 interface SourcePlan {readonly tasks:Uint32Array<ArrayBuffer>;readonly admitted:Uint32Array<ArrayBuffer>;readonly eligible:Uint32Array<ArrayBuffer>;readonly flags:Uint32Array<ArrayBuffer>;readonly ordinalCount:number;readonly totalPrimitives:number}
@@ -77,7 +72,7 @@ function sourcePlan(snapshot:WorldSceneQuerySnapshot):SourcePlan{
  const source=g.source,words:number[]=[];let totalPrimitives=0;
  const admitted=new Uint32Array(source.count),eligible=new Uint32Array(source.count),flags=Uint32Array.from(source.instanceFlags);
  for(let ordinal=0;ordinal<source.count;ordinal++){
-   if(!ordinarySource(source.instanceFlags[ordinal]!))continue;
+   if(!sourceSurfaceEligible(source.instanceFlags[ordinal]!))continue;
    eligible[ordinal]=1;
    const at=ordinal*3;
    const matches=perAsset.get(`${source.geometryKeys[at]}/${source.geometryKeys[at+1]}/${source.geometryKeys[at+2]}`);
@@ -133,6 +128,21 @@ class SourceAllocation extends GiGpuOwner {
   this.localMaterials=this.allocate("actual capture Native base and required extension",span*GI_SECONDARY_MATERIAL_BYTES*(extended?2:1),S);
  }
 }
+function sameCapturedGeometry(previous:WorldSceneQuerySnapshot,current:WorldSceneQuerySnapshot):boolean{
+ const a=previous.generation,b=current.generation;if(!a||!b)return false;if(a===b)return true;
+ const x=a.source,y=b.source;if(x.count!==y.count||a.leases.length!==b.leases.length)return false;
+ if(!x.physicalSlots.every((v,i)=>v===y.physicalSlots[i])||!x.geometryKeys.every((v,i)=>v===y.geometryKeys[i]))return false;
+ // A fresh address lease does not change the already captured world surface.
+ // The original cluster identity and actual directory row layout must match
+ // so still-unresolved Native source records can be evaluated in the new lease.
+ return a.leases.every((l,i)=>{const r=b.leases[i]!;
+  return l.productTableSlot===r.productTableSlot&&l.productGeneration===r.productGeneration&&l.assetReferenceBegin===r.assetReferenceBegin&&
+   l.cut.clusters.length===r.cut.clusters.length&&l.cut.clusters.every((v,j)=>v===r.cut.clusters[j])&&
+   l.segments.length===r.segments.length&&l.segments.every((segment,j)=>{const next=r.segments[j]!;
+    return segment.metadata.size===next.metadata.size&&segment.queryTrianglePrefixWordOffset===next.queryTrianglePrefixWordOffset&&
+     segment.queryAssets.length===next.queryAssets.length&&segment.queryAssets.every((asset,k)=>asset.cutBegin===next.queryAssets[k]!.cutBegin&&asset.cutCount===next.queryAssets[k]!.cutCount);});
+ });
+}
 type Prepared={readonly snapshot:WorldSceneQuerySnapshot;readonly plan:SourcePlan;readonly key:string;readonly revision:number;readonly rebuild:boolean;readonly textureRevision:number;readonly generation:number;readonly motion:Uint32Array<ArrayBuffer>};
 
 /** Scene-owned source surface product. Actual rigid source identities survive affine motion. Physical source data are created only
@@ -183,15 +193,16 @@ export class WorldSurfaceAtlas {
   const source=snapshot.generation.source;
   const revision=snapshot.epochs.geometryRevision;
   const m=snapshot.fullMaterials;
-  const key=`${snapshot.epochs.leaseSerial}/${snapshot.epochs.addressEpoch}/${m.identity}/${m.revision}/${m.contentRevision}`;
+  const key=`${m.identity}/${m.revision}/${m.contentRevision}`;
   const prior=this.published;
-  let rebuild=prior===null||prior.key!==key||prior.plan.ordinalCount!==source.count;
+  let rebuild=prior===null||prior.key!==key||!sameCapturedGeometry(prior.snapshot,snapshot)||prior.plan.ordinalCount!==source.count||
+   (prior.snapshot.generation!==snapshot.generation&&prior.plan.flags.some((v,i)=>sourceSurfaceEligible(v)!==sourceSurfaceEligible(source.instanceFlags[i]??0)));
   let motion=Uint32Array.of();
   if(!rebuild&&prior!.revision!==revision){
    const delta=source.deltaFor(snapshot.command);
    const changed=delta?.transformOrdinals===null||delta?.transformOrdinals===undefined?null:new Set(delta.transformOrdinals);
    rebuild=!delta||source!==prior!.snapshot.generation?.source||delta.wpoMembershipChanged||delta.ordinals===null||changed===null||
-     delta.ordinals.some(o=>!changed.has(o)||Boolean(prior!.plan.eligible[o])!==ordinarySource(source.instanceFlags[o]??0)||
+     delta.ordinals.some(o=>!changed.has(o)||Boolean(prior!.plan.eligible[o])!==sourceSurfaceEligible(source.instanceFlags[o]??0)||
       ((prior!.plan.flags[o]!^(source.instanceFlags[o]??0))&~(GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.MotionInvalid))!==0);
    if(!rebuild)motion=Uint32Array.from([...changed!].filter(o=>prior!.plan.admitted[o]!==0));
   }
@@ -199,7 +210,7 @@ export class WorldSurfaceAtlas {
   const extended=m.materials.secondaryExtended;
   const taskCount=plan.tasks.length/4;
   let a=this.allocation;
-  if(!a?.valid||a.ordinalCount!==plan.ordinalCount||a.taskCapacity<taskCount||a.extended!==extended||a.banks!==banks||
+  if(!a?.valid||a.ordinalCount!==plan.ordinalCount||a.taskCapacity<taskCount||(taskCount===0&&a.capacity!==1)||(taskCount>0&&a.capacity===1)||a.extended!==extended||a.banks!==banks||
     a.span>m.materials.secondaryDirectSpanCapacity){
    if(this.pending)return false;
    const limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
@@ -207,6 +218,7 @@ export class WorldSurfaceAtlas {
    const budget=Math.min(this.governor?.transportAvailableBytes??64*1024*1024,64*1024*1024);
    let cap=Math.max(1,Math.min(131072,Math.floor((limit-meta)/(4*(2+WORLD_SURFACE_TRIANGLE_WORDS))),Math.floor(limit/GI_SECONDARY_MATERIAL_BYTES),
      Math.floor(limit/WORLD_SURFACE_FACT_BYTES),Math.floor((budget-meta-taskCount*16-plan.ordinalCount*4)/bankBytes)));
+   if(taskCount===0)cap=1;
    let span=Math.max(1,Math.min(cap,m.materials.secondaryDirectSpanCapacity,32768,Math.floor(limit/GI_SCENE_HIT_BYTES)));
    while(cap>1&&allocationBytes(cap,span,plan.ordinalCount,taskCount,extended)>budget){cap=Math.max(1,Math.floor(cap*0.8));span=Math.min(span,cap);}
    const bytes=allocationBytes(cap,span,plan.ordinalCount,taskCount,extended);
@@ -272,7 +284,7 @@ export class WorldSurfaceAtlas {
    dispatch("publish changed source transforms",p.moveTransforms,[b(0,a.hash),b(4,records),b(5,a.moved),b(6,a.captureSettings)],Math.ceil(plan.motion.length/64));
   }
   const update=plan.rebuild||this.published?.textureRevision!==textureRevision;
-  if(update){
+  if(update&&plan.plan.tasks.length>0){
    // Actual still-unknown source records are retried; a known physical
    // Native value does not depend on its physical VT page address.
    const eligible=m.materials.worldSurfaceSourceDemand(command);

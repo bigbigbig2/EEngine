@@ -214,4 +214,3 @@ export class WorldDistanceField{
     await Promise.all([p?.task,this.retirement]);
   }
 }
-

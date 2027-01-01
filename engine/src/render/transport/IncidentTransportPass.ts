@@ -249,7 +249,7 @@ export class IncidentTransportPass {
     if(availableSpan<1)throw new RangeError("Device cannot admit one actual optical event");
     const key=`${Number(extended)}/${Number(physical)}/${Number(mirror)}/${Number(glass)}/${Number(shadow)}/${Number(ordinary)}`;
     const scratch=this.current;
-    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.span<=availableSpan&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms&&(mirror===scratch.mirror)&&(glass===(scratch.glassCount>0))&&shadow===scratch.shadow);
+    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.span<=availableSpan&&scratch.residualCapacity>=residualCapacity&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms&&(mirror===scratch.mirror)&&(glass===(scratch.glassCount>0))&&shadow===scratch.shadow);
     if(availableCurrent&&scratch!.opticalCapacity>=opticalCapacity&&scratch!.glassCount>=glassCount&&scratch!.pathCapacity>=pathCapacity&&scratch!.residualCapacity>=residualCapacity)return sourceReady;
     if(this.pending)return sourceReady&&availableCurrent;
     const lights=Math.max(localCount,scratch?.lightCapacity??0,4);

@@ -44,6 +44,25 @@ export interface GiSceneGeometrySupport {
   readonly scope: "global-exact-assets" | "partial-exact-assets";
 }
 
+// Match the actual geometry domain captured by WorldSurfaceAtlas. The source
+// consumer requires only authored opaque rigid leaf triangles; it does not
+// turn an unsupported optical surface into a valid approximate source.
+const SOURCE_SURFACE_EXCLUDED = GPU_INSTANCE_FLAGS.GeometryPending | GPU_INSTANCE_FLAGS.AlphaTested |
+  GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
+export function sourceSurfaceEligible(flags:number):boolean {
+  const required=GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry;
+  return (flags&required)===required && (flags&SOURCE_SURFACE_EXCLUDED)===0;
+}
+interface SourceSurfaceIntent {
+  readonly flags: Uint8Array;
+  readonly masks: readonly (readonly boolean[])[];
+  readonly products: readonly VirtualGeometryResidency[];
+  readonly cuts: (GeometryQueryCut | undefined)[];
+  readonly revisions: number[];
+  readonly missing: number[][];
+  streaming?:GeometryPageStreamingRuntimeV1;
+}
+
 interface Pending {
   readonly priorityWindow: GiLeaseWindow;
   readonly queryBytes: number;
@@ -58,6 +77,7 @@ interface Pending {
   readonly unmatchedInstanceCount:number;
   streaming?: GeometryPageStreamingRuntimeV1;
   readonly requested: boolean[];
+  readonly sourceIntent: SourceSurfaceIntent | null;
   building: boolean;
   abandoned: boolean;
   budgetBlocked?:boolean;
@@ -234,6 +254,9 @@ export class GiSceneLease {
   private feedbackSeenSerial=0;
   private readonly feedbackSeenGroups=new Set<string>();
   private renderedFeedbackRevision=0;
+  private sourceIntent:SourceSurfaceIntent|null=null;
+  private sourceWanted=false;
+  private sourceProgressPending=false;
   private readonly retiring = new Set<Promise<void>>();
   private readonly accountingOwner: string;
   private needStandaloneTrace: boolean;
@@ -293,6 +316,7 @@ export class GiSceneLease {
     readonly trailingTransactions: boolean;
     /** Admitted GPU byte budget for GiSceneQuery metadata + BVH + optional triangle cache. */
     readonly maxQueryBytes?: number;
+    readonly sourceSurface?: boolean;
   }): void {
     if (this.stopped) {
       return;
@@ -315,6 +339,16 @@ export class GiSceneLease {
     if (!this.scene.queryBindingsReadable(command)) {
       return;
     }
+    const sourceWanted=input.sourceSurface===true;
+    const sourceChanged=sourceWanted!==this.sourceWanted;
+    if(sourceChanged){
+      this.sourceWanted=sourceWanted;
+      if(this.pending!==null)this.abandon(this.pending);
+      if(!sourceWanted){this.releaseSourceIntent(this.sourceIntent);this.sourceProgressPending=false;}
+    }
+    if(sourceWanted&&(this.sourceIntent===null||this.sourcePagesArrived()))
+      this.sourceProgressPending=true;
+    let sourceMembershipChanged=false;
     const productMismatch =
       this.current !== null && !this.matchesGenerationProducts(this.current, input.products);
     const invalidLeases = this.current !== null && !this.current.query.leasesValid;
@@ -329,13 +363,16 @@ export class GiSceneLease {
       // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
       // `this.current` still serves world query rays until a centered replacement promotes, so
       // blocking in-place refresh while `outside` freezes moving casters at the stale snapshot.
+      if(sourceWanted && this.sourceIntent!==null)
+        sourceMembershipChanged=this.sourceMembershipChanged(this.sourceIntent,this.current.source,command);
+      if(sourceMembershipChanged)this.sourceProgressPending=true;
       this.current.transforms.refresh(command);
       this.current.query.refreshInstanceSource(this.current.source.deltaFor(command),command);
       stale = this.current.query.wpoMembershipCurrent===false;
     }
     if (this.pending !== null) {
       const pendingProductsMismatch = !this.matchesPendingProducts(this.pending,input.products);
-      if (pendingProductsMismatch || input.products.length === 0 || (budgetExpanded && this.pending.queryBytes<queryBytes)) {
+      if (sourceMembershipChanged || pendingProductsMismatch || input.products.length === 0 || (budgetExpanded && this.pending.queryBytes<queryBytes)) {
         this.abandon(this.pending);
         this.resetCutRecovery();
       }
@@ -362,7 +399,7 @@ export class GiSceneLease {
     }
     const budgetUpgrade=budgetExpanded&&this.current?.support?.scope==="partial-exact-assets";
     const newMissingDemand=this.feedbackRevision!==this.renderedFeedbackRevision;
-    if ((stale || outside || budgetUpgrade || newMissingDemand) && this.pending === null && input.products.length > 0) {
+    if ((stale || outside || budgetUpgrade || newMissingDemand || sourceChanged || sourceMembershipChanged || this.sourceProgressPending) && this.pending === null && input.products.length > 0) {
       // A trailing transaction may still mutate GpuScene before this command finishes; the
       // capture would then fail its own currentness guard. Drop this frame's demand and
       // capture on the next frame, after the transaction committed.
@@ -382,7 +419,8 @@ export class GiSceneLease {
       // non-structural rigid-body motion; refresh the pending snapshot in place instead.
       if (
         !(
-          this.refreshProvenSource(command, pending.source, input)
+          this.refreshProvenSource(command, pending.source, input) &&
+          (pending.sourceIntent===null || !this.sourceMembershipChanged(pending.sourceIntent,pending.source,command))
         )
       ) {
         this.abandon(pending);
@@ -477,6 +515,29 @@ export class GiSceneLease {
     }
     const product = pending.products[index]!, cut = pending.cuts[index];
     if (streaming === undefined || cut === undefined || !product.publicationActive) return;
+    const intent=pending.sourceIntent;
+    if(intent!==null){
+      if(intent.streaming!==streaming){
+        intent.streaming?.withdrawQueryConsumer(intent);
+        intent.streaming=streaming;
+        intent.cuts.fill(undefined);
+      }
+      if(intent.cuts[index]===undefined){
+        const directory=geometryQueryIndex(cut.descriptor);
+        const pages=new Set<number>();
+        const mask=intent.masks[index]!;
+        for(const cluster of cut.clusters){
+          const row=directory.clusters+cluster*8;
+          const primitives=directory.view.getUint32(row+4,true)&65535;
+          if(directory.view.getUint32(row,true)!==0xffffffff||primitives===0||primitives>128)continue;
+          const group=directory.groups+geometryQueryClusterGroup(directory,cluster)*64;
+          if(mask[directory.view.getUint32(group+4,true)])pages.add(directory.view.getUint32(group,true));
+        }
+        const sourceCut={...cut,pages:[...pages].sort((a,b)=>a-b)};
+        intent.cuts[index]=sourceCut;
+        if(sourceCut.pages.length>0)streaming.requestQueryCut(product,sourceCut,performance.now(),intent);
+      }
+    }
     // Only actual missing-ray feedback authorizes additional query pages.
     // Raster/other consumers may already have made exact pages resident.
     // A full affordable metadata cut must not itself trigger a full scene
@@ -494,10 +555,56 @@ export class GiSceneLease {
 
   }
 
+  private releaseSourceIntent(intent:SourceSurfaceIntent|null):void {
+    if(intent===null)return;
+    intent.streaming?.withdrawQueryConsumer(intent);
+    if(this.sourceIntent===intent)this.sourceIntent=null;
+  }
+
+  private sourceMembershipChanged(intent:SourceSurfaceIntent,source:GeometryQueryInstanceSnapshot,command:GPUCommandContext):boolean {
+    if(intent.flags.length!==source.count)return true;
+    const ordinals=source.deltaFor(command)?.ordinals;
+    if(ordinals!==null&&ordinals!==undefined){
+      return ordinals.some(ordinal=>Boolean(intent.flags[ordinal])!==sourceSurfaceEligible(source.instanceFlags[ordinal]!));
+    }
+    return source.instanceFlags.some((flags,ordinal)=>Boolean(intent.flags[ordinal])!==sourceSurfaceEligible(flags));
+  }
+
+  // Poll only the per-Product committed content revisions, not all requested
+  // pages on every frame. A newly resident selected page is the sole IO trigger.
+  private sourcePagesArrived():boolean {
+    const intent=this.sourceIntent;
+    if(intent===null)return false;
+    if(intent.streaming!==this.streaming())return true;
+    let arrived=false;
+    for(let i=0;i<intent.products.length;i++){
+      const product=intent.products[i]!;
+      if(intent.revisions[i]===product.contentRevision||!product.queryPagesAvailable([]))continue;
+      intent.revisions[i]=product.contentRevision;
+      if(intent.missing[i]!.some(page=>product.queryPagesAvailable([page])))arrived=true;
+    }
+    return arrived;
+  }
+
+  private publishSourceIntent(pending:Pending,cuts:readonly GeometryQueryCut[]):void {
+    const next=pending.sourceIntent;
+    if(next===null)return;
+    for(let i=0;i<next.products.length;i++){
+      const retained=new Set(cuts[i]!.pages);
+      next.missing[i]=(next.cuts[i]?.pages??[]).filter(page=>!retained.has(page));
+      // Do not miss a page committed while the asynchronous BVH was building.
+      next.revisions[i]=-1;
+    }
+    this.releaseSourceIntent(this.sourceIntent);
+    this.sourceIntent=next;
+    this.sourceProgressPending=false;
+  }
+
   private releaseCandidateDemand(pending: Pending): void {
     for (const set of pending.sets) set?.retire();
     pending.streaming?.withdrawQueryConsumer(pending);
     pending.streaming = undefined;
+    if(pending.sourceIntent!==this.sourceIntent)this.releaseSourceIntent(pending.sourceIntent);
   }
 
   /** Cold diagnosis of a genuinely uncurrent source, including what the pending owner is waiting for. */
@@ -551,6 +658,8 @@ export class GiSceneLease {
     source.encode(command);
     const availableIndexBytes = Math.max(0, queryBytes - estimateTopReserveBytes(source.count));
     const requiredMasks = input.products.map(product=>Array.from({length:geometryQueryIndex(product.descriptor).assetCount},()=>false));
+    const sourceMasks=input.sourceSurface===true?requiredMasks.map(mask=>mask.map(()=>false)):null;
+    const sourceFlags=sourceMasks===null?null:Uint8Array.from(source.instanceFlags,flags=>Number(sourceSurfaceEligible(flags)));
     const productMap=new Map(input.products.map((product,index)=>[product.productTableSlot,index]));
     let unmatchedInstanceCount=0;
     for(let ordinal=0;ordinal<source.count;ordinal++){
@@ -564,7 +673,10 @@ export class GiSceneLease {
       const product=input.products[productIndex]!;
       const local=source.geometryKeys[ordinal*3+2]!-product.assetReferenceBegin;
       const mask=requiredMasks[productIndex]!;
-      if(source.geometryKeys[ordinal*3+1]===product.productGeneration && local>=0&&local<mask.length)mask[local]=true;
+      if(source.geometryKeys[ordinal*3+1]===product.productGeneration && local>=0&&local<mask.length){
+        mask[local]=true;
+        if(sourceFlags?.[ordinal]===1)sourceMasks![productIndex]![local]=true;
+      }
       else unmatchedInstanceCount++;
     }
     const fullCuts=input.products.map((product,index)=>geometryQueryCut(product.descriptor,
@@ -583,6 +695,11 @@ export class GiSceneLease {
       sets: input.products.map(() => null),
       cuts: fullCuts.map((cut,i) => estimateCutBudgetBytes(cut,true) <= perProductBudget[i]! ? cut : undefined),
       requiredAssetMasks:requiredMasks,
+      sourceIntent:sourceMasks===null?null:{
+        flags:sourceFlags!,masks:sourceMasks,products:[...input.products],
+        cuts:input.products.map(()=>undefined),revisions:input.products.map(()=>-1),
+        missing:input.products.map(()=>[])
+      },
       unmatchedInstanceCount,
       requested: input.products.map(() => false),
       building: false,
@@ -678,6 +795,7 @@ export class GiSceneLease {
       });
       if (!stillMissingFeedback) {
         this.priorityWindow = pending.priorityWindow;
+        this.publishSourceIntent(pending,cuts);
         this.abandon(pending);
       }
       return;
@@ -832,6 +950,7 @@ export class GiSceneLease {
       if (this.feedbackPages.size > 0 && [...this.feedbackPages.values()].some(pages => pages.size > 0)) {
         this.feedbackRevision++;
       }
+      this.publishSourceIntent(pending,cuts);
       this.releaseCandidateDemand(pending);
       // The previous generation may still be read by an in-flight frame.
       if (previous !== null) {
@@ -906,6 +1025,7 @@ export class GiSceneLease {
     if (this.stopped) return;
     this.stopped = true;
     if (this.pending !== null) this.abandon(this.pending);
+    this.releaseSourceIntent(this.sourceIntent);
     if (this.current !== null) this.release(this.current, this.lastFence);
     this.current = null;
     this.priorityWindow = null;

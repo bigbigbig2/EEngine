@@ -4641,7 +4641,7 @@ export class Renderer {
         (scene.physical_environment.source==="physical"&&(scene.physical_environment.solarEnabled||(scene.physical_environment.celestial?.moonIntensity??0)>0));
       // Standalone sparse closest-surface transport does not ask for an inline
       // shadow layout merely because its own finite connections use geometry.
-      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||(incidentWanted&&endpointVisibilityWanted),surface:false,standalone:incidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
+      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||(incidentWanted&&endpointVisibilityWanted),surface:false,standalone:incidentWanted,sourceSurface:ordinaryIncidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
       let query:WorldSceneQuerySnapshot|null=null;
       if(hasActiveWorldSceneQueryConsumer(demand)){
         const products=this._publications.get(scene)?.products??[];
