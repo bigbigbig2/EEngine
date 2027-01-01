@@ -11,7 +11,7 @@ export const INCIDENT_RECEIVER_RESULT_BYTES = 16;
 /** A single actual visible receiver per 16x16 tile and four current-frame
  * stratified directions. No previous HDR, no field, no recursive source birth.
  *
- * Each tile receiver is 64 bytes: point/pdf, geometric normal/projected support radius,
+ * Each tile receiver is 64 bytes: point/pdf normalization, geometric normal/projected support radius,
  * shading normal/valid, raw current visibility key/receiver pixel.
  * Received radiance is vec4f: RGB incident radiance, a=1 resolved; anything
  * else is unresolved for an active lane. A known black sample has a=1.
@@ -24,7 +24,7 @@ ${GI_SCENE_RAY_WGSL}
 const IR_TILE: u32 = ${INCIDENT_RECEIVER_TILE_SIZE}u;
 const IR_DIRECTIONS: u32 = ${INCIDENT_RECEIVER_DIRECTIONS}u;
 const IR_PI: f32 = 3.141592653589793;
-const IR_PDF: f32 = 0.15915494309189535; // uniform over oriented geometric hemisphere
+const IR_PDF_NORMALIZATION: f32 = 0.31830988618379067; // cosine proposal p(w)=max(Ng.w,0)/pi
 
 struct IncidentReceiverSettings {
   inverseViewProjection: mat4x4f,
@@ -87,7 +87,7 @@ fn ir_receiver(pixel: vec2u) -> IncidentReceiverLane {
   let dy = distance(position, ir_unproject(vec2u(pixel.x, min(py, settings.dimensions.y - 1u)), depth));
   let footprint = max(dx, dy);
   if !(footprint > 0.0 && footprint < 3.402823466e38) { return out; }
-  out.pointPdf = vec4f(position, IR_PDF);
+  out.pointPdf = vec4f(position, IR_PDF_NORMALIZATION);
   out.geometricSupport = vec4f(geometric, footprint * f32(IR_TILE));
   out.shadingValid = vec4f(shading, 1.0);
   out.identityPixel = vec4u(key, pixel);
@@ -106,7 +106,12 @@ fn ir_random(seed: u32) -> f32 {
 }
 
 fn ir_direction(n: vec3f, seed: u32, stratum: u32) -> vec3f {
-  let z = ir_random(seed ^ (0x9e3779b9u * (stratum * 2u + 1u)));
+  // Importance sample the actual diffuse integration measure while keeping
+  // every open direction of the geometric outward hemisphere in support.
+  // The per-direction density is reconstructed from Ng and wi, not guessed
+  // from the nominal number of rays. Constant Lambert illumination is exact
+  // even with one direction; additional directions estimate variation in Li.
+  let z = sqrt(ir_random(seed ^ (0x9e3779b9u * (stratum * 2u + 1u))));
   let u = ir_random(seed ^ (0x85ebca6bu * (stratum * 2u + 2u)));
   let phi = 2.0 * IR_PI * ((f32(stratum) + u) / f32(IR_DIRECTIONS) + ir_random(seed ^ 0xa341316cu));
   let tangent = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(n.z) > 0.9), n));
@@ -211,14 +216,15 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
   }
   var integral = vec3f(0.0);
   var known = 0u;
-  let pdf = rep.pointPdf.w;
   for (var d = 0u; d < IR_DIRECTIONS; d++) {
     let li = received[laneBase + d];
     let wi = receiverRays[laneBase + d].directionFar.xyz;
+    let geomCos = dot(rep.geometricSupport.xyz, wi);
+    let pdf = max(geomCos,0.0)*rep.pointPdf.w;
     if li.w != 1.0 || !ir_finite3(li.xyz) || any(li.xyz < vec3f(0.0)) || !(pdf > 0.0) || !ir_finite3(wi) || dot(wi, wi) < 0.99 { continue; }
     known++;
     let cosine = max(dot(rep.shadingValid.xyz, wi), 0.0);
-    let projected = select(0.0, cosine, dot(rep.geometricSupport.xyz, wi) > 0.0);
+    let projected = select(0.0, cosine, geomCos > 0.0);
     // Each stratum represents one quarter of the hemisphere integral.
     integral += li.xyz * (projected / (f32(IR_DIRECTIONS) * pdf));
   }
@@ -231,30 +237,33 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-/** Full output resolution. Each pixel reads at most four already integrated
- * receiver summaries instead of replaying the direction estimator per pixel.
- * Only interpolate low-frequency irradiance between geometrically compatible
- * nearby receivers; the directional samples themselves remain independent.
+/** Full-resolution geometric representative mapping, NOT outgoing or
+ * irradiance interpolation. Select one actual same-surface representative
+ * solely by geometry support; its four physical incident samples are shared
+ * by downstream material consumers at the actual receiving normal/BRDF.
  *
- * RGBA16F RGB = irradiance integral. Alpha: 0 = no Native primary surface;
- * positive = resolved direction count when ALL expected directions resolved;
- * negative = -(32*expected + known + 1) for an incomplete estimate. -1
- * means no spatial support. Counts are status, never irradiance weights.
+ * R32UINT: 0 = non-Native primary; 0xffffffff = current Native receiver has
+ * no supported fully resolved representative; other value = tile index + 1.
+ * The representative is selected without looking at radiance or sample
+ * completion. A selected unresolved representative remains unresolved.
  */
 export function incidentReceiverReconstructWgsl(): string {
   return /* wgsl */ `
 ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(6) var<storage, read> summaries: array<vec4f>;
-@group(0) @binding(7) var diffuseIrradiance: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var receiverMap: texture_storage_2d<r32uint, write>;
 
 fn ir_support(a: IncidentReceiverLane, b: IncidentReceiverLane) -> f32 {
   if b.shadingValid.w != 1.0 || a.identityPixel.x != b.identityPixel.x { return 0.0; }
+  // An actual sampled pixel is supported by its own geometric hemisphere,
+  // independently of mapped normal or projected spatial extent.
+  if all(a.identityPixel.zw == b.identityPixel.zw) { return 1.0; }
   let normalA = a.geometricSupport.xyz;
   let normalB = b.geometricSupport.xyz;
-  // Irradiance is integrated about the representative normal; only allow
-  // spatial interpolation with nearly aligned actual geometric AND mapped N.
-  if dot(normalA, normalB) < 0.995 || dot(a.shadingValid.xyz, b.shadingValid.xyz) < 0.995 { return 0.0; }
+  // Share incident directions only between nearby compatible geometric
+  // surfaces. The downstream BRDF evaluates its own actual mapped normal.
+  if dot(normalA, normalB) < 0.995 { return 0.0; }
   let delta = a.pointPdf.xyz - b.pointPdf.xyz;
   let radius = max(a.geometricSupport.w, b.geometricSupport.w);
   let planeDistance = max(abs(dot(delta, normalA)), abs(dot(delta, normalB)));
@@ -272,52 +281,41 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
   if any(id.xy >= settings.dimensions.xy) { return; }
   let current = ir_receiver(id.xy);
   if current.shadingValid.w != 1.0 {
-    textureStore(diffuseIrradiance, vec2i(id.xy), vec4f(0.0));
+    let depth = textureLoad(receiverDepth, vec2i(id.xy), 0);
+    let flags = textureLoad(receiverRT2, vec2i(id.xy), 0).y;
+    let actualNative = depth > 0.0 && depth <= 1.0 && deferred_is_valid_pixel(flags, settings.dimensions.z);
+    textureStore(receiverMap, vec2i(id.xy), vec4u(select(0u, 0xffffffffu, actualNative), 0u, 0u, 0u));
     return;
   }
   let tileWidth = settings.dimensions.w;
   let tileHeight = (settings.dimensions.y + IR_TILE - 1u) / IR_TILE;
   let tileCoord = (vec2f(id.xy) + vec2f(0.5)) / f32(IR_TILE) - vec2f(0.5);
   let tileBase = vec2i(floor(tileCoord));
-  var totalWeight = 0.0;
-  var incoming = vec3f(0.0);
-  var known = 0u;
-  var expected = 0u;
-  var complete = true;
+  var representative = 0xffffffffu;
+  var bestWeight = 0.0;
   for (var y = 0; y < 2; y++) {
     for (var x = 0; x < 2; x++) {
       let t = tileBase + vec2i(x, y);
       if any(t < vec2i(0)) || t.x >= i32(tileWidth) || t.y >= i32(tileHeight) { continue; }
       let tileIndex = u32(t.y) * tileWidth + u32(t.x);
-      if tileIndex >= arrayLength(&receiverLanes) || tileIndex >= arrayLength(&summaries) { continue; }
-      let rep = receiverLanes[tileIndex];
-      let w = ir_support(current, rep);
-      if !(w > 0.0) { continue; }
-      let summary = summaries[tileIndex];
-      expected += IR_DIRECTIONS;
-      totalWeight += w;
-      if summary.w == f32(IR_DIRECTIONS) && ir_finite3(summary.xyz) && all(summary.xyz >= vec3f(0.0)) {
-        known += IR_DIRECTIONS;
-        incoming += w * summary.xyz;
-      } else {
-        complete = false;
-        // Incomplete summary contains true known count, not energy.
-        if summary.w <= -f32(32u * IR_DIRECTIONS + 1u) && summary.w >= -f32(32u * IR_DIRECTIONS + IR_DIRECTIONS + 1u) {
-          known += u32(-summary.w) - 32u * IR_DIRECTIONS - 1u;
-        }
+      if tileIndex >= arrayLength(&receiverLanes) { continue; }
+      let weight = ir_support(current, receiverLanes[tileIndex]);
+      // Stable traversal/tie order. No energy, visibility or sample completion
+      // may influence choice of representative (even if another is resolved).
+      if weight > bestWeight {
+        bestWeight = weight;
+        representative = tileIndex;
       }
     }
   }
-  if !(totalWeight > 0.0) || !complete || known != expected {
-    textureStore(diffuseIrradiance, vec2i(id.xy), vec4f(0.0, 0.0, 0.0, -f32(32u * expected + known + 1u)));
-    return;
+  var mapped = 0xffffffffu;
+  if representative != 0xffffffffu && representative < arrayLength(&summaries) {
+    let summary = summaries[representative];
+    if summary.w == f32(IR_DIRECTIONS) && ir_finite3(summary.xyz) && all(summary.xyz >= vec3f(0.0)) {
+      mapped = representative + 1u;
+    }
   }
-  let integral = incoming / totalWeight;
-  if !ir_finite3(integral) || any(integral > vec3f(65504.0)) {
-    textureStore(diffuseIrradiance, vec2i(id.xy), vec4f(0.0, 0.0, 0.0, -f32(32u * expected + known + 1u)));
-    return;
-  }
-  textureStore(diffuseIrradiance, vec2i(id.xy), vec4f(integral, f32(known)));
+  textureStore(receiverMap, vec2i(id.xy), vec4u(mapped, 0u, 0u, 0u));
 }
 `;
 }

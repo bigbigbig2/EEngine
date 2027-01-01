@@ -844,7 +844,9 @@ export class EngineAgentBridge {
     }
     const vsm = null;
     const transport=renderer.transportAvailability(this.scene??undefined);
-    if(!transport.complete)warnings.push("Unimplemented transport: "+transport.missing.join("; "));
+    if(transport.missing.length)warnings.push("Unimplemented transport: "+transport.missing.join("; "));
+    if(transport.limited.length)warnings.push("Limited current transport: "+transport.limited.join("; "));
+    if(transport.pending.length)warnings.push("Current transport pending: "+transport.pending.join("; "));
     const acct = renderer.graphics.resource_accounting.snapshot(true);
     const liveCount = acct.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = acct.resources.reduce((acc, row) => acc + row.retiredCount, 0);

@@ -33,7 +33,7 @@ function pipelines(device:GPUDevice,extended:boolean,physical:boolean):Promise<I
   const result=Promise.all([
     compile("Incident/primary physical directions",incidentReceiverGenerateWgsl(),"generate"),
     compile("Incident/directional integral reduction",incidentReceiverReduceWgsl(),"reduce"),
-    compile("Incident/spatial irradiance reconstruction",incidentReceiverReconstructWgsl(),"reconstruct"),
+    compile("Incident/select actual geometric receiver",incidentReceiverReconstructWgsl(),"reconstruct"),
     compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical))
   ]).then(([generate,reduce,reconstruct,endpoint])=>({generate,reduce,reconstruct,endpoint}));
   variants.set(key,result);void result.catch(()=>{if(variants!.get(key)===result)variants!.delete(key);});return result;
@@ -88,6 +88,15 @@ class IncidentScratch extends GiGpuOwner {
   }
 }
 
+/** Current view's directional samples, published by the same owner that
+ * wrote its geometry representative map. No per-effect radiance copies. */
+export interface IncidentDirectionalProduct {
+  readonly representativeMap:GPUTexture;
+  readonly rays:GPUBuffer;
+  readonly receiver:GPUBuffer;
+  readonly received:GPUBuffer;
+  readonly summary:GPUBuffer;
+}
 export interface IncidentTransportInput {
   readonly command:GPUCommandContext;
   readonly snapshot:WorldSceneQuerySnapshot;
@@ -104,7 +113,7 @@ export interface IncidentTransportInput {
   readonly depth:GPUTextureView;
   readonly rt2:GPUTextureView;
   readonly visibility:GPUTextureView;
-  readonly irradiance:GPUTextureView;
+  readonly representativeMap:GPUTextureView;
 }
 
 /** Real finite sampled directional incident producer, not a recursive world
@@ -205,8 +214,12 @@ export class IncidentTransportPass {
     if(scratch.localRadiance!==scratch.radiance)command.copyBufferToBuffer(scratch.localRadiance,0,scratch.radiance,first*INCIDENT_RECEIVER_RESULT_BYTES,n*INCIDENT_RECEIVER_RESULT_BYTES);
     }
     dispatch("Incident/reduce directional integral once per receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary)],Math.ceil(tiles/64));
-    dispatch("Incident/reconstruct physical irradiance",psos.reconstruct,[...common,b(5,scratch.receiver),b(6,scratch.summary),t(7,input.irradiance)],Math.ceil(width/8),Math.ceil(height/8));
+    dispatch("Incident/select current actual representative",psos.reconstruct,[...common,b(5,scratch.receiver),b(6,scratch.summary),t(7,input.representativeMap)],Math.ceil(width/8),Math.ceil(height/8));
     command.diagnostics?.hostFact("transport.incidentRequestedDirections",count);
+  }
+  product(representativeMap:GPUTexture):IncidentDirectionalProduct{
+    const current=this.current;if(!current?.valid)throw new Error("Current directional incident product unavailable");
+    return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary};
   }
   retire():void{this.stopped=true;if(this.current){void this.current.retire();this.current=null;}this.readyPrograms=null;}
 }

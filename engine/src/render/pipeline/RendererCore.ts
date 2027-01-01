@@ -3663,9 +3663,9 @@ export class Renderer {
   /** Requested optical algorithms and current scene capability are distinct
    * from a temporarily pending publication. Neither unready nor unsupported
    * physics may enter the frame as an implicit visible/sky/zero result. */
-  transportAvailability(scene?: Scene): Readonly<{complete:boolean;missing:readonly string[];pending:readonly string[]}> {
-    const missing:string[]=[],pending:string[]=[];
-    if(this._screenSpaceReflectionsSettings.enabled)missing.push("directional reflection");
+  transportAvailability(scene?: Scene): Readonly<{complete:boolean;missing:readonly string[];pending:readonly string[];limited:readonly string[]}> {
+    const missing:string[]=[],pending:string[]=[],limited:string[]=[];
+    if(this._screenSpaceReflectionsSettings.enabled&&!this._globalIlluminationSettings.enabled)missing.push("directional reflection requires current incident source");
     if(scene){
       const runtime=this._graphics?.render_world_if_created?.runtime(scene);
       const native=runtime?.nativeMaterials;
@@ -3703,6 +3703,10 @@ export class Renderer {
       const activeQuery=this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
       if(activeQuery?.demand.visibility&&(!activeQuery.inlineReady||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
       if(this._globalIlluminationSettings.enabled&&native?.hasOpaqueLit){
+        // An actual executable estimator is not the complete requested
+        // physical product. Report its concrete support rather than treating
+        // PSO/geometry readiness as proof of arbitrary indirect transport.
+        limited.push("one-bounce incident with Lambert/EON and ordinary finite GGX; arbitrary spatial support, narrow/delta and extended closures, multibounce still incomplete");
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
         if(scene.physical_environment.weather.snapshot().enabled)missing.push("incident source cloud-modulated direct radiance");
         if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
@@ -3711,7 +3715,7 @@ export class Renderer {
     const debug=this._render_debug_view;
     if(/(?:ssr|sssr|reflection|^gi-|refract|caustic)/i.test(String(debug))&&debug!==RenderDebugViewValue.None)
       missing.push("requested optical diagnostic");
-    return Object.freeze({complete:missing.length===0&&pending.length===0,missing:Object.freeze(missing),pending:Object.freeze(pending)});
+    return Object.freeze({complete:missing.length===0&&pending.length===0&&limited.length===0,missing:Object.freeze(missing),pending:Object.freeze(pending),limited:Object.freeze(limited)});
   }
 
   private assertRequestedTransport(scene?:Scene):void {

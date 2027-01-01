@@ -198,7 +198,7 @@ export interface NativeSurfaceFrame {
 }
 
 export interface NativeSurfaceDeferredResolveInput {
-  readonly incidentIrradiance?:GPUTexture;
+  readonly incidentSamples?:import("../transport/IncidentTransportPass.js").IncidentDirectionalProduct;
   readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
   readonly lightingEntries?: readonly GPUBindGroupEntry[];
   readonly depthPyramid?: GPUTexture;
@@ -3712,7 +3712,7 @@ export class NativeSurface {
       };
       const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
-        incidentIrradiance:resolve?.incidentIrradiance,
+        incidentSamples:resolve?.incidentSamples,
         primaryVisibility:resolve?.primaryVisibility,
         width: state.width,
         height: state.height,

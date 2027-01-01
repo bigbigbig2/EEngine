@@ -1269,7 +1269,7 @@ export function compileSceneFrameGraph(
     deferredSurfaceProduct = gbufferNode.write(deferredSurfaceProduct!);
   }
 
-  let incidentIrradiance:ResourceId|undefined;
+  let incidentMap:ResourceId|undefined;
   if(request.incidentTransport){
     if(!usesDeferred||deferredSurfaceProduct===undefined)throw new Error("Incident transport requires the actual lit Native receiver product");
     const incident=graph.add("Transport/current directional incident",nativeFrame,(data,resources,context)=>{
@@ -1278,7 +1278,7 @@ export function compileSceneFrameGraph(
       if(!owner||!world.query||!mrt)throw new Error("Current directional incident source or receiver is missing");
       const depth=resolveTextureView(resources.get(result.frame.depth));
       const visible=resolveTextureView(resources.get(result.frame.visibilityKey));
-      const output=resolveTextureView(resources.get(incidentIrradiance!));
+      const output=resolveTextureView(resources.get(incidentMap!));
       const sun=f.view.environment.scene.physical_environment;
       const radius=sceneSunTanAngularRadius(f);
       owner.encode({command:context.encoder as GPUCommandContext,snapshot:world.query,lights:world.lights,
@@ -1286,12 +1286,12 @@ export function compileSceneFrameGraph(
         sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),
         inverseViewProjection:f.view.gpu_camera_state.view_projection_matrix_inverse,
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt2:mrt.rt2View,visibility:visible,irradiance:output});
+        depth,rt2:mrt.rt2View,visibility:visible,representativeMap:output});
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
       if(id!==undefined&&id!==null)incident.read(id);
-    incidentIrradiance=incident.create("Transport/actual directional diffuse irradiance",{
-      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"rgba16float",domain:"internal-full",
+    incidentMap=incident.create("Transport/current geometric incident representative",{
+      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
   }
 
@@ -1589,7 +1589,7 @@ export function compileSceneFrameGraph(
     request.aerialPerspective !== false &&
     envInlineNoDebugView;
   const deferredLightingReads=()=>[
-    deferredSurfaceProduct,incidentIrradiance,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
+    deferredSurfaceProduct,incidentMap,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
     surfaceEnvironment?.diffuse,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,
     sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,finalLighting,lightingRanges,
@@ -1666,7 +1666,7 @@ export function compileSceneFrameGraph(
     }
     return {
           lightingEntries: entries,
-          incidentIrradiance:incidentIrradiance!==undefined?texture(incidentIrradiance):undefined,
+          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap)):undefined,
           primaryVisibility:frame.transport.world.primaryVisibility&&frame.transport.world.query?{owner:frame.transport.world.primaryVisibility,snapshot:frame.transport.world.query}:undefined,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,

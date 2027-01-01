@@ -806,7 +806,7 @@ fn V_GGX_SmithCorrelated_Aniso(
 }
 `;
 
-export const LIGHTING_BRDF_MATH_WGSL = /* wgsl */ `
+export const LIGHTING_GGX_WGSL = /* wgsl */ `
 fn D_GGX(alpha_squared: f32, no_h_squared: f32) -> f32 {
   // Avoid rounding alpha²−1 to −1 at a supported near-mirror lobe.
   let no_h2=clamp(no_h_squared,0.0,1.0);
@@ -827,7 +827,9 @@ fn V_GGX_SmithCorrelated(alpha: f32, no_l: f32, no_v: f32) -> f32 {
   let lambda_l = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha_squared, alpha_squared));
   return 0.5 / max(lambda_v + lambda_l, EPSILON);
 }
+`;
 
+export const LIGHTING_BRDF_MATH_WGSL = /* wgsl */ `${LIGHTING_GGX_WGSL}
 fn F_Schlick(f0: vec3f, f90: f32, cosine: f32) -> vec3f {
   // Filament surface BRDF invariant: Schlick's fifth-power Fresnel, with
   // scene-linear F0/F90 endpoints. The old implementation interpolated to

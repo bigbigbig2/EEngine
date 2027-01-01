@@ -26,6 +26,10 @@ import {
   OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
@@ -1673,7 +1677,9 @@ export class OpaqueDeferredLightingPass {
         ? [texture(OPAQUE_DEFERRED_VBAO_HALF_BINDING, "uint")]
         : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
-      ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"unfilterable-float")]:[]),
+      ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),
+        read(OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING),read(OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING),
+        read(OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING),read(OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
     ];
     const envTerms = profile.lightingTerms === true && profile.debugView !== true;
@@ -1693,8 +1699,8 @@ export class OpaqueDeferredLightingPass {
       !envTerms;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
-      texture(5, "float"),
-      texture(6, "float"),
+      ...(!profile.incidentTransport||profile.debugView===true?[texture(5,"float")]:[]),
+      ...(!profile.incidentTransport?[texture(6,"float")]:[]),
       texture(7, "float"),
       ...(profile.physicalSun
         ? [
@@ -1928,7 +1934,7 @@ export class OpaqueDeferredLightingPass {
     encoder: GPUCommandEncoder,
     frame: {
       readonly profile: OpaqueDeferredLightingDescriptorProfile;
-      readonly incidentIrradiance?:GPUTexture;
+      readonly incidentSamples?:import("../transport/IncidentTransportPass.js").IncidentDirectionalProduct;
       readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
       readonly width: number;
       readonly height: number;
@@ -2597,7 +2603,7 @@ export class OpaqueDeferredLightingPass {
       !lightingTerms;
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
-      (frame.incidentIrradiance!==undefined)===(frame.profile.incidentTransport===true) &&
+      (frame.incidentSamples!==undefined)===(frame.profile.incidentTransport===true) &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
       effectiveAo === frame.profile.ambientOcclusion &&
@@ -2614,7 +2620,7 @@ export class OpaqueDeferredLightingPass {
         : {
             ...frame.profile,
             sunShadows: effectiveSunShadows,
-            incidentTransport:frame.incidentIrradiance!==undefined,
+            incidentTransport:frame.incidentSamples!==undefined,
             primaryVisibility:primary!==undefined,
             clouds,
             ambientOcclusion: effectiveAo,
@@ -2659,7 +2665,13 @@ export class OpaqueDeferredLightingPass {
     }
     const envG0Entries: GPUBindGroupEntry[] = [
       ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,resource:{buffer:primaryBuffer}}]:[]),
-      ...(frame.incidentIrradiance?[{binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentIrradiance)}]:[]),
+      ...(frame.incidentSamples?[
+        {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
+        {binding:OPAQUE_DEFERRED_INCIDENT_RAYS_BINDING,resource:{buffer:frame.incidentSamples.rays}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_RECEIVERS_BINDING,resource:{buffer:frame.incidentSamples.receiver}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_SUMMARY_BINDING,resource:{buffer:frame.incidentSamples.summary}}
+      ]:[]),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },
       { binding: 2, resource: depthView },
@@ -2795,7 +2807,7 @@ export class OpaqueDeferredLightingPass {
     const effectiveInlineAerial = envProfile.inlineAerial === true && frame.inlineAerial !== undefined;
     const effectiveInlineAnalyticFog =
       envProfile.inlineAnalyticFog === true && frame.inlineFog !== undefined;
-    const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
+    const envG1Wanted = new Set<number>(envProfile.incidentTransport?(envProfile.debugView===true?[4,5,7,15]:[4,7,15]):[4,5,6,7,15]);
     if (envProfile.physicalSun) {
       envG1Wanted.add(12);
       if (clouds) {

@@ -40,7 +40,7 @@ export async function runTransportIncidentGpu(device){
   const rays=new Float32Array(8*12);
   for(let i=0;i<8;i++){const phi=(i%4)*Math.PI/2;rays.set([Math.sqrt(.75)*Math.cos(phi),.5,Math.sqrt(.75)*Math.sin(phi),100],i*12+4);}
   const rec=new Float32Array(2*16);
-  for(let i=0;i<2;i++){rec.set([0,0,0,1/(2*Math.PI),0,1,0,1,0,1,0,1],i*16);}
+  for(let i=0;i<2;i++){rec.set([0,0,0,1/Math.PI,0,1,0,1,0,1,0,1],i*16);}
   const received=new Float32Array(8*4);
   for(let i=0;i<8;i++)received.set([2,3,5,i===7?0:1],i*4);
   const b0=buffer(params,GPUBufferUsage.UNIFORM),b4=buffer(rays,GPUBufferUsage.STORAGE),b5=buffer(rec,GPUBufferUsage.STORAGE),b6=buffer(received,GPUBufferUsage.STORAGE),b7=buffer(new Float32Array(8),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
