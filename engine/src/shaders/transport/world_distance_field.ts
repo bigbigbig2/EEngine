@@ -7,7 +7,14 @@ export const WORLD_DISTANCE_WORKGROUP=64;
 export const WORLD_DISTANCE_DEPARTURE_BIT=0x40000000;
 /** Private rules.y flag, only WD visibility routes. Honors authored caster flags. */
 export const WORLD_DISTANCE_SHADOW_BIT=0x80000000;
-/** Candidate geometry only. Source support must subsequently be validated. */
+/** WorldDistanceHit.status=1 is only a bounded locator candidate, never a
+ * physical triangle hit. Zero normal means unsigned near band / no valid
+ * gradient; actual card intersection, unique competition and ray segment
+ * must still be validated by the consumer. status=2 carries reason in
+ * identity.z and relevant ordinal (or BAD) in identity.y, no radiance. */
+export const WORLD_DISTANCE_UNKNOWN_REASON=Object.freeze({
+ asset:1, unresolved:2, dynamic:3, flat:4, invalid:5, exhaustion:6, competition:7
+});
 export const WORLD_DISTANCE_HIT_WGSL=/* wgsl */ `
 struct WorldDistanceHit{pointT:vec4f,normalScale:vec4f,identity:vec4u}
 `;
@@ -39,7 +46,16 @@ const DEPART:u32=${WORLD_DISTANCE_DEPARTURE_BIT}u;
 const SHADOW:u32=${WORLD_DISTANCE_SHADOW_BIT}u;
 const UNSUPPORTED:u32=${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.GeometryPending}u;
 const OMITTED:u32=${MESH_SDF_ASSET_FLAGS.maskExcluded|MESH_SDF_ASSET_FLAGS.blendExcluded|MESH_SDF_ASSET_FLAGS.maskCoverage}u;
-fn unknown(t:f32)->WorldDistanceHit{return WorldDistanceHit(vec4f(0.,0.,0.,t),vec4f(0.),vec4u(2u,0u,0u,0u));}
+const WD_ASSET:u32=${WORLD_DISTANCE_UNKNOWN_REASON.asset}u;
+const WD_UNRESOLVED:u32=${WORLD_DISTANCE_UNKNOWN_REASON.unresolved}u;
+const WD_DYNAMIC:u32=${WORLD_DISTANCE_UNKNOWN_REASON.dynamic}u;
+const WD_FLAT:u32=${WORLD_DISTANCE_UNKNOWN_REASON.flat}u;
+const WD_INVALID:u32=${WORLD_DISTANCE_UNKNOWN_REASON.invalid}u;
+const WD_EXHAUSTION:u32=${WORLD_DISTANCE_UNKNOWN_REASON.exhaustion}u;
+const WD_COMPETITION:u32=${WORLD_DISTANCE_UNKNOWN_REASON.competition}u;
+fn unknown(t:f32,ord:u32,reason:u32,dep:u32)->WorldDistanceHit{
+ return WorldDistanceHit(vec4f(0.,0.,0.,t),vec4f(0.),vec4u(2u,ord,reason,dep));
+}
 fn miss(t:f32,dep:u32)->WorldDistanceHit{return WorldDistanceHit(vec4f(0.,0.,0.,t),vec4f(0.),vec4u(0u,0u,0u,dep));}
 fn finite(v:f32)->bool{return (bitcast<u32>(v)&0x7f800000u)!=0x7f800000u;}
 fn finite3(v:vec3f)->bool{return all(abs(v)<vec3f(FAR));}
@@ -103,16 +119,26 @@ fn field(a:u32,p:vec3f)->Field{
 // speed; gradient transformed by inverse transpose, support by upper stretch.
 fn trace_asset(ord:u32,inst:EEngineInstanceRecord,tr:GeometryQueryInstance,ray:GiSceneRay,span:vec2f)->WorldDistanceHit{
  let a=asset_for(ord,inst);
- if a==BAD||(inst.flags&UNSUPPORTED)!=0u||inst.dynamic_revision!=0u||
-   tr.shardGenerationMaskFlags[2]==0u||(tr.shardGenerationMaskFlags[3]&0x80000000u)!=0u{return unknown(span.x);}
- if (atlas[a+7u]&OMITTED)!=0u{return unknown(span.x);}
+ if inst.dynamic_revision!=0u{return unknown(span.x,ord,WD_DYNAMIC,0u);}
+ if (inst.flags&UNSUPPORTED)!=0u||tr.shardGenerationMaskFlags[2]==0u||(tr.shardGenerationMaskFlags[3]&0x80000000u)!=0u{
+  return unknown(span.x,ord,WD_UNRESOLVED,0u);
+ }
+ if a==BAD{return unknown(span.x,ord,WD_ASSET,0u);}
+ if (atlas[a+7u]&OMITTED)!=0u{return unknown(span.x,ord,WD_UNRESOLVED,0u);}
  let o=affine(tr.worldToObject,ray.originNear.xyz,1.);let d=affine(tr.worldToObject,ray.directionFar.xyz,0.);
- let speed=length(d);if !finite3(o)||!finite3(d)||!finite(speed)||speed<1e-15{return unknown(span.x);}
+ let speed=length(d);if !finite3(o)||!finite3(d)||!finite(speed)||speed<1e-15{return unknown(span.x,ord,WD_INVALID,0u);}
  let local=box(o,d,inst.bounds_min.xyz,inst.bounds_max.xyz,span);
  if local.x>local.y{return miss(span.y,0u);}
- let h=bitcast<f32>(atlas[a+3u]);if !(h>0.)||!finite(h){return unknown(local.x);}
- let model0=inst.current_affine_0.xyz;let model1=inst.current_affine_1.xyz;let model2=inst.current_affine_2.xyz;
- let scale=sqrt(dot(model0,model0)+dot(model1,model1)+dot(model2,model2));if !finite(scale)||!(scale>0.){return unknown(local.x);}
+ let h=bitcast<f32>(atlas[a+3u]);if !(h>0.)||!finite(h){return unknown(local.x,ord,WD_INVALID,0u);}
+ // Gershgorin: lambda_max(M^T M) <= maximum absolute row sum.
+ // Identity/rigid scale uses spectral stretch (1 rather than sqrt(3));
+ // arbitrary rotation/shear/nonuniform scale retains an upper bound.
+ let model=tr.objectToWorld;
+ let m0=vec3f(model[0],model[1],model[2]);let m1=vec3f(model[4],model[5],model[6]);let m2=vec3f(model[8],model[9],model[10]);
+ let c01=abs(dot(m0,m1));let c02=abs(dot(m0,m2));let c12=abs(dot(m1,m2));
+ let rows=vec3f(dot(m0,m0)+c01+c02,dot(m1,m1)+c01+c12,dot(m2,m2)+c02+c12);
+ let scale=sqrt(max(rows.x,max(rows.y,rows.z)))*1.000004;
+ if !finite(scale)||!(scale>0.){return unknown(local.x,ord,WD_INVALID,0u);}
  let m=mat3x3f(vec3f(tr.worldToObject[0],tr.worldToObject[1],tr.worldToObject[2]),vec3f(tr.worldToObject[4],tr.worldToObject[5],tr.worldToObject[6]),vec3f(tr.worldToObject[8],tr.worldToObject[9],tr.worldToObject[10]));
  let spawn=ray.rules.w==ord+1u&&dot(oct_normal(ray.rules.x),ray.directionFar.xyz)>0.;
  let worldSpeed=length(ray.directionFar.xyz);
@@ -121,7 +147,7 @@ fn trace_asset(ord:u32,inst:EEngineInstanceRecord,tr:GeometryQueryInstance,ray:G
  var t=local.x;var departed=0u;var lastDepartureDistance=-1.;
  for(var step=0u;step<128u;step++){
   if t>local.y{return miss(span.y,departed);}
-  let s=field(a,o+d*t);if !s.valid{return unknown(t);}
+  let s=field(a,o+d*t);if !s.valid{return unknown(t,ord,WD_INVALID,departed);}
   if s.lower<=0.25*h{
    let g2=dot(s.grad,s.grad);
    // An acknowledged source may leave its own unsigned near-field band.
@@ -139,19 +165,29 @@ fn trace_asset(ord:u32,inst:EEngineInstanceRecord,tr:GeometryQueryInstance,ray:G
      let jump=min(0.125*h/speed,ray.originNear.w+departLimit/worldSpeed-t);
      let nt=t+jump;if nt>t&&finite(nt){lastDepartureDistance=s.dist;t=nt;departed=DEPART;continue;}
    }
-   if s.dist<=1.25*h&&g2>1e-8&&finite(g2){
+   if !finite(g2)||!finite(s.dist)||!finite(s.support){return unknown(t,ord,WD_INVALID,departed);}
+   if s.dist<=1.25*h{
+    let radius=s.support*scale;
+    let point=ray.originNear.xyz+ray.directionFar.xyz*t;
+    if !finite(radius)||!(radius>0.)||!finite3(point){return unknown(t,ord,WD_INVALID,departed);}
+    // Quantized unsigned fields can be flat precisely in the near band.
+    // Authenticated finite spatial error still locates a possible surface;
+    // it does NOT establish a ray hit or normal. Actual local triangles
+    // and competition within the actual ray interval remain authoritative.
+    if g2<=1e-8{
+     return WorldDistanceHit(vec4f(point,t),vec4f(vec3f(0.0),radius),vec4u(1u,ord,inst.material_handle,inst.flags|departed));
+    }
     let wn=transpose(m)*(s.grad*inverseSqrt(g2));let wlen=length(wn);
-    if !(wlen>0.)||!finite(wlen){return unknown(t);}
-    let n=wn/wlen;let radius=s.support*scale;
-    if !finite(radius)||!(radius>0.){return unknown(t);}
-    if (t-ray.originNear.w)*worldSpeed<=radius&&dot(n,ray.directionFar.xyz)>=0.{return unknown(t);}
-    return WorldDistanceHit(vec4f(ray.originNear.xyz+ray.directionFar.xyz*t,t),vec4f(select(n,-n,dot(n,ray.directionFar.xyz)>0.),radius),vec4u(1u,ord,inst.material_handle,inst.flags|departed));
+    if !(wlen>0.)||!finite(wlen){return unknown(t,ord,WD_INVALID,departed);}
+    let n=wn/wlen;
+    if (t-ray.originNear.w)*worldSpeed<=radius&&dot(n,ray.directionFar.xyz)>=0.{return unknown(t,ord,WD_FLAT,departed);}
+    return WorldDistanceHit(vec4f(point,t),vec4f(select(n,-n,dot(n,ray.directionFar.xyz)>0.),radius),vec4u(1u,ord,inst.material_handle,inst.flags|departed));
    }
-   if !(s.lower>0.){return unknown(t);}
+   if !(s.lower>0.){return unknown(t,ord,WD_FLAT,departed);}
   }
-  let nt=t+0.99*s.lower/speed;if !finite(nt)||!(nt>t){return unknown(t);}t=nt;
+  let nt=t+0.99*s.lower/speed;if !finite(nt)||!(nt>t){return unknown(t,ord,WD_INVALID,departed);}t=nt;
  }
- return unknown(t); // exhaustion is not a miss
+ return unknown(t,ord,WD_EXHAUSTION,departed); // exhaustion is not a miss
 }
 @compute @workgroup_size(${WORLD_DISTANCE_WORKGROUP})
 fn main(@builtin(global_invocation_id) id:vec3u){
@@ -164,11 +200,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  // This flag is never issued for true high-frequency or shadow segments.
  if (ray.rules.y&0x40000000u)!=0u{return;}
  let o=ray.originNear.xyz;let d=ray.directionFar.xyz;let dlen=length(d);
- let begin=ray.originNear.w;let far=ray.directionFar.w;hits[lane]=unknown(begin);
+ let begin=ray.originNear.w;let far=ray.directionFar.w;hits[lane]=unknown(begin,BAD,WD_INVALID,0u);
  if !finite3(o)||!finite3(d)||!finite(begin)||!finite(far)||!(dlen>0.)||far<begin{return;}
  let n=limits.w;let instanceCount=limits.x;
  if n==0u||(n&(n-1u))!=0u||n>arrayLength(&top)/2u||instanceCount>n{return;}
- var best=miss(far,0u);var unres=FAR;var node=1u;var steps=0u;var departed=0u;
+ var best=miss(far,0u);var unres=FAR;var reason=WD_INVALID;var unresolvedOrdinal=BAD;var node=1u;var steps=0u;var departed=0u;
  while node!=0u&&steps<n*2u{
   steps++;if node>=n*2u||node>=arrayLength(&top){return;}
   let t=top[node];let bound=best.pointT.w+best.normalScale.w/dlen;
@@ -177,27 +213,29 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   if interval.x>interval.y{node=next_node(node);continue;}
   if node<n{node*=2u;continue;}
   let ord=t.instance;
-  if ord>=instanceCount||ord>=arrayLength(&instances)||ord>=arrayLength(&transforms){unres=min(unres,interval.x);node=next_node(node);continue;}
+  if ord>=instanceCount||ord>=arrayLength(&instances)||ord>=arrayLength(&transforms){if interval.x<unres{unres=interval.x;reason=WD_UNRESOLVED;unresolvedOrdinal=ord;}node=next_node(node);continue;}
   let inst=instances[ord];
   if (inst.flags&${GPU_INSTANCE_FLAGS.Active}u)!=0u&&((ray.rules.y&SHADOW)==0u||(inst.flags&${GPU_INSTANCE_FLAGS.CastsShadow}u)!=0u){
-   var cand=unknown(interval.x);
+   var cand=unknown(interval.x,ord,WD_ASSET,0u);
    if (inst.flags&${GPU_INSTANCE_FLAGS.VirtualGeometry}u)!=0u{cand=trace_asset(ord,inst,transforms[ord],ray,interval);}
    departed|=cand.identity.w&DEPART;
-   if cand.identity.x==2u{unres=min(unres,cand.pointT.w);}
+   if cand.identity.x==2u&&cand.pointT.w<unres{unres=cand.pointT.w;reason=cand.identity.z;unresolvedOrdinal=cand.identity.y;}
    if cand.identity.x==1u{
     let cr=cand.normalScale.w/dlen;let br=best.normalScale.w/dlen;
-    if best.identity.x==1u&&abs(best.pointT.w-cand.pointT.w)<=cr+br&&best.identity.y!=cand.identity.y{unres=min(unres,min(best.pointT.w-br,cand.pointT.w-cr));}
+    if best.identity.x==1u&&abs(best.pointT.w-cand.pointT.w)<=cr+br&&best.identity.y!=cand.identity.y{
+     let overlap=min(best.pointT.w-br,cand.pointT.w-cr);if overlap<unres{unres=overlap;reason=WD_COMPETITION;unresolvedOrdinal=BAD;}
+    }
     if best.identity.x==0u||cand.pointT.w<best.pointT.w{best=cand;}
    }
   }
   node=next_node(node);
  }
- if node!=0u{return;}
+ if node!=0u{hits[lane]=unknown(begin,BAD,WD_EXHAUSTION,departed);return;}
  if best.identity.x==0u&&(ray.rules.y&2u)!=0u&&far<FAR{
   let root=top[1u];let beyond=box(o,d,root.low,root.high,vec2f(far,FAR));
-  if root.occupied!=0u&&beyond.x<=beyond.y&&beyond.y>far{unres=min(unres,far);}
+  if root.occupied!=0u&&beyond.x<=beyond.y&&beyond.y>far&&far<unres{unres=far;reason=WD_UNRESOLVED;unresolvedOrdinal=BAD;}
  }
- if unres<=best.pointT.w+best.normalScale.w/dlen{hits[lane]=unknown(unres);}
+ if unres<=best.pointT.w+best.normalScale.w/dlen{hits[lane]=unknown(unres,unresolvedOrdinal,reason,departed);}
  else{best.identity.w|=departed;hits[lane]=best;}
 }
 `;

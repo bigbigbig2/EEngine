@@ -3717,7 +3717,7 @@ export class Renderer {
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating
         // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("world source directional low-frequency incident; source support, sampling convergence, dynamic invalidation, finite narrow glossy and extended closures still require true production quality verification");
+        limited.push("shared actual screen/world angular incident and finite kernel residual; true source coverage, sampling convergence, dynamic invalidation and extended optical closures remain unqualified");
         const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
         if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");

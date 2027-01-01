@@ -41,21 +41,15 @@ function programsFor(device:GPUDevice,banks:number):Promise<Programs>{
 interface SourcePlan {
  readonly tasks:Uint32Array<ArrayBuffer>;readonly admitted:Uint32Array<ArrayBuffer>;readonly eligible:Uint32Array<ArrayBuffer>;
  readonly flags:Uint32Array<ArrayBuffer>;readonly ordinalCount:number;readonly totalPrimitives:number;
- readonly ordinalRanges:Uint32Array<ArrayBuffer>;readonly descriptors:Uint32Array<ArrayBuffer>;readonly nodes:Uint32Array<ArrayBuffer>;
+ readonly ordinalRanges:Uint32Array<ArrayBuffer>;readonly clusters:Uint32Array<ArrayBuffer>;readonly nodes:Uint32Array<ArrayBuffer>;
 }
-type Leaf={row:number;count:number;descriptor:number;lo:number[];hi:number[];base:number};
+type Leaf={row:number;count:number;cluster:number;lo:number[];hi:number[];base:number};
 function sourcePlan(snapshot:WorldSceneQuerySnapshot):SourcePlan{
  const g=snapshot.generation!;
  const perAsset=new Map<string,Leaf[]>();
  let directoryBytes=0;
  for(const lease of g.leases){
    const index=geometryQueryIndex(lease.cut.descriptor);
-   const pageFirst=new Uint32Array(index.pageCount).fill(0xffffffff);
-   for(let group=0;group<index.groupCount;group++){
-    const at=index.groups+group*64,page=index.view.getUint32(at,true);
-    pageFirst[page]=Math.min(pageFirst[page]!,index.view.getUint32(at+8,true));
-   }
-   const locations=new Map(lease.pages.map(page=>[page.pageId,page.location]));
    let begin=0;
    for(const segment of lease.segments){
      const rowCount=(segment.queryTrianglePrefixWordOffset*4-GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES)/GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES;
@@ -70,19 +64,16 @@ function sourcePlan(snapshot:WorldSceneQuerySnapshot):SourcePlan{
          const count=index.view.getUint32(index.clusters+cluster*GEOMETRY_QUERY_CLUSTER_BYTES+4,true)&65535;
          if(count===0||count>128)continue;
          const at=index.groups+geometryQueryClusterGroup(index,cluster)*64;
-         const page=index.view.getUint32(at,true),location=locations.get(page);
-         const offset=cluster-pageFirst[page]!;
-         const descriptor=location?.descriptorFirst!==undefined&&offset<(location.descriptorCount??0)?location.descriptorFirst+offset:0;
          const lo=Array.from({length:3},(_,axis)=>index.view.getFloat32(at+32+axis*4,true));
          const hi=Array.from({length:3},(_,axis)=>index.view.getFloat32(at+44+axis*4,true));
-         rows.push({row,count,descriptor,lo,hi,base:directoryBytes/4});
+         rows.push({row,count,cluster,lo,hi,base:directoryBytes/4});
        }
        if(rows.length)perAsset.set(key,rows);
      }
      begin+=rowCount;directoryBytes+=segment.metadata.size;
    }
  }
- const source=g.source,words:number[]=[],descriptors:number[]=[],nodeWords:number[]=[];let totalPrimitives=0;
+ const source=g.source,words:number[]=[],clusters:number[]=[],nodeWords:number[]=[];let totalPrimitives=0;
  const ranges=new Uint32Array(source.count*4),admitted=new Uint32Array(source.count),eligible=new Uint32Array(source.count),flags=Uint32Array.from(source.instanceFlags);
  const bits=new Float32Array(1),uint=new Uint32Array(bits.buffer);const f32=(x:number)=>{bits[0]=x;return uint[0]!;};
  // Node is local bounds (6 floats), escape index, and task+1 (0 internal).
@@ -106,22 +97,22 @@ function sourcePlan(snapshot:WorldSceneQuerySnapshot):SourcePlan{
    const matches=perAsset.get(`${source.geometryKeys[at]}/${source.geometryKeys[at+1]}/${source.geometryKeys[at+2]}`);
    if(!matches)continue;
    admitted[ordinal]=1;const begin=words.length/4;
-   const leaves=[...matches].sort((a,b)=>a.descriptor-b.descriptor||a.base-b.base||a.row-b.row).map(leaf=>{
-    const task=words.length/4;words.push(ordinal,leaf.base,leaf.row,leaf.count);descriptors.push(leaf.descriptor,ordinal);totalPrimitives+=leaf.count;return {leaf,task};
+   const leaves=[...matches].sort((a,b)=>a.cluster-b.cluster||a.base-b.base||a.row-b.row).map(leaf=>{
+    const task=words.length/4;words.push(ordinal,leaf.base,leaf.row,leaf.count);clusters.push(leaf.cluster);totalPrimitives+=leaf.count;return {leaf,task};
    });
    const nodeBegin=nodeWords.length/8;build(leaves);
    ranges.set([begin,leaves.length,nodeBegin,nodeWords.length/8],ordinal*4);
  }
  if(words.length/4>0x01ffffff)throw new RangeError("Source chart primitive ticket exceeds u32");
  return Object.freeze({tasks:Uint32Array.from(words),admitted,eligible,flags,ordinalCount:source.count,totalPrimitives,
-   ordinalRanges:ranges,descriptors:Uint32Array.from(descriptors),nodes:Uint32Array.from(nodeWords)});
+   ordinalRanges:ranges,clusters:Uint32Array.from(clusters),nodes:Uint32Array.from(nodeWords)});
 }
 
 function align4(n:number){return Math.max(16,Math.ceil(n/4)*4);}
 const bankBytes= WORLD_SURFACE_RECORD_BYTES+GI_SECONDARY_MATERIAL_BYTES+WORLD_SURFACE_FACT_BYTES+
  WORLD_SURFACE_TRIANGLE_WORDS*4+8+8+4;
 function allocationBytes(cap:number,span:number,ordinals:number,tasks:number,extended:boolean):number{
- const atlas=(WORLD_SURFACE_HEADER_WORDS+tasks*(6*WORLD_SURFACE_CARD_WORDS+2+16)+ordinals*(WORLD_SURFACE_TRANSFORM_WORDS+4)+cap*(2+WORLD_SURFACE_TRIANGLE_WORDS))*4;
+ const atlas=(WORLD_SURFACE_HEADER_WORDS+tasks*(6*WORLD_SURFACE_CARD_WORDS+1+16)+ordinals*(WORLD_SURFACE_TRANSFORM_WORDS+4)+cap*(2+WORLD_SURFACE_TRIANGLE_WORDS))*4;
  return align4(atlas)+align4(cap*WORLD_SURFACE_RECORD_BYTES)+align4(cap*GI_SECONDARY_MATERIAL_BYTES)+align4(cap*WORLD_SURFACE_FACT_BYTES)+
  align4(cap*8)+align4((cap+4)*4)+align4(tasks*16)+align4(Math.max(ordinals,tasks)*4)+
  align4(Math.ceil(cap/span)*WORLD_SURFACE_DISPATCH_BYTES)+
@@ -133,7 +124,7 @@ class SourceAllocation extends GiGpuOwner {
  readonly depthOwner:GPUBuffer;readonly facts:GPUBuffer;readonly tasks:GPUBuffer;
  readonly dirty:GPUBuffer;readonly batchArgs:GPUBuffer;readonly captureSettings:GPUBuffer;readonly materialSettings:GPUBuffer;
  readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly compatibility:GPUBuffer;readonly localMaterials:GPUBuffer;
- readonly mapBase:number;readonly triBase:number;readonly transformBase:number;readonly ordinalBase:number;readonly descriptorBase:number;readonly bvhBase:number;readonly moved:GPUBuffer;
+ readonly mapBase:number;readonly triBase:number;readonly transformBase:number;readonly ordinalBase:number;readonly clusterBase:number;readonly bvhBase:number;readonly moved:GPUBuffer;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly capacity:number,readonly span:number,
   readonly ordinalCount:number,readonly taskCapacity:number,readonly extended:boolean,readonly banks:number){
   super(device,"Transport/actual source surface",allocationBytes(capacity,span,ordinalCount,taskCapacity,extended),accounting);
@@ -141,8 +132,8 @@ class SourceAllocation extends GiGpuOwner {
   const U=GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST;
   this.transformBase=WORLD_SURFACE_HEADER_WORDS+taskCapacity*6*WORLD_SURFACE_CARD_WORDS;
   this.ordinalBase=this.transformBase+ordinalCount*WORLD_SURFACE_TRANSFORM_WORDS;
-  this.descriptorBase=this.ordinalBase+ordinalCount*4;
-  this.bvhBase=this.descriptorBase+taskCapacity*2;
+  this.clusterBase=this.ordinalBase+ordinalCount*4;
+  this.bvhBase=this.clusterBase+taskCapacity;
   this.mapBase=this.bvhBase+taskCapacity*16;this.triBase=this.mapBase+2*capacity;
   this.hash=this.allocate("actual card index and retained triangle support",4*(this.triBase+capacity*WORLD_SURFACE_TRIANGLE_WORDS),S);
   this.surfaces=this.allocate("actual source records",capacity*WORLD_SURFACE_RECORD_BYTES,S);
@@ -171,7 +162,7 @@ function sameCapturedGeometry(previous:WorldSceneQuerySnapshot,current:WorldScen
  // so still-unresolved Native source records can be evaluated in the new lease.
  return a.leases.every((l,i)=>{const r=b.leases[i]!;
   return l.productTableSlot===r.productTableSlot&&l.productGeneration===r.productGeneration&&l.assetReferenceBegin===r.assetReferenceBegin&&
-   l.pages.length===r.pages.length&&l.pages.every((page,j)=>page.pageId===r.pages[j]!.pageId&&page.location.descriptorFirst===r.pages[j]!.location.descriptorFirst&&page.location.descriptorGeneration===r.pages[j]!.location.descriptorGeneration)&&
+   l.pages.length===r.pages.length&&l.pages.every((page,j)=>page.pageId===r.pages[j]!.pageId)&&
    l.cut.clusters.length===r.cut.clusters.length&&l.cut.clusters.every((v,j)=>v===r.cut.clusters[j])&&
    l.segments.length===r.segments.length&&l.segments.every((segment,j)=>{const next=r.segments[j]!;
     return segment.metadata.size===next.metadata.size&&segment.queryTrianglePrefixWordOffset===next.queryTrianglePrefixWordOffset&&
@@ -249,7 +240,7 @@ export class WorldSurfaceAtlas {
     a.span>m.materials.secondaryDirectSpanCapacity){
    if(this.pending)return false;
    const limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
-   const meta=(WORLD_SURFACE_HEADER_WORDS+taskCount*(6*WORLD_SURFACE_CARD_WORDS+2+16)+plan.ordinalCount*(WORLD_SURFACE_TRANSFORM_WORDS+4))*4;
+   const meta=(WORLD_SURFACE_HEADER_WORDS+taskCount*(6*WORLD_SURFACE_CARD_WORDS+1+16)+plan.ordinalCount*(WORLD_SURFACE_TRANSFORM_WORDS+4))*4;
    const budget=Math.min(this.governor?.transportAvailableBytes??64*1024*1024,64*1024*1024);
    let cap=Math.max(1,Math.min(131072,Math.floor((limit-meta)/(4*(2+WORLD_SURFACE_TRIANGLE_WORDS))),Math.floor(limit/GI_SECONDARY_MATERIAL_BYTES),
      Math.floor(limit/WORLD_SURFACE_FACT_BYTES),Math.floor((budget-meta-taskCount*16-Math.max(taskCount,plan.ordinalCount)*4)/bankBytes)));
@@ -294,11 +285,11 @@ export class WorldSurfaceAtlas {
   };
   if(plan.rebuild){
    command.clearBuffer(a.hash);command.clearBuffer(a.materials);command.clearBuffer(a.dispatchArgs);
-   write(a.hash,Uint32Array.of(a.capacity,0,0,0,a.ordinalCount,a.mapBase,a.triBase,a.transformBase,a.ordinalBase,a.descriptorBase,a.bvhBase,plan.plan.tasks.length/4));
+   write(a.hash,Uint32Array.of(a.capacity,0,0,0,a.ordinalCount,a.mapBase,a.triBase,a.transformBase,a.ordinalBase,a.clusterBase,a.bvhBase,plan.plan.tasks.length/4));
    if(plan.plan.tasks.length>0){
     write(a.tasks,plan.plan.tasks);
     const writeAt=(at:number,data:Uint32Array<ArrayBuffer>)=>command.writeBuffer(a.hash,at*4,data.buffer,0,data.byteLength);
-    writeAt(a.ordinalBase,plan.plan.ordinalRanges);writeAt(a.descriptorBase,plan.plan.descriptors);writeAt(a.bvhBase,plan.plan.nodes);
+    writeAt(a.ordinalBase,plan.plan.ordinalRanges);writeAt(a.clusterBase,plan.plan.clusters);writeAt(a.bvhBase,plan.plan.nodes);
    }
    write(a.captureSettings,Uint32Array.of(a.capacity,a.ordinalCount,plan.plan.tasks.length/4,a.mapBase));
    dispatch("initialize actual card depth",p.init,[b(9,a.depthOwner),b(12,a.captureSettings)],Math.ceil(a.capacity/64));
@@ -321,7 +312,7 @@ export class WorldSurfaceAtlas {
    const cards=movedTasks.length*6,gx=Math.min(cards,this.device.limits.maxComputeWorkgroupsPerDimension),gy=Math.ceil(cards/gx);
    if(gy>this.device.limits.maxComputeWorkgroupsPerDimension)throw new RangeError("Rigid source owner dispatch exceeds negotiated dimensions");
    const records=snapshot.generation.transforms.records;
-   dispatch("advance actual changed rigid source cards",p.moveCards,[b(0,a.hash),b(1,a.surfaces),b(2,a.facts),b(3,a.materials),b(4,records),b(5,a.moved),b(6,a.captureSettings),b(7,snapshot.generation.source.sourceSnapshot)],gx,gy);
+   dispatch("advance actual changed rigid source cards",p.moveCards,[b(0,a.hash),b(1,a.surfaces),b(2,a.facts),b(3,a.materials),b(4,records),b(5,a.moved),b(6,a.captureSettings),b(7,snapshot.generation.source.sourceSnapshot),b(8,a.tasks)],gx,gy);
    write(a.moved,plan.motion);write(a.captureSettings,Uint32Array.of(plan.motion.length,0,0,0));
    dispatch("publish changed source transforms",p.moveTransforms,[b(0,a.hash),b(4,records),b(5,a.moved),b(6,a.captureSettings)],Math.ceil(plan.motion.length/64));
   }

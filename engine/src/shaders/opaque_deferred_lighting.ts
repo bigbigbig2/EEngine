@@ -33,6 +33,7 @@ import {
 } from "./vsm/vsm_local_sampling.js";
 import {
   LIGHTING_BRDF_MATH_WGSL,
+  LIGHTING_GGX_WGSL,
   LIGHTING_BRDF_TYPES_WGSL,
   OPENPBR_CLOSURE_MATH_WGSL,
   AUTHORED_INDEPENDENT_CLOSURE_WGSL
@@ -80,7 +81,8 @@ import {
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/world_source_lighting.js";
-import { PRIMARY_PROBE_RECONSTRUCT_WGSL } from "./transport/primary_probe_reconstruct.js";
+import { INCIDENT_HEMISPHERE_TRANSFER_WGSL,INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
+import { primaryProbeReconstructWgsl } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
 import { cloudBindingsWgsl } from "./clouds.js";
@@ -148,6 +150,7 @@ export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
 export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
 export const OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING=24;
+export const OPAQUE_DEFERRED_INCIDENT_TRANSFER_BINDING=26;
 export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
@@ -3677,8 +3680,9 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${OPENPBR_CLOSURE_MATH_WGSL}
-${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL:""}
-${independentSource ? AUTHORED_INDEPENDENT_CLOSURE_WGSL + AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL : ""}
+${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_HEMISPHERE_TRANSFER_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
+${independentSource||profile.incidentTransport?AUTHORED_INDEPENDENT_CLOSURE_WGSL:""}
+${independentSource?AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL:""}
 ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${NATIVE_DIFFUSE_AO_WGSL}
@@ -3779,9 +3783,10 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
 ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<WorldIncidentField>;
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<ViewIncidentField>;
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_TRANSFER_BINDING}) var current_incident_transfer:texture_2d_array<f32>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
-${PRIMARY_PROBE_RECONSTRUCT_WGSL}
+${primaryProbeReconstructWgsl(!extSplit)}
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage,read> exact_optical_radiance:array<vec4f>;`:""}
 `:""}
@@ -4209,6 +4214,7 @@ fn main(
   let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
   let tbit_env = (local_id.y << 3u) | local_id.x;`
   }
+  ${profile.incidentTransport&&!extSplit?"primary_probe_prefetch(tile_xy,lid);":""}
   ${
     !extSplit && !fastSplit && (hasAo || inlineAerial || inlineAnalyticFog)
       ? `{
@@ -4810,10 +4816,9 @@ fn main(
 
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
-      var irradiance=vec3f(0.0);var glossyIncident=vec3f(0.0);
+      var incidentField:WorldIncidentField;var angular:IncidentAngularSample;
       var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;var temporalSupport=0.0;
-      let specNormal=${independentSource?"select(normal,independent_glossy_n,independent_kind!=0u)":"normal"};
-      let specDirection=reflect(-direction,specNormal);
+
       // Actual geometry-adaptive screen probe support, not previous camera color.
       // Each packed tap owns an actual surface incident probe and quantized
       // physical spatial weight. Missing or unresolved taps are distinct from
@@ -4821,13 +4826,17 @@ fn main(
       for(var tap=0u;tap<4u;tap++){
         let packed=gather[tap];let key=packed&0x3ffffu;let weight=f32(packed>>18u)*(1.0/16383.0);
         if key==0u||weight<=0.0{continue;}
-        geometricWeight+=weight;if key-1u>=arrayLength(&current_incident_field){continue;}
-        let field=current_incident_field[key-1u];var available=world_field_available(field);
+        geometricWeight+=weight;if key-1u>=pp_count(){continue;}
+        let field=primary_probe_load(key-1u);var available=world_field_available(field);
         for(var j=0u;j<9u;j++){available=available&&deferred_finite_vec3(field.coeff[j].rgb);}
         if !available{continue;}
-        represented+=weight;temporalSupport+=weight*clamp(field.coeff[8].w,0.0,1.0);if world_field_known(field){completeWeight+=weight;}
-        if wants_diffuse{irradiance+=weight*world_field_irradiance(field,normal);}
-        if wants_continuous_specular{glossyIncident+=weight*world_field_specular(field,specDirection,mat_roughness);}
+        // Select one actual reservoir from the SAME positive weights as
+        // the SH reconstruction, not a scene-dependent brightness proposal.
+        let nextWeight=represented+weight;
+        let random=incident_sample_rand((pixel.y*dims.x+pixel.x)^incident_sample_hash(shading_view.frame_index)^incident_sample_hash(tap));
+        if represented==0.0||random<weight/nextWeight{angular=primary_probe_sample(key-1u);}
+        represented=nextWeight;temporalSupport+=weight*clamp(field.coeff[8].w,0.0,1.0);if world_field_known(field){completeWeight+=weight;}
+        for(var j=0u;j<9u;j++){incidentField.coeff[j]=vec4f(incidentField.coeff[j].rgb+weight*field.coeff[j].rgb,incidentField.coeff[j].w);}
       }
       // Actual support and the display field's compatible physical history
       // control temporal reconstruction, independently of unresolved lobes.
@@ -4835,32 +4844,50 @@ fn main(
       incident_reactivity=1.0-clamp(temporalSupport,0.0,1.0);
       if represented>0.0{
         incident_complete=geometricWeight>=0.9998&&completeWeight>=geometricWeight-0.0002;
-        irradiance/=represented;glossyIncident/=represented;
+        // One physical directional reconstruction before receiver response.
+        for(var j=0u;j<9u;j++){incidentField.coeff[j]=vec4f(incidentField.coeff[j].rgb/represented,incidentField.coeff[j].w);}
+        var irradiance=world_field_irradiance_signed(incidentField,normal);
+        if wants_diffuse&&angular.weightedLi.w==1.0{
+          let wi=angular.directionState.xyz;
+          let actualCosine=select(0.0,max(dot(normal,wi),0.0),dot(currentNg,wi)>0.0);
+          irradiance+=angular.weightedLi.xyz*(actualCosine-world_irradiance_kernel_projected(normal,wi));
+          if angular.directionState.w!=1.0{incident_complete=false;}
+        }else if wants_diffuse{incident_complete=false;}
+        incidentField.coeff[0].w=1.0; // one represented normalized physical reconstruction
         if wants_diffuse{
           diffuse=irradiance*mat_diffuse*RECIPROCAL_PI;
           diffuse*=environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough);
           diffuse*=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
-          if !deferred_finite_vec3(diffuse)||any(diffuse<vec3f(0.0)){diffuse=vec3f(0.0);incident_complete=false;}
+          if !deferred_finite_vec3(diffuse){diffuse=vec3f(0.0);incident_complete=false;}
         }
         if wants_continuous_specular{
-          // Only the represented low-frequency angular product is returned.
-          // Narrower/higher-order support must come from actual optical work.
-          let broad_supported=mat_roughness>=0.787075;
-          ${independentSource?`if independent_kind!=0u {
-            if independent_kind==1u{
-              let nvg=max(dot(independent_glossy_n,direction),0.0);
-              incident_specular=glossyIncident*mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
-              if !broad_supported{incident_complete=false;}
-            }else{incident_complete=false;}
-          }else`:""}{
-            if n_dot_v>0.0{
-              var dfg_inc=unpack2x16float(cached_dfg_u);
-              if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
-              incident_specular=glossyIncident*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
-              if !broad_supported{incident_complete=false;}
-            }
-          }
-          if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
+          var m:StandardMaterial;
+          m.diffuse=mat_diffuse;m.roughness=mat_roughness;m.specularF0=mat_f0;m.specularF90=base_f90;
+          m.energyCompensation=vec3f(1.0);m.opacity=1.0;m.f82Tint=vec3f(1.0);
+          m.independentKind=${independentSource?"independent_kind":"0u"};m.independentGlossyNormal=${independentSource?"independent_glossy_n":"normal"};
+          ${fastSplit?"":`m.coatFactor=select(0.0,1.0,has_coat);
+          if HAS_SLAB2&&env_s2.valid{
+           m.f82Tint=closure_slab2_f82_tint(env_s2);m.anisotropyStrength=aniso_s_p3;m.anisoTangent=aniso_t_p3;
+           m.thinFilmWeight=closure_slab2_thin_film_weight(env_s1,env_s2);
+           m.thinFilmThicknessNm=closure_slab1_thin_film_nm(env_s1);m.thinFilmIor=closure_slab2_thin_film_ior(env_s1,env_s2);
+           m.fuzzWeight=closure_slab2_fuzz_weight(env_s2);m.translucencyWeight=select(0.0,closure_slab2_translucency_weight(env_s2),has_translucent);
+          }`}
+          let g=SurfaceGeometry(normal,currentNg,position,direction);
+          let projection=incident_hemisphere_transfer(incidentField,m,g,current_incident_transfer,environment_sampler);
+          incident_specular=projection.radiance;
+          if angular.weightedLi.w==1.0{
+            let wi=angular.directionState.xyz;
+            // Exactly the same actual direction and Li/q account for the
+            // high-band kernel remainder. No second light path or duplicate
+            // finite reflection history, and no roughness-based omission.
+            let physical=incident_base_projected_kernel(m,g,wi);
+            incident_specular+=angular.weightedLi.xyz*(physical-iht_kernel_projected(projection,wi));
+            if angular.directionState.w!=1.0{incident_complete=false;}
+          }else{incident_complete=false;}
+          // The residual is intentionally signed until physical composition;
+          // unresolved/high-variance lobes are not claimed product-qualified.
+          if !deferred_finite_vec3(incident_specular){incident_specular=vec3f(0.0);incident_complete=false;}
+
         }
       }
     }

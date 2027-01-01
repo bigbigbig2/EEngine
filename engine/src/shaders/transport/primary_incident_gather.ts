@@ -1,7 +1,6 @@
 import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
-import { worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
 
-export const PRIMARY_PROBE_BYTES=64;
+export const PRIMARY_PROBE_BYTES=48;
 export const PRIMARY_PROBE_TILE_SIZE=8;
 export const PRIMARY_PROBE_ADAPTIVE_SIZE=4;
 export const PRIMARY_PROBE_HEADER_BYTES=32;
@@ -11,17 +10,15 @@ struct PrimaryProbeRecord {
  positionRadius:vec4f, // xyz current true raster position; w measured spatial support
  geometric:vec4f, // xyz current actual oriented Ng; w pixel world footprint
  identity:vec4u, // ordinal+1, raw visibility key, pixel linear, raw visibility slot+1 (0 unknown)
- worldGather:vec4u, // actual chart interpolation, low18 source+1, high14 raw weight
 }
 `;
 
 /** Scene radiance remains owned by the world source products. A small number
- * of genuine current primary surfaces sample them; the screen map only
- * publishes compact adaptive tile indices; main shading interpolates the actual representatives. No per-pixel map or world lookup. */
+ * of genuine current primary surfaces sample them; the independent current View probes own their actual ray directions and
+ * publish compact adaptive tile indices; main shading interpolates the actual representatives. No per-pixel map or world lookup. */
 export const PRIMARY_INCIDENT_GATHER_WGSL=/* wgsl */`
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PRIMARY_PROBE_RECORD_WGSL}
-${worldSurfaceLookupWgsl(0,9)}
 struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 @group(0) @binding(0) var<uniform> p:ViewParams;
 @group(0) @binding(1) var depth:texture_depth_2d;
@@ -37,17 +34,9 @@ struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 fn pg_grid()->vec2u{return (p.dimensions.xy+7u)/8u;}
 fn pg_base_count()->u32{let g=pg_grid();return g.x*g.y;}
 fn pg_capacity()->u32{return min(min(p.dimensions.w,arrayLength(&probes)),0x3ffffu);}
-fn pg_unproject(pixel:vec2f,z:f32)->vec3f{
- let uv=(pixel+0.5)/vec2f(p.dimensions.xy);
- let h=p.inverse*vec4f(uv.x*2.0-1.0,1.0-uv.y*2.0,z,1.0);
- return h.xyz/h.w;
-}
-fn pg_ray(pixel:vec2u)->vec3f{
- let nearPoint=pg_unproject(vec2f(pixel),1.0);let farPoint=pg_unproject(vec2f(pixel),0.001);
- return normalize(farPoint-nearPoint);
-}
+fn pg_finite(v:vec3f)->bool{return all(abs(v)<=vec3f(3.402823466e38));}
 fn pg_empty()->PrimaryProbeRecord{
- return PrimaryProbeRecord(vec4f(0.0),vec4f(0.0),vec4u(0u),vec4u(0u));
+ return PrimaryProbeRecord(vec4f(0.0),vec4f(0.0),vec4u(0u));
 }
 fn pg_pixel(pixel:vec2u)->PrimaryProbeRecord{
  var r=pg_empty();
@@ -62,7 +51,7 @@ fn pg_pixel(pixel:vec2u)->PrimaryProbeRecord{
  let hx=h+p.inverse[0]*(2.0/f32(p.dimensions.x));let hy=h-p.inverse[1]*(2.0/f32(p.dimensions.y));
  let w=h.xyz/h.w;let dx=hx.xyz/hx.w-w;let dy=hy.xyz/hy.w-w;
  let footprint=max(length(dx),length(dy));let ng=deferred_unpack_oct8((flags>>8u)&0xffffu);
- if !ws_finite(w)||!ws_finite(ng)||!(footprint>0.0&&footprint<3.402823466e38){return r;}
+ if !pg_finite(w)||!pg_finite(ng)||!(footprint>0.0&&footprint<3.402823466e38){return r;}
  r.positionRadius=vec4f(w,footprint);
  r.geometric=vec4f(ng,footprint);
  r.identity=vec4u(ordinal,key.y,pixel.y*p.dimensions.x+pixel.x,key.x+1u);
@@ -164,13 +153,4 @@ fn pg_score(i:u32,center2:vec2i)->u32{
  atomicStore(&header[4],groups);atomicStore(&header[5],1u);atomicStore(&header[6],1u);atomicStore(&header[7],extent);
  extentArgs=vec4u(groups,1u,1u,extent);
 }
-@compute @workgroup_size(64) fn world_gather(@builtin(global_invocation_id) id:vec3u){
- let index=id.x;if index>=atomicLoad(&header[7]){return;}
- var r=probes[index];if r.identity.w==0u||r.identity.x==0u{return;}
- let pix=vec2u(r.identity.z%p.dimensions.x,r.identity.z/p.dimensions.x);let d=pg_ray(pix);
- if !ws_finite(d){r.worldGather=vec4u(0u);probes[index]=r;return;}
- r.worldGather=worldSurfacePrimaryGatherDescriptor(r.identity.x-1u,r.positionRadius.xyz,d,r.geometric.xyz,r.identity.y&0xffffffu);
- probes[index]=r;
-}
-
 `;

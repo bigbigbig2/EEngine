@@ -3,6 +3,7 @@ import { LIGHT_DATABASE_READ_WGSL, DIRECTIONAL_LIGHT_DESCRIPTOR,POINT_LIGHT_DESC
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { GI_SECONDARY_MATERIAL_WGSL } from "../gi/gi_secondary_material.js";
 import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
+import { INCIDENT_HEMISPHERE_TRANSFER_WGSL } from "./incident_hemisphere_transfer.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
@@ -14,6 +15,7 @@ import { WORLD_SURFACE_RECORD_WGSL,worldSurfaceLookupWgsl } from "./world_surfac
 import { WORLD_DISTANCE_HIT_WGSL,WORLD_DISTANCE_SHADOW_BIT } from "./world_distance_field.js";
 
 export const WORLD_INCIDENT_FIELD_BYTES=144;
+export const VIEW_INCIDENT_FIELD_BYTES=176;
 export const WORLD_SOURCE_DIRECT_BYTES=32;
 export const WORLD_SOURCE_SETTINGS_BYTES=48;
 
@@ -25,6 +27,14 @@ export const WORLD_SOURCE_SETTINGS_BYTES=48;
  * reproduces the low-frequency projection, not unrepresented delta signals. */
 export const WORLD_INCIDENT_FIELD_WGSL=/* wgsl */`
 struct WorldIncidentField{coeff:array<vec4f,9>}
+// Same actual angular draw that contributes to the SH estimator; the View
+// carries one representative of the same EMA distribution for the unresolved
+// higher-frequency kernel integral. No new ray or pixel-resolution history.
+struct IncidentAngularSample{directionState:vec4f,weightedLi:vec4f}
+struct ViewIncidentField{field:WorldIncidentField,sample:IncidentAngularSample}
+fn incident_sample_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
+fn incident_sample_rand(x:u32)->f32{return(f32(incident_sample_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
+
 fn world_sh(w:vec3f)->array<f32,9>{
  return array<f32,9>(0.2820947918,0.4886025119*w.y,0.4886025119*w.z,0.4886025119*w.x,
   1.0925484306*w.x*w.y,1.0925484306*w.y*w.z,0.3153915653*(3.0*w.z*w.z-1.0),
@@ -32,25 +42,22 @@ fn world_sh(w:vec3f)->array<f32,9>{
 }
 fn world_field_available(f:WorldIncidentField)->bool{return f.coeff[0].w>0.0;}
 fn world_field_known(f:WorldIncidentField)->bool{return world_field_available(f)&&f.coeff[1].w==1.0;}
-fn world_field_irradiance(f:WorldIncidentField,n:vec3f)->vec3f{
+fn world_field_irradiance_signed(f:WorldIncidentField,n:vec3f)->vec3f{
  let y=world_sh(n);var e=f.coeff[0].rgb*y[0]*3.141592653589793;
  for(var i=1u;i<4u;i++){e+=f.coeff[i].rgb*y[i]*2.094395102393195;}
  for(var i=4u;i<9u;i++){e+=f.coeff[i].rgb*y[i]*0.7853981633974483;}
- // Truncating a positive angular function in a signed SH basis may ring.
- // This is explicitly the nonnegative low-frequency reconstruction, not a
- // stored value clamped in place to change a physical reference quantity.
- return max(e,vec3f(0.0));
+ return e;
 }
-fn world_field_specular(f:WorldIncidentField,r:vec3f,roughness:f32)->vec3f{
- let y=world_sh(r);let a=roughness*roughness;let v=a*a;
- // Spherical heat-kernel angular filter for the low-frequency component.
- // The rough GGX split-sum energy is applied by the same Native DFG owner.
- let b1=exp(-v);let b2=b1*b1*b1;
- var li=f.coeff[0].rgb*y[0];
- for(var i=1u;i<4u;i++){li+=f.coeff[i].rgb*y[i]*b1;}
- for(var i=4u;i<9u;i++){li+=f.coeff[i].rgb*y[i]*b2;}
- return max(li,vec3f(0.0));
+fn world_field_irradiance(f:WorldIncidentField,n:vec3f)->vec3f{
+ // Source recursion consumes only the represented low-bandwidth term.
+ return max(world_field_irradiance_signed(f,n),vec3f(0.0));
 }
+fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
+ let p=world_sh(n);let q=world_sh(wi);var k=p[0]*q[0]*3.141592653589793;
+ for(var j=1u;j<4u;j++){k+=p[j]*q[j]*2.094395102393195;}
+ for(var j=4u;j<9u;j++){k+=p[j]*q[j]*0.7853981633974483;}return k;
+}
+
 `;
 const COMMON=/* wgsl */`
 struct SourceLightingParams{control:vec4u,sun:vec4f,radius:vec4f}
@@ -216,7 +223,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${WORLD_SURFACE_RECORD_WGSL}${COMM
 export const WORLD_SOURCE_BOUNCE_WGSL=/* wgsl */`
 ${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,8)}${WORLD_INCIDENT_FIELD_WGSL}${COMMON}
 struct GpuPrimitiveTypeTable { direction:vec3f,color:vec3f,radius:f32,distance:f32 }
-${INCIDENT_BRDF_CONSTANTS_WGSL}${LIGHTING_BRDF_TYPES_WGSL}${LIGHTING_BRDF_MATH_WGSL}${INCIDENT_SOURCE_MATERIAL_WGSL}${ENVIRONMENT_BRDF_WGSL}${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${INCIDENT_BRDF_CONSTANTS_WGSL}${LIGHTING_BRDF_TYPES_WGSL}${LIGHTING_BRDF_MATH_WGSL}${INCIDENT_SOURCE_MATERIAL_WGSL}${ENVIRONMENT_BRDF_WGSL}${NATIVE_ENVIRONMENT_SAMPLE_WGSL}${INCIDENT_HEMISPHERE_TRANSFER_WGSL}
 @group(0) @binding(0) var<uniform> p:SourceLightingParams;
 @group(0) @binding(1) var<storage,read_write> work:array<u32>;
 @group(0) @binding(2) var<storage,read> rays:array<GiSceneRay>;
@@ -228,6 +235,7 @@ ${INCIDENT_BRDF_CONSTANTS_WGSL}${LIGHTING_BRDF_TYPES_WGSL}${LIGHTING_BRDF_MATH_W
 @group(0) @binding(10) var sky:texture_2d<f32>;
 @group(0) @binding(11) var skySampler:sampler;
 @group(0) @binding(12) var dfg:texture_2d<f32>;
+@group(0) @binding(13) var transfer:texture_2d_array<f32>;
 fn sf_store(lane:u32,v:vec4f){let at=8u+3u*u32(p.radius.w)+lane*4u;let raw=bitcast<vec4u>(v);work[at]=raw.x;work[at+1u]=raw.y;work[at+2u]=raw.z;work[at+3u]=raw.w;}
 fn source_outgoing(index:u32,d:vec3f)->vec4f{
  if index>=p.control.x{return vec4f(0.0);}let r=world_surfaces[index];let m=materials[index];let sourceLight=direct[index];
@@ -237,7 +245,7 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  if sourceLight.incident.w==1.0&&any(sourceLight.incident.rgb>vec3f(0.0)){
   let response=prepare_direct_physical(sourceLight.wi.xyz,g,mat);var reflected:ReflectedLight;apply_direct_physical(sourceLight.incident.rgb,response,&reflected);result+=reflected.diffuse+reflected.specular;
  }
- let previous=field[index];
+ let previous=field[index];var angularSpecularComplete=false;
  // Explicit Jacobi zero *initial condition*, not a failed query or a final
  // black result. A real pending estimate cannot become a complete bounce.
  if previous.coeff[0].w>0.0{
@@ -246,15 +254,19 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
   let nv=max(dot(n,wo),0.0);let envDfg=sample_environment_dfg(dfg,skySampler,nv,m.normal.w);
   let e=environment_dfg_multi_scatter_f90(envDfg,m.specular.xyz,m.specular.w);
   let diffuse=world_field_irradiance(previous,n)*m.diffuse.xyz*RECIPROCAL_PI*environment_eon_diffuse_ratio(m.diffuse.xyz,nv,m.diffuse.w)*environment_ibl_diffuse_energy(e);
-  let spec=world_field_specular(previous,reflect(d,n),m.normal.w)*e;
-  result+=diffuse+spec;
+  let reflected=incident_hemisphere_transfer(previous,mat,g,transfer,skySampler);
+  // World endpoints propagate represented low-frequency radiance only.
+  // A finite high-order source remainder is still explicitly provisional;
+  // another identical closest query cannot recover unresolved angular data.
+  result+=diffuse+max(reflected.radiance,vec3f(0.0));
+  angularSpecularComplete=reflected.supported&&all(reflected.residualL2==vec3f(0.0));
  }
  // Distinguish a genuinely resolved source connection from an angular
  // estimate still acquiring higher orders. A second exact geometry/material
  // query cannot repair angular-history debt; only a missing current direct
  // term needs that residual. Preserve actual known radiance in both cases.
  let hasScattering=any(m.diffuse.xyz>vec3f(0.0))||any(m.specular.xyz>vec3f(0.0))||m.specular.w>0.0;
- let complete=sourceLight.incident.w==1.0&&(!hasScattering||world_field_known(previous));
+ let complete=sourceLight.incident.w==1.0&&(!hasScattering||(world_field_known(previous)&&(!any(m.specular.xyz>vec3f(0.0))||angularSpecularComplete)));
  let status=select(select(3.0,2.0,sourceLight.incident.w==1.0),1.0,complete);
  return select(vec4f(0.0),vec4f(result,status),sf_finite(result)&&all(result>=vec3f(0.0)));
 }
@@ -273,28 +285,28 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  }
  if h.identity.x!=1u{return;}
  let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction);
- if src.status==1u&&dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5{work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
+ if src.status==1u&&(dot(h.normalScale.xyz,h.normalScale.xyz)==0.0||dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5){work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
 }
 `;
 /** Actual selected direction contributes its equal-area hemisphere integral.
  * Multi-scale temporal response follows the independent sample's observed
  * signal, not a display-history clamp or a fixed per-frame whole-scene reset. */
-export const WORLD_SOURCE_FIELD_PUBLISH_WGSL=/* wgsl */`
+export function worldSourceFieldPublishWgsl(view=false):string{return /* wgsl */`
 ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
 @group(0) @binding(0) var<storage,read> work:array<u32>;
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
-@group(0) @binding(3) var<storage,read_write> field:array<WorldIncidentField>;
+@group(0) @binding(3) var<storage,read_write> field:array<${view?"ViewIncidentField":"WorldIncidentField"}>;
 @group(0) @binding(4) var<storage,read_write> lastUse:array<atomic<u32>>;
 @group(0) @binding(5) var<uniform> usageParams:vec4u;
+${view?"@group(0) @binding(6) var<storage,read> proposalInverse:array<f32>;":""}
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}let index=work[8u+lane];let cap=(arrayLength(&work)-8u)/7u;
  // Demand belongs to the real source endpoint, not to whether its
  // current direct/incident sample was complete. First-use therefore
  // wakes the fixed chart even when exact residual is still needed.
  let used=work[8u+cap+lane];if used>0u&&used-1u<arrayLength(&lastUse){atomicMax(&lastUse[used-1u],usageParams.x);}
- let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index];
- let attempts=min(old.coeff[5].w+1.0,16777214.0);let valid=sampleValue.w==1.0||sampleValue.w==2.0||sampleValue.w==3.0;
- let unresolved=sampleValue.w!=1.0;
+ let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index]${view?".field":""};
+ let attempts=min(old.coeff[5].w+1.0,16777214.0);
  // All actual sampled directions remain in the estimator's denominator.
  // An unresolved sample contributes no *known* term and retains explicit
  // missing support; dividing only by successful directions would brighten
@@ -304,7 +316,12 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  // diffuse/high-energy variance without conditioning on accepted rays.
  let e=unpack2x16snorm(rays[lane].rules.x);var ng=vec3f(e,1.0-abs(e.x)-abs(e.y));
  if ng.z<0.0{ng=vec3f((vec2f(1.0)-abs(ng.yx))*select(vec2f(-1.0),vec2f(1.0),ng.xy>=vec2f(0.0)),ng.z);}
- ng=normalize(ng);let inverseDensity=1.0/(0.5+clamp(dot(ng,rays[lane].directionFar.xyz),0.0,1.0));
+ ng=normalize(ng);
+ let inversePdf=${view?"proposalInverse[lane]":"6.28318530718/(0.5+clamp(dot(ng,rays[lane].directionFar.xyz),0.0,1.0))"};
+ let pdfValid=inversePdf>0.0&&inversePdf<=25.13275;
+ let inverseDensity=select(0.0,inversePdf*(1.0/6.28318530718),pdfValid);
+ let valid=pdfValid&&(sampleValue.w==1.0||sampleValue.w==2.0||sampleValue.w==3.0);
+ let unresolved=sampleValue.w!=1.0||!pdfValid;
  let c=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722))*inverseDensity,valid);
  let shortMean=mix(old.coeff[2].w,c,select(0.2,1.0,attempts==1.0));let longMean=old.coeff[3].w;
  let variance=mix(old.coeff[4].w,(c-shortMean)*(c-shortMean),select(0.2,1.0,attempts==1.0));
@@ -313,13 +330,21 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  let alpha=clamp(max(1.0/min(attempts,32.0),adaptive*0.5),0.0,1.0);
  let basis=world_sh(rays[lane].directionFar.xyz);
  for(var j=0u;j<9u;j++){
-  let known=select(vec3f(0.0),sampleValue.rgb*(6.28318530718*basis[j]*inverseDensity),valid);
+  let known=select(vec3f(0.0),sampleValue.rgb*(basis[j]*inversePdf),valid);
   old.coeff[j]=vec4f(mix(old.coeff[j].rgb,known,alpha),old.coeff[j].w);
  }
  old.coeff[0].w=min(old.coeff[0].w+select(0.0,1.0,valid),16777214.0);
  old.coeff[2].w=shortMean;old.coeff[3].w=mix(longMean,c,alpha);old.coeff[4].w=variance;old.coeff[5].w=attempts;
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
- old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]=old;
+ old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]${view?".field":""}=old;
+ ${view?`// The sample remains in the same estimator's distribution, with the
+ // exact update alpha and actual proposal PDF used to make every SH term.
+ let random=incident_sample_rand(index^incident_sample_hash(usageParams.x)^incident_sample_hash(u32(attempts)));
+ if alpha>=1.0||random<alpha||field[index].sample.weightedLi.w==0.0{
+  let weighted=select(vec3f(0.0),sampleValue.rgb*inversePdf,valid);
+  field[index].sample=IncidentAngularSample(vec4f(rays[lane].directionFar.xyz,select(0.0,sampleValue.w,pdfValid)),vec4f(weighted,1.0));
+ }`:""}
 }
-`;
+`;}
+export const WORLD_SOURCE_FIELD_PUBLISH_WGSL=worldSourceFieldPublishWgsl(false);

@@ -1,11 +1,12 @@
 import { LIGHT_DATABASE_READ_WGSL,DIRECTIONAL_LIGHT_DESCRIPTOR,POINT_LIGHT_DESCRIPTOR,SPOT_LIGHT_DESCRIPTOR,RECT_AREA_LIGHT_DESCRIPTOR,LIGHT_FLAG_SOURCE_SHADOW } from "../../gpu/LightDatabase.js";
 import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
-import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
+import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL,OPENPBR_CLOSURE_MATH_WGSL } from "../lighting_brdf.js";
 import { DEFERRED_LOCAL_UNPACK_WGSL,OPAQUE_DEFERRED_EXT_MASK,OPAQUE_DEFERRED_FLAG_EMISSIVE,OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW } from "../deferred_surface_read.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL } from "./incident_source_math.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
+import { INCIDENT_HEMISPHERE_TRANSFER_WGSL } from "./incident_hemisphere_transfer.js";
 import { WORLD_DISTANCE_HIT_WGSL } from "./world_distance_field.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
@@ -156,16 +157,17 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  * into the ordinary radiance estimate. */
 export const WORLD_SCREEN_SOURCE_PRIOR_WGSL=/* wgsl */`
 ${COMMON}
-${WORLD_INCIDENT_FIELD_WGSL}
+${WORLD_INCIDENT_FIELD_WGSL}${OPENPBR_CLOSURE_MATH_WGSL}${INCIDENT_HEMISPHERE_TRANSFER_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 struct ScreenPriorParams{inverseVP:mat4x4f,previousVP:mat4x4f,dimensions:vec4u}
-struct ScreenProbe{positionRadius:vec4f,geometric:vec4f,identity:vec4u,worldGather:vec4u}
+struct ScreenProbe{positionRadius:vec4f,geometric:vec4f,identity:vec4u}
 @group(0) @binding(3) var<storage,read> previousProbes:array<ScreenProbe>;
 @group(0) @binding(4) var<storage,read> previousSubcells:array<u32>;
-@group(0) @binding(5) var<storage,read> previousField:array<WorldIncidentField>;
+@group(0) @binding(5) var<storage,read> previousField:array<ViewIncidentField>;
 @group(0) @binding(7) var<uniform> view:ScreenPriorParams;
 @group(0) @binding(14) var dfg:texture_2d<f32>;
 @group(0) @binding(15) var dfgSampler:sampler;
+@group(0) @binding(16) var transfer:texture_2d_array<f32>;
 fn ss_compatible(s:ScreenNative,r:ScreenProbe)->f32{
  if r.identity.w==0u||r.identity.x!=s.ordinal||r.identity.y!=s.descriptor||dot(r.geometric.xyz,s.g.geometric_normal)<0.98{return -1.0;}
  let delta=r.positionRadius.xyz-s.g.position;if !ss_finite(delta){return -1.0;}
@@ -186,7 +188,7 @@ fn ss_previous(s:ScreenNative)->u32{
   for(var j=0u;j<5u;j++){
    var k=b;if j>0u{let at=b*4u+j-1u;if at>=arrayLength(&previousSubcells){continue;}let idx=previousSubcells[at];if idx==0u{continue;}k=idx-1u;}
    if k>=arrayLength(&previousProbes)||k>=arrayLength(&previousField){continue;}
-   if !world_field_available(previousField[k]){continue;}
+   if !world_field_available(previousField[k].field){continue;}
    let d=ss_compatible(s,previousProbes[k]);if d>=0.0&&d<score{score=d;best=k;}
   }
  }}
@@ -205,11 +207,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  // BRDF product. Additional independent/film/coat/fuzz/transmission lobes
  // remain explicitly outstanding, not silently treated as ordinary.
  if m.independentKind!=0u||m.coatFactor>0.0||m.thinFilmWeight>0.0||m.fuzzWeight>0.0||m.anisotropyStrength>0.0||m.translucencyWeight>0.0{return;}
- let k=ss_previous(s);if k==0xffffffffu{return;}let f=previousField[k];
+ let k=ss_previous(s);if k==0xffffffffu{return;}let f=previousField[k].field;
  let n=s.g.shading_normal;let wo=s.g.view_direction;let nv=max(dot(n,wo),0.0);
  let e=environment_dfg_multi_scatter_f90(sample_environment_dfg(dfg,dfgSampler,nv,m.roughness),m.specularF0,m.specularF90);
  let diff=world_field_irradiance(f,n)*m.diffuse*RECIPROCAL_PI*environment_eon_diffuse_ratio(m.diffuse,nv,m.diffuseRoughness)*environment_ibl_diffuse_energy(e);
- let glossy=world_field_specular(f,reflect(-wo,n),m.roughness)*e;
+ let reflected=incident_hemisphere_transfer(f,m,s.g,transfer,dfgSampler);let glossy=max(reflected.radiance,vec3f(0.0));
  let rgb=old.rgb+diff+glossy;if ss_rgb(rgb){ss_store(lane,vec4f(rgb,2.0));}
 }
 `;

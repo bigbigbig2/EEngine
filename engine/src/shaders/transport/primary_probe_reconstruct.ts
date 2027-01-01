@@ -18,7 +18,42 @@
  * an unknown physical light contribution. This is spatial approximation,
  * not exact visibility or formal same-quality performance evidence.
  */
-export const PRIMARY_PROBE_RECONSTRUCT_WGSL=/* wgsl */`
+/** Load the actual 3x3 tile neighborhood once into the existing 8x8
+ * opaque workgroup. Scattered extended work uses direct storage reads.
+ * No extra pass or resource. */
+const PRIMARY_PROBE_TILE_CACHE_WGSL=/* wgsl */`
+var<workgroup> pp_cache:array<ViewIncidentField,45>;
+var<workgroup> pp_origin:vec2i;
+fn primary_probe_prefetch(tile:vec2u,lane:u32){
+ let origin=vec2i(tile)-vec2i(1);if lane==0u{pp_origin=origin;}
+ if lane<45u{
+  let t=lane/5u;let j=lane%5u;let cell=origin+vec2i(i32(t%3u),i32(t/3u));
+  let grid=textureDimensions(current_incident_representative);
+  var f:ViewIncidentField;
+  if all(cell>=vec2i(0))&&all(cell<vec2i(grid)){
+   let base=vec2u(cell);var index=base.y*grid.x+base.x+1u;
+   if j>0u{index=textureLoad(current_incident_representative,cell,0)[j-1u];}
+   if index>0u&&index-1u<arrayLength(&current_incident_field){f=current_incident_field[index-1u];}
+  }
+  pp_cache[lane]=f;
+ }
+ workgroupBarrier();
+}
+fn pp_index(tile:vec2u,j:u32)->u32{
+ let rel=vec2i(tile)-pp_origin;
+ if any(rel<vec2i(0))||any(rel>=vec2i(3)){return 0u;}
+ return (u32(rel.y)*3u+u32(rel.x))*5u+j+1u;
+}
+fn primary_probe_load(index:u32)->WorldIncidentField{return pp_cache[index].field;}
+fn primary_probe_sample(index:u32)->IncidentAngularSample{return pp_cache[index].sample;}
+fn pp_count()->u32{return 45u;}
+`;
+const PRIMARY_PROBE_DIRECT_WGSL=/* wgsl */ `
+fn primary_probe_load(index:u32)->WorldIncidentField{return current_incident_field[index].field;}
+fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].sample;}
+fn pp_count()->u32{return arrayLength(&current_incident_field);}
+`;
+export function primaryProbeReconstructWgsl(shared=false):string{return (shared?PRIMARY_PROBE_TILE_CACHE_WGSL:PRIMARY_PROBE_DIRECT_WGSL)+/* wgsl */`
 struct PrimaryProbeTap{
  index:u32,
  support:f32,
@@ -28,19 +63,19 @@ fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0,false);
 // Scalar component loads only: no aggregate WorldIncidentField load or SH
 // arithmetic until the actual four selected taps reach the opaque consumer.
 fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
- if index==0u||index>0x3ffffu||index-1u>=arrayLength(&current_incident_field){return pp_reconstruct_empty();}
- let i=index-1u;
- let key=current_incident_field[i].coeff[7].w;
+ if index==0u||index>0x3ffffu||index-1u>=pp_count(){return pp_reconstruct_empty();}
+ let i=index-1u;let field=primary_probe_load(i);
+ let key=field.coeff[7].w;
  if !(key>=1.0&&key<=16777216.0)||u32(key)!=slot{return pp_reconstruct_empty();}
- let oct=current_incident_field[i].coeff[6].w;
+ let oct=field.coeff[6].w;
  if !(oct>=0.0&&oct<=65535.0){return pp_reconstruct_empty();}
  let pn=deferred_unpack_oct8(u32(oct));
  let normal=dot(ng,pn);
  if normal<0.97{return pp_reconstruct_empty();}
- let radius=current_incident_field[i].coeff[5].w;
+ let radius=field.coeff[5].w;
  if !(radius>0.0&&radius<3.402823466e38){return pp_reconstruct_empty();}
- let point=vec3f(current_incident_field[i].coeff[2].w,
-  current_incident_field[i].coeff[3].w,current_incident_field[i].coeff[4].w);
+ let point=vec3f(field.coeff[2].w,
+  field.coeff[3].w,field.coeff[4].w);
  if !all(abs(point)<vec3f(3.402823466e38)){return pp_reconstruct_empty();}
  let delta=point-worldPos;
  let span=length(delta);
@@ -68,16 +103,16 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)-
  let radial=max(0.0,1.0-extra*extra);
  let support=plane*plane*n*n*radial*radial;
  if !(support>0.0){return pp_reconstruct_empty();}
- let count=current_incident_field[i].coeff[0].w;
+ let count=field.coeff[0].w;
  return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
 }
 fn pp_reconstruct_tile(tile:vec2u,pixel:vec2u,grid:vec2u,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
- let base=tile.y*grid.x+tile.x+1u;
+ let base=${shared?"pp_index(tile,0u)":"tile.y*grid.x+tile.x+1u"};
  let first=pp_reconstruct_tap(base,worldPos,ng,footprint,slot);
  // Ordinary coherent surfaces take this base fast path; only actual
  // mixed/unsupported tiles need a texture lookup and adaptive checks.
  if first.available{return first;}
- let entries=textureLoad(current_incident_representative,vec2i(tile),0);
+ let entries=${shared?"vec4u(pp_index(tile,1u),pp_index(tile,2u),pp_index(tile,3u),pp_index(tile,4u))":"textureLoad(current_incident_representative,vec2i(tile),0)"};
  let rel=clamp(vec2i(pixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
  let sub=u32(rel.x/4+2*(rel.y/4));
  let preferred=pp_reconstruct_tap(entries[sub],worldPos,ng,footprint,slot);
@@ -131,4 +166,5 @@ fn primary_probe_reconstruct(pixel:vec2u,dims:vec2u,worldPos:vec3f,geometricNg:v
  quantized[largest]+=16383u-min(16383u,used);
  return indices|(quantized<<vec4u(18u));
 }
-`;
+`;}
+export const PRIMARY_PROBE_RECONSTRUCT_WGSL=primaryProbeReconstructWgsl(false);

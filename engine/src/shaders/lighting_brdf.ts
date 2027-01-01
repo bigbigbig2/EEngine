@@ -770,6 +770,14 @@ fn openpbr_eon_diffuse_brdf_pi_precomp(
   return max(albedo * ss + pre.eon_ms_coeff * (1.0 - e_l), vec3f(0.0));
 }
 
+// One Native directional multiscatter correction shared by direct and
+// the actual incident transfer kernels.
+fn openpbr_directional_ms_comp(roughness:f32,no_v:f32,f0:vec3f)->vec3f{
+ let r=clamp(roughness,0.002,1.0);let r2=r*r;
+ let e=clamp(1.0-r2*(0.39976+0.24150*no_v+0.09411*r+1.26988*no_v*r-0.82848*no_v*no_v-0.46991*r2),0.28,1.0);
+ return vec3f(1.0)+f0*(1.0/e-1.0);
+}
+
 // Heitz (2014) / Burley / Cycles Principled Anisotropic GGX (aspect = sqrt(1 - 0.9 * aniso)).
 fn openpbr_aniso_alphas(base_alpha: f32, anisotropy: f32) -> vec2f {
   let aspect = sqrt(max(1.0 - 0.9 * clamp(anisotropy, 0.0, 1.0), 0.05));
@@ -926,14 +934,7 @@ fn prepare_direct_physical_sphere(
     }
     spec_alpha = clamp(sqrt(base_alpha * base_alpha + (1.0 - mrp_t) * 0.0625 * radius_clamped * radius_clamped), 1.0e-4, 1.0);
   }
-  let ms_p = clamp(material.roughness, 0.002, 1.0);
-  let ms_p2 = ms_p * ms_p;
-  let ms_e = clamp(
-    1.0 - ms_p2 * (0.39976 + 0.24150 * no_v + 0.09411 * ms_p + 1.26988 * no_v * ms_p - 0.82848 * no_v * no_v - 0.46991 * ms_p2),
-    0.28,
-    1.0
-  );
-  let ms_comp = vec3f(1.0) + material.specularF0 * (1.0 / ms_e - 1.0);
+  let ms_comp = openpbr_directional_ms_comp(material.roughness,no_v,material.specularF0);
   var direct_fresnel = F_OpenPBR_Direct(material.specularF0, material.f82Tint, material.specularF90, vo_h_spec, false);
   if (material.thinFilmWeight > 0.0 && material.thinFilmThicknessNm > 0.5) {
     direct_fresnel = F_ThinFilm_Airy(

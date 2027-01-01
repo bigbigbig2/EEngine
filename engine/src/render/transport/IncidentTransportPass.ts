@@ -140,6 +140,7 @@ class IncidentScratch extends GiGpuOwner {
 export interface IncidentDirectionalProduct {
   readonly representativeMap:GPUTexture; // actual tile adaptive indices
   readonly visibility:GPUTexture;
+  readonly transfer:GPUTextureView;
   readonly field:GPUBuffer;
   readonly received?:GPUBuffer;
   readonly opticalMap?:GPUTexture;
@@ -171,6 +172,7 @@ export interface IncidentTransportInput {
   readonly visibility:GPUTextureView;
   readonly representativeMap?:GPUTextureView;
   readonly primaryGather?:PrimaryIncidentGather;
+  readonly cameraPosition:readonly number[];
   readonly cameraCut?:boolean;
   readonly hzb?:GPUTextureView;
   readonly sunShadow?:Readonly<{constants:GPUBuffer;atlas:GPUTextureView}>;
@@ -334,7 +336,7 @@ export class IncidentTransportPass {
     // incident product already made by the world owner is reused.
     if(input.representativeMap&&psos.residual){
       const terminal=psos.residual.terminal,params=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,n,0,0).buffer,GPUBufferUsage.UNIFORM);
-      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,this.source.field),b(5,scratch.localRadiance),b(6,this.source.surfaces),b(7,this.source.hash),b(8,this.source.usage),t(9,sky.views.dfg),t(10,sky.sampler)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
+      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,this.source.field),b(5,scratch.localRadiance),b(6,this.source.surfaces),b(7,this.source.hash),b(8,this.source.usage),t(9,sky.views.dfg),t(10,sky.sampler),t(11,this.source.transferView)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
     }
     if(consume)consume(first,n,argsOffset);
     else if(radiance&&scratch.localRadiance!==radiance)command.copyBufferToBuffer(scratch.localRadiance,0,radiance,(radianceBase+first)*OPTICAL_RESULT_BYTES,n*OPTICAL_RESULT_BYTES);
@@ -434,7 +436,7 @@ export class IncidentTransportPass {
     if(!this.currentField)throw new Error("Current world incident product unavailable");
     const received=opticalMap?this.current?.radiance??undefined:undefined;
     if(opticalMap&&!received)throw new Error("Current necessary optical product unavailable");
-    return {representativeMap,visibility,field:this.currentField,...(opticalMap?{opticalMap,received}: {})};
+    return {representativeMap,visibility,transfer:this.source.transferView,field:this.currentField,...(opticalMap?{opticalMap,received}: {})};
   }
   compositeGlass(command:GPUCommandContext,map:GPUTexture,hdr:GPUTexture,response:GPUTexture,preExposure:GPUBuffer):void{
     const s=this.current,glass=this.readyPrograms?.glass;if(!s?.optical||!s.radiance||!glass)throw new Error("No true current optical composite");

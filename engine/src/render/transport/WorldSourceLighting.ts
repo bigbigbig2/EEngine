@@ -10,13 +10,14 @@ import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import { WorldSurfaceAtlas } from "./WorldSurfaceAtlas.js";
 import { WorldDistanceField, WORLD_DISTANCE_HIT_BYTES } from "./WorldDistanceField.js";
 import { IncidentScreenTrace } from "./IncidentScreenTrace.js";
+import { acquireIncidentTransfer } from "./IncidentTransferResource.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { worldScreenSourceWgsl,WORLD_SCREEN_SOURCE_PRIOR_WGSL } from "../../shaders/transport/world_screen_source.js";
 import {
   WORLD_INCIDENT_FIELD_BYTES, WORLD_SOURCE_DIRECT_BYTES, WORLD_SOURCE_SETTINGS_BYTES,
   WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
   WORLD_SOURCE_SHADOW_RESOLVE_WGSL, WORLD_SOURCE_SCREEN_BOUND_WGSL,
-  WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL
+  WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL,worldSourceFieldPublishWgsl
 } from "../../shaders/transport/world_source_lighting.js";
 
 export interface WorldSourceShadowUnknownWork{readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly direct:GPUBuffer;readonly args:GPUBuffer;readonly count:number;}
@@ -87,7 +88,7 @@ function program(device:GPUDevice,name:string,source:string):Pipeline{
   void promise.then(value=>{entry.value=value;},error=>{entry.error=error;});
   return entry;
 }
-type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline};
+type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline;publishView:Pipeline};
 function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
   const screenSource=program(device,"current raster physical source/"+Number(physical),worldScreenSourceWgsl(physical,false));
   return {
@@ -100,7 +101,8 @@ function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
     screenSource,
     screenSourceMask:physical?program(device,"current raster physical source/verified mask",worldScreenSourceWgsl(true,true)):screenSource,
     screenPrior:program(device,"current raster prior compatible angular source",WORLD_SCREEN_SOURCE_PRIOR_WGSL),
-    publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL)
+    publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL),
+    publishView:program(device,"view actual shared angular sample publication",worldSourceFieldPublishWgsl(true))
   };
 }
 function align(n:number){return Math.max(16,Math.ceil(n/4)*4);}
@@ -165,6 +167,13 @@ export class WorldSourceLighting{
   readonly distance:WorldDistanceField;
   private readonly screen:IncidentScreenTrace;
   private readonly compareSampler:GPUSampler;
+  private transferLease:ReturnType<typeof acquireIncidentTransfer>|null=null;
+  private transfer:Awaited<ReturnType<typeof acquireIncidentTransfer>["promise"]>|null=null;
+  private transferPending:Promise<void>|null=null;
+  get transferView():GPUTextureView{
+    if(!this.transfer?.valid)throw new Error("Actual Native angular transfer unavailable");
+    return this.transfer.view;
+  }
   private allocation:LightingAllocation|null=null;
   private pending:Promise<void>|null=null;
   private published:Publication|null=null;
@@ -179,6 +188,7 @@ export class WorldSourceLighting{
   get pendingWork():Promise<void>|null{
     if(this.stopped)return null;
     if(this.pending)return this.pending;
+    if(this.transferPending)return this.transferPending;
     const distance=this.distance.pendingWork;if(distance)return distance;
     const p=this.currentPrograms,pending=p?Object.values(p).filter(x=>x.value===undefined&&x.error===undefined):[];
     return pending.length?Promise.all(pending.map(x=>x.promise)).then(()=>undefined):null;
@@ -230,6 +240,10 @@ export class WorldSourceLighting{
     if(this.failure!==null)throw this.failure;
     if(this.distance.error!==null)throw this.distance.error;
     if(this.device.limits.maxStorageBuffersPerShaderStage<8)return false;
+    if(!this.transferLease){
+      const lease=acquireIncidentTransfer(this.device,this.accounting);this.transferLease=lease;
+      this.transferPending=lease.promise.then(owner=>{if(!this.stopped)this.transfer=owner;},error=>{this.failure=error;}).finally(()=>{this.transferPending=null;this.wakeup?.();});
+    }
     const ps=programs(this.device,physical,physical&&csm);this.currentPrograms=ps;
     const psReady=this.checkPrograms(ps);
     const surfaceReady=this.atlas.prepare(snapshot,textureRevision);
@@ -262,7 +276,7 @@ export class WorldSourceLighting{
       void this.pending.then(()=>{this.pending=null;this.wakeup?.();},error=>{this.pending=null;this.failure=error;this.wakeup?.();});
       return false;
     }
-    this.readyState=psReady&&distanceReady;
+    this.readyState=psReady&&distanceReady&&!!this.transfer?.valid;
     return this.readyState;
   }
   encode(input:WorldSourceLightingInput):{field:GPUBuffer}|undefined{
@@ -364,9 +378,10 @@ export class WorldSourceLighting{
   /** One common real angular solver for world-source updates and necessary
    * uncovered primary probe demands. Same current HiZ, world geometry,
    * physical source radiance and precise residual, no duplicate world field. */
-  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field:GPUBuffer;params:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void,usageEpoch=this.usageEpoch):void{
+  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field:GPUBuffer;params:GPUBuffer;viewField?:boolean;proposalInverse?:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void,usageEpoch=this.usageEpoch):void{
     const {command,snapshot}=input,p=this.currentPrograms,a=this.require(),sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
-    if(!p||!sky||snapshot.command!==command||!this.readyState)throw new Error("Current shared angular transport unavailable");
+    if(!p||!sky||snapshot.command!==command||!this.readyState||!this.transfer?.valid||(work.viewField&&!work.proposalInverse))throw new Error("Current shared angular transport unavailable");
+    this.transfer.observe(command);
     const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
     const t=(binding:number,resource:GPUTextureView|GPUSampler):GPUBindGroupEntry=>({binding,resource});
     const dispatch=(label:string,prog:Pipeline,entries:GPUBindGroupEntry[],scope:number)=>{
@@ -379,7 +394,7 @@ export class WorldSourceLighting{
       dispatch("World source/physical screen finite upper bound",p.screen,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,a.slotToOrdinal)],408);
     }
     if(!this.distance.encode(command,snapshot,work.rays,work.hits,work.count,work.args,0))throw new Error("Actual shared world distance angular route unavailable");
-    dispatch("World source/actual directional angular source integration",p.bounce,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,this.atlas.materials),b(5,a.direct),b(6,a.field),b(8,this.atlas.surfaces),b(9,this.atlas.hash),t(10,sky.views.specular),t(11,sky.sampler),t(12,sky.views.dfg)],417);
+    dispatch("World source/actual directional angular source integration",p.bounce,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,this.atlas.materials),b(5,a.direct),b(6,a.field),b(8,this.atlas.surfaces),b(9,this.atlas.hash),t(10,sky.views.specular),t(11,sky.sampler),t(12,sky.views.dfg),t(13,this.transferView)],417);
     if(input.hzb&&this.screen.ready){
       // Actual current Native color/closure and the same already produced
       // physical Sun visibility are sampled at the confirmed screen endpoint.
@@ -396,17 +411,17 @@ export class WorldSourceLighting{
         hf.set(input.inverseViewProjection,0);hf.set(history.previousVP,16);hu.set([input.width,input.height,input.frameIndex,Number(history.provisional)],32);
         const priorParams=command.allocateTransientBufferAndLoad(hp,GPUBufferUsage.UNIFORM);
         dispatch("World source/current raster compatible directional prior",p.screenPrior,
-          [b(0,work.params),b(1,work.work),b(2,work.rays),b(3,history.probes),b(4,history.subcells),b(5,history.field),b(6,input.closurePool),b(7,priorParams),t(8,input.depth),t(9,input.rt0),t(10,input.rt1),t(11,input.rt2),t(12,input.visibility),b(13,a.slotToOrdinal),t(14,sky.views.dfg),t(15,sky.sampler)],417);
+          [b(0,work.params),b(1,work.work),b(2,work.rays),b(3,history.probes),b(4,history.subcells),b(5,history.field),b(6,input.closurePool),b(7,priorParams),t(8,input.depth),t(9,input.rt0),t(10,input.rt1),t(11,input.rt2),t(12,input.visibility),b(13,a.slotToOrdinal),t(14,sky.views.dfg),t(15,sky.sampler),t(16,this.transferView)],417);
       }
     }
     resolveUnknown?.({rays:work.rays,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count,usageEpoch});
     const usageParams=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,0,0,0).buffer,GPUBufferUsage.UNIFORM);
-    dispatch("World source/publish actual angular field",p.publish,[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams)],408);
+    dispatch("World source/publish actual angular field",(work.viewField?p.publishView:p.publish),[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams),...(work.viewField?[b(6,work.proposalInverse!)]:[])],408);
   }
   observe(command:GPUCommandContext):void{this.require().observe(command);this.atlas.observe(command);}
   destroy():void{
     if(this.stopped)return;this.stopped=true;this.readyState=false;
-    this.atlas.destroy();this.distance.destroy();const a=this.allocation;this.allocation=null;this.published=null;this.encoding=null;
+    this.transferLease?.release();this.transferLease=null;this.transfer=null;this.atlas.destroy();this.distance.destroy();const a=this.allocation;this.allocation=null;this.published=null;this.encoding=null;
     if(a)this.retireAllocation(a);
   }
   async retire():Promise<void>{
