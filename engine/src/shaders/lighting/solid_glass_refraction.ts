@@ -236,8 +236,7 @@ fn glass_scatter_tiles(
   if (((local_id.x | local_id.y) & 1u) == 0u && (params.dims_flags.z & 8u) != 0u) {
     let hp_vm = pixel >> vec2u(1u);
     if (all(hp_vm < textureDimensions(optical_vmotion_out))) {
-      if !pathValid {opt_dom=0.0;opt_react=1.0;}
-    let vm_idx = ((local_id.y >> 1u) << 2u) | (local_id.x >> 1u);
+      let vm_idx = ((local_id.y >> 1u) << 2u) | (local_id.x >> 1u);
       let v_packed = tile_vm[job * 16u + vm_idx];
       textureStore(optical_vmotion_out, vec2i(hp_vm), vec4f(unpack2x16float(v_packed.x), unpack2x16float(v_packed.y)));
     }
