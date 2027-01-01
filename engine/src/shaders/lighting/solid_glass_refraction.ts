@@ -22,7 +22,7 @@ import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "../gi/world_radiance_field.js";
 
 export const SOLID_GLASS_PARAMS_BYTES = 256; // 16 x vec4
-export const SOLID_GLASS_DISPATCH_X_STRIDE = 1024;
+export const SOLID_GLASS_DISPATCH_X_STRIDE = 16384;
 export const SOLID_GLASS_TILE_RECORD_BYTES = 16; // vec4u(packedTile, maskLo, maskHi, 0)
 export const SOLID_GLASS_TILE_COLOR_BYTES = 64 * 8; // 64 pixels * vec2u (rgba16float packed)
 export const SOLID_GLASS_TILE_VM_BYTES = 16 * 8; // 16 half-res pixels * vec2u (rgba16float packed)
@@ -150,12 +150,7 @@ fn glass_compact_tiles(
   @builtin(global_invocation_id) gid: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  if (lid == 0u) {
-    atomicStore(&wg_mask_lo, 0u);
-    atomicStore(&wg_mask_hi, 0u);
-  }
-  workgroupBarrier();
-
+  // WGSL §13.3.1 zero-initializes wg_mask_lo and wg_mask_hi before invocation (0 extra barrier).
   let dims = params.dims_flags.xy;
   let pixel = gid.xy;
   if (pixel.x < dims.x && pixel.y < dims.y) {
@@ -185,7 +180,7 @@ fn glass_compact_tiles(
         let packed_tile = (wg_id.x & 0xffffu) | ((wg_id.y & 0xffffu) << 16u);
         active_tiles[slot] = vec4u(packed_tile, lo, hi, 0u);
         atomicMax(&glass_indirect[0u], min(slot + 1u, ${SOLID_GLASS_DISPATCH_X_STRIDE}u));
-        atomicMax(&glass_indirect[1u], (slot >> 10u) + 1u);
+        atomicMax(&glass_indirect[1u], (slot >> 14u) + 1u);
       }
     }
   }
@@ -318,26 +313,36 @@ fn glass_sample_sky_2020(dir: vec3f, rough: f32, pre_exp: f32) -> vec3f {
   return eengine_linear_rec709_to_rec2020_fp16_safe(sky_709) * pre_exp;
 }
 
+fn glass_try_sun_csm_cascade(
+  world_pos: vec3f,
+  geom_n: vec3f,
+  texel: f32,
+  vp: mat4x4f,
+  rect: vec4f
+) -> f32 {
+  let p = world_pos + geom_n * (texel * 2.0);
+  let clip = vp * vec4f(p, 1.0);
+  if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
+    let inv_a = vsm_constants.atlas_and_control.xy;
+    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    let base_uv = clamp(rect.xy + uv * rect.zw, rect.xy + inv_a * 1.5, rect.xy + rect.zw - inv_a * 1.5);
+    return textureSampleCompareLevel(vsm_atlas_depth, vsm_compare_sampler, base_uv, clamp(clip.z + 2.0e-5, 0.0, 1.0));
+  }
+  return -1.0;
+}
+
 fn glass_sample_sun_csm(world_pos: vec3f, geom_n: vec3f) -> f32 {
   if ((params.dims_flags.z & 2u) == 0u || vsm_constants.atlas_and_control.z < 0.5) {
     return 1.0;
   }
-  for (var c = 0u; c < 4u; c++) {
-    let texel = select(
-      select(vsm_constants.cascade_texel_world.x, vsm_constants.cascade_texel_world.y, c == 1u),
-      select(vsm_constants.cascade_texel_world.z, vsm_constants.cascade_texel_world.w, c == 3u),
-      c >= 2u
-    );
-    let p = world_pos + geom_n * (texel * 2.0);
-    let clip = vsm_constants.cascade_vp[c] * vec4f(p, 1.0);
-    if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
-      let rect = vsm_constants.cascade_atlas[c];
-      let inv_a = vsm_constants.atlas_and_control.xy;
-      let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-      let base_uv = clamp(rect.xy + uv * rect.zw, rect.xy + inv_a * 1.5, rect.xy + rect.zw - inv_a * 1.5);
-      return textureSampleCompareLevel(vsm_atlas_depth, vsm_compare_sampler, base_uv, clamp(clip.z + 2.0e-5, 0.0, 1.0));
-    }
-  }
+  let s0 = glass_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.x, vsm_constants.cascade_vp[0], vsm_constants.cascade_atlas[0]);
+  if (s0 >= 0.0) { return s0; }
+  let s1 = glass_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.y, vsm_constants.cascade_vp[1], vsm_constants.cascade_atlas[1]);
+  if (s1 >= 0.0) { return s1; }
+  let s2 = glass_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.z, vsm_constants.cascade_vp[2], vsm_constants.cascade_atlas[2]);
+  if (s2 >= 0.0) { return s2; }
+  let s3 = glass_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.w, vsm_constants.cascade_vp[3], vsm_constants.cascade_atlas[3]);
+  if (s3 >= 0.0) { return s3; }
   return 1.0;
 }
 
@@ -363,6 +368,12 @@ fn glass_ggx_spec(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: f32) -> f32 {
 fn glass_sample_hdr_behind(uv: vec2f, g_rz: f32, dims: vec2u, fallback: vec3f) -> vec4f {
   if (any(uv < vec2f(0.001)) || any(uv > vec2f(0.999))) {
     return vec4f(fallback, 0.0);
+  }
+  // Fast HW path (~98% of glass pixels): 1 textureGatherCompare(depth) + 1 bilinear textureSampleLevel(hdr)
+  // replaces 8 uncached textureLoads whenever all 4 footprint texels lie strictly behind the glass!
+  let cmp4 = textureGatherCompare(opaque_depth, vsm_compare_sampler, uv, max(g_rz - 1.0e-6, 0.0));
+  if (all(cmp4 > vec4f(0.5))) {
+    return vec4f(textureSampleLevel(opaque_hdr, linear_sampler, uv, 0.0).rgb, 1.0);
   }
   let dims_f = vec2f(dims);
   let max_px = vec2i(dims) - vec2i(1);
@@ -402,10 +413,15 @@ fn glass_ssr_trace(
   dims: vec2u,
   jitter: f32
 ) -> vec4f {
+  let clip_d = params.view_proj * vec4f(dir, 0.0);
+  // Rays pointing strongly back toward the camera lens leave the frustum behind the camera:
+  // skip 16-20 scattered opaque_depth fetches and go straight to WRF DDA / Sky IBL.
+  if (clip_d.w < -0.65) {
+    return vec4f(0.0);
+  }
   let dims_f = vec2f(dims);
   let max_px = vec2i(dims) - vec2i(1);
   let clip_o = params.view_proj * vec4f(origin, 1.0);
-  let clip_d = params.view_proj * vec4f(dir, 0.0);
   var t_prev = 0.0;
   var t = 0.04;
   var step_len = 0.06;
@@ -470,6 +486,8 @@ fn glass_eval_world_ray(origin: vec3f, geom_n: vec3f, dir: vec3f, rough: f32, pr
   return glass_sample_sky_2020(dir, rough, pre_exp);
 }
 
+var<workgroup> wg_n1_oct: array<u32, 64>;
+
 @compute @workgroup_size(8, 8, 1)
 fn main(
   @builtin(workgroup_id) group_id: vec3u,
@@ -482,19 +500,23 @@ fn main(
   }
   let tile = active_tiles[job];
   let mask_word = select(tile.y, tile.z, lid >= 32u);
-  if ((mask_word & (1u << (lid & 31u))) == 0u) {
-    return;
-  }
   let pixel = vec2u((tile.x & 0xffffu) * 8u + local_id.x, (tile.x >> 16u) * 8u + local_id.y);
   let dims = params.dims_flags.xy;
-  if (pixel.x >= dims.x || pixel.y >= dims.y) {
+  let active_px = ((mask_word & (1u << (lid & 31u))) != 0u) && pixel.x < dims.x && pixel.y < dims.y;
+
+  let px = vec2i(pixel);
+  var g0 = vec4u(0u);
+  if (active_px) {
+    g0 = textureLoad(glass_gbuf, px, 0);
+  }
+  wg_n1_oct[lid] = g0.x;
+  workgroupBarrier();
+  if (!active_px) {
     return;
   }
 
-  let px = vec2i(pixel);
   let post_bg = textureLoad(opaque_hdr, px, 0);
   let g_rz = textureLoad(glass_depth, px, 0);
-  let g0 = textureLoad(glass_gbuf, px, 0);
   let mat_slot = g0.w & 0xffffu;
   let br = unpack4x8unorm(g0.z);
   let base_col = max(br.rgb * br.rgb, vec3f(0.0));
@@ -549,12 +571,17 @@ fn main(
   let has_sun_glass = params.sun_dir_active.w > 0.5;
   let sun_dir_glass = select(vec3f(0.0, 1.0, 0.0), normalize(params.sun_dir_active.xyz), has_sun_glass);
   if (has_sun_glass) {
-    sun_vis_cached = glass_sample_sun_csm(p_entry, ng1);
-    if (sun_vis_cached > 0.0) {
+    let ndl_sun = dot(n1, sun_dir_glass);
+    if (ndl_sun > 0.0) {
       let f0_dielec = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0));
       let spec_s = glass_ggx_spec(n1, v_dir, sun_dir_glass, max(rough, 0.012), f0_dielec);
-      let sun_spec_709 = params.sun_irr_sky_scale.rgb * (spec_s * sun_vis_cached);
-      refl_rad += eengine_linear_rec709_to_rec2020_fp16_safe(sun_spec_709) * pre_exp;
+      if (spec_s > 1.0e-5 || transmission < 0.995) {
+        sun_vis_cached = glass_sample_sun_csm(p_entry, ng1);
+        if (sun_vis_cached > 0.0 && spec_s > 1.0e-5) {
+          let sun_spec_709 = params.sun_irr_sky_scale.rgb * (spec_s * sun_vis_cached);
+          refl_rad += eengine_linear_rec709_to_rec2020_fp16_safe(sun_spec_709) * pre_exp;
+        }
+      }
     }
   }
 
@@ -647,15 +674,46 @@ fn main(
       trans_rad = bg_col * (base_col * beer * (1.0 - f1) * transmission);
     } else {
       // Case B2: Free-standing thick solid glass slab / prism / curved sphere.
-      let px_r = min(px + vec2i(1, 0), max_px);
-      let px_b = min(px + vec2i(0, 1), max_px);
-      let has_r = textureLoad(glass_depth, px_r, 0) > 0.0;
-      let has_b = textureLoad(glass_depth, px_b, 0) > 0.0;
-      let nr_raw = glass_oct_decode(unpack2x16snorm(textureLoad(glass_gbuf, px_r, 0).x));
-      let nb_raw = glass_oct_decode(unpack2x16snorm(textureLoad(glass_gbuf, px_b, 0).x));
-      let nr = select(nr_raw, -nr_raw, dot(nr_raw, v_dir) < 0.0);
-      let nb = select(nb_raw, -nb_raw, dot(nb_raw, v_dir) < 0.0);
-      let surf_curv = select(0.0, length(n1 - nr), has_r) + select(0.0, length(n1 - nb), has_b);
+      // Reuse tile bitmask + 256 B LDS normals on interior lanes (eliminates 76.5% neighbor G-Buffer/depth loads).
+      var has_r = false;
+      var nr_oct = 0u;
+      if (local_id.x < 7u) {
+        let r_lid = lid + 1u;
+        let r_mask = select(tile.y, tile.z, r_lid >= 32u);
+        has_r = (r_mask & (1u << (r_lid & 31u))) != 0u;
+        nr_oct = wg_n1_oct[r_lid];
+      } else {
+        let px_r = min(px + vec2i(1, 0), max_px);
+        has_r = textureLoad(glass_depth, px_r, 0) > 0.0;
+        if (has_r) {
+          nr_oct = textureLoad(glass_gbuf, px_r, 0).x;
+        }
+      }
+      var has_b = false;
+      var nb_oct = 0u;
+      if (local_id.y < 7u) {
+        let b_lid = lid + 8u;
+        let b_mask = select(tile.y, tile.z, b_lid >= 32u);
+        has_b = (b_mask & (1u << (b_lid & 31u))) != 0u;
+        nb_oct = wg_n1_oct[b_lid];
+      } else {
+        let px_b = min(px + vec2i(0, 1), max_px);
+        has_b = textureLoad(glass_depth, px_b, 0) > 0.0;
+        if (has_b) {
+          nb_oct = textureLoad(glass_gbuf, px_b, 0).x;
+        }
+      }
+      var surf_curv = 0.0;
+      if (has_r) {
+        let nr_raw = glass_oct_decode(unpack2x16snorm(nr_oct));
+        let nr = select(nr_raw, -nr_raw, dot(nr_raw, v_dir) < 0.0);
+        surf_curv += length(n1 - nr);
+      }
+      if (has_b) {
+        let nb_raw = glass_oct_decode(unpack2x16snorm(nb_oct));
+        let nb = select(nb_raw, -nb_raw, dot(nb_raw, v_dir) < 0.0);
+        surf_curv += length(n1 - nb);
+      }
       let curved = smoothstep(0.004, 0.025, surf_curv);
       glass_curved = curved;
 

@@ -216,7 +216,13 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     !clouds &&
     !debugView &&
     !lightingTerms;
-  const inlineAnalyticFog = inlineAerial && profile.inlineAnalyticFog === true;
+  const inlineAnalyticFog =
+    profile.physicalSun &&
+    profile.inlineAnalyticFog === true &&
+    profile.ambientOcclusion === "off" &&
+    !clouds &&
+    !debugView &&
+    !lightingTerms;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -576,6 +582,10 @@ export class OpaqueDeferredLightingPass {
               PipelineCompilationPriority.Material
             ),
             this.prepareEnv(
+              { ...primaryEnvProfile, ambientOcclusion: "off", inlineAerial: false, inlineAnalyticFog: true },
+              PipelineCompilationPriority.Material
+            ),
+            this.prepareEnv(
               { ...primaryEnvProfile, ambientOcclusion: "off", inlineAerial: true, inlineAnalyticFog: true },
               PipelineCompilationPriority.Material
             )
@@ -585,6 +595,10 @@ export class OpaqueDeferredLightingPass {
         jobs.push(
           this.prepareEnv(
             { ...primaryEnvProfile, inlineAerial: true },
+            PipelineCompilationPriority.Material
+          ),
+          this.prepareEnv(
+            { ...primaryEnvProfile, inlineAerial: false, inlineAnalyticFog: true },
             PipelineCompilationPriority.Material
           ),
           this.prepareEnv(
@@ -1974,7 +1988,13 @@ export class OpaqueDeferredLightingPass {
       !clouds &&
       profile.debugView !== true &&
       !envTerms;
-    const inlineAnalyticFog = inlineAerial && profile.inlineAnalyticFog === true;
+    const inlineAnalyticFog =
+      profile.physicalSun &&
+      profile.inlineAnalyticFog === true &&
+      !hasAo &&
+      !clouds &&
+      profile.debugView !== true &&
+      !envTerms;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
       texture(5, "float"),
@@ -1992,15 +2012,15 @@ export class OpaqueDeferredLightingPass {
                     binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
                     visibility: COMPUTE,
                     texture: { sampleType: "float" as const, viewDimension: "3d" as const }
-                  },
-                  ...(inlineAnalyticFog
-                    ? [
-                        texture(OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, "float"),
-                        texture(OPAQUE_DEFERRED_FOG_HORIZON_BINDING, "float"),
-                        uniform(OPAQUE_DEFERRED_FOG_PARAMS_BINDING),
-                        uniform(OPAQUE_DEFERRED_FOG_FRAME_BINDING)
-                      ]
-                    : [])
+                  }
+                ]
+              : []),
+            ...(inlineAnalyticFog
+              ? [
+                  texture(OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, "float"),
+                  texture(OPAQUE_DEFERRED_FOG_HORIZON_BINDING, "float"),
+                  uniform(OPAQUE_DEFERRED_FOG_PARAMS_BINDING),
+                  uniform(OPAQUE_DEFERRED_FOG_FRAME_BINDING)
                 ]
               : [])
           ]
@@ -3010,7 +3030,13 @@ export class OpaqueDeferredLightingPass {
       !clouds &&
       !debugView &&
       !lightingTerms;
-    const wantInlineAnalyticFog = wantInlineAerial && frame.inlineFog !== undefined;
+    const wantInlineAnalyticFog =
+      frame.profile.physicalSun &&
+      frame.inlineFog !== undefined &&
+      effectiveAo === "off" &&
+      !clouds &&
+      !debugView &&
+      !lightingTerms;
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       effectiveGi === frame.profile.globalIllumination &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
@@ -3056,7 +3082,7 @@ export class OpaqueDeferredLightingPass {
     // fall back to inlineAerial=false (so EnvironmentResolvePass runs fs_aerial on this frame with 0 glitch).
     let envProfile = envProfileBase;
     if (this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile)) === null) {
-      if (wantInlineAerial) {
+      if (wantInlineAerial || wantInlineAnalyticFog) {
         const nonAerialProfile: OpaqueDeferredLightingDescriptorProfile = {
           ...envProfileBase,
           inlineAerial: false,
@@ -3301,7 +3327,7 @@ export class OpaqueDeferredLightingPass {
     if(compiledEnv===null)return null;
     const effectiveInlineAerial = lateProfile.inlineAerial === true && frame.inlineAerial !== undefined;
     const effectiveInlineAnalyticFog =
-      effectiveInlineAerial && lateProfile.inlineAnalyticFog === true && frame.inlineFog !== undefined;
+      lateProfile.inlineAnalyticFog === true && frame.inlineFog !== undefined;
     if (reflections) {
       const refl = resolved!;
       const paramsBuf = this.ensureParamsBuffer();
@@ -3362,15 +3388,15 @@ export class OpaqueDeferredLightingPass {
       ...(effectiveInlineAerial
         ? [
             { binding: OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING, resource: frame.inlineAerial!.transmittance },
-            { binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING, resource: frame.inlineAerial!.aerialPerspective },
-            ...(effectiveInlineAnalyticFog
-              ? [
-                  { binding: OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, resource: frame.inlineFog!.inscatterView },
-                  { binding: OPAQUE_DEFERRED_FOG_HORIZON_BINDING, resource: frame.inlineFog!.horizonView },
-                  { binding: OPAQUE_DEFERRED_FOG_PARAMS_BINDING, resource: { buffer: frame.inlineFog!.fogParams } },
-                  { binding: OPAQUE_DEFERRED_FOG_FRAME_BINDING, resource: { buffer: frame.inlineFog!.fogFrame } }
-                ]
-              : [])
+            { binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING, resource: frame.inlineAerial!.aerialPerspective }
+          ]
+        : []),
+      ...(effectiveInlineAnalyticFog
+        ? [
+            { binding: OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, resource: frame.inlineFog!.inscatterView },
+            { binding: OPAQUE_DEFERRED_FOG_HORIZON_BINDING, resource: frame.inlineFog!.horizonView },
+            { binding: OPAQUE_DEFERRED_FOG_PARAMS_BINDING, resource: { buffer: frame.inlineFog!.fogParams } },
+            { binding: OPAQUE_DEFERRED_FOG_FRAME_BINDING, resource: { buffer: frame.inlineFog!.fogFrame } }
           ]
         : [])
     ];
@@ -3442,7 +3468,9 @@ export class OpaqueDeferredLightingPass {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
     }
     this.appliedInlineAerial =
-      effectiveInlineAerial && (frame.inlineFog === undefined || effectiveInlineAnalyticFog);
+      (effectiveInlineAerial || effectiveInlineAnalyticFog) &&
+      (frame.inlineAerial === undefined || effectiveInlineAerial) &&
+      (frame.inlineFog === undefined || effectiveInlineAnalyticFog);
     if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
       frame.command.observeSubmission({
         submitted: () => {

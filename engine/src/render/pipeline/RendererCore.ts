@@ -7100,6 +7100,10 @@ export class Renderer {
           hasTransparentReceiver: hasOit,
           hasTransparencyMask: hasOit || hasClouds,
           hasPreviousDepth: state.targets.hasDepthHistory,
+          hasHashedCoverage:
+            worldQuerySnapshot?.query !== null && worldQuerySnapshot?.query !== undefined
+              ? worldQuerySnapshot.query.hasAlphaTestedGeometry
+              : true,
           hasReflectionVirtualMotion:
             hasRefractiveTransmission ||
             (reflectionEnabled &&

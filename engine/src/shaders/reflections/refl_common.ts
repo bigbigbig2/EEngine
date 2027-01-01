@@ -92,17 +92,18 @@ fn refl_pack_rad_u32_dither(rad2020: vec3f, valid: bool, u01: f32) -> u32 {
   if (!(max_c > 1.0e-7)) {
     return 0x08000000u;
   }
-  var exp_s = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
-  var denom = exp2(f32(exp_s - 24));
-  let rm = u32(floor(c.r / denom + u01));
-  let gm = u32(floor(c.g / denom + u01));
-  let bm = u32(floor(c.b / denom + u01));
+  let max_exp = i32((bitcast<u32>(max_c) >> 23u) & 0xffu) - 127;
+  var exp_s = clamp(max_exp + 16, 0, 31);
+  let inv_denom = bitcast<f32>(u32(151 - exp_s) << 23u);
+  let rm = u32(floor(fma(c.r, inv_denom, u01)));
+  let gm = u32(floor(fma(c.g, inv_denom, u01)));
+  let bm = u32(floor(fma(c.b, inv_denom, u01)));
   if (max(rm, max(gm, bm)) >= 512u && exp_s < 31) {
     exp_s += 1;
-    denom *= 2.0;
-    let rm2 = min(511u, u32(floor(c.r / denom + u01)));
-    let gm2 = min(511u, u32(floor(c.g / denom + u01)));
-    let bm2 = min(511u, u32(floor(c.b / denom + u01)));
+    let inv2 = inv_denom * 0.5;
+    let rm2 = min(511u, u32(floor(fma(c.r, inv2, u01))));
+    let gm2 = min(511u, u32(floor(fma(c.g, inv2, u01))));
+    let bm2 = min(511u, u32(floor(fma(c.b, inv2, u01))));
     let p2 = (rm2 & 511u) | ((gm2 & 511u) << 9u) | ((bm2 & 511u) << 18u) | (u32(exp_s) << 27u);
     return select(p2, 0x08000000u, p2 == REFL_RADIANCE_INVALID);
   }

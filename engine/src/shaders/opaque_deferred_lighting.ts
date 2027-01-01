@@ -108,6 +108,12 @@ import {
   LINEAR_REC709_TO_REC2020_WGSL
 } from "./working_color.js";
 
+/**
+ * 1D-first X dispatch stride for indirect deferred lighting queues (<= WebGPU Core 65535 limit).
+ * Eliminates up to 255 empty overshoot workgroups per dispatch vs the 256 closure-wave stride.
+ */
+const DEFERRED_DISPATCH_X_STRIDE = 32768;
+
 export {
   OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_EXT_MASK,
@@ -1092,7 +1098,7 @@ export function opaqueDeferredLocalIndirectFinalizeWgsl(): string {
 
 @compute @workgroup_size(1)
 fn main() {
-  let stride = ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u;
+  let stride = ${DEFERRED_DISPATCH_X_STRIDE}u;
   for (var i = 0u; i < 2u; i++) {
     let base = i * 16u;
     let count = local_indirect[base + 3u];
@@ -1183,8 +1189,7 @@ var<workgroup> wg_spill: vec2u;
 var<workgroup> wg_s1_hdr: vec4u;
 var<workgroup> wg_s1_meta: vec2u;
 var<workgroup> wg_ext_cnt: atomic<u32>;
-var<workgroup> wg_ext_base: u32;
-var<workgroup> wg_ext_cnt_u: u32;${hasShadowedRect ? "\nvar<workgroup> wg_any_shadowed: atomic<u32>;" : ""}
+var<workgroup> wg_ext_base: u32;${hasShadowedRect ? "\nvar<workgroup> wg_any_shadowed: atomic<u32>;" : ""}
 
 @compute @workgroup_size(8, 8)
 fn main(
@@ -1198,7 +1203,7 @@ fn main(
     return;
   }
 
-  let job = group_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group_id.x;
+  let job = group_id.y * ${DEFERRED_DISPATCH_X_STRIDE}u + group_id.x;
   let base = job * 4u;
   let valid_j = job < local_indirect[3u] && base + 1u < arrayLength(&local_jobs);
   var packed_tile = 0u;
@@ -1210,38 +1215,36 @@ fn main(
   let rect_mask = raw_mask & 0x00ffffffu;
   let lds_cnt = min(local_data.admitted, MAX_LDS_LOCAL_LIGHTS);
 
-  if (lid == 0u) {
-    atomicStore(&wg_ext_cnt, 0u);
-    if (valid_j) {
-      let meta0 = deferred_closure_pool[0u];
-      let tiles_x = meta0.x;
-      var s_lo = 0u;
-      var s_hi = 0u;
-      var s1_hdr = vec4u(0u);
-      var s1_base = 0u;
-      var s1_cap = 0u;
-      if (tiles_x != 0u) {
-        let tx = packed_tile & 0xffffu;
-        let ty = packed_tile >> 16u;
-        let tile_idx = ty * tiles_x + tx;
-        if (tile_idx < deferred_closure_ctrl[6u]) {
-          let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
-          if (deferred_closure_ctrl[st] == 2u) {
-            s_lo = deferred_closure_ctrl[st + 1u];
-            s_hi = deferred_closure_ctrl[st + 2u];
-          }
-        }
-        s1_cap = deferred_closure_pool[1u].x;
-        if (s1_cap != 0u) {
-          s1_base = meta0.w >> 2u;
-          let hi = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
-          s1_hdr = deferred_closure_pool[hi];
+  // WGSL §13.3.1 zero-initializes wg_ext_cnt automatically.
+  if (lid == 0u && valid_j) {
+    let meta0 = deferred_closure_pool[0u];
+    let tiles_x = meta0.x;
+    var s_lo = 0u;
+    var s_hi = 0u;
+    var s1_hdr = vec4u(0u);
+    var s1_base = 0u;
+    var s1_cap = 0u;
+    if (tiles_x != 0u) {
+      let tx = packed_tile & 0xffffu;
+      let ty = packed_tile >> 16u;
+      let tile_idx = ty * tiles_x + tx;
+      if (tile_idx < deferred_closure_ctrl[6u]) {
+        let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+        if (deferred_closure_ctrl[st] == 2u) {
+          s_lo = deferred_closure_ctrl[st + 1u];
+          s_hi = deferred_closure_ctrl[st + 2u];
         }
       }
-      wg_spill = vec2u(s_lo, s_hi);
-      wg_s1_hdr = s1_hdr;
-      wg_s1_meta = vec2u(s1_base, s1_cap);
+      s1_cap = deferred_closure_pool[1u].x;
+      if (s1_cap != 0u) {
+        s1_base = meta0.w >> 2u;
+        let hi = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        s1_hdr = deferred_closure_pool[hi];
+      }
     }
+    wg_spill = vec2u(s_lo, s_hi);
+    wg_s1_hdr = s1_hdr;
+    wg_s1_meta = vec2u(s1_base, s1_cap);
   }
 
   if (valid_j && lid < lds_cnt && ((rect_mask & (1u << lid)) != 0u)) {
@@ -1542,7 +1545,6 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
   let tile_stride = tiles_x_out * ((dims.y + 7u) >> 3u) * 4u;
   if (lid == 0u) {
     let ext_cnt = select(0u, atomicLoad(&wg_ext_cnt), valid_j && !write_to_scratch);
-    wg_ext_cnt_u = ext_cnt;
     if (ext_cnt > 0u) {
       let tile_idx = (packed_tile >> 16u) * tiles_x_out + (packed_tile & 0xffffu);
       if (tile_stride * 2u + tile_idx < arrayLength(&local_jobs)) {
@@ -1555,8 +1557,8 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
       let end_px = min(base_px + ext_cnt, max_ext_px);
       let wgs = (end_px + 63u) >> 6u;
       if (wgs > 0u) {
-        atomicMax(&local_ext_indirect[0u], min(wgs, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + 1u);
+        atomicMax(&local_ext_indirect[0u], min(wgs, ${DEFERRED_DISPATCH_X_STRIDE}u));
+        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${DEFERRED_DISPATCH_X_STRIDE}u + 1u);
       }
     }
   }
@@ -1813,7 +1815,7 @@ fn main(
   }
 
   let tile_stride = ((dims.x + 7u) >> 3u) * ((dims.y + 7u) >> 3u) * 4u;
-  let job = group_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group_id.x;
+  let job = group_id.y * ${DEFERRED_DISPATCH_X_STRIDE}u + group_id.x;
   let base = tile_stride + job * 4u;
   let valid_j = job < local_indirect[19u] && base + 2u < tile_stride * 2u;
   var packed_tile = 0u;
@@ -1937,8 +1939,8 @@ fn main(
       let end_px = min(base_px + ext_cnt, max_ext_px);
       let wgs = (end_px + 63u) >> 6u;
       if (wgs > 0u) {
-        atomicMax(&local_ext_indirect[0u], min(wgs, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + 1u);
+        atomicMax(&local_ext_indirect[0u], min(wgs, ${DEFERRED_DISPATCH_X_STRIDE}u));
+        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${DEFERRED_DISPATCH_X_STRIDE}u + 1u);
       }
     }
     let ilo = atomicLoad(&wg_ind_lo);
@@ -1951,8 +1953,8 @@ fn main(
         local_jobs[i_base + 1u] = ilo;
         local_jobs[i_base + 2u] = ihi;
         local_jobs[i_base + 3u] = tile_punc_mask | select(0u, 0x80000000u, has_prev_rect);
-        atomicMax(&local_ext_indirect[16u], min(islot + 1u, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-        atomicMax(&local_ext_indirect[17u], islot / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + 1u);
+        atomicMax(&local_ext_indirect[16u], min(islot + 1u, ${DEFERRED_DISPATCH_X_STRIDE}u));
+        atomicMax(&local_ext_indirect[17u], islot / ${DEFERRED_DISPATCH_X_STRIDE}u + 1u);
       }
     }
     wg_base_any_u = atomicLoad(&wg_base_any);
@@ -2367,8 +2369,8 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
       let end_px = min(base_px + ext_cnt, max_ext_px);
       let wgs = (end_px + 63u) >> 6u;
       if (wgs > 0u) {
-        atomicMax(&local_ext_indirect[0u], min(wgs, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + 1u);
+        atomicMax(&local_ext_indirect[0u], min(wgs, ${DEFERRED_DISPATCH_X_STRIDE}u));
+        atomicMax(&local_ext_indirect[1u], (wgs - 1u) / ${DEFERRED_DISPATCH_X_STRIDE}u + 1u);
       }
     }
   }
@@ -2456,7 +2458,7 @@ fn main(
   }
 
   let tile_stride = ((dims.x + 7u) >> 3u) * ((dims.y + 7u) >> 3u) * 4u;
-  let job = group_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group_id.x;
+  let job = group_id.y * ${DEFERRED_DISPATCH_X_STRIDE}u + group_id.x;
   let base = tile_stride * 3u + job * 4u;
   let valid_j = job < local_indirect[19u] && base + 3u < arrayLength(&local_jobs);
   var job_v = vec4u(0u);
@@ -2815,7 +2817,7 @@ fn main(
   let tile_stride = tiles_x * ((dims.y + 7u) >> 3u) * 4u;
   let ext_pix_base = tile_stride * ${extPixStrideMul}u;
   let total_ext_px = local_indirect[3u];
-  let wg_base_px = (group_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group_id.x) * 64u;
+  let wg_base_px = (group_id.y * ${DEFERRED_DISPATCH_X_STRIDE}u + group_id.x) * 64u;
   let lds_cnt = min(local_data.admitted, MAX_LDS_LOCAL_LIGHTS);
 
   // Stage 1: Load admitted scene lights into LDS ONCE per 64-pixel workgroup (1 barrier total).
@@ -4467,7 +4469,13 @@ export function opaqueDeferredEnvGiWgsl(
     !clouds &&
     !hasDebugView &&
     !terms;
-  const inlineAnalyticFog = inlineAerial && profile.inlineAnalyticFog === true;
+  const inlineAnalyticFog =
+    profile.physicalSun &&
+    profile.inlineAnalyticFog === true &&
+    !hasAo &&
+    !clouds &&
+    !hasDebugView &&
+    !terms;
   const prodConstFlags = !hasDebugView && !terms;
   const T = (wgsl: string): string => (terms ? wgsl : "");
 
@@ -4625,7 +4633,7 @@ fn lighting_terms_store(
   lighting_terms_ext[j + 8u] = pack2x16float(gs.yz);
 }`)}
 ${
-  gi || reflHalfRate || inlineAerial
+  gi || reflHalfRate || inlineAerial || inlineAnalyticFog
     ? `${gi || reflHalfRate ? "var<workgroup> wg_d_ray_dx: vec3f;\nvar<workgroup> wg_d_ray_dy: vec3f;\nvar<workgroup> wg_p22: f32;\n" : ""}var<workgroup> wg_cam_b: vec3f;`
     : ""
 }
@@ -5648,7 +5656,12 @@ ${
   extSplit
     ? `var<workgroup> wg_ext_pool_meta: vec4u; // x=tiles_x, y=s1_base, z=s1_cap, w=eon_base
 var<workgroup> wg_ext_total_px: u32;`
-    : `var<workgroup> wg_env_spill_lo: u32;
+    : fastSplit
+      ? `var<workgroup> wg_env_tile_flags: u32;
+var<workgroup> wg_env_s1_meta: vec4u; // z=eon_base, w=tile_idx
+var<workgroup> wg_env_ext_cnt: atomic<u32>;
+var<workgroup> wg_env_ext_base: u32;`
+      : `var<workgroup> wg_env_spill_lo: u32;
 var<workgroup> wg_env_spill_hi: u32;
 var<workgroup> wg_env_tile_flags: u32;
 var<workgroup> wg_env_s1_hdr: vec4u;
@@ -5656,7 +5669,6 @@ var<workgroup> wg_env_s1_meta: vec4u; // x=s1_base, y=s1_cap, z=eon_base, w=tile
 var<workgroup> wg_env_s1_hv4: u32;`
 }
 ${profile.physicalSun ? "var<workgroup> wg_sun_dir: vec3f;\nvar<workgroup> wg_sun_base_irr: vec3f;" : ""}
-${fastSplit ? `var<workgroup> wg_env_ext_lo: atomic<u32>;\nvar<workgroup> wg_env_ext_hi: atomic<u32>;\nvar<workgroup> wg_env_ext_lo_r: u32;\nvar<workgroup> wg_env_ext_hi_r: u32;\nvar<workgroup> wg_env_ext_base: u32;\nvar<workgroup> wg_env_fast_any: atomic<u32>;\nvar<workgroup> wg_env_fast_any_u: u32;${reflHalfRate ? "\nvar<workgroup> wg_env_needs_refl: atomic<u32>;\nvar<workgroup> wg_env_needs_refl_u: u32;" : ""}` : ""}
 
 fn env_load_slab1_fast(h0: vec4u, s1_base: u32, s1_cap: u32, hv4: u32, bit: u32) -> ClosureSlab1Load {
   if (h0.w == 0u || !closure_mask_has_bit(h0.x, h0.y, bit)) {
@@ -5691,7 +5703,7 @@ fn main(
       ? `if (lid == 0u) {
     ${profile.physicalSun ? "wg_sun_dir = normalize(native_physical_sun.sun_direction_world);\n    wg_sun_base_irr = atmosphere_sun_irradiance_uniform(settings.camera_position_exposure.xyz, native_physical_sun);" : ""}
     ${
-      gi || reflHalfRate || inlineAerial
+      gi || reflHalfRate || inlineAerial || inlineAnalyticFog
         ? `let vm_wg = settings.view_matrix;
     let cam_b_wg = vec3f(vm_wg[0].z, vm_wg[1].z, vm_wg[2].z);
     wg_cam_b = cam_b_wg;${
@@ -5719,7 +5731,7 @@ fn main(
     wg_ext_total_px = env_ext_jobs[3u];
   }
   workgroupBarrier();
-  let linear_idx = (wg_id.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + wg_id.x) * 64u + lid;
+  let linear_idx = (wg_id.y * ${DEFERRED_DISPATCH_X_STRIDE}u + wg_id.x) * 64u + lid;
   if (linear_idx >= wg_ext_total_px || 4u + linear_idx >= arrayLength(&env_ext_jobs)) {
     return;
   }
@@ -5744,7 +5756,199 @@ fn main(
   let loc_idx = tile_xy.y * loc_tx + tile_xy.x;
   let loc_len = arrayLength(&local_tile_active);
   let tile_flags_u = select(0u, 8u, loc_len <= 1u || (loc_idx < loc_len && local_tile_active[loc_idx] != 0u));`
-      : `var tile_xy = wg_id.xy;
+      : fastSplit
+        ? `// Wave 4.8H-7F: 2-barrier EnvFast (down from 6 bar.syncs) with dual-warp parallel preload!
+  // Before Barrier #1, overlap lid==0 sun/cam/meta + lid<36 half_gi/vbao + lid>=28 refl_resolved
+  // + all-64-lane depth/RT2/slab1 classification so BOTH barriers complete BEFORE shading begins.
+  let tile_xy = wg_id.xy;
+  let pixel = id.xy;
+  let tbit_env = (local_id.y << 3u) | local_id.x;
+  let meta0_e = deferred_closure_pool[0u];
+  let tiles_x_e = meta0_e.x;
+  let tidx_e = select(0u, tile_xy.y * tiles_x_e + tile_xy.x, tiles_x_e != 0u);
+  if (lid == 0u) {
+    ${profile.physicalSun ? "wg_sun_dir = normalize(native_physical_sun.sun_direction_world);\n    wg_sun_base_irr = atmosphere_sun_irradiance_uniform(settings.camera_position_exposure.xyz, native_physical_sun);" : ""}
+    ${
+      gi || reflHalfRate || inlineAerial || inlineAnalyticFog
+        ? `let vm_wg = settings.view_matrix;
+    let cam_b_wg = vec3f(vm_wg[0].z, vm_wg[1].z, vm_wg[2].z);
+    wg_cam_b = cam_b_wg;${
+      gi || reflHalfRate
+        ? `
+    let vp_wg = settings.view_projection;
+    let cam_r_wg = vec3f(vm_wg[0].x, vm_wg[1].x, vm_wg[2].x);
+    let cam_u_wg = vec3f(vm_wg[0].y, vm_wg[1].y, vm_wg[2].y);
+    wg_p22 = dot(vec3f(vp_wg[0].z, vp_wg[1].z, vp_wg[2].z), cam_b_wg);
+    let p00_wg = dot(vec3f(vp_wg[0].x, vp_wg[1].x, vp_wg[2].x), cam_r_wg);
+    let p11_wg = dot(vec3f(vp_wg[0].y, vp_wg[1].y, vp_wg[2].y), cam_u_wg);
+    let dims_wg = max(vec2f(dims), vec2f(1.0));
+    wg_d_ray_dx = cam_r_wg * (2.0 / (select(1.0, p00_wg, abs(p00_wg) > 1.0e-4) * dims_wg.x));
+    wg_d_ray_dy = -cam_u_wg * (2.0 / (select(1.0, p11_wg, abs(p11_wg) > 1.0e-4) * dims_wg.y));`
+        : ""
+    }`
+        : ""
+    }
+    let eon_base_e = select(0u, deferred_closure_pool[2u].x, tiles_x_e != 0u);
+    wg_env_s1_meta = vec4u(0u, 0u, eon_base_e, tidx_e);
+    let eon_on = select(0u, 2u, tiles_x_e != 0u && eon_base_e != 0u);
+    let loc_tx = (dims.x + 7u) >> 3u;
+    let loc_idx = tile_xy.y * loc_tx + tile_xy.x;
+    let loc_len = arrayLength(&local_tile_active);
+    let loc_on = select(0u, 8u, loc_len <= 1u || (loc_idx < loc_len && local_tile_active[loc_idx] != 0u));
+    wg_env_tile_flags = eon_on | loc_on;
+  }
+  ${
+    gi || reflHalfRate || hasAo
+      ? `{
+    let wg_half_origin = vec2i(tile_xy * 4u) - vec2i(1);
+    ${
+      hasAo || gi
+        ? `if (lid < 36u) {
+      let lx = i32(lid % 6u);
+      let ly = i32(lid / 6u);
+      let half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
+      let gcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), half_hi);${
+        hasAo
+          ? `
+      let sp_vbao_t = settings.source_payload.x;
+      let gi_fade_u_t = sp_vbao_t >> 16u;
+      let need_vbao_tile = ${
+        !gi || hasDebugView
+          ? "true"
+          : "((sp_vbao_t & 2u) == 0u) || ((sp_vbao_t & (16u | 64u | 128u)) != 0u) || (gi_fade_u_t != 0u && gi_fade_u_t < 65535u)"
+      };
+      if (need_vbao_tile) {
+        wg_vbao_half[lid] = textureLoad(vbao_half_in, gcoord, 0).xy;
+      }`
+          : ""
+      }${
+        gi
+          ? `
+      if ((settings.source_payload.x & 2u) != 0u) {
+        let gp = textureLoad(half_gi_packed, gcoord, 0);
+        if (gp.w != 0u) {
+          let z4 = unpack4x8unorm(gp.z);
+          let zw = unpack2x16float(gp.w);
+          wg_gi_nrm[lid] = ${H4}(vec4f(deferred_oct_decode(z4.xy * 2.0 - vec2f(1.0)), 1.0));
+          wg_gi_diff[lid] = ${H4}(vec4f(deferred_unpack_rgb9e5(gp.x), 1.0));
+          wg_gi_spec[lid] = ${H4}(vec4f(deferred_unpack_rgb9e5(gp.y), z4.z));
+          wg_gi_z_cr[lid] = ${H4}(vec4f(zw.x, zw.y, z4.w, 0.0));
+        } else {
+          wg_gi_nrm[lid] = ${H4}(${H}(0.0), ${H}(1.0), ${H}(0.0), ${H}(1.0));
+          wg_gi_diff[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+          wg_gi_spec[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+          wg_gi_z_cr[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+        }
+      }`
+          : ""
+      }
+    }`
+        : ""
+    }${
+      reflHalfRate
+        ? `
+    if (lid >= 28u && deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u) {
+      let r_lid = lid - 28u;
+      let rx = i32(r_lid % 6u);
+      let ry = i32(r_lid / 6u);
+      let rdims = deferred_refl.layout_info.zw;
+      let rcoord = clamp(wg_half_origin + vec2i(rx, ry), vec2i(0), vec2i(rdims) - vec2i(1));
+      let r_tex = textureLoad(refl_resolved, rcoord, 0);
+      let r_ok = r_tex.x != 0u && (r_tex.w & 1u) != 0u;
+      wg_refl_raw[r_lid] = select(vec4u(0u), r_tex, r_ok);
+    }`
+        : ""
+    }
+  }`
+      : ""
+  }
+  var run_env_px = all(pixel < dims);
+  if (run_env_px && tiles_x_e != 0u && tidx_e < deferred_closure_ctrl[6u]) {
+    let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tidx_e * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+    if (deferred_closure_ctrl[st] == 2u) {
+      let s_lo = deferred_closure_ctrl[st + 1u];
+      let s_hi = deferred_closure_ctrl[st + 2u];
+      if ((s_lo | s_hi) != 0u && closure_mask_has_bit(s_lo, s_hi, tbit_env)) {
+        run_env_px = false;
+      }
+    }
+  }
+  var reverse_z = 0.0;
+  if (run_env_px) {
+    reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+    if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+      textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
+      run_env_px = false;
+    }
+  }
+  var rt2 = vec2u(0u);
+  if (run_env_px) {
+    rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+    if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+      run_env_px = false;
+    }
+  }
+  var fast_s1_f90 = -1.0;
+  var fast_emit_packed = 0u;
+  ${independentSource ? "var fast_ind_kind = 0u;\n  var fast_ind_n_oct = 0u;" : ""}
+  var my_ext_slot = 0xffffffffu;
+  if (run_env_px) {
+    let flags_chk = rt2.y;
+    var is_ext_px = (flags_chk & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u;
+    if (!is_ext_px && tiles_x_e != 0u) {
+      let s1_cap_e = deferred_closure_pool[1u].x;
+      if (s1_cap_e != 0u) {
+        let hv_e = ${SPARSE_CLOSURE_POOL_META_V4}u + tidx_e * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        if (hv_e < arrayLength(&deferred_closure_pool)) {
+          let s1_hdr_e = deferred_closure_pool[hv_e];
+          if (s1_hdr_e.w != 0u) {
+            let env_s1_chk = env_load_slab1_fast(s1_hdr_e, meta0_e.w >> 2u, s1_cap_e, hv_e, tbit_env);
+            if (env_s1_chk.valid) {
+              if ((env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM | CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
+                is_ext_px = true;
+              } else {
+                if ((flags_chk & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && (env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_EMISSIVE}u) != 0u) {
+                  fast_emit_packed = env_s1_chk.slab1.x;
+                }
+                fast_s1_f90 = closure_slab1_f90(env_s1_chk, -1.0);
+                ${independentSource ? "fast_ind_kind = closure_slab1_independent_kind(env_s1_chk);\n                fast_ind_n_oct = env_s1_chk.slab1.w;" : ""}
+              }
+            }
+          }
+        }
+      }
+    }
+    if (is_ext_px) {
+      my_ext_slot = atomicAdd(&wg_env_ext_cnt, 1u);
+      run_env_px = false;
+    }
+  }
+  workgroupBarrier();
+  if (lid == 0u) {
+    let ext_cnt = atomicLoad(&wg_env_ext_cnt);
+    if (ext_cnt > 0u) {
+      let base_px = atomicAdd(&env_ext_jobs[3u], ext_cnt);
+      wg_env_ext_base = base_px;
+      let max_ext_px = select(0u, arrayLength(&env_ext_jobs) - 4u, arrayLength(&env_ext_jobs) > 4u);
+      let end_px = min(base_px + ext_cnt, max_ext_px);
+      let wgs = (end_px + 63u) >> 6u;
+      if (wgs > 0u) {
+        atomicMax(&env_ext_jobs[0u], min(wgs, ${DEFERRED_DISPATCH_X_STRIDE}u));
+        atomicMax(&env_ext_jobs[1u], (wgs - 1u) / ${DEFERRED_DISPATCH_X_STRIDE}u + 1u);
+      }
+    }
+  }
+  workgroupBarrier();
+  if (my_ext_slot != 0xffffffffu) {
+    let dst = 4u + wg_env_ext_base + my_ext_slot;
+    if (dst < arrayLength(&env_ext_jobs)) {
+      atomicStore(&env_ext_jobs[dst], (pixel.x & 0xffffu) | ((pixel.y & 0xffffu) << 16u));
+    }
+  }
+  let tile_flags_u = wg_env_tile_flags;
+  let tile_eon_active = (tile_flags_u & 2u) != 0u;`
+        : `var tile_xy = wg_id.xy;
   var wave_active = true;
   var spill_lo = 0u;
   var spill_hi = 0u;
@@ -5799,18 +6003,9 @@ fn main(
       wg_env_s1_hv4 = hv_e;
       let s1_on = select(0u, 1u, s1_hdr_e.w != 0u);
       let eon_on = select(0u, 2u, tiles_x != 0u && eon_base_e != 0u);
-      let all_spilled = select(0u, 4u, s_lo == 0xffffffffu && s_hi == 0xffffffffu);${
-        fastSplit
-          ? `
-      let loc_tx = (dims.x + 7u) >> 3u;
-      let loc_idx = tile_xy.y * loc_tx + tile_xy.x;
-      let loc_len = arrayLength(&local_tile_active);
-      let loc_on = select(0u, 8u, loc_len <= 1u || (loc_idx < loc_len && local_tile_active[loc_idx] != 0u));`
-          : `
-      let loc_on = 8u;`
-      }
+      let all_spilled = select(0u, 4u, s_lo == 0xffffffffu && s_hi == 0xffffffffu);
+      let loc_on = 8u;
       wg_env_tile_flags = s1_on | eon_on | all_spilled | loc_on;
-      ${fastSplit ? `atomicStore(&wg_env_ext_lo, 0u);\n      atomicStore(&wg_env_ext_hi, 0u);\n      atomicStore(&wg_env_fast_any, 0u);${reflHalfRate ? "\n      atomicStore(&wg_env_needs_refl, 0u);" : ""}` : ""}
     }
     let init_tile_flags = workgroupUniformLoad(&wg_env_tile_flags);
     spill_lo = wg_env_spill_lo;
@@ -5858,106 +6053,7 @@ fn main(
   let tbit_env = (local_id.y << 3u) | local_id.x;`
   }
   ${
-    fastSplit
-      ? `var run_env_px = wave_active && all(pixel < dims);
-  if (run_env_px && (spill_lo | spill_hi) != 0u && closure_mask_has_bit(spill_lo, spill_hi, tbit_env)) {
-    run_env_px = false;
-  }
-  var reverse_z = 0.0;
-  if (run_env_px) {
-    reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-    if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
-      textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
-      textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
-      run_env_px = false;
-    }
-  }
-  var rt2 = vec2u(0u);
-  if (run_env_px) {
-    rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-    if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
-      run_env_px = false;
-    }
-  }
-  var fast_s1_f90 = -1.0;
-  var fast_emit_packed = 0u;
-  ${independentSource ? "var fast_ind_kind = 0u;\n  var fast_ind_n_oct = 0u;" : ""}
-  var fast_rt1_packed = 0u;
-  var is_my_env_ext = false;
-  if (run_env_px) {
-    let flags_chk = rt2.y;
-    var is_ext_px = (flags_chk & ${OPAQUE_DEFERRED_FLAG_COAT | OPAQUE_DEFERRED_FLAG_TRANSLUCENT | OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u;
-    if (!is_ext_px && tile_s1_active) {
-      let env_s1_chk = env_load_slab1_fast(wg_env_s1_hdr, wg_env_s1_meta.x, wg_env_s1_meta.y, wg_env_s1_hv4, tbit_env);
-      if (env_s1_chk.valid) {
-        if ((env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_THIN_FILM | CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u) {
-          is_ext_px = true;
-        } else {
-          if ((flags_chk & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u && (env_s1_chk.pixel_flags & ${CLOSURE_PIXEL_FLAG_EMISSIVE}u) != 0u) {
-            fast_emit_packed = env_s1_chk.slab1.x;
-          }
-          fast_s1_f90 = closure_slab1_f90(env_s1_chk, -1.0);
-          ${independentSource ? "fast_ind_kind = closure_slab1_independent_kind(env_s1_chk);\n          fast_ind_n_oct = env_s1_chk.slab1.w;" : ""}
-        }
-      }
-    }
-    if (is_ext_px) {
-      is_my_env_ext = true;
-      if (tbit_env < 32u) {
-        atomicOr(&wg_env_ext_lo, 1u << tbit_env);
-      } else {
-        atomicOr(&wg_env_ext_hi, 1u << (tbit_env - 32u));
-      }
-      run_env_px = false;
-    } else {
-      atomicStore(&wg_env_fast_any, 1u);${
-        reflHalfRate
-          ? `
-      let f0_r_chk = textureLoad(deferred_rt1, vec2i(pixel), 0);
-      fast_rt1_packed = pack4x8unorm(f0_r_chk);
-      let r_chk = deferred_decode_base_roughness(f0_r_chk.a);
-      if (r_chk * r_chk < deferred_refl.settings.x) {
-        atomicStore(&wg_env_needs_refl, 1u);
-      }`
-          : ""
-      }
-    }
-  }
-  workgroupBarrier();
-  if (lid == 0u) {
-    let elo = atomicLoad(&wg_env_ext_lo);
-    let ehi = atomicLoad(&wg_env_ext_hi);
-    wg_env_ext_lo_r = elo;
-    wg_env_ext_hi_r = ehi;
-    let ext_cnt = countOneBits(elo) + countOneBits(ehi);
-    if (ext_cnt > 0u) {
-      let base_px = atomicAdd(&env_ext_jobs[3u], ext_cnt);
-      wg_env_ext_base = base_px;
-      let max_ext_px = select(0u, arrayLength(&env_ext_jobs) - 4u, arrayLength(&env_ext_jobs) > 4u);
-      let end_px = min(base_px + ext_cnt, max_ext_px);
-      let wgs = (end_px + 63u) >> 6u;
-      if (wgs > 0u) {
-        atomicMax(&env_ext_jobs[0u], min(wgs, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u));
-        atomicMax(&env_ext_jobs[1u], (wgs - 1u) / ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + 1u);
-      }
-    }
-    wg_env_fast_any_u = atomicLoad(&wg_env_fast_any);${reflHalfRate ? "\n    wg_env_needs_refl_u = atomicLoad(&wg_env_needs_refl);" : ""}
-  }
-  let fast_any_u = workgroupUniformLoad(&wg_env_fast_any_u);
-  if (is_my_env_ext) {
-    let my_slot = closure_popc_before(wg_env_ext_lo_r, wg_env_ext_hi_r, tbit_env);
-    let dst = 4u + wg_env_ext_base + my_slot;
-    if (dst < arrayLength(&env_ext_jobs)) {
-      atomicStore(&env_ext_jobs[dst], (pixel.x & 0xffffu) | ((pixel.y & 0xffffu) << 16u));
-    }
-  }
-  if (fast_any_u == 0u) {
-    return;
-  }`
-      : ""
-  }
-  ${
-    !extSplit && (gi || reflections || hasAo || inlineAerial)
+    !extSplit && !fastSplit && (gi || reflections || hasAo || inlineAerial || inlineAnalyticFog)
       ? `{
     let wg_half_origin = vec2i(tile_xy * 4u) - vec2i(1);
     let lx = i32(lid % 6u);
@@ -5979,7 +6075,7 @@ fn main(
         : ""
     }
     ${
-      gi || reflHalfRate || inlineAerial
+      gi || reflHalfRate || inlineAerial || inlineAnalyticFog
         ? `if (lid == 0u) {
       let vm_wg = settings.view_matrix;
       let cam_b_wg = vec3f(vm_wg[0].z, vm_wg[1].z, vm_wg[2].z);
@@ -6035,7 +6131,7 @@ fn main(
     }
     ${
       reflHalfRate
-        ? `if (${fastSplit || extSplit ? "wg_env_needs_refl_u != 0u && " : ""}deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u && lid < 36u) {
+        ? `if (deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u && lid < 36u) {
       let rdims = deferred_refl.layout_info.zw;
       let rcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), vec2i(rdims) - vec2i(1));
       let r_tex = textureLoad(refl_resolved, rcoord, 0);
@@ -6053,12 +6149,12 @@ fn main(
       ? `if (run_env_px) {
   let flags = rt2.y;
   let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
   let rt0_packed = pack4x8unorm(diff_occ);
-  let rt1_packed = ${reflHalfRate ? "fast_rt1_packed" : "pack4x8unorm(textureLoad(deferred_rt1, vec2i(pixel), 0))"};
+  let rt1_packed = pack4x8unorm(f0_r);
   let mat_occ = diff_occ.a;
-  let rt1_a_val = f32((rt1_packed >> 24u) & 255u) * (1.0 / 255.0);
-  let mat_roughness = deferred_decode_base_roughness(rt1_a_val);
-  var base_f90 = select(deferred_base_f90(rt1_a_val), fast_s1_f90, fast_s1_f90 >= 0.0);
+  let mat_roughness = deferred_decode_base_roughness(f0_r.a);
+  var base_f90 = select(deferred_base_f90(f0_r.a), fast_s1_f90, fast_s1_f90 >= 0.0);
   let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   ${independentSource ? "let independent_kind = fast_ind_kind;\n  let independent_glossy_n = select(normal, deferred_oct_decode(unpack2x16snorm(fast_ind_n_oct)), independent_kind != 0u && fast_ind_n_oct != rt2.x);" : ""}
   let revert_m1_openpbr = ${prodConstFlags ? "false" : "(settings.source_payload.x & 256u) != 0u"};
@@ -7203,7 +7299,7 @@ fn main(
       vec4f(clamp(final_reactive, 0.0, 1.0), select(0.0, 1.0, motion_valid), coverage_kind, select(16.0 / 255.0, 0.0, motion_valid))
     );
   }${
-    inlineAerial
+    inlineAerial || inlineAnalyticFog
       ? `
   if (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
     let cos_view_ap = max(dot(direction, wg_cam_b), 0.1);
@@ -7277,7 +7373,9 @@ fn main(
       }
     }`
         : ""
-    }
+    }${
+      inlineAerial
+        ? `
     if (native_physical_sun.aerial_disabled == 0u) {
       let aerial_start_km_ap = native_physical_sun.aerial_start_distance_km / cos_view_ap;
       if (opaque_ray_dist_ap * native_physical_sun.world_to_unit > aerial_start_km_ap) {
@@ -7294,6 +7392,8 @@ fn main(
         seg_inscatter += seg_trans * transport_ap.inscattering * native_physical_sun.sky_luminance_scale;
         seg_trans *= transport_ap.transmittance;
       }
+    }`
+        : ""
     }
     color = max(color, vec3f(0.0)) * seg_trans + seg_inscatter;
   }`

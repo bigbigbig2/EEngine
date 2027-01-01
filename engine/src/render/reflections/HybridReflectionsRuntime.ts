@@ -12,6 +12,7 @@
  *   3. `Refl/Denoise` (Scope 185): Fused 10x10 LDS roughness-guided bilateral spatial filter +
  *      virtual/surface temporal resolve + RGB9E5 dithered output + `virtualMotion` + `sky_frac`.
  */
+import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -162,6 +163,8 @@ export interface HybridReflectionsFrameInput {
   } | null;
   /** Disable off-screen mirror checkerboard (e.g. when dynamic instances exist without tight dirty boxes). */
   readonly forceFullRateMirror?: boolean;
+  /** Populate u16 reflection statistics buffer only when SSR samples/variance debug views are active. */
+  readonly writeStatistics?: boolean;
   readonly diagnostic?: {
     readonly mode: SssrDiagnosticMode;
     readonly buffer: GPUBuffer;
@@ -831,9 +834,11 @@ export class HybridReflectionsRuntime {
     this.uniformF32[19] = canMirrorCwbvh ? 2.0 : 0.0;
 
     const captureBit = input.capture !== undefined ? 0x100 | (input.capture.mode === "raw" ? 0x200 : 0) : 0;
+    const skyFracBit = lightingTermsCaptureArmed() ? 0x400 : 0;
+    const statsBit = input.writeStatistics === true ? 0x800 : 0;
     this.uniformU32[20] = cap.workWidth >>> 0;
     this.uniformU32[21] = cap.workHeight >>> 0;
-    this.uniformU32[22] = (cap.rate | captureBit) >>> 0;
+    this.uniformU32[22] = (cap.rate | captureBit | skyFracBit | statsBit) >>> 0;
     this.uniformU32[23] = 0;
 
     this.uniformF32.set(input.camera.inverseProjection, 24);
@@ -1080,12 +1085,11 @@ export class HybridReflectionsRuntime {
         { binding: 1, resource: rawRadView },
         { binding: 2, resource: rawAuxView },
         { binding: 3, resource: createNativeTextureView(set.radiance[read]) },
-        { binding: 4, resource: { buffer: set.statistics[read] } },
-        { binding: 5, resource: depthView },
-        { binding: 6, resource: prevDepthView },
-        { binding: 7, resource: rt2View },
-        { binding: 8, resource: createNativeTextureView(input.identity) },
-        { binding: 9, resource: createNativeTextureView(input.previousIdentity) }
+        { binding: 4, resource: depthView },
+        { binding: 5, resource: prevDepthView },
+        { binding: 6, resource: rt2View },
+        { binding: 7, resource: createNativeTextureView(input.identity) },
+        { binding: 8, resource: createNativeTextureView(input.previousIdentity) }
       ]
     });
     const r2G1 = this.bindGroups.create(this.device, {

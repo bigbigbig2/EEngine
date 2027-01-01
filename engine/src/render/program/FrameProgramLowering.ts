@@ -1921,6 +1921,7 @@ function compileSceneGraph(
   const declareDeferredLightingReads=(pass:{read(id:ResourceId):unknown})=>{
     for(const id of deferredLightingReads())if(id!==undefined&&id!==null)pass.read(id);
   };
+  let frameAerialNegligible = false;
   const deferredResolveInput = (
     frame:SceneFrameBindings,
     resources:{get(id:ResourceId):unknown},
@@ -1933,26 +1934,59 @@ function compileSceneGraph(
     };
     const entries=nativeLightingEntries(frame,resources,{includeAo:true});
     appendLateResolveLightingEntries(frame,resources,entries,false);
+    // Physically bounded atmospheric aerial perspective gate: when diagnostic is "all" and
+    // worst-case aerial optical depth beyond aerialStartKm is < 0.002 (< 0.2% transmittance &
+    // inscattering, or identically 0 when maxDistKm <= aerialStartKm as on Atrium's 48 m fog
+    // range!), omit the 25-VGPR 3D/2D aerial LUT + 8-step exp() loop from EnvFast/EnvExt while
+    // keeping analytic height fog (inlineFog) 100% independent and bit-exact!
+    const peState = frame.view.environment.scene.physical_environment;
+    const peOpt = peState.optical;
+    const maxExtKm = Math.max(
+      peOpt.rayleighScattering[0] + peOpt.mieExtinction[0] + peOpt.ozoneAbsorption[0],
+      peOpt.rayleighScattering[1] + peOpt.mieExtinction[1] + peOpt.ozoneAbsorption[1],
+      peOpt.rayleighScattering[2] + peOpt.mieExtinction[2] + peOpt.ozoneAbsorption[2]
+    );
+    const maxDistKm =
+      frame.maxVisibleReceiverDistM !== undefined && Number.isFinite(frame.maxVisibleReceiverDistM)
+        ? frame.maxVisibleReceiverDistM * peState.worldToUnit
+        : Infinity;
+    const analyticFogEligible =
+      Boolean(frame.fog?.enabled) &&
+      !frame.fog!.froxelEnabled &&
+      frame.fog!.integratedTransmittanceView == null &&
+      frame.fog!.snapshot.height.maxDistance > 0 &&
+      frame.fog!.snapshot.height.maxDistance <= 500;
+    const aerialStartKm = frame.fog?.enabled
+      ? frame.fog.froxelEnabled
+        ? frame.fog.snapshot.height.froxelMaxDistance * 0.001
+        : analyticFogEligible
+          ? frame.fog.snapshot.height.maxDistance * 0.001
+          : peOpt.aerialStartDistanceKm
+      : peOpt.aerialStartDistanceKm;
+    const aerialPathKm = Math.max(0, maxDistKm - aerialStartKm);
+    const aerialNegligible =
+      peState.lightingDiagnostic === "all" &&
+      (!peState.aerialPerspectiveEnabled || aerialPathKm <= 0 || aerialPathKm * maxExtKm < 0.002);
+    frameAerialNegligible = !frame.fog?.enabled && aerialNegligible;
     let inlineAerial: NativeSurfaceDeferredResolveInput["inlineAerial"];
     let inlineFog: NativeSurfaceDeferredResolveInput["inlineFog"];
     if (frame.environment?.atmosphereView != null) {
       if (envInlineAerialCandidate) {
-        inlineAerial = {
-          transmittance: frame.environment.luts.views.transmittance,
-          aerialPerspective: frame.environment.atmosphereView.aerialPerspective
-        };
-      } else if (envInlineAnalyticFogCandidate) {
-        if (!frame.fog?.enabled) {
+        if (!aerialNegligible) {
           inlineAerial = {
             transmittance: frame.environment.luts.views.transmittance,
             aerialPerspective: frame.environment.atmosphereView.aerialPerspective
           };
-        } else if (
-          !frame.fog.froxelEnabled &&
-          frame.fog.integratedTransmittanceView == null &&
-          frame.fog.snapshot.height.maxDistance > 0 &&
-          frame.fog.snapshot.height.maxDistance <= 500
-        ) {
+        }
+      } else if (envInlineAnalyticFogCandidate) {
+        if (!frame.fog?.enabled) {
+          if (!aerialNegligible) {
+            inlineAerial = {
+              transmittance: frame.environment.luts.views.transmittance,
+              aerialPerspective: frame.environment.atmosphereView.aerialPerspective
+            };
+          }
+        } else if (analyticFogEligible) {
           const fogParamsBuf = resources.get(fogParamsResource!) as GPUBuffer;
           const fogPre = owners.environmentResolve.encodeFogFramePrecompute(command, {
             camera: resources.get(cameraBuffer) as GPUBuffer,
@@ -1963,10 +1997,12 @@ function compileSceneGraph(
             skyIrradiance: resolveTextureView(resources.get(opticalSkyIrradiance!))
           });
           if (fogPre !== null) {
-            inlineAerial = {
-              transmittance: frame.environment.luts.views.transmittance,
-              aerialPerspective: frame.environment.atmosphereView.aerialPerspective
-            };
+            if (!aerialNegligible) {
+              inlineAerial = {
+                transmittance: frame.environment.luts.views.transmittance,
+                aerialPerspective: frame.environment.atmosphereView.aerialPerspective
+              };
+            }
             inlineFog = {
               fogParams: fogParamsBuf,
               fogFrame: fogPre.buffer,
@@ -2199,6 +2235,7 @@ function compileSceneGraph(
               forceFullRateMirror:
                 frame.hasMovingInstances === true &&
                 (frame.movingCasterBounds === null || frame.movingCasterBounds === undefined),
+              writeStatistics: isSssrDebug(request.debugView),
               diagnostic,
               capture:
                 reflectionCapture < 0
@@ -2934,7 +2971,7 @@ function compileSceneGraph(
           inPlaceAerial: envInPlaceAerial,
           skipOpaqueAerial:
             envInlineAerialCandidate || envInlineAnalyticFogCandidate
-              ? () => owners.surface.lastDeferredAppliedInlineAerial
+              ? () => owners.surface.lastDeferredAppliedInlineAerial || frameAerialNegligible
               : undefined
         });
       });

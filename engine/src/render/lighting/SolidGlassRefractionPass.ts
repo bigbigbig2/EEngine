@@ -385,7 +385,7 @@ export class SolidGlassRefractionPass {
       { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
       { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" } },
       { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
-      { binding: 3, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+      { binding: 3, visibility: COMPUTE, texture: { sampleType: "float" } },
       { binding: 4, visibility: COMPUTE, texture: { sampleType: "depth" } },
       { binding: 5, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
       { binding: 6, visibility: COMPUTE, texture: { sampleType: "float" } },

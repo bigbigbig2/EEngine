@@ -153,7 +153,7 @@ fn refl_depth_minmax_at_mip(px: vec2i, mip: i32) -> vec2f {
   return textureLoad(depth_hierarchy, clamp(px, vec2i(0), ext), mip - 1).xy;
 }
 
-fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
+fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32, refl_dir: vec3f) -> HizHit {
   var pos = origin;
   if (!sssr_finite3(direction) || all(direction.xy == vec2f(0.0))) {
     return HizHit(pos, false);
@@ -231,6 +231,22 @@ fn refl_march_hiz(origin: vec3f, direction: vec3f, alpha: f32) -> HizHit {
           if (ray_lin - surf_lin > thick_tol) {
             // Ray passed behind a thin foreground occluder (e.g. stepping stone / bridge / railing):
             // step past this cell AND bump mip so dual-channel minReverseZ skips the whole occluder tile!
+            if (cell_step > dist + 1.0e-7) {
+              dist = cell_step;
+              pos = origin + dist * direction;
+              mip = min(mip + 1, max_mip);
+              continue;
+            }
+            return HizHit(pos, false);
+          }
+        }
+        // Step past backfacing foreground occluders (e.g. stepping-stone/coping edges) instead of
+        // terminating early and escalating an on-screen background reflection to Core8 CWBVH-8.
+        let hit_px = sssr_clamp(vec2i(pos.xy * dims0));
+        let hit_rt2 = textureLoad(gbuf_rt2, hit_px, 0).xy;
+        if (deferred_is_valid_pixel(hit_rt2.y, frame.dimensions.w)) {
+          let hit_n = deferred_oct_decode(unpack2x16snorm(hit_rt2.x));
+          if (dot(hit_n, refl_dir) > 0.22) {
             if (cell_step > dist + 1.0e-7) {
               dist = cell_step;
               pos = origin + dist * direction;
@@ -368,11 +384,12 @@ fn refl_trace_hiz_wrf(
       let world_pos = sssr_unproject(vec3f(origin_uv, best_z), frame.inv_view_projection);
       let p22_o = frame.projection[2].z;
       let p32_o = frame.projection[3].z;
-      let view_depth = select(
-        max(abs(sssr_unproject(vec3f(origin_uv, best_z), frame.inv_projection).z), 0.05),
-        max(p32_o / max(best_z + p22_o, 1.0e-6), 0.05),
-        p32_o > 0.0
-      );
+      var view_depth = 0.05;
+      if (p32_o > 0.0) {
+        view_depth = max(p32_o / max(best_z + p22_o, 1.0e-6), 0.05);
+      } else {
+        view_depth = max(abs(sssr_unproject(vec3f(origin_uv, best_z), frame.inv_projection).z), 0.05);
+      }
       let to_cam = lighting.cam_wrf.xyz - world_pos;
       let v_len = max(length(to_cam), 1.0e-5);
       let view_dir = to_cam / v_len;
@@ -411,51 +428,41 @@ fn refl_trace_hiz_wrf(
           let max_fwd = (-0.18 - v_orig_z) / v_dir_z;
           ray_len = min(ray_len, max_fwd);
         }
-        if (v_orig_z < -0.18 && ray_len > 0.05 && (is_mirror_lobe || v_dir_z <= 0.35)) {
+        if (v_orig_z < -0.18 && ray_len > 0.05 && v_dir_z <= select(0.35, 0.65, is_mirror_lobe)) {
         let ss_origin = sssr_project(p_bias, frame.view_projection);
         let ss_far = sssr_project(p_bias + refl_dir * ray_len, frame.view_projection);
         let ss_dir = ss_far - ss_origin;
         if (sssr_inside(ss_origin.xy) && ss_origin.z > 0.0 && ss_origin.z <= 1.0 && dot(ss_dir.xy, ss_dir.xy) > 1.0e-10) {
-          let hit = refl_march_hiz(ss_origin, ss_dir, target_a);
+          let hit = refl_march_hiz(ss_origin, ss_dir, target_a, refl_dir);
           if (hit.valid && sssr_inside(hit.pos.xy) && hit.pos.z > 0.0 && hit.pos.z <= 1.0) {
             let delta = abs(hit.pos.xy - origin_uv);
             if (any(delta >= 2.0 / vec2f(frame.dimensions.xy))) {
               let hpx = sssr_clamp(vec2i(hit.pos.xy * vec2f(frame.dimensions.xy)));
               let hz = textureLoad(final_depth, hpx, 0);
               if (hz > 0.0 && hz <= 1.0) {
-                var facing_ok = true;
-                let hrt2 = textureLoad(gbuf_rt2, hpx, 0).xy;
-                if (deferred_is_valid_pixel(hrt2.y, frame.dimensions.w)) {
-                  let hn = deferred_oct_decode(unpack2x16snorm(hrt2.x));
-                  if (dot(hn, refl_dir) > 0.22) {
-                    facing_ok = false;
-                  }
-                }
-                if (facing_ok) {
-                  let p22_c = frame.projection[2].z;
-                  let p32_c = frame.projection[3].z;
-                  let ray_lin_c = p32_c / max(hit.pos.z + p22_c, 1.0e-6);
-                  let surf_lin_c = p32_c / max(hz + p22_c, 1.0e-6);
-                  let err_d = abs(ray_lin_c - surf_lin_c);
-                  let eff_thick = clamp(max(frame.settings.y, ray_lin_c * 0.025), 0.03, 0.35);
-                  if (err_d < eff_thick) {
-                    let hit_world = sssr_unproject(vec3f(hit.pos.xy, hz), frame.inv_view_projection);
-                    let prev_ss = sssr_project(hit_world, frame.previous_view_projection);
-                    if (all(prev_ss.xy > vec2f(0.002)) && all(prev_ss.xy < vec2f(0.998)) && prev_ss.z > 0.0) {
-                      let prev_px = sssr_clamp(vec2i(prev_ss.xy * vec2f(frame.dimensions.xy)));
-                      let pz = textureLoad(prev_depth, prev_px, 0);
-                      let rel_pz = abs(pz - prev_ss.z) / max(max(pz, prev_ss.z), 1.0e-5);
-                      if (pz > 0.0 && rel_pz < 0.12) {
-                        let fov_b = select(0.045, 0.015, is_mirror_lobe) * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
-                        let b_xy = smoothstep(vec2f(0.0), fov_b, prev_ss.xy) *
-                          (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
-                        let thick_w = 1.0 - smoothstep(eff_thick * 0.68, eff_thick, err_d);
-                        let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
-                        ssr_dist = length(hit_world - world_pos);
-                        ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe, target_r, ssr_dist);
-                        let rough_ssr_fade = 1.0 - smoothstep(0.12, 0.16, target_r);
-                        ssr_conf = b_xy.x * b_xy.y * thick_w * rough_ssr_fade;
-                      }
+                let p22_c = frame.projection[2].z;
+                let p32_c = frame.projection[3].z;
+                let ray_lin_c = p32_c / max(hit.pos.z + p22_c, 1.0e-6);
+                let surf_lin_c = p32_c / max(hz + p22_c, 1.0e-6);
+                let err_d = abs(ray_lin_c - surf_lin_c);
+                let eff_thick = clamp(max(frame.settings.y, ray_lin_c * 0.025), 0.03, 0.35);
+                if (err_d < eff_thick) {
+                  let hit_world = sssr_unproject(vec3f(hit.pos.xy, hz), frame.inv_view_projection);
+                  let prev_ss = sssr_project(hit_world, frame.previous_view_projection);
+                  if (all(prev_ss.xy > vec2f(0.002)) && all(prev_ss.xy < vec2f(0.998)) && prev_ss.z > 0.0) {
+                    let prev_px = sssr_clamp(vec2i(prev_ss.xy * vec2f(frame.dimensions.xy)));
+                    let pz = textureLoad(prev_depth, prev_px, 0);
+                    let rel_pz = abs(pz - prev_ss.z) / max(max(pz, prev_ss.z), 1.0e-5);
+                    if (pz > 0.0 && rel_pz < 0.12) {
+                      let fov_b = select(0.045, 0.015, is_mirror_lobe) * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
+                      let b_xy = smoothstep(vec2f(0.0), fov_b, prev_ss.xy) *
+                        (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
+                      let thick_w = 1.0 - smoothstep(eff_thick * 0.68, eff_thick, err_d);
+                      let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
+                      ssr_dist = length(hit_world - world_pos);
+                      ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe, target_r, ssr_dist);
+                      let rough_ssr_fade = 1.0 - smoothstep(0.12, 0.16, target_r);
+                      ssr_conf = b_xy.x * b_xy.y * thick_w * rough_ssr_fade;
                     }
                   }
                 }
@@ -634,7 +641,6 @@ fn refl_mirror_trace(
   let entry = mirror_queue[idx];
   let work_xy = vec2u(entry.x & 0xfffu, (entry.x >> 12u) & 0xfffu);
   if (any(work_xy >= frame.work.xy)) {
-    mirror_hits[idx] = ReflMirrorHit(vec4f(0.0, 0.0, 0.0, -1.0), vec4u(0u));
     return;
   }
   let meta_hi = (entry.x >> 24u) & 0xffu;
@@ -648,11 +654,12 @@ fn refl_mirror_trace(
   let world_pos = sssr_unproject(vec3f(uv, rz), frame.inv_view_projection);
   let p22 = frame.projection[2].z;
   let p32 = frame.projection[3].z;
-  let view_depth = select(
-    max(abs(sssr_unproject(vec3f(uv, rz), frame.inv_projection).z), 0.05),
-    max(p32 / max(rz + p22, 1.0e-6), 0.05),
-    p32 > 0.0
-  );
+  var view_depth = 0.05;
+  if (p32 > 0.0) {
+    view_depth = max(p32 / max(rz + p22, 1.0e-6), 0.05);
+  } else {
+    view_depth = max(abs(sssr_unproject(vec3f(uv, rz), frame.inv_projection).z), 0.05);
+  }
 
   let rd = deferred_oct_decode(unpack2x16snorm(entry.y));
   let ro = world_pos + geom_n * max(0.015, view_depth * 0.0025);
@@ -839,31 +846,41 @@ fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3
   return mat2x3f(vec3f(-1.0, 0.0, 0.0), vec3f(0.0));
 }
 
+fn mirror_try_sun_csm_cascade(
+  world_pos: vec3f,
+  geom_n: vec3f,
+  texel: f32,
+  vp: mat4x4f,
+  rect: vec4f
+) -> f32 {
+  let p = world_pos + geom_n * (texel * 2.0);
+  let clip = vp * vec4f(p, 1.0);
+  if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
+    let inv_a = vsm_constants.atlas_and_control.xy;
+    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    let base_uv = clamp(rect.xy + uv * rect.zw, rect.xy + inv_a * 1.5, rect.xy + rect.zw - inv_a * 1.5);
+    return textureSampleCompareLevel(
+      vsm_atlas_depth,
+      vsm_compare_sampler,
+      base_uv,
+      clamp(clip.z + 2.0e-5, 0.0, 1.0)
+    );
+  }
+  return -1.0;
+}
+
 fn mirror_sample_sun_csm(world_pos: vec3f, geom_n: vec3f) -> f32 {
   if ((lighting.flags.x & 1u) == 0u || vsm_constants.atlas_and_control.z < 0.5) {
     return 1.0;
   }
-  for (var c = 0u; c < 4u; c++) {
-    let texel = select(
-      select(vsm_constants.cascade_texel_world.x, vsm_constants.cascade_texel_world.y, c == 1u),
-      select(vsm_constants.cascade_texel_world.z, vsm_constants.cascade_texel_world.w, c == 3u),
-      c >= 2u
-    );
-    let p = world_pos + geom_n * (texel * 2.0);
-    let clip = vsm_constants.cascade_vp[c] * vec4f(p, 1.0);
-    if (max(abs(clip.x), abs(clip.y)) < 0.98 && clip.z > 0.002 && clip.z < 0.998) {
-      let rect = vsm_constants.cascade_atlas[c];
-      let inv_a = vsm_constants.atlas_and_control.xy;
-      let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-      let base_uv = clamp(rect.xy + uv * rect.zw, rect.xy + inv_a * 1.5, rect.xy + rect.zw - inv_a * 1.5);
-      return textureSampleCompareLevel(
-        vsm_atlas_depth,
-        vsm_compare_sampler,
-        base_uv,
-        clamp(clip.z + 2.0e-5, 0.0, 1.0)
-      );
-    }
-  }
+  let s0 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.x, vsm_constants.cascade_vp[0], vsm_constants.cascade_atlas[0]);
+  if (s0 >= 0.0) { return s0; }
+  let s1 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.y, vsm_constants.cascade_vp[1], vsm_constants.cascade_atlas[1]);
+  if (s1 >= 0.0) { return s1; }
+  let s2 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.z, vsm_constants.cascade_vp[2], vsm_constants.cascade_atlas[2]);
+  if (s2 >= 0.0) { return s2; }
+  let s3 = mirror_try_sun_csm_cascade(world_pos, geom_n, vsm_constants.cascade_texel_world.w, vsm_constants.cascade_vp[3], vsm_constants.cascade_atlas[3]);
+  if (s3 >= 0.0) { return s3; }
   return 1.0;
 }
 

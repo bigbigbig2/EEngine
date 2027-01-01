@@ -33,15 +33,14 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(0) @binding(1) var raw_rad: texture_2d<u32>;
 @group(0) @binding(2) var raw_aux: texture_2d<u32>;
 @group(0) @binding(3) var prev_rad: texture_2d<u32>;
-@group(0) @binding(4) var<storage, read> prev_stats: array<u32>;
-@group(0) @binding(5) var final_depth: texture_depth_2d;
-@group(0) @binding(6) var prev_depth: texture_depth_2d;
-@group(0) @binding(7) var gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(8) var identity_tex: texture_2d<u32>;
-@group(0) @binding(9) var prev_identity_tex: texture_2d<u32>;
+@group(0) @binding(4) var final_depth: texture_depth_2d;
+@group(0) @binding(5) var prev_depth: texture_depth_2d;
+@group(0) @binding(6) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(7) var identity_tex: texture_2d<u32>;
+@group(0) @binding(8) var prev_identity_tex: texture_2d<u32>;
 
-// Group 1: Outputs & exposure (out_rad packs rgb9e5 + oct16 normal + reverseZ + packed alpha/sub/lobe/valid
-// so Pass 2B preloads 36 coalesced rgba32uint taps instead of 252 scattered loads across 6 textures!).
+// Group 1: Outputs & exposure (out_rad packs rgb9e5 + oct16 normal + reverseZ + packed alpha/age6/sub/lobe/valid
+// so Pass 2B preloads 36 coalesced rgba32uint taps and Pass R2 reads prev_age with zero stats buffer fetches!).
 @group(1) @binding(0) var out_rad: texture_storage_2d<rgba32uint, write>;
 @group(1) @binding(1) var out_vmotion: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<storage, read_write> out_stats: array<u32>;
@@ -51,33 +50,14 @@ ${REFL_RAW_AUX_CODEC_WGSL}
 @group(1) @binding(6) var<storage, read_write> debug_values: array<f32>;
 @group(1) @binding(7) var capture_out: texture_storage_2d<r32uint, write>;
 
-// 12x12 LDS tile for zero-extra-fetch 3x3 / 5x5 roughness-adaptive spatial filter (3.97 KiB <= 4 KiB -> 100% TU117 occupancy).
+// 12x12 LDS tile for zero-extra-fetch 3x3 / 13-tap roughness-adaptive spatial filter (2.31 KiB <= 4 KiB -> 100% TU117 occupancy).
 var<workgroup> wg_rad: array<u32, 144>;
 var<workgroup> wg_aux: array<u32, 144>;
 var<workgroup> wg_z: array<f32, 144>;
-var<workgroup> wg_n_xyz: array<vec3f, 144>;
+var<workgroup> wg_n_oct: array<u32, 144>;
 var<workgroup> wg_sky_u8: array<u32, 64>;
 var<workgroup> wg_stat16: array<u32, 64>;
 var<workgroup> wg_any_valid: atomic<u32>;
-
-fn refl_read_prev_stat16(h_xy: vec2u, hdims: vec2u) -> vec3f {
-  let c = min(h_xy, hdims - vec2u(1u));
-  let rw = (hdims.x + 1u) >> 1u;
-  let w_idx = c.y * rw + (c.x >> 1u);
-  if (w_idx >= arrayLength(&prev_stats)) {
-    return vec3f(0.0);
-  }
-  let packed = (prev_stats[w_idx] >> ((c.x & 1u) * 16u)) & 0xffffu;
-  return refl_unpack_stat16(packed);
-}
-
-fn refl_read_prev_meta(w_xy: vec2u, wdims: vec2u) -> u32 {
-  let w = refl_primary_history_meta_word(w_xy, wdims, arrayLength(&prev_stats));
-  if (w >= arrayLength(&prev_stats)) {
-    return 0u;
-  }
-  return prev_stats[w];
-}
 
 @compute @workgroup_size(8, 8)
 fn refl_temporal_spatial(
@@ -111,11 +91,10 @@ fn refl_temporal_spatial(
       }
       let fpx = refl_work_to_full_pixel(c, refl_raw_aux_sub(aux));
       wg_z[slot] = textureLoad(final_depth, vec2i(fpx), 0);
-      let n_oct = textureLoad(gbuf_rt2, vec2i(fpx), 0).x;
-      wg_n_xyz[slot] = deferred_oct_decode(unpack2x16snorm(n_oct));
+      wg_n_oct[slot] = textureLoad(gbuf_rt2, vec2i(fpx), 0).x;
     } else {
       wg_z[slot] = 0.0;
-      wg_n_xyz[slot] = vec3f(0.0, 1.0, 0.0);
+      wg_n_oct[slot] = 0u;
     }
   }
   let any_valid_tile = workgroupUniformLoad(&wg_any_valid) != 0u;
@@ -124,7 +103,7 @@ fn refl_temporal_spatial(
   let in_bounds = all(work_xy < work_dims);
   let rate_u = refl_work_rate();
 
-  if (!any_valid_tile && frame.state.w == 0u && (frame.work.z & 0x100u) == 0u) {
+  if (!any_valid_tile && frame.state.w == 0u && (frame.work.z & 0xd00u) == 0u) {
     if (in_bounds) {
       textureStore(out_rad, vec2i(work_xy), vec4u(REFL_RADIANCE_INVALID, 0u, 0u, 0u));
       let hdims = refl_half_dims();
@@ -158,10 +137,6 @@ fn refl_temporal_spatial(
 
     if (!c_valid) {
       textureStore(out_rad, vec2i(work_xy), vec4u(REFL_RADIANCE_INVALID, 0u, 0u, 0u));
-      let meta_w = refl_primary_history_meta_word(work_xy, work_dims, arrayLength(&out_stats));
-      if (meta_w < arrayLength(&out_stats)) {
-        out_stats[meta_w] = 0u;
-      }
       if (is_half_owner && all(h_xy < hdims)) {
         textureStore(out_vmotion, vec2i(h_xy), vec4f(0.0));
       }
@@ -180,7 +155,8 @@ fn refl_temporal_spatial(
 
       var c_rgb = select(deferred_unpack_rgb9e5(c_rad_p), vec3f(0.0), c_cb_skip);
       let c_z = wg_z[c_slot];
-      let c_n = wg_n_xyz[c_slot];
+      let c_n_oct = wg_n_oct[c_slot];
+      let c_n = deferred_oct_decode(unpack2x16snorm(c_n_oct));
 
       // 1. LDS 3x3 / 13-tap diamond roughness-adaptive edge-stopping spatial filter (bypassed for mirrors!) + variance bounds.
       var m1 = select(c_rgb, vec3f(0.0), c_cb_skip);
@@ -222,7 +198,7 @@ fn refl_temporal_spatial(
           if (rel_z > 0.12) {
             continue;
           }
-          let nd = dot(wg_n_xyz[ns], c_n);
+          let nd = dot(deferred_oct_decode(unpack2x16snorm(wg_n_oct[ns])), c_n);
           if (nd < 0.72) {
             continue;
           }
@@ -328,13 +304,18 @@ fn refl_temporal_spatial(
         let z_ok = (pz > 0.0) && (rel_pz < 0.08);
 
         if (id_ok && z_ok) {
-          let f_w = reproj_uv * vec2f(work_dims) - vec2f(0.5);
+          // Exact subpixel-aligned work-grid anchor: for rate=2, sub=0 lives at work_xy + (0.25, 0.25)
+          // so static pixels hit fr == (0, 0) with 1 prev_rad tap (4x less DRAM) and zero 0.25-px drift!
+          let sub_px_off = select(vec2f(0.0), vec2f(f32(c_sub & 1u), f32((c_sub >> 1u) & 1u)), rate_u == 2u);
+          let sub_off = (sub_px_off + vec2f(0.5)) * (vec2f(work_dims) / max(vec2f(frame.dimensions.xy), vec2f(1.0)));
+          let f_w = reproj_uv * vec2f(work_dims) - sub_off;
           let p00 = vec2i(floor(f_w));
           let fr = clamp(f_w - vec2f(p00), vec2f(0.0), vec2f(1.0));
           let z_tol_tap = select(0.12, 0.30, use_virtual);
           let n_min_tap = select(0.75, 0.88, use_virtual);
 
           var prev_acc = vec3f(0.0);
+          var prev_age_acc = 0.0;
           var prev_w_sum = 0.0;
           for (var ty = 0; ty <= 1; ty++) {
             for (var tx = 0; tx <= 1; tx++) {
@@ -357,15 +338,15 @@ fn refl_temporal_spatial(
                 continue;
               }
               prev_acc += deferred_unpack_rgb9e5(pr.x) * bw;
+              prev_age_acc += f32((pr.w >> 6u) & 63u) * bw;
               prev_w_sum += bw;
             }
           }
 
           if (prev_w_sum > 1.0e-4) {
-            let prev_rgb_unexp = (prev_acc / prev_w_sum) * inv_exp_prev;
-            let prev_w_coord = vec2u(clamp(vec2i(round(f_w)), vec2i(0), work_max));
-            let prev_h_coord = select(prev_w_coord, prev_w_coord >> vec2u(1u), rate_u == 1u);
-            let prev_st = refl_read_prev_stat16(prev_h_coord, hdims);
+            let inv_pw = 1.0 / prev_w_sum;
+            let prev_rgb_unexp = (prev_acc * inv_pw) * inv_exp_prev;
+            let prev_age = prev_age_acc * inv_pw;
             let mv_px = length((uv - reproj_uv) * vec2f(work_dims));
             let is_moving = smoothstep(0.15, 1.5, mv_px);
 
@@ -376,7 +357,7 @@ fn refl_temporal_spatial(
               let cb_lo = max(mean - std_dev * cb_gamma, vec3f(0.0));
               let cb_hi = mean + std_dev * cb_gamma;
               let prev_cb = select(clamp(prev_rgb_unexp, cb_lo, cb_hi), prev_rgb_unexp, mv_px < 0.15);
-              out_age = max(prev_st.y, 1.0);
+              out_age = max(prev_age, 1.0);
               resolved = mix(cur_filtered, prev_cb, mix(0.96, 0.84, is_moving));
               accepted = true;
               reason = select(6u, 7u, use_virtual);
@@ -409,7 +390,7 @@ fn refl_temporal_spatial(
                 mix(3.0, 8.0, smoothstep(0.02, 0.25, c_rough)),
                 is_moving
               );
-              out_age = min(prev_st.y + 1.0, max_age);
+              out_age = min(prev_age + 1.0, max_age);
               let max_w = mix(0.88 + 0.08 * frame.settings.z, mix(0.55, 0.78, smoothstep(0.04, 0.20, c_rough)), is_moving);
               var hist_w = min(1.0 - 1.0 / max(out_age, 1.0), max_w);
               hist_w *= (1.0 - mirror_disagree * 0.92);
@@ -424,24 +405,20 @@ fn refl_temporal_spatial(
         }
       }
 
-      // 4. Re-apply current preExposure once on output & pack (rgb9e5, oct16_n, reverse_z, packed(alpha,sub,lobe,valid)).
+      // 4. Re-apply current preExposure once on output & pack (rgb9e5, oct16_n, reverse_z, packed(alpha,age6,sub,lobe,valid)).
       let exposed_out = max(resolved * exp_cur, vec3f(0.0));
       let dither = refl_hash_u01(work_xy, frame.state.x);
       let packed_out = refl_pack_rad_u32_dither(exposed_out, true, dither);
       let alpha_hi = pack2x16float(vec2f(0.0, c_rough * c_rough)) & 0xffff0000u;
-      let guide_flags = alpha_hi | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u;
-      let c_n_oct = pack2x16snorm(deferred_oct_encode(c_n));
+      let age6 = u32(round(clamp(out_age, 0.0, 63.0))) & 63u;
+      let guide_flags = alpha_hi | (age6 << 6u) | ((c_sub & 3u) << 4u) | ((c_lobe & 3u) << 2u) | 1u;
       textureStore(out_rad, vec2i(work_xy), vec4u(packed_out, c_n_oct, bitcast<u32>(c_z), guide_flags));
 
-      let meta_w = refl_primary_history_meta_word(work_xy, work_dims, arrayLength(&out_stats));
-      if (meta_w < arrayLength(&out_stats)) {
-        let src_tag = select(2u << 24u, 1u << 24u, c_sky);
-        out_stats[meta_w] = refl_primary_meta_pack(src_tag, c_sub, c_lobe, true);
+      if ((frame.work.z & 0x800u) != 0u) {
+        let luma = sssr_luma(exposed_out, exp_cur);
+        let m1_norm = luma / (1.0 + luma);
+        out_stat_val = refl_pack_stat16(out_var * out_var, out_age, m1_norm);
       }
-
-      let luma = sssr_luma(exposed_out, exp_cur);
-      let m1_norm = luma / (1.0 + luma);
-      out_stat_val = refl_pack_stat16(out_var * out_var, out_age, m1_norm);
 
       if (is_half_owner && all(h_xy < hdims)) {
         let dominance = select(0.0, 0.98, c_mirror && use_virtual);
@@ -470,39 +447,42 @@ fn refl_temporal_spatial(
     }
   }
 
-  // 5. Lock-free LDS pack of half-res u16 statistics (2 px/u32) + sky_frac (4 px/u32).
-  wg_sky_u8[lid] = sky_byte;
-  wg_stat16[lid] = out_stat_val;
-  workgroupBarrier();
+  // 5. Capture/debug-only LDS pack of sky_frac (0x400u: LightingTermsCapture) & u16 statistics (0x800u: SssrDebug).
+  // Completely skipped on 100% of production frames (drops 2nd workgroupBarrier + ~3.6 MB/frame DRAM writes!).
+  if ((frame.work.z & 0xc00u) != 0u) {
+    wg_sky_u8[lid] = sky_byte;
+    wg_stat16[lid] = out_stat_val;
+    workgroupBarrier();
 
-  if (in_bounds && (local_id.x & 3u) == 0u) {
-    let base_l = local_id.y * 8u + local_id.x;
-    let packed_sky =
-      (wg_sky_u8[base_l] & 0xffu) |
-      ((wg_sky_u8[base_l + 1u] & 0xffu) << 8u) |
-      ((wg_sky_u8[base_l + 2u] & 0xffu) << 16u) |
-      ((wg_sky_u8[base_l + 3u] & 0xffu) << 24u);
-    let sky_off = refl_secondary_sky_offset_words();
-    let sky_row = (secondary_base[0] + 3u) >> 2u;
-    let dst_w = sky_off + work_xy.y * sky_row + (work_xy.x >> 2u);
-    if (dst_w < arrayLength(&secondary_base)) {
-      secondary_base[dst_w] = packed_sky;
+    if ((frame.work.z & 0x400u) != 0u && in_bounds && (local_id.x & 3u) == 0u) {
+      let base_l = local_id.y * 8u + local_id.x;
+      let packed_sky =
+        (wg_sky_u8[base_l] & 0xffu) |
+        ((wg_sky_u8[base_l + 1u] & 0xffu) << 8u) |
+        ((wg_sky_u8[base_l + 2u] & 0xffu) << 16u) |
+        ((wg_sky_u8[base_l + 3u] & 0xffu) << 24u);
+      let sky_off = refl_secondary_sky_offset_words();
+      let sky_row = (secondary_base[0] + 3u) >> 2u;
+      let dst_w = sky_off + work_xy.y * sky_row + (work_xy.x >> 2u);
+      if (dst_w < arrayLength(&secondary_base)) {
+        secondary_base[dst_w] = packed_sky;
+      }
     }
-  }
 
-  if (in_bounds && (local_id.x & 1u) == 0u) {
-    let hdims = refl_half_dims();
-    let is_row_owner = (rate_u >= 2u) || ((local_id.y & 1u) == 0u);
-    if (is_row_owner) {
-      let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
-      if (all(h_xy < hdims)) {
-        let base_l = local_id.y * 8u + local_id.x;
-        let lo16 = wg_stat16[base_l] & 0xffffu;
-        let hi16 = select(0u, wg_stat16[base_l + 1u] & 0xffffu, (work_xy.x + 1u) < work_dims.x);
-        let rw = (hdims.x + 1u) >> 1u;
-        let st_w = h_xy.y * rw + (h_xy.x >> 1u);
-        if (st_w < arrayLength(&out_stats)) {
-          out_stats[st_w] = lo16 | (hi16 << 16u);
+    if ((frame.work.z & 0x800u) != 0u && in_bounds && (local_id.x & 1u) == 0u) {
+      let hdims = refl_half_dims();
+      let is_row_owner = (rate_u >= 2u) || ((local_id.y & 1u) == 0u);
+      if (is_row_owner) {
+        let h_xy = select(work_xy, work_xy >> vec2u(1u), rate_u == 1u);
+        if (all(h_xy < hdims)) {
+          let base_l = local_id.y * 8u + local_id.x;
+          let lo16 = wg_stat16[base_l] & 0xffffu;
+          let hi16 = select(0u, wg_stat16[base_l + 1u] & 0xffffu, (work_xy.x + 1u) < work_dims.x);
+          let rw = (hdims.x + 1u) >> 1u;
+          let st_w = h_xy.y * rw + (h_xy.x >> 1u);
+          if (st_w < arrayLength(&out_stats)) {
+            out_stats[st_w] = lo16 | (hi16 << 16u);
+          }
         }
       }
     }

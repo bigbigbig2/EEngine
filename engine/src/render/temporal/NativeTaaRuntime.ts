@@ -47,8 +47,9 @@ const FLAG_HAS_RESURRECTION = 1 << 4;
 const FLAG_RESURRECT_LINEAR = 1 << 5;
 const FLAG_HAS_SCENE_LUMA_STATS = 1 << 6;
 const FLAG_CAMERA_STATIC = 1 << 7;
+const FLAG_HAS_HASHED_COVERAGE = 1 << 8;
 
-const TAA_EXT_DISPATCH_X_STRIDE = 256;
+const TAA_EXT_DISPATCH_X_STRIDE = 32768;
 const TAA_EXT_INDIRECT_RESET = new Uint32Array([0, 1, 1, 0]);
 
 /** History Resurrection snapshot cadence (M6 §2.2: every K = 6 frames, plus early warmup at frame 3). */
@@ -70,6 +71,8 @@ export interface NativeTaaFrameInput {
   readonly hasTransparencyMask?: boolean;
   /** Explicit previous-depth availability for R10 disocclusion (defaults to `true` when omitted for legacy callers). */
   readonly hasPreviousDepth?: boolean;
+  /** True when the scene has hashed alpha-tested geometry that can emit hashed-coverage pixels (defaults to `true`). */
+  readonly hasHashedCoverage?: boolean;
   /** True when M4 reflection or merged M4+M5 optical virtual motion texture is bound. */
   readonly hasReflectionVirtualMotion?: boolean;
   /** Optional current unjittered ViewProjection (column-major 16 floats) for exact History Resurrection projection. */
@@ -243,6 +246,7 @@ const FLAG_HAS_RESURRECTION: u32 = ${FLAG_HAS_RESURRECTION}u;
 const FLAG_RESURRECT_LINEAR: u32 = ${FLAG_RESURRECT_LINEAR}u;
 const FLAG_HAS_SCENE_LUMA_STATS: u32 = ${FLAG_HAS_SCENE_LUMA_STATS}u;
 const FLAG_CAMERA_STATIC: u32 = ${FLAG_CAMERA_STATIC}u;
+const FLAG_HAS_HASHED_COVERAGE: u32 = ${FLAG_HAS_HASHED_COVERAGE}u;
 
 const FP16_MAX_SAFE: f32 = 65504.0;
 const LUMA_LOG_MIN: f32 = -10.0;
@@ -698,20 +702,26 @@ fn prepare_temporal_pixel(
       min(select(1.0, d_t, d_t > 0.0), select(1.0, d_b, d_b > 0.0))
     );
     farthest_depth = select(0.0, fd_min, fd_min < 1.0 || center_depth > 0.0);
-    // Skip 8-neighbor response_or_mask scan on >92% non-hashed flat-depth interior pixels.
-    let center_hashed = is_hashed_alpha_facts(center_facts);
-    let depth_edge = abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
-    if (center_hashed || depth_edge) {
-      let n_prep_taps = select(9u, 0u, params.resolution.x == 0u);
-      for (var tap = 0u; tap < n_prep_taps; tap++) {
-        let dx = i32(tap % 3u) - 1;
-        let dy = i32(tap / 3u) - 1;
-        let s_px = clamp_render_pixel(pixel + vec2i(dx, dy));
-        let s_facts = select(textureLoad(response_or_mask, s_px, 0), center_facts, tap == 4u);
-        if (is_hashed_alpha_facts(s_facts)) {
-          hashed_count += 1u;
-          let leaf_d = tile_depth_offset(pixel, local_center, vec2i(dx, dy));
-          nearest_leaf_depth = max(nearest_leaf_depth, leaf_d);
+    // Skip 8-neighbor response_or_mask scan when the scene has no hashed alpha-tested geometry
+    // or on >92% non-hashed flat-depth interior pixels.
+    if ((params.flags & FLAG_HAS_HASHED_COVERAGE) != 0u) {
+      let center_hashed = is_hashed_alpha_facts(center_facts);
+      let depth_edge = abs(nearest_depth - center_depth) > max(center_depth, 1e-6) * 0.01;
+      if (center_hashed || depth_edge) {
+        let n_prep_taps = select(9u, 0u, params.resolution.x == 0u);
+        for (var tap = 0u; tap < n_prep_taps; tap++) {
+          let dx = i32(tap % 3u) - 1;
+          let dy = i32(tap / 3u) - 1;
+          let s_px = clamp_render_pixel(pixel + vec2i(dx, dy));
+          var s_facts = center_facts;
+          if (tap != 4u) {
+            s_facts = textureLoad(response_or_mask, s_px, 0);
+          }
+          if (is_hashed_alpha_facts(s_facts)) {
+            hashed_count += 1u;
+            let leaf_d = tile_depth_offset(pixel, local_center, vec2i(dx, dy));
+            nearest_leaf_depth = max(nearest_leaf_depth, leaf_d);
+          }
         }
       }
     }
@@ -1308,7 +1318,10 @@ fn tsr_accumulate_core(
   for (var tap = 0u; tap < n_taps; tap++) {
     let dx = i32(tap % 3u) - 1;
     let dy = i32(tap / 3u) - 1;
-    let cached = tsr_tile_sample(tile_origin, local_base + vec2i(dx, dy), tile_dim.x);
+    var cached = center_cached;
+    if (tap != 4u) {
+      cached = tsr_tile_sample(tile_origin, local_base + vec2i(dx, dy), tile_dim.x);
+    }
     let s_ycocg = cached.xyz;
     let on_f = cached.w;
     let sample_off = base_offset + vec2f(f32(dx), f32(dy));
@@ -2865,8 +2878,18 @@ fn main(
 // bit-masked into `ext_jobs` and shaded bit-exactly by `NATIVE_TSR_1X_FUSED_EXT_WGSL`
 // via `dispatchWorkgroupsIndirect` inside the same Scope 304 compute pass.
 // ============================================================================
-export const NATIVE_TSR_1X_STATIC_FAST_WGSL = /* wgsl */ `
-override IS_STATIC_CAMERA: u32 = 0u;
+export function buildNativeTsr1xStaticFastWgsl(useF16 = false): string {
+  const tileVecType = useF16 ? "vec4<f16>" : "vec4f";
+  const tilePack = (rgbExpr: string, onExpr: string): string =>
+    useF16
+      ? `vec4<f16>(vec3<f16>(${rgbExpr}), f16(select(0.0, 1.0, ${onExpr})))`
+      : `vec4f(${rgbExpr}, select(0.0, 1.0, ${onExpr}))`;
+  const tileReadVec4 = (slotExpr: string): string =>
+    useF16 ? `vec4f(tsr_tile_ycocg[${slotExpr}])` : `tsr_tile_ycocg[${slotExpr}]`;
+  const tileReadLuma = (slotExpr: string): string =>
+    useF16 ? `f32(tsr_tile_ycocg[${slotExpr}].x)` : `tsr_tile_ycocg[${slotExpr}].x`;
+
+  return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}override IS_STATIC_CAMERA: u32 = 0u;
 ${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -2895,7 +2918,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 
 ${HISTORY_SAMPLE_CATMULL_ROM_5TAP_WGSL}
 
-var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
+var<workgroup> tsr_tile_ycocg: array<${tileVecType}, 100>;
 var<workgroup> tile_depth: array<f32, 100>;
 var<workgroup> wg_sf_gw: array<f32, 9>;
 var<workgroup> wg_sf_knee_k: f32;
@@ -2927,35 +2950,25 @@ fn sf_lazy_thin_conf(local_base: vec2i, c0: f32, luma_min: f32, luma_max: f32) -
   if (!(span > 1e-4) || (c0 > luma_min + 0.1 * span && c0 < luma_max - 0.1 * span)) {
     return 0.0;
   }
-  let inv_span = 1.0 / span;
+  let thresh = 0.9 * span;
   var dissimilar_min = 3.402823466e38;
   var dissimilar_max = 0.0;
   var pattern = 1u;
-  var bit = 1u;
-  let n_taps = select(9u, 0u, params.resolution.x == 0u);
-  for (var tap = 0u; tap < n_taps; tap++) {
-    if (tap == 4u) {
-      continue;
-    }
-    let dx = i32(tap % 3u) - 1;
-    let dy = i32(tap / 3u) - 1;
-    let v = tsr_tile_ycocg[u32(local_base.y + dy) * 10u + u32(local_base.x + dx)].x;
-    if (abs(v - c0) * inv_span < 0.9) {
-      pattern |= 1u << bit;
-    } else {
-      dissimilar_min = min(dissimilar_min, v);
-      dissimilar_max = max(dissimilar_max, v);
-    }
-    bit += 1u;
-  }
+  let r0 = u32(local_base.y - 1) * 10u + u32(local_base.x - 1);
+  let r1 = r0 + 10u;
+  let r2 = r0 + 20u;
+  let v1 = ${tileReadLuma("r0")}; if (abs(v1 - c0) < thresh) { pattern |= 2u; } else { dissimilar_min = min(dissimilar_min, v1); dissimilar_max = max(dissimilar_max, v1); }
+  let v2 = ${tileReadLuma("r0 + 1u")}; if (abs(v2 - c0) < thresh) { pattern |= 4u; } else { dissimilar_min = min(dissimilar_min, v2); dissimilar_max = max(dissimilar_max, v2); }
+  let v3 = ${tileReadLuma("r0 + 2u")}; if (abs(v3 - c0) < thresh) { pattern |= 8u; } else { dissimilar_min = min(dissimilar_min, v3); dissimilar_max = max(dissimilar_max, v3); }
+  let v4 = ${tileReadLuma("r1")}; if (abs(v4 - c0) < thresh) { pattern |= 16u; } else { dissimilar_min = min(dissimilar_min, v4); dissimilar_max = max(dissimilar_max, v4); }
+  let v5 = ${tileReadLuma("r1 + 2u")}; if (abs(v5 - c0) < thresh) { pattern |= 32u; } else { dissimilar_min = min(dissimilar_min, v5); dissimilar_max = max(dissimilar_max, v5); }
+  let v6 = ${tileReadLuma("r2")}; if (abs(v6 - c0) < thresh) { pattern |= 64u; } else { dissimilar_min = min(dissimilar_min, v6); dissimilar_max = max(dissimilar_max, v6); }
+  let v7 = ${tileReadLuma("r2 + 1u")}; if (abs(v7 - c0) < thresh) { pattern |= 128u; } else { dissimilar_min = min(dissimilar_min, v7); dissimilar_max = max(dissimilar_max, v7); }
+  let v8 = ${tileReadLuma("r2 + 2u")}; if (abs(v8 - c0) < thresh) { pattern |= 256u; } else { dissimilar_min = min(dissimilar_min, v8); dissimilar_max = max(dissimilar_max, v8); }
   if (!(c0 > dissimilar_max || c0 < dissimilar_min)) {
     return 0.0;
   }
-  let m0 = (1u << 1u) | (1u << 2u) | (1u << 4u) | 1u;
-  let m1 = (1u << 2u) | (1u << 3u) | (1u << 5u) | 1u;
-  let m2 = (1u << 4u) | (1u << 6u) | (1u << 7u) | 1u;
-  let m3 = (1u << 5u) | (1u << 7u) | (1u << 8u) | 1u;
-  if ((pattern & m0) == m0 || (pattern & m1) == m1 || (pattern & m2) == m2 || (pattern & m3) == m3) {
+  if ((pattern & 23u) == 23u || (pattern & 45u) == 45u || (pattern & 209u) == 209u || (pattern & 417u) == 417u) {
     return 0.0;
   }
   return clamp(1.0 - luma_min / max(luma_max, 1e-6), 0.0, 1.0);
@@ -2968,8 +2981,8 @@ fn main(
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) local_index: u32
 ) {
+  // WGSL §13.3.1 zero-initializes wg_taa_ext_count automatically.
   if (local_index == 0u) {
-    atomicStore(&wg_taa_ext_count, 0u);
     let cur_exp = pre_exposure[0];
     let cur_exp_safe = select(1.0, cur_exp, cur_exp > 0.0 && cur_exp < 1e6);
     wg_sf_inv_exp = select(1.0, 1.0 / cur_exp, cur_exp > 1e-6 && cur_exp < 1e6);
@@ -3007,26 +3020,30 @@ fn main(
   let own_ycocg = sf_load_ycocg(own_coord);
   let center_depth = textureLoad(input_depth, own_coord, 0);
   let own_slot = u32(local_id.y + 1u) * 10u + u32(local_id.x + 1u);
-  tsr_tile_ycocg[own_slot] = vec4f(own_ycocg, select(0.0, 1.0, own_on));
+  tsr_tile_ycocg[own_slot] = ${tilePack("own_ycocg", "own_on")};
   tile_depth[own_slot] = center_depth;
 
-  if (local_index < 36u) {
-    var bx = 0u;
-    var by = 0u;
-    if (local_index < 10u) {
-      bx = local_index; by = 0u;
-    } else if (local_index < 20u) {
-      bx = local_index - 10u; by = 9u;
-    } else if (local_index < 28u) {
-      bx = 0u; by = local_index - 19u;
-    } else {
-      bx = 9u; by = local_index - 27u;
-    }
+  // Balanced dual-warp border preload: warp 0 loads 20 horizontal border pixels (0..19),
+  // warp 1 loads 16 vertical border pixels (32..47) in parallel!
+  if (local_index < 20u) {
+    let is_bot = local_index >= 10u;
+    let bx = select(local_index, local_index - 10u, is_bot);
+    let by = select(0u, 9u, is_bot);
     let b_pos = tile_origin + vec2i(i32(bx), i32(by));
     let b_on = all(b_pos >= vec2i(0)) && all(b_pos < render_res);
     let b_clamped = sf_clamp_render_pixel(b_pos);
     let b_slot = by * 10u + bx;
-    tsr_tile_ycocg[b_slot] = vec4f(sf_load_ycocg(b_clamped), select(0.0, 1.0, b_on));
+    tsr_tile_ycocg[b_slot] = ${tilePack("sf_load_ycocg(b_clamped)", "b_on")};
+    tile_depth[b_slot] = textureLoad(input_depth, b_clamped, 0);
+  } else if (local_index >= 32u && local_index < 48u) {
+    let v_idx = local_index - 32u;
+    let bx = select(0u, 9u, v_idx >= 8u);
+    let by = (v_idx & 7u) + 1u;
+    let b_pos = tile_origin + vec2i(i32(bx), i32(by));
+    let b_on = all(b_pos >= vec2i(0)) && all(b_pos < render_res);
+    let b_clamped = sf_clamp_render_pixel(b_pos);
+    let b_slot = by * 10u + bx;
+    tsr_tile_ycocg[b_slot] = ${tilePack("sf_load_ycocg(b_clamped)", "b_on")};
     tile_depth[b_slot] = textureLoad(input_depth, b_clamped, 0);
   }
   workgroupBarrier();
@@ -3177,9 +3194,11 @@ fn main(
                 } else {
                   fast_ok = prev_id_near == curr_id;
                   if (fast_ok && params.has_previous_depth != 0u) {
+                    // Lean one-sided disocclusion gate (expected_view_z > prev_view_z): zero extra live
+                    // neighbor registers across previous_depth and fewer false-positive FUSED_EXT routes.
                     let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
                     let z_tol = max(expected_view_z, 0.05) * select(0.025, 0.035, depth_flat);
-                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
+                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || (expected_view_z - prev_view_z) > z_tol) {
                       fast_ok = false;
                     }
                   }
@@ -3265,6 +3284,8 @@ fn main(
         reactive = max(reactive, transparency);
       }
 
+      // Fetch previous_history / prev_convergence / shading_change_tex BEFORE the 9-tap LDS variance loop
+      // so mean/sigma/thin_conf are NOT live across 5-tap CR (preserves TU117 occupancy in Motion!).
       let delta_pre_exposure = wg_sf_delta_exp;
       let history_uv = uv - unjittered_motion;
       var hist_sample: vec4f;
@@ -3301,7 +3322,6 @@ fn main(
       ct = mix(ct, 0.0, clamp(shading_change * 1.15, 0.0, 1.0));
       ct *= (1.0 - clamp(reactive * mix(0.65, 0.96, smoothstep(0.70, 0.92, reactive)), 0.0, 0.96));
 
-      let local_base = vec2i(local_id.xy) + vec2i(1);
       var box_sum = vec3f(0.0);
       var box_sum2 = vec3f(0.0);
       var box_weight = 0.0;
@@ -3309,9 +3329,9 @@ fn main(
       var box9_max = vec3f(-3.402823466e38);
       var tap_idx = 0u;
       for (var dy = -1; dy <= 1; dy++) {
-        let row_base = u32(local_base.y + dy) * 10u + u32(local_base.x - 1);
+        let row_base = u32(i32(local_id.y) + 1 + dy) * 10u + local_id.x;
         for (var dx = 0u; dx < 3u; dx++) {
-          let cached = tsr_tile_ycocg[row_base + dx];
+          let cached = ${tileReadVec4("row_base + dx")};
           let s_ycocg = cached.xyz;
           box9_min = min(box9_min, s_ycocg);
           box9_max = max(box9_max, s_ycocg);
@@ -3325,11 +3345,13 @@ fn main(
       let inv_box_w = 1.0 / max(box_weight, 1e-6);
       let mean = box_sum * inv_box_w;
       let sigma = sqrt(abs(box_sum2 * inv_box_w - mean * mean));
+      let edge_contrast_ratio = (box9_max.x - box9_min.x) / max(box9_min.x + 0.05, 0.05);
 
-      let farthest_view_z = min(sf_prev_view_depth(farthest_depth), FP16_MAX_SAFE);
       var thin_conf = 0.0;
-      if (farthest_view_z < FP16_MAX_SAFE * 0.99) {
-        thin_conf = sf_lazy_thin_conf(local_base, own_ycocg.x, box9_min.x, box9_max.x);
+      let prev_p22 = seed_view.previous_projection[2].z;
+      let prev_p32 = seed_view.previous_projection[3].z;
+      if (farthest_depth > 1e-6 && prev_p32 > 0.0 && (farthest_depth + prev_p22) > prev_p32 * (1.0 / (FP16_MAX_SAFE * 0.99))) {
+        thin_conf = sf_lazy_thin_conf(vec2i(local_id.xy) + vec2i(1), own_ycocg.x, box9_min.x, box9_max.x);
       }
 
       let phase_count = max(params.jitter_phase_count, 8.0);
@@ -3353,7 +3375,6 @@ fn main(
         let next_st = select(0.0, clamp(prev_st + 1.0 / phase_count, 0.0, 1.0), is_steady);
         let instability = select(0.0, raw_instability, ct > 0.85) * (1.0 - shading_change);
         let frozen_history = ct >= 0.85 && next_st >= 0.90 && is_steady && instability < 0.15;
-        let edge_contrast_ratio = (box9_max.x - box9_min.x) / max(box9_min.x + 0.05, 0.05);
         let luma_drift = abs(own_ycocg.x - history_ycocg.x) / max(history_ycocg.x, 0.1);
         let frozen_clamp =
           frozen_history &&
@@ -3417,6 +3438,9 @@ fn main(
   }
 }
 `;
+}
+
+export const NATIVE_TSR_1X_STATIC_FAST_WGSL = buildNativeTsr1xStaticFastWgsl(false);
 
 export const NATIVE_TSR_1X_FUSED_EXT_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
@@ -4139,12 +4163,13 @@ export class NativeTaaRuntime {
             label: "Temporal/NativeTaa 1x static fast pipeline layout",
             bindGroupLayouts: [this.tsr1xStaticFastLayout]
           });
+    const useStaticFastF16 = device.features?.has("shader-f16") ?? false;
     const tsr1xStaticFastModule =
       programs !== undefined
         ? null
         : device.createShaderModule({
-            label: "Temporal/NativeTaa 1x static fast shader",
-            code: NATIVE_TSR_1X_STATIC_FAST_WGSL
+            label: `Temporal/NativeTaa 1x static fast shader (${useStaticFastF16 ? "f16" : "f32"})`,
+            code: buildNativeTsr1xStaticFastWgsl(useStaticFastF16)
           });
     this.tsr1xStaticFastPipeline =
       programs?.tsr1xStaticFastPipeline ??
@@ -4733,6 +4758,7 @@ export class NativeTaaRuntime {
     if (hasAnySnapshot && !revertResurrection && !t2Passthrough) flags |= FLAG_HAS_RESURRECTION;
     if (!hasMatrices) flags |= FLAG_RESURRECT_LINEAR;
     if (cameraStatic) flags |= FLAG_CAMERA_STATIC;
+    if (frame.hasHashedCoverage ?? true) flags |= FLAG_HAS_HASHED_COVERAGE;
 
     this.uniformU32[0] = frame.width >>> 0;
     this.uniformU32[1] = frame.height >>> 0;
