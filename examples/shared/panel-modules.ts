@@ -237,7 +237,7 @@ export function mountEffectModules(
     }
 
     if (module === "gi" || module === "sssr") {
-      panel.note(folder, "Transport request only; algorithm unavailable during structural cutover.");
+      panel.note(folder, "Current low-frequency transport is experimental and incomplete; narrow/extended optical support and product quality are not yet qualified.");
     }
     if (module === "ao") {
       panel.note(folder, "32-bit VBAO 拥有独立时域历史，与 Native TSR v2 颜色重建分离；关闭时严格 0 Pass / 0 B。");

@@ -13,6 +13,8 @@ import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../lighting_b
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
+import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
+import { SHARED_WORLD_SUN_VISIBILITY_WGSL } from "../lighting/sun_shadow_v2.js";
 
 export const INCIDENT_ENDPOINT_PARAMS_BYTES = 80;
 export const INCIDENT_ENDPOINT_STATE_BYTES = 32;
@@ -94,7 +96,7 @@ fn ep_material(s:GiSecondaryMaterial,kind:u32)->StandardMaterial {
 
 export const INCIDENT_SOURCE_BRDF_WGSL=INCIDENT_SOURCE_CHOOSE_WGSL+INCIDENT_SOURCE_MATERIAL_WGSL;
 
-export function incidentEndpointWgsl(hasExtended=false, physicalSun=false): string {
+export function incidentEndpointWgsl(hasExtended=false, physicalSun=false, ordinarySunVisibility=false): string {
   return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SECONDARY_MATERIAL_WGSL}
@@ -106,6 +108,7 @@ ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${physicalSun ? atmosphereUniformSunWgsl() : ""}
+${ordinarySunVisibility?VSM_SAMPLING_TYPES_WGSL+SHARED_WORLD_SUN_VISIBILITY_WGSL:""}
 @group(0) @binding(0) var<uniform> p:IncidentEndpointParams;
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(2) var<storage,read> hits:array<GiSceneHit>;
@@ -118,6 +121,7 @@ ${physicalSun ? atmosphereUniformSunWgsl() : ""}
 @group(0) @binding(9) var sky_sampler:sampler;
 @group(0) @binding(11) var<storage,read> actual_dispatch:array<u32>;
 ${physicalSun ? "@group(0) @binding(10) var<uniform> physical_environment:PhysicalEnvironmentParameters;" : ""}
+${ordinarySunVisibility?"@group(0) @binding(12) var<uniform> vsm_constants:VsmSamplingConstants; @group(0) @binding(13) var shadow_atlas:texture_depth_2d; @group(0) @binding(14) var shadow_compare_sampler:sampler_comparison;":""}
 
 fn ep_unit(v:vec3f)->bool {
   let d=dot(v,v);
@@ -210,9 +214,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   var incident:GpuPrimitiveTypeTable;
   var infinite=false;
   var shadow=false;
+  ${ordinarySunVisibility?"var selected_sun=false;":""}
   ${physicalSun ? `
   if pick<celestial {
     let is_sun=has_sun&&pick==0u;
+    ${ordinarySunVisibility?"selected_sun=is_sun;":""}
     // The reusable atmosphere helper computes both celestial irradiances;
     // isolate exactly the selected source before sampling its own direction.
     var e=physical_environment;
@@ -272,6 +278,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
      (hit.identity.w&${GPU_INSTANCE_FLAGS.ReceivesShadow}u)==0u {
     states[lane]=ep_done(s.emission.xyz+weighted);return;
   }
+  ${ordinarySunVisibility?`if selected_sun {
+    // Same current raster CSM/PCSS physical Sun visibility product as the
+    // ordinary source lighting. Only a genuinely supported atlas footprint
+    // may avoid a repeated exact shadow query; other sources and the true
+    // high-frequency/Glass endpoint variant keep their physical query.
+    let visible=world_sun_visibility(pos,geom,normalize(p.sunDirCos.xyz),p.reserved0.y,vec2f(f32(lane&65535u),f32(lane>>16u)),f32(p.control.z));
+    if visible.y==1.0 {states[lane]=ep_done(s.emission.xyz+weighted*visible.x);return;}
+  }`:""}
   // Only a numerical open interval at the sampled source; no broad geometric
   // offset that can remove real thin near-field blockers.
   let near_t=0.0001;

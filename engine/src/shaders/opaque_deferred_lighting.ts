@@ -4332,6 +4332,7 @@ fn main(
   var direct = vec3f(0.0);
   var local_visibility_complete=true;
   var incident_complete=true;
+  var incident_reactivity=0.0;
   ${
     hasDebugView
       ? `var dbg_emit = vec3f(0.0);
@@ -4795,7 +4796,7 @@ fn main(
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
       var irradiance=vec3f(0.0);var glossyIncident=vec3f(0.0);
-      var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;
+      var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;var temporalSupport=0.0;
       let specNormal=${independentSource?"select(normal,independent_glossy_n,independent_kind!=0u)":"normal"};
       let specDirection=reflect(-direction,specNormal);
       // Actual geometry-adaptive screen probe support, not previous camera color.
@@ -4809,10 +4810,14 @@ fn main(
         let field=current_incident_field[key-1u];var available=world_field_available(field);
         for(var j=0u;j<9u;j++){available=available&&deferred_finite_vec3(field.coeff[j].rgb);}
         if !available{continue;}
-        represented+=weight;if world_field_known(field){completeWeight+=weight;}
+        represented+=weight;temporalSupport+=weight*clamp(field.coeff[8].w,0.0,1.0);if world_field_known(field){completeWeight+=weight;}
         if wants_diffuse{irradiance+=weight*world_field_irradiance(field,normal);}
         if wants_continuous_specular{glossyIncident+=weight*world_field_specular(field,specDirection,mat_roughness);}
       }
+      // Actual support and the display field's compatible physical history
+      // control temporal reconstruction, independently of unresolved lobes.
+      // Completion remains the real angular/optical receipt below.
+      incident_reactivity=1.0-clamp(temporalSupport,0.0,1.0);
       if represented>0.0{
         incident_complete=geometricWeight>=0.9998&&completeWeight>=geometricWeight-0.0002;
         irradiance/=represented;glossyIncident/=represented;
@@ -4846,10 +4851,10 @@ fn main(
     }
     ${independentSource?`    if independent_delta&&wants_specular{
             ${profile.exactOptical?`let lane=textureLoad(exact_optical_map,vec2i(pixel),0).x;
-            if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;}
+            if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;incident_reactivity=1.0;}
             else {
               let result=exact_optical_radiance[lane];
-              if result.a==1.0&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;}else{incident_complete=false;}
+              if result.a==1.0&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;}else{incident_complete=false;incident_reactivity=1.0;}
             }
             // Virtual analytic emitters are not actual world intersection
             // geometry. Until their delta response is solved this domain
@@ -5083,7 +5088,7 @@ fn main(
   var color = direct + env;
   // An unresolved local visibility result must not be accumulated as current.
   {
-    let final_reactive=select(1.0,0.0,local_visibility_complete&&incident_complete);
+    let final_reactive=select(1.0,${profile.incidentTransport?"incident_reactivity":"0.0"},local_visibility_complete${profile.incidentTransport?"":"&&incident_complete"});
     let motion_valid = (seed_meta & 1u) != 0u;
     let cov_code = (seed_meta >> 1u) & 3u;
     let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
@@ -5195,9 +5200,9 @@ fn main(
   }
   var output_radiance = max(eengine_linear_rec709_to_rec2020_fp16_safe(color) * settings.camera_position_exposure.w, vec3f(0.0));
   // Keep the actual known direct/low-frequency terms even if the full
-  // incident field or its high-frequency residual is unresolved. The reactive
-  // response above and actual lighting-term completion below remain invalid;
-  // partial radiance must not accumulate as a complete current physical pixel.
+  // incident field or its high-frequency residual is unresolved. Geometric
+  // temporal reconstruction may stabilize actual current supported terms,
+  // but actual lighting-term completion remains invalid and independent.
   // Preserve the existing explicit marker for unresolved local visibility.
   if !local_visibility_complete {output_radiance=vec3f(1.0,0.0,1.0);}
   ${

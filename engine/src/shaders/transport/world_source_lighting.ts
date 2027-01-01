@@ -77,16 +77,22 @@ ${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_SURFACE_RECORD_WGSL}${W
 @group(0) @binding(4) var<storage,read_write> field:array<WorldIncidentField>;
 @group(0) @binding(5) var<storage,read_write> work:array<atomic<u32>>;
 @group(0) @binding(6) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(7) var<storage,read> lastUse:array<u32>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=sourceArgs[3]||i>=p.control.x{return;}
- let r=surfaces[i];let m=materials[i];var old=field[i];
- if (p.control.w&2u)!=0u&&world_field_available(old){old.coeff[1].w=2.0;old.coeff[7].w=1.0;field[i]=old;}
+ // Changes invalidate the completeness of retained angular information,
+ // including currently unrequested sources; the field is not deleted.
+ if (p.control.w&2u)!=0u{
+  var prior=field[i];if world_field_available(prior){prior.coeff[1].w=2.0;prior.coeff[7].w=1.0;field[i]=prior;}
+ }
+ // The fixed chart address domain never creates recursive source births.
+ // Only actual recent consumers activate the existing deterministic phase.
+ // 32 actual submitted epochs gives two opportunities per admitted source;
+ // an expired source can be rediscovered by the next real consumer.
+ let useEpoch=lastUse[i];let currentEpoch=p.control.y+1u;
+ if useEpoch==0u||useEpoch>currentEpoch||currentEpoch-useEpoch>32u||i%16u!=p.control.y%16u{return;}
+ let r=surfaces[i];let m=materials[i];let old=field[i];
  if r.geometric.w!=1.0||m.energy.w!=1.0||bitcast<u32>(m.glossy.w)!=0u||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
- let phase=i&15u;
- // Every real source is visited once per 16 frames, including source birth.
- // The deterministic partition bounds active work by ceil(capacity/16) for
- // every frame, while the independent angular sequence retains full support.
- if phase!=(p.control.y&15u){return;}
  let slot=atomicAdd(&work[0],1u);if slot>=u32(p.radius.w){return;}
  atomicStore(&work[8u+slot],i);atomicStore(&work[8u+2u*u32(p.radius.w)+slot],0u);
  let seq=u32(min(old.coeff[5].w,16777214.0));let seed=sf_hash(i^sf_hash(r.identity.x)^r.identity.y);
@@ -184,7 +190,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,6)}${CO
  * source support. The subsequent world traversal still competes for any nearer
  * geometry; a finite interval miss is not world escape. */
 export const WORLD_SOURCE_SCREEN_BOUND_WGSL=/* wgsl */`
-${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,5)}${COMMON}
+${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${WORLD_SURFACE_RECORD_WGSL}${COMMON}
 @group(0) @binding(0) var<uniform> p:SourceLightingParams;
 @group(0) @binding(1) var<storage,read_write> work:array<u32>;
 @group(0) @binding(2) var<storage,read_write> rays:array<GiSceneRay>;
@@ -192,11 +198,19 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,5)}${CO
 @group(0) @binding(4) var<storage,read> slotToOrdinal:array<u32>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}let h=screen[lane];let r=rays[lane];
+ if h.identity.x==3u&&(r.rules.y&0x20000000u)!=0u&&h.pointT.w>r.originNear.w&&h.pointT.w<r.directionFar.w{
+  rays[lane].originNear.w=h.pointT.w;rays[lane].rules.y|=0x10000000u;return;
+ }
+ // Current screen Native is itself a real source product. Do not require a
+ // duplicate world-chart texel just to consume its geometry/material/light.
  if h.identity.x!=1u||h.identity.y>=arrayLength(&slotToOrdinal)||!(h.pointT.w>r.originNear.w&&h.pointT.w<r.directionFar.w){return;}
  let ordinal=slotToOrdinal[h.identity.y];if ordinal==0u{return;}
- let candidate=worldSurfacePrimaryLookupDescriptor(ordinal-1u,h.pointT.xyz,r.directionFar.xyz,h.normalScale.xyz,h.identity.z&0xffffffu);
- if candidate.status!=1u||dot(h.normalScale.xyz,world_surfaces[candidate.index].geometric.xyz)<0.95{return;}
- work[8u+2u*u32(p.radius.w)+lane]=candidate.index+1u;rays[lane].directionFar.w=h.pointT.w;rays[lane].rules.y&=~2u;
+ work[8u+2u*u32(p.radius.w)+lane]=h.identity.w+1u;
+ rays[lane].directionFar.w=h.pointT.w;rays[lane].rules.y&=~2u;
+ // Mature screen-first *approximate* low-frequency visibility only for a
+ // currently raster-visible originating probe. Offscreen/world sources
+ // still require actual finite-domain geometry competition.
+ if (r.rules.y&0x20000000u)!=0u{rays[lane].rules.y|=0x40000000u;}
 }
 `;
 export const WORLD_SOURCE_BOUNCE_WGSL=/* wgsl */`
@@ -245,18 +259,21 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  return select(vec4f(0.0),vec4f(result,status),sf_finite(result)&&all(result>=vec3f(0.0)));
 }
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[0]{return;}sf_store(lane,vec4f(0.0));let h=hits[lane];let r=rays[lane];let direction=r.directionFar.xyz;
+ let lane=id.x;if lane>=work[0]{return;}sf_store(lane,vec4f(0.0));
+ // The preceding direct-shadow consumer is complete. Reuse its now-dead
+ // compact index lane for the actual geographical source demand.
+ work[8u+u32(p.radius.w)+lane]=0u;let h=hits[lane];let r=rays[lane];let direction=r.directionFar.xyz;
  let screenIndex=work[8u+2u*u32(p.radius.w)+lane];
+ // Accepted current raster endpoint has its own actual Native source
+ // evaluation. World misses before a finite screen bound are not sky.
+ if (r.rules.y&0x40000000u)!=0u{return;}
  if h.identity.x==0u{
-  if screenIndex!=0u{sf_store(lane,source_outgoing(screenIndex-1u,direction));return;}
-  let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,1.0));}return;
+  if screenIndex!=0u{return;}
+  let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,select(1.0,2.0,(r.rules.y&0x10000000u)!=0u)));}return;
  }
  if h.identity.x!=1u{return;}
- if screenIndex!=0u&&world_surfaces[screenIndex-1u].identity.x==h.identity.y&&abs(r.directionFar.w-h.pointT.w)<=h.normalScale.w&&dot(world_surfaces[screenIndex-1u].geometric.xyz,h.normalScale.xyz)>0.5{
-  sf_store(lane,source_outgoing(screenIndex-1u,direction));return;
- }
  let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction);
- if src.status==1u&&dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5{sf_store(lane,source_outgoing(src.index,direction));}
+ if src.status==1u&&dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5{work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
 }
 `;
 /** Actual selected direction contributes its equal-area hemisphere integral.
@@ -267,8 +284,15 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
 @group(0) @binding(0) var<storage,read> work:array<u32>;
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(3) var<storage,read_write> field:array<WorldIncidentField>;
+@group(0) @binding(4) var<storage,read_write> lastUse:array<atomic<u32>>;
+@group(0) @binding(5) var<uniform> usageParams:vec4u;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[0]{return;}let index=work[8u+lane];let cap=(arrayLength(&work)-8u)/7u;let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index];
+ let lane=id.x;if lane>=work[0]{return;}let index=work[8u+lane];let cap=(arrayLength(&work)-8u)/7u;
+ // Demand belongs to the real source endpoint, not to whether its
+ // current direct/incident sample was complete. First-use therefore
+ // wakes the fixed chart even when exact residual is still needed.
+ let used=work[8u+cap+lane];if used>0u&&used-1u<arrayLength(&lastUse){atomicMax(&lastUse[used-1u],usageParams.x);}
+ let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index];
  let attempts=min(old.coeff[5].w+1.0,16777214.0);let valid=sampleValue.w==1.0||sampleValue.w==2.0||sampleValue.w==3.0;
  let unresolved=sampleValue.w!=1.0;
  // All actual sampled directions remain in the estimator's denominator.

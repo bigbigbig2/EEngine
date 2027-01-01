@@ -158,7 +158,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x+id.y*control.w;var count=control.x;
  if control.y!=BAD{count=min(count,dispatch[control.y]);}
  if lane>=count||lane>=arrayLength(&rays)||lane>=arrayLength(&hits){return;}
- let ray=rays[lane];let o=ray.originNear.xyz;let d=ray.directionFar.xyz;let dlen=length(d);
+ let ray=rays[lane];
+ // The visible-origin low-frequency screen route already holds the actual
+ // qualified raster hit in this buffer. No repeated TLAS/SDF query for it.
+ // This flag is never issued for true high-frequency or shadow segments.
+ if (ray.rules.y&0x40000000u)!=0u{return;}
+ let o=ray.originNear.xyz;let d=ray.directionFar.xyz;let dlen=length(d);
  let begin=ray.originNear.w;let far=ray.directionFar.w;hits[lane]=unknown(begin);
  if !finite3(o)||!finite3(d)||!finite(begin)||!finite(far)||!(dlen>0.)||far<begin{return;}
  let n=limits.w;let instanceCount=limits.x;

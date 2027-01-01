@@ -82,19 +82,65 @@ fn pg_compatible(a:PrimaryProbeRecord,b:PrimaryProbeRecord)->bool{
  let tolerance=numeric+(0.015+0.5*angular)*span;
  return abs(dot(delta,n0))<=tolerance&&abs(dot(delta,n1))<=tolerance;
 }
-fn pg_supported(probe:PrimaryProbeRecord,pixel:PrimaryProbeRecord)->bool{
- if !pg_compatible(probe,pixel){return false;}
- return distance(probe.positionRadius.xyz,pixel.positionRadius.xyz)<=probe.positionRadius.w+max(probe.geometric.w,pixel.geometric.w)*0.51;
-}
 
 var<workgroup> pg_tile:array<PrimaryProbeRecord,64>;
 var<workgroup> pg_base_candidate:atomic<u32>;
 var<workgroup> pg_sub_candidate:array<atomic<u32>,4>;
 var<workgroup> pg_radius:array<atomic<u32>,5>;
+var<workgroup> pg_representatives:array<PrimaryProbeRecord,5>;
+var<workgroup> pg_rep_indices:array<u32,5>;
 fn pg_local_pixel(i:u32)->vec2i{return vec2i(i32(i%8u),i32(i/8u));}
 fn pg_score(i:u32,center2:vec2i)->u32{
  let d=pg_local_pixel(i)*2-center2;
  return u32(d.x*d.x+d.y*d.y)*64u+i;
+}
+// A compact radial screen reconstruction kernel in the *actual world
+// tangent support* of each current representative. The weight smoothly
+// vanishes at the measured support edge. Pixel footprint softens the
+// inverse-distance singularity, not the true geometry qualification.
+fn pg_weight(probe:PrimaryProbeRecord,pixel:PrimaryProbeRecord)->f32{
+ if !pg_compatible(probe,pixel){return 0.0;}
+ let delta=probe.positionRadius.xyz-pixel.positionRadius.xyz;
+ let d2=dot(delta,delta);
+ let unit=max(probe.geometric.w,pixel.geometric.w);
+ let support=probe.positionRadius.w+unit*0.51;
+ if !(support>0.0)||d2>support*support{return 0.0;}
+ let relative=d2/(support*support);
+ let kernel=max(1e-4,1.0-relative);
+ // Scale-free distance: weights compare samples in the receiver's actual
+ // pixel footprint rather than arbitrary screen- or scene-scale constants.
+ return kernel*kernel/(d2/max(unit*unit,1e-20)+0.25);
+}
+fn pg_pack(indices:vec4u,weights:vec4f)->vec4u{
+ let sum=dot(weights,vec4f(1.0));if !(sum>0.0){return vec4u(0u);}
+ var packed=vec4u(0u);var remaining=16383u;
+ var last=0u;for(var i=0u;i<4u;i++){if indices[i]!=0u{last=i;}}
+ for(var i=0u;i<4u;i++){
+  if indices[i]==0u{continue;}
+  let q=select(min(remaining,u32(round(weights[i]/sum*16383.0))),remaining,i==last);
+  remaining-=q;if q>0u{packed[i]=indices[i]|(q<<18u);}
+ }
+ return packed;
+}
+fn pg_local_map(pixel:PrimaryProbeRecord,baseCompatible:bool)->vec4u{
+ if pixel.identity.w!=1u{return vec4u(0u);}
+ let first=pg_rep_indices[0];
+ if (pg_rep_indices[1]|pg_rep_indices[2]|pg_rep_indices[3]|pg_rep_indices[4])==0u{
+  // Common flat, single real surface tile: its base support already included
+  // this pixel in the reduction, so no second geometry evaluation.
+  if baseCompatible&&first!=0u{return vec4u(first|(16383u<<18u),0u,0u,0u);}
+  return vec4u(0u);
+ }
+ var indices=vec4u(0u);var weights=vec4f(0.0);
+ for(var i=0u;i<5u;i++){
+  let index=pg_rep_indices[i];if index==0u||(i==0u&&!baseCompatible){continue;}
+  let weight=pg_weight(pg_representatives[i],pixel);
+  if !(weight>0.0){continue;}
+  var weakest=0u;
+  for(var j=1u;j<4u;j++){if weights[j]<weights[weakest]{weakest=j;}}
+  if weight>weights[weakest]{weights[weakest]=weight;indices[weakest]=index;}
+ }
+ return pg_pack(indices,weights);
 }
 @compute @workgroup_size(8,8) fn place(
  @builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,
@@ -103,7 +149,7 @@ fn pg_score(i:u32,center2:vec2i)->u32{
  let pix=group.xy*8u+local.xy;let r=pg_pixel(pix);pg_tile[lane]=r;
  if lane==0u{atomicStore(&pg_base_candidate,0xffffffffu);}
  if lane<4u{atomicStore(&pg_sub_candidate[lane],0xffffffffu);}
- if lane<5u{atomicStore(&pg_radius[lane],0u);}
+ if lane<5u{atomicStore(&pg_radius[lane],0u);pg_rep_indices[lane]=0u;pg_representatives[lane]=pg_empty();}
  workgroupBarrier();
  if r.identity.w==1u{atomicMin(&pg_base_candidate,pg_score(lane,vec2i(7)));}
  workgroupBarrier();
@@ -112,8 +158,9 @@ fn pg_score(i:u32,center2:vec2i)->u32{
  if lane<4u{subcellMap[tile*4u+lane]=0u;}
  let usable=chosen!=0xffffffffu&&tile<cap;
  let base=pg_tile[chosen&63u];let sub=local.x/4u+(local.y/4u)*2u;
+ let baseCompatible=usable&&pg_compatible(base,r);
  if usable&&r.identity.w==1u{
-  if pg_compatible(base,r){
+  if baseCompatible{
    let rad=distance(base.positionRadius.xyz,r.positionRadius.xyz)+r.geometric.w*0.5;
    atomicMax(&pg_radius[0],bitcast<u32>(rad));
   }else{
@@ -131,25 +178,32 @@ fn pg_score(i:u32,center2:vec2i)->u32{
   }
  }
  workgroupBarrier();
- if !usable{
+ if usable{
   if lane==0u{
-   if tile<cap{probes[tile]=pg_empty();}
-   else if chosen!=0xffffffffu{atomicAdd(&header[1],1u);}
+   var b=base;b.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[0]));
+   probes[tile]=b;pg_representatives[0]=b;pg_rep_indices[0]=tile+1u;atomicAdd(&header[2],1u);
   }
-  return;
+  if lane<4u{
+   let selected=atomicLoad(&pg_sub_candidate[lane]);
+   if selected!=0xffffffffu{
+    let ticket=atomicAdd(&header[0],1u);let index=baseCount+ticket;
+    if index>=cap{atomicAdd(&header[1],1u);}
+    else{
+     var sample=pg_tile[selected&63u];sample.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[lane+1u]));
+     probes[index]=sample;subcellMap[tile*4u+lane]=index+1u;
+     pg_representatives[lane+1u]=sample;pg_rep_indices[lane+1u]=index+1u;
+     atomicAdd(&header[3],1u);
+    }
+   }
+  }
+ }else if lane==0u{
+  if tile<cap{probes[tile]=pg_empty();}
+  else if chosen!=0xffffffffu{atomicAdd(&header[1],1u);}
  }
- if lane==0u{
-  var b=base;b.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[0]));
-  probes[tile]=b;atomicAdd(&header[2],1u);
- }
- if lane<4u{
-  let selected=atomicLoad(&pg_sub_candidate[lane]);
-  if selected==0xffffffffu{return;}
-  let ticket=atomicAdd(&header[0],1u);let index=baseCount+ticket;
-  if index>=cap{atomicAdd(&header[1],1u);return;}
-  var sample=pg_tile[selected&63u];sample.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[lane+1u]));
-  probes[index]=sample;subcellMap[tile*4u+lane]=index+1u;atomicAdd(&header[3],1u);
- }
+ // All local producers publish both their actual record and compact index
+ // before any consumer reads. No other tile's storage is touched here.
+ workgroupBarrier();
+ if all(pix<p.dimensions.xy){textureStore(out,vec2i(pix),pg_local_map(r,baseCompatible));}
 }
 @compute @workgroup_size(1) fn dispatch_args(){
  let extent=min(pg_capacity(),pg_base_count()+atomicLoad(&header[3]));
@@ -166,54 +220,4 @@ fn pg_score(i:u32,center2:vec2i)->u32{
  probes[index]=r;
 }
 
-fn pg_choose(tile:vec2u,targetPixel:vec2u,pixel:PrimaryProbeRecord)->u32{
- let grid=pg_grid();let base=tile.y*grid.x+tile.x;
- if base>=pg_capacity(){return 0u;}
- let rel=clamp(vec2i(targetPixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
- let sub=u32(rel.x/4+2*(rel.y/4));
- let adaptive=subcellMap[base*4u+sub];
- var choice=0u;var score=3.402823466e38;
- let first=probes[base];
- if pg_supported(first,pixel){
-  let at=vec2f(f32(first.identity.z%p.dimensions.x),f32(first.identity.z/p.dimensions.x));
-  let d=at-vec2f(targetPixel);score=dot(d,d);choice=base+1u;
- }
- if adaptive>0u&&adaptive-1u<pg_capacity(){
-  let r=probes[adaptive-1u];
-  if pg_supported(r,pixel){
-   let at=vec2f(f32(r.identity.z%p.dimensions.x),f32(r.identity.z/p.dimensions.x));
-   let d=at-vec2f(targetPixel);if dot(d,d)<score{choice=adaptive;}
-  }
- }
- return choice;
-}
-@compute @workgroup_size(8,8) fn pixel_map(@builtin(global_invocation_id) id:vec3u){
- let pix=id.xy;if any(pix>=p.dimensions.xy){return;}
- let pixel=pg_pixel(pix);let xy=vec2i(pix);
- if pixel.identity.w!=1u{textureStore(out,xy,vec4u(0u));return;}
- let grid=pg_grid();let f=clamp((vec2f(pix)+0.5)/8.0-0.5,vec2f(0.0),vec2f(grid)-1.0);
- let base=vec2u(floor(f));let frac=fract(f);
- var indices=vec4u(0u);var weights=vec4f(0.0);var sum=0.0;
- for(var oy=0u;oy<2u;oy++){for(var ox=0u;ox<2u;ox++){
-  let weight=select(1.0-frac.x,frac.x,ox==1u)*select(1.0-frac.y,frac.y,oy==1u);
-  if weight<=0.0{continue;}
-  let tile=base+vec2u(ox,oy);if any(tile>=grid){continue;}
-  let index=pg_choose(tile,pix,pixel);if index==0u{continue;}
-  let w=oy*2u+ox;indices[w]=index;weights[w]=weight;sum+=weight;
- }}
- if !(sum>0.0){
-  textureStore(out,xy,vec4u(0u));return;
- }
- // Spatial interpolation among actual same-surface support is normalized.
- // Every probe independently retains its real angular/lighting debt; this
- // normalization never fabricates an unresolved physical contribution.
- var packed=vec4u(0u);var remaining=16383u;
- var last=0u;for(var i=0u;i<4u;i++){if indices[i]!=0u{last=i;}}
- for(var i=0u;i<4u;i++){
-  if indices[i]==0u{continue;}
-  let q=select(min(remaining,u32(round(weights[i]/sum*16383.0))),remaining,i==last);
-  remaining-=q;if q>0u{packed[i]=indices[i]|(q<<18u);}
- }
- textureStore(out,xy,packed);
-}
 `;

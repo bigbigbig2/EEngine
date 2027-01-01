@@ -11,6 +11,7 @@ import { WorldSurfaceAtlas } from "./WorldSurfaceAtlas.js";
 import { WorldDistanceField, WORLD_DISTANCE_HIT_BYTES } from "./WorldDistanceField.js";
 import { IncidentScreenTrace } from "./IncidentScreenTrace.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
+import { worldScreenSourceWgsl,WORLD_SCREEN_SOURCE_PRIOR_WGSL } from "../../shaders/transport/world_screen_source.js";
 import {
   WORLD_INCIDENT_FIELD_BYTES, WORLD_SOURCE_DIRECT_BYTES, WORLD_SOURCE_SETTINGS_BYTES,
   WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
@@ -28,9 +29,14 @@ export interface WorldSourceUnknownWork{
   readonly work:GPUBuffer;
   /** Four u32 bitcast-float words per lane inside work; w!=1 is unresolved. */
   readonly updatesWordOffset:number;
+  readonly usageEpoch:number;
   /** Offset zero: groups64,1,1, actual selected count. */
   readonly args:GPUBuffer;
   readonly count:number;
+}
+export interface ScreenIncidentHistory{
+  readonly probes:GPUBuffer;readonly subcells:GPUBuffer;readonly field:GPUBuffer;
+  readonly previousVP:ArrayLike<number>;readonly provisional:boolean;
 }
 export interface WorldSourceLightingInput{
   readonly command:GPUCommandContext;
@@ -55,6 +61,11 @@ export interface WorldSourceLightingInput{
   readonly height:number;
   readonly depth:GPUTextureView;
   readonly rt2:GPUTextureView;
+  readonly rt0:GPUTextureView;
+  readonly rt1:GPUTextureView;
+  readonly closurePool:GPUBuffer;
+  readonly sunMask?:GPUTextureView;
+  readonly screenHistory?:ScreenIncidentHistory;
   readonly visibility:GPUTextureView;
   readonly hzb?:GPUTextureView;
   readonly sunShadow?:Readonly<{constants:GPUBuffer;atlas:GPUTextureView}>;
@@ -76,15 +87,19 @@ function program(device:GPUDevice,name:string,source:string):Pipeline{
   void promise.then(value=>{entry.value=value;},error=>{entry.error=error;});
   return entry;
 }
-type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;publish:Pipeline};
+type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline};
 function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
+  const screenSource=program(device,"current raster physical source/"+Number(physical),worldScreenSourceWgsl(physical,false));
   return {
     select:program(device,"actual source angular demand",WORLD_SOURCE_SELECT_WGSL),
     dispatch:program(device,"compact actual work",WORLD_SOURCE_DISPATCH_WGSL),
     direct:program(device,"direct/"+Number(physical)+"/"+Number(csm),worldSourceDirectWgsl(physical,csm)),
     shadow:program(device,"actual selected source visibility",WORLD_SOURCE_SHADOW_RESOLVE_WGSL),
     screen:program(device,"actual screen nearer bound",WORLD_SOURCE_SCREEN_BOUND_WGSL),
-    bounce:program(device,"actual angular source transport",WORLD_SOURCE_BOUNCE_WGSL),
+    bounce:program(device,"actual offscreen angular source transport",WORLD_SOURCE_BOUNCE_WGSL),
+    screenSource,
+    screenSourceMask:physical?program(device,"current raster physical source/verified mask",worldScreenSourceWgsl(true,true)):screenSource,
+    screenPrior:program(device,"current raster prior compatible angular source",WORLD_SCREEN_SOURCE_PRIOR_WGSL),
     publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL)
   };
 }
@@ -93,12 +108,12 @@ function allocationSizes(cap:number,slots:number,lights:number):number[]{
   const work=Math.ceil(cap/16);
   return [cap*WORLD_INCIDENT_FIELD_BYTES,cap*WORLD_SOURCE_DIRECT_BYTES,
     work*GI_SCENE_RAY_BYTES,work*GI_SCENE_RAY_BYTES,work*WORLD_DISTANCE_HIT_BYTES,
-    (8+7*work)*4,32,slots*4,lights*4].map(align);
+    (8+7*work)*4,32,slots*4,lights*4,cap*4].map(align);
 }
 class LightingAllocation extends GiGpuOwner {
   readonly field:GPUBuffer;readonly direct:GPUBuffer;readonly rays:GPUBuffer;readonly shadowRays:GPUBuffer;
   readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
-  readonly slotToOrdinal:GPUBuffer;readonly localLights:GPUBuffer;
+  readonly slotToOrdinal:GPUBuffer;readonly localLights:GPUBuffer;readonly lastUse:GPUBuffer;
   get workCapacity():number{return Math.ceil(this.capacity/16);}
   constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,
     readonly capacity:number,readonly slotCapacity:number,readonly lightCapacity:number){
@@ -117,6 +132,7 @@ class LightingAllocation extends GiGpuOwner {
       this.args=this.allocate("actual compact source/shadow dispatch records",sizes[6]!,S|GPUBufferUsage.INDIRECT);
       this.slotToOrdinal=this.allocate("actual physical slot to compact world ordinal",sizes[7]!,S);
       this.localLights=this.allocate("actual active local light tuples",sizes[8]!,S);
+      this.lastUse=this.allocate("actual most recent source consumer epoch",sizes[9]!,S);
     }catch(error){void this.retire();throw error;}
   }
 }
@@ -173,6 +189,8 @@ export class WorldSourceLighting{
   get materials():GPUBuffer{return this.atlas.materials;}
   get hash():GPUBuffer{return this.atlas.hash;}
   get field():GPUBuffer{return this.require().field;}
+  get usage():GPUBuffer{return this.require().lastUse;}
+  get usageEpoch():number{return (((this.encoding??this.published)?.sourceSequence??0)+1)>>>0;}
   get direct():GPUBuffer{return this.require().direct;}
   get slotToOrdinal():GPUBuffer{return this.require().slotToOrdinal;}
   get physicalIdentity():string{return (this.encoding??this.published)?.epoch??"";}
@@ -285,9 +303,9 @@ export class WorldSourceLighting{
       // before lighting consumes them. No other view re-runs these producers.
       snapshot.query.observe(command);snapshot.query.ensureTopLevelBuilt(command);
       this.atlas.encode(command,snapshot,textureRevision);
-      const reset=!published||published.epoch!==epoch||published.allocation!==a;
+      const reset=!published||published.epoch!==epoch||published.allocation!==a||published.sourceSequence===0xfffffffe;
       const changed=!reset&&!!published&&(published.lightingEpoch!==lightEpoch||published.geometryRevision!==geometryRevision);
-      if(reset)command.clearBuffer(a.field);
+      if(reset){command.clearBuffer(a.field);command.clearBuffer(a.lastUse);}
       // Moving lights/occluders must not make an old selected visibility fact
       // current. Keep the prior angular moments as explicit provisional
       // temporal evidence; actual phased new samples replace them. No full
@@ -315,7 +333,7 @@ export class WorldSourceLighting{
       command.clearBuffer(a.work,0,32);
       const pp=p.select.value!,select=command.beginComputePass({label:"WorldSourceLighting/actual world source work"},408);
       select.setPipeline(pp);select.setBindGroup(0,this.device.createBindGroup({layout:pp.getBindGroupLayout(0),entries:[
-        b(0,params),b(1,this.atlas.surfaces),b(2,this.atlas.materials),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.rays)
+        b(0,params),b(1,this.atlas.surfaces),b(2,this.atlas.materials),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.rays),b(7,a.lastUse)
       ]}));select.dispatchWorkgroupsIndirect(this.atlas.dispatchArgs,0);select.end();
       dispatch("compact angular work",p.dispatch,[b(0,a.work),b(1,a.args)],1);
       dispatch("one selected direct sample per actual source",p.direct,[
@@ -330,7 +348,8 @@ export class WorldSourceLighting{
         b(0,params),b(1,a.work),b(2,a.shadowRays),b(3,a.hits),b(4,a.direct),b(6,this.atlas.surfaces),b(7,this.atlas.hash)
       ],0,1,16);
       input.resolveShadowUnknown?.({rays:a.shadowRays,work:a.work,direct:a.direct,args:a.args,count:a.workCapacity});
-      this.resolveAngularConnections(input,{rays:a.rays,hits:a.hits,work:a.work,args:a.args,count:a.workCapacity,field:a.field,params},input.resolveUnknown);
+      const currentScreenInput={...input,screenHistory:reset?undefined:input.screenHistory&&{...input.screenHistory,provisional:input.screenHistory.provisional||changed}};
+      this.resolveAngularConnections(currentScreenInput,{rays:a.rays,hits:a.hits,work:a.work,args:a.args,count:a.workCapacity,field:a.field,params},input.resolveUnknown,sourceSequence+1);
       const receipt:PendingPublication={allocation:a,epoch,frame,sourceSequence,lightingEpoch:lightEpoch,geometryRevision,slots:slots.slice(),command};this.encoding=receipt;
       command.observeSubmission({
         submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
@@ -345,7 +364,7 @@ export class WorldSourceLighting{
   /** One common real angular solver for world-source updates and necessary
    * uncovered primary probe demands. Same current HiZ, world geometry,
    * physical source radiance and precise residual, no duplicate world field. */
-  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field:GPUBuffer;params:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void):void{
+  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field:GPUBuffer;params:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void,usageEpoch=this.usageEpoch):void{
     const {command,snapshot}=input,p=this.currentPrograms,a=this.require(),sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
     if(!p||!sky||snapshot.command!==command||!this.readyState)throw new Error("Current shared angular transport unavailable");
     const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
@@ -357,12 +376,32 @@ export class WorldSourceLighting{
     if(input.hzb&&this.screen.ready){
       if(!this.screen.encode(command,{rays:work.rays,hits:work.hits,count:work.count,viewProjection:input.viewProjection,inverseViewProjection:input.inverseViewProjection,
         frameIndex:input.frameIndex,hzb:input.hzb,depth:input.depth,visibility:input.visibility,rt2:input.rt2,actualDispatch:{buffer:work.args,offset:0}}))throw new Error("Actual screen angular candidate unavailable");
-      dispatch("World source/physical screen finite upper bound",p.screen,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,a.slotToOrdinal),b(5,this.atlas.surfaces),b(6,this.atlas.hash)],408);
+      dispatch("World source/physical screen finite upper bound",p.screen,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,a.slotToOrdinal)],408);
     }
     if(!this.distance.encode(command,snapshot,work.rays,work.hits,work.count,work.args,0))throw new Error("Actual shared world distance angular route unavailable");
     dispatch("World source/actual directional angular source integration",p.bounce,[b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,this.atlas.materials),b(5,a.direct),b(6,a.field),b(8,this.atlas.surfaces),b(9,this.atlas.hash),t(10,sky.views.specular),t(11,sky.sampler),t(12,sky.views.dfg)],417);
-    resolveUnknown?.({rays:work.rays,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count});
-    dispatch("World source/publish actual angular field",p.publish,[b(0,work.work),b(1,work.rays),b(3,work.field)],408);
+    if(input.hzb&&this.screen.ready){
+      // Actual current Native color/closure and the same already produced
+      // physical Sun visibility are sampled at the confirmed screen endpoint.
+      // A view-lit RGB is never interpreted as outgoing radiance.
+      const sp=new ArrayBuffer(80),sf=new Float32Array(sp),su=new Uint32Array(sp);
+      sf.set(input.inverseViewProjection,0);su.set([input.width,input.height,input.frameIndex,0],16);
+      const viewParams=command.allocateTransientBufferAndLoad(sp,GPUBufferUsage.UNIFORM);
+      const mask=input.physical&&input.sunMask;
+      dispatch("World source/current raster actual material and direct",mask?p.screenSourceMask:p.screenSource,
+        [b(0,work.params),b(1,work.work),b(2,work.rays),b(3,work.hits),b(4,input.lights.buffer_data),b(5,a.localLights),b(6,input.closurePool),b(7,viewParams),t(8,input.depth),t(9,input.rt0),t(10,input.rt1),t(11,input.rt2),t(12,input.visibility),b(13,a.slotToOrdinal),...(mask?[t(14,mask)]:[]),...(input.physical?[b(15,input.environment!.parameters)]:[])],417);
+      const history=input.screenHistory;
+      if(history){
+        const hp=new ArrayBuffer(144),hf=new Float32Array(hp),hu=new Uint32Array(hp);
+        hf.set(input.inverseViewProjection,0);hf.set(history.previousVP,16);hu.set([input.width,input.height,input.frameIndex,Number(history.provisional)],32);
+        const priorParams=command.allocateTransientBufferAndLoad(hp,GPUBufferUsage.UNIFORM);
+        dispatch("World source/current raster compatible directional prior",p.screenPrior,
+          [b(0,work.params),b(1,work.work),b(2,work.rays),b(3,history.probes),b(4,history.subcells),b(5,history.field),b(6,input.closurePool),b(7,priorParams),t(8,input.depth),t(9,input.rt0),t(10,input.rt1),t(11,input.rt2),t(12,input.visibility),b(13,a.slotToOrdinal),t(14,sky.views.dfg),t(15,sky.sampler)],417);
+      }
+    }
+    resolveUnknown?.({rays:work.rays,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count,usageEpoch});
+    const usageParams=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,0,0,0).buffer,GPUBufferUsage.UNIFORM);
+    dispatch("World source/publish actual angular field",p.publish,[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams)],408);
   }
   observe(command:GPUCommandContext):void{this.require().observe(command);this.atlas.observe(command);}
   destroy():void{

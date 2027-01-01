@@ -19,6 +19,7 @@ struct ViewProbeParams { previousVP:mat4x4f, control:vec4u, history:vec4u }
 @group(0) @binding(7) var<storage,read> header:array<u32>;
 @group(0) @binding(8) var<storage,read_write> work:array<atomic<u32>>;
 @group(0) @binding(9) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(10) var<storage,read_write> worldUsage:array<atomic<u32>>;
 fn pg_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
@@ -99,6 +100,10 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
  let r=probes[i];var local:WorldIncidentField;
  if r.identity.w!=1u{field[i]=local;return;}
+ // Real geometric consumers request the fixed actual source domain even
+ // before a usable incident field exists. Unseen/unconsumed charts are not
+ // re-solved on a perpetual full-world phase; actual use resumes production.
+ for(var k=0u;k<4u;k++){let packed=r.worldGather[k];let ix=packed&0x3ffffu;if ix>0u&&ix-1u<arrayLength(&worldUsage)&&(packed>>18u)>0u{atomicMax(&worldUsage[ix-1u],p.history.w);}}
  let world=pg_world(r);
  if world.coeff[8].w==1.0{field[i]=world;return;}
  let previous=pg_previous(r);
@@ -132,7 +137,7 @@ fn request(@builtin(global_invocation_id) id:vec3u){
  let x=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(n.z)>0.9),n));let y=cross(n,x);
  let d=normalize(x*(radius*cos(phi))+y*(radius*sin(phi))+n*z);
  let support=max(1e-5,r.positionRadius.w);
- rays[lane]=GiSceneRay(vec4f(r.positionRadius.xyz,1e-5),vec4f(d,1e20),vec4u(pack2x16snorm(pg_octa(n)),11u,bitcast<u32>(support),r.identity.x));
+ rays[lane]=GiSceneRay(vec4f(r.positionRadius.xyz,1e-5),vec4f(d,1e20),vec4u(pack2x16snorm(pg_octa(n)),0x2000000bu,bitcast<u32>(support),r.identity.x));
 }
 @compute @workgroup_size(64)
 fn provisional(@builtin(global_invocation_id) id:vec3u){

@@ -172,6 +172,19 @@ fn screen_validate(ray: GiSceneRay, sample: vec3f, originUv: vec2f, rayStartedOn
   if distance(hit, p) > tolerance { return screen_unknown(); }
   return WorldDistanceHit(vec4f(p, t), vec4f(normal, scale), vec4u(1u, key, pixel.y * dims.x + pixel.x));
 }
+// The actual current depth pyramid can support a finite camera-visible
+// prefix for a raster-origin low-frequency ray. This is the same finite
+// screen-footprint approximation as the validated SSSR hit, never a world
+// escape or a proof for hidden/high-frequency geometry. Preserve metric t.
+fn screen_prefix(ray:GiSceneRay,co:vec4f,cd:vec4f,t:vec2f,lambda:f32)->WorldDistanceHit{
+  if (ray.rules.y&0x20000000u)==0u||!(lambda>0.0){return screen_unknown();}
+  let wa=(co+cd*t.x).w;let wb=(co+cd*t.y).w;
+  let v=clamp(lambda,0.0,1.0);let den=(1.0-v)/wa+v/wb;
+  if !(wa>0.0&&wb>0.0&&den>0.0){return screen_unknown();}
+  let stop=((1.0-v)*t.x/wa+v*t.y/wb)/den;
+  if !(stop>ray.originNear.w+1e-5&&stop<ray.directionFar.w){return screen_unknown();}
+  return WorldDistanceHit(vec4f(ray.originNear.xyz+ray.directionFar.xyz*stop,stop),vec4f(0.0),vec4u(3u,0u,0u,0u));
+}
 fn screen_trace(ray: GiSceneRay, dims: vec2u) -> WorldDistanceHit {
   let o = ray.originNear.xyz;
   let d = ray.directionFar.xyz;
@@ -203,31 +216,48 @@ fn screen_trace(ray: GiSceneRay, dims: vec2u) -> WorldDistanceHit {
     parameter = min(1.0, 1.0e-5);
   }
   let maxMip = min(SCREEN_MAX_MIP, i32(textureNumLevels(currentHzb)));
+  // A camera-visible outgoing prefix must begin on the actual current
+  // visible sample and move toward the eye, in front of nearest reverse-Z.
+  // A hidden/offscreen origin or a ray heading behind the visible layer
+  // cannot claim such a prefix merely because its projection is on-screen.
+  var prefix=0.0;
+  let rasterOrigin=enters&&(ray.rules.y&0x20000000u)!=0u&&direction.z>=0.0;
+  if rasterOrigin {
+    let cell=vec2i(min(vec2u(origin.xy*vec2f(dims)),dims-1u));
+    let z=screen_load_depth(cell,0);
+    if z>0.0&&origin.z>=z-2e-6&&parameter>0.0&&parameter<=1.0{prefix=parameter;}
+  }
   var mip = 0;
   for (var step = 0u; step < SCREEN_MAX_STEPS; step++) {
-    if !(parameter >= 0.0 && parameter <= 1.0) { return screen_unknown(); }
+    if !(parameter >= 0.0 && parameter <= 1.0) { return screen_prefix(ray,co,cd,t,prefix); }
     let position = origin + direction * parameter;
-    if !screen_inside(position.xy) || !(position.z >= 0.0 && position.z <= 1.0) { return screen_unknown(); }
+    if !screen_inside(position.xy) || !(position.z >= 0.0 && position.z <= 1.0) { return screen_prefix(ray,co,cd,t,prefix); }
     let resolution = screen_mip_resolution(mip);
     let cell = vec2i(min(vec2u(position.xy * vec2f(resolution)), resolution - 1u));
     let z = screen_load_depth(cell, mip);
     let advance = screen_advance(origin, direction, parameter, resolution, uvOffset, z);
     if !advance.skipped {
       if mip == 0 {
-        if !(advance.parameter <= 1.0) { return screen_unknown(); }
-        return screen_validate(ray, origin + direction * advance.parameter, a.xy, enters, dims);
+        if !(advance.parameter <= 1.0) { return screen_prefix(ray,co,cd,t,prefix); }
+        let hit=screen_validate(ray, origin + direction * advance.parameter, a.xy, enters, dims);
+        if hit.identity.x==1u{return hit;}
+        return screen_prefix(ray,co,cd,t,prefix);
       }
       parameter = advance.parameter;
       mip -= 1;
     } else {
-      // Never accept iteration exhaustion, stagnation, a miss or an empty
-      // depth cell as physical escape. This path only nominates raster facts.
-      if !(advance.parameter > parameter) { return screen_unknown(); }
+      // Only continuously camera-visible intervals can extend the prefix.
+      // The HZB stores the nearest depth of every visited cell. Never infer
+      // world escape, even if all traversed cells are camera-visible.
+      if !(advance.parameter > parameter) { return screen_prefix(ray,co,cd,t,prefix); }
+      if rasterOrigin&&prefix>0.0&&parameter<=prefix+1e-6&&(z==0.0||min(position.z,(origin+direction*min(1.0,advance.parameter)).z)>=z-2e-6){
+        prefix=min(1.0,advance.parameter);
+      }
       parameter = advance.parameter;
       mip = min(mip + 1, maxMip);
     }
   }
-  return screen_unknown();
+  return screen_prefix(ray,co,cd,t,prefix);
 }
 @compute @workgroup_size(${INCIDENT_SCREEN_WORKGROUP})
 fn main(@builtin(global_invocation_id) id: vec3u) {
