@@ -68,11 +68,11 @@ export const GI_CORE8_FRONTIER_RESET_WGSL=`
  debt[0]=0u;debt[1]=1u;debt[2]=1u;debt[3]=0u;
  args[0]=0u;args[1]=1u;args[2]=1u;args[3]=0u;args[4]=0u;args[5]=1u;args[6]=1u;args[7]=0u;args[8]=0u;args[9]=1u;args[10]=1u;args[11]=0u;
 }`;
-export function giCore8FrontierTraceWgsl(withWpo:boolean,partial:boolean,compacted=false):string{
+export function giCore8FrontierTraceWgsl(withWpo:boolean,partial:boolean,compacted=false,bankCount=1):string{
 return `
 ${GI_SCENE_RAY_WGSL}
 ${STATE}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP,1,16,true,withWpo,true),partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP,1,16,true,withWpo,true,true,bankCount),partial)}
 @group(0) @binding(0) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(1) var<storage,read_write> state:array<FrontierState>;
 @group(0) @binding(2) var<storage,read_write> candidateRays:array<GiSceneRay>;

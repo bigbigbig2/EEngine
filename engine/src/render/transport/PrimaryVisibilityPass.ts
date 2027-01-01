@@ -38,7 +38,7 @@ function layoutEntry(device:GPUDevice,key:string,entries:readonly GPUBindGroupLa
   variants.set(key,entry);
   return entry;
 }
-function traceEntry(device:GPUDevice,alpha:boolean,withWpo:boolean,partial:boolean,endpoint=false):Entry{
+function traceEntry(device:GPUDevice,alpha:boolean,withWpo:boolean,partial:boolean,endpoint=false,bankCount=1):Entry{
   const group0:GPUBindGroupLayoutEntry[]=endpoint?[
     buffer(0,"storage"),buffer(1,"read-only-storage"),buffer(2,"read-only-storage")
   ]:[
@@ -50,14 +50,14 @@ function traceEntry(device:GPUDevice,alpha:boolean,withWpo:boolean,partial:boole
   if(alpha)group0.push(buffer(6,"storage"),buffer(7,"storage"),buffer(8,"uniform",true));
   const read=(binding:number)=>buffer(binding,"read-only-storage");
   const group1:GPUBindGroupLayoutEntry[]=[
-    read(0),buffer(1,partial?"storage":"read-only-storage"),read(2),read(3),read(4),read(5),
-    read(6),read(7),read(8),buffer(9,"uniform"),read(10)
+    read(0),buffer(1,partial?"storage":"read-only-storage"),read(2),read(3),buffer(4,"uniform"),
+    ...Array.from({length:bankCount-1},(_,i)=>read(14+i))
   ];
-  if(withWpo)group1.push(buffer(11,"uniform"),buffer(12,"uniform"),
-    {binding:13,visibility:COMPUTE,texture:{sampleType:"float"}},
-    {binding:14,visibility:COMPUTE,sampler:{type:"filtering"}});
-  return layoutEntry(device,`${endpoint?"endpoint":"primary"}/trace/${Number(alpha)}/${Number(withWpo)}/${Number(partial)}`,
-    [group0,group1],()=>endpoint?endpointVisibilityTraceWgsl(alpha,withWpo,partial):primaryVisibilityTraceWgsl(alpha,withWpo,partial));
+  if(withWpo)group1.push(buffer(11,"uniform"),
+    {binding:12,visibility:COMPUTE,texture:{sampleType:"float"}},
+    {binding:13,visibility:COMPUTE,sampler:{type:"filtering"}});
+  return layoutEntry(device,`${endpoint?"endpoint":"primary"}/trace/${Number(alpha)}/${Number(withWpo)}/${Number(partial)}/${bankCount}`,
+    [group0,group1],()=>endpoint?endpointVisibilityTraceWgsl(alpha,withWpo,partial,bankCount):primaryVisibilityTraceWgsl(alpha,withWpo,partial,bankCount));
 }
 function resolveEntry(device:GPUDevice,endpoint=false):Entry{
   return layoutEntry(device,endpoint?"endpoint/alpha resolve":"primary/alpha resolve",[[buffer(0,"storage"),buffer(1,"read-only-storage"),
@@ -76,13 +76,13 @@ export class PrimaryVisibilityPass {
   prepareEndpoint(snapshot:WorldSceneQuerySnapshot):boolean{return this.prepareDomain(snapshot,true);}
 
   private prepareDomain(snapshot:WorldSceneQuerySnapshot,endpoint:boolean):boolean{
-    const query=snapshot.inlineQuery;
-    if(this.stopped||!query||!snapshot.inlineReady||!snapshot.epochsConsistent||
+    const query=snapshot.transportVisibilityQuery;
+    if(this.stopped||!query||!snapshot.epochsConsistent||
       snapshot.hasTransparentCasters||query.hasTransparentShadowCasters)return false;
     const alpha=query.hasAlphaTestedShadowCasters;
-    if(this.device.limits.maxStorageBuffersPerShaderStage<(alpha?14:12)+Number(endpoint))return false;
+    if(this.device.limits.maxStorageBuffersPerShaderStage<5+query.residentBankCount+2*Number(alpha)+Number(endpoint))return false;
     if(query.hasWindGeometry&&(!query.wpoAuxiliaryReady||query.windBindings(snapshot.command)===undefined))return false;
-    const trace=traceEntry(this.device,alpha,query.hasWindGeometry,query.hasMissingSubtrees,endpoint);
+    const trace=traceEntry(this.device,alpha,query.hasWindGeometry,query.hasMissingSubtrees,endpoint,query.residentBankCount);
     if(trace.failure!==undefined)throw trace.failure;
     const resolve=alpha?resolveEntry(this.device,endpoint):null;
     if(resolve?.failure!==undefined)throw resolve.failure;
@@ -126,10 +126,10 @@ export class PrimaryVisibilityPass {
     base:GPUBindGroupEntry[],result:GPUBuffer,states?:GPUBuffer,actualDispatch?:Readonly<{buffer:GPUBuffer;offset:number}>):boolean{
     const endpoint=states!==undefined;
     if(snapshot.command!==command||command.closed||!this.prepareDomain(snapshot,endpoint))return false;
-    const query=snapshot.inlineQuery!;
+    const query=snapshot.transportVisibilityQuery!;
     const alpha=query.hasAlphaTestedShadowCasters;
-    const trace=traceEntry(this.device,alpha,query.hasWindGeometry,query.hasMissingSubtrees,endpoint);
-    const world=query.encodeInlineShadowGroup(command,trace.layouts[1]!);
+    const trace=traceEntry(this.device,alpha,query.hasWindGeometry,query.hasMissingSubtrees,endpoint,query.residentBankCount);
+    const world=query.encodeInlineCore8ShadowGroup(command,trace.layouts[1]!,{smoothNormals:false,bankCount:query.residentBankCount});
     if(world===null)return false;
     const label=endpoint?"Transport/incident endpoint visibility":"Transport/primary selected visibility";
     if(!alpha){

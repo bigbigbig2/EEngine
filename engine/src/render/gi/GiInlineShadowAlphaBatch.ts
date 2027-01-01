@@ -99,6 +99,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
 
   get withWpo():boolean {return this.tracer.withWpo;}
   get partial():boolean {return this.tracer.partial;}
+  get bankCount():number {return this.tracer.bankCount;}
   get resultGeometry(): GPUBuffer {return this.tracer.resultGeometry;}
   get anyHitFrontierBytes():number{return this.tracer.anyHitFrontierBytes;}
   get diagnosticFrontierReceipt():GPUBuffer|null{return this.tracer.diagnosticFrontierReceipt;}
@@ -106,7 +107,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
 
   get ownedBytes(): number { return this.byteLength + this.tracer.byteLength; }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false,partial=false): Promise<GiInlineShadowAlphaBatch> {
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false,partial=false,bankCount=1): Promise<GiInlineShadowAlphaBatch> {
     let reset = resets.get(device);
     if (reset === undefined) {
       const stride = Math.max(32,device.limits.minUniformBufferOffsetAlignment);
@@ -124,7 +125,7 @@ export class GiInlineShadowAlphaBatch extends GiGpuOwner {
       void reset.catch(() => resets.delete(device));
     }
     const [pipeline, partition,advance] = await reset;
-    const tracer = await GiCore8AlphaTrace.create(device,capacity,accounting,withWpo,partial);
+    const tracer = await GiCore8AlphaTrace.create(device,capacity,accounting,withWpo,partial,bankCount);
     return new GiInlineShadowAlphaBatch(device,capacity,tracer,pipeline,partition,advance,accounting);
   }
 

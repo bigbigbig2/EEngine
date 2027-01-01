@@ -123,6 +123,8 @@ export interface WorldSceneQuerySnapshot {
   readonly query: GiSceneQuery | null;
   /** Inline CWBVH-8 query ONLY when `query.shadowInlineReady && query.canEncodeCoreMeta(...) && epochsConsistent`. */
   readonly inlineQuery: GiSceneQuery | null;
+  /** Same scene generation; merged physical visibility supports all resident banks. */
+  readonly transportVisibilityQuery: GiSceneQuery | null;
   /** Same-generation shadow optics buffer bound into `inlineQuery`. */
   readonly shadowOpticsBuffer: GPUBuffer | null;
   readonly hasTransparentCasters: boolean;
@@ -303,12 +305,13 @@ export class WorldSceneQuery {
     }
     const withWpo = query.hasWindGeometry;
     const partial = query.hasMissingSubtrees;
-    const profile = String(withWpo) + "/" + String(partial);
+    const bankCount=query.residentBankCount;
+    const profile = `${withWpo}/${partial}/${bankCount}`;
     if (profile !== this.inlineAlphaProfile) {
       return null;
     }
     const previous = this.inlineAlphaBatch;
-    const sameProfile = previous !== null && previous.withWpo === withWpo && previous.partial === partial;
+    const sameProfile = previous !== null && previous.withWpo === withWpo && previous.partial === partial && previous.bankCount===bankCount;
     if ((!sameProfile || previous!.capacity < capacity) && this.inlineAlphaPending === null) {
       const governor = this.graphics.vram_governor;
       const bytes = GiInlineShadowAlphaBatch.allocationBytes(device, capacity);
@@ -324,7 +327,8 @@ export class WorldSceneQuery {
           capacity,
           this.graphics.resource_accounting,
           withWpo,
-          partial
+          partial,
+          bankCount
         );
       const pendingBatch =
         reservation && heldSlice > 0
@@ -913,23 +917,24 @@ export class WorldSceneQuery {
     const opticsBuf = pub?.shadowOpticsBuffer ?? null;
     const hasOmmInput = (input.runtime.swOmmBySlot?.size ?? 0) > 0;
     const ommAligned = !hasOmmInput || this.ordinalOmmSerial === rawGeneration.serial;
-    const coreMetaCompatible = query.shadowInlineReady && query.canEncodeCoreMeta(opticsBuf);
+    const coreMetaCompatible = query.transportVisibilityReady && query.canEncodeCoreMeta(opticsBuf);
     const epochsConsistent = query.leasesValid && ommAligned;
-    const inlineQuery = coreMetaCompatible && epochsConsistent ? query : null;
+    const transportVisibilityQuery = coreMetaCompatible && epochsConsistent ? query : null;
+    const inlineQuery = query.shadowInlineReady ? transportVisibilityQuery : null;
     const unreadyReason: WorldSceneQueryUnreadyReason = !epochsConsistent
       ? "stale-epoch"
-      : inlineQuery === null
+      : transportVisibilityQuery === null
         ? "no-inline-cache"
         : "none";
 
     const coverageMaterials = this.resolveActiveCoverageMaterials(command);
-    this.inlineAlphaDemand = inlineQuery !== null &&
+    this.inlineAlphaDemand = transportVisibilityQuery !== null &&
       ((demand.visibility && query.hasAlphaTestedShadowCasters) ||
        ((demand.surface || demand.standalone) && query.hasAlphaTestedGeometry));
-    this.inlineAlphaProfile=this.inlineAlphaDemand&&inlineQuery!==null?String(inlineQuery.hasWindGeometry)+"/"+String(inlineQuery.hasMissingSubtrees):"";
-    if (this.inlineAlphaDemand && coverageMaterials !== null && inlineQuery !== null) {
-      inlineQuery.registerInlineShadowAlpha(command, coverageMaterials,
-        (wanted) => this.ensureInlineAlphaBatch(wanted, coverageMaterials,inlineQuery));
+    this.inlineAlphaProfile=this.inlineAlphaDemand&&transportVisibilityQuery!==null?`${transportVisibilityQuery.hasWindGeometry}/${transportVisibilityQuery.hasMissingSubtrees}/${transportVisibilityQuery.residentBankCount}`:"";
+    if (this.inlineAlphaDemand && coverageMaterials !== null && transportVisibilityQuery !== null) {
+      transportVisibilityQuery.registerInlineShadowAlpha(command, coverageMaterials,
+        (wanted) => this.ensureInlineAlphaBatch(wanted, coverageMaterials,transportVisibilityQuery));
     } else if (!this.inlineAlphaDemand && this.inlineAlphaBatch !== null) {
       const stale = this.inlineAlphaBatch;
       this.inlineAlphaBatch = null;
@@ -957,6 +962,7 @@ export class WorldSceneQuery {
       generation: rawGeneration,
       query,
       inlineQuery,
+      transportVisibilityQuery,
       shadowOpticsBuffer: opticsBuf,
       hasTransparentCasters: query.hasTransparentShadowCasters,
       hasAlphaOmmCasters: query.hasAlphaOmmShadowCasters,
@@ -969,7 +975,7 @@ export class WorldSceneQuery {
       inlineReady: inlineQuery !== null,
       standaloneReady: demand.standalone && epochsConsistent && query.standaloneTraceReady,
       unreadyReason,
-      qualificationFailure: !query.leasesValid ? "lease-invalid" : !ommAligned ? "ordinal-omm-unaligned" : inlineQuery === null ? "inline-cache-unavailable" : undefined,
+      qualificationFailure: !query.leasesValid ? "lease-invalid" : !ommAligned ? "ordinal-omm-unaligned" : transportVisibilityQuery === null ? "inline-cache-unavailable" : undefined,
       epochs,
       epochsConsistent
     });
@@ -995,6 +1001,7 @@ export class WorldSceneQuery {
       generation: null,
       query: null,
       inlineQuery: null,
+      transportVisibilityQuery: null,
       shadowOpticsBuffer: null,
       hasTransparentCasters: false,
       hasAlphaOmmCasters: false,

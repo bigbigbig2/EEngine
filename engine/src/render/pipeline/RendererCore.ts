@@ -3712,7 +3712,7 @@ export class Renderer {
         missing.push("directional medium sky radiance / multiple scattering");
       if(!native&&(scene.instanceCount||scene.hasModelInstances||scene.sources.length))pending.push("current scene material publication");
       const activeQuery=this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
-      if(activeQuery?.demand.visibility&&(!activeQuery.inlineReady||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
+      if(activeQuery?.demand.visibility&&(!activeQuery.transportVisibilityQuery||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
       if(this._globalIlluminationSettings.enabled&&native?.hasOpaqueLit){
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating

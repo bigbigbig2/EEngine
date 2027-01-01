@@ -36,13 +36,13 @@ struct Core8AlphaState {
 
 // The batch is in caller order. rules.x holds the Core8 mask and flags,
 // rules.y the original instance filter, and rules.z the GI cone slope bits.
-export function giCore8AlphaQueryWgsl(withWpo=false,partial=false,compacted=false):string {
+export function giCore8AlphaQueryWgsl(withWpo=false,partial=false,compacted=false,bankCount=1):string {
   if (compacted) {
     return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${GI_CORE8_ALPHA_STATE_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, 16, true, withWpo), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, 16, true, withWpo,false,true,bankCount), partial)}
 @group(0) @binding(0) var<storage, read> inRays: array<GiSceneRay>;
 @group(0) @binding(1) var<storage, read_write> hits: array<GiSceneHit>;
 @group(0) @binding(2) var<storage, read_write> state: array<Core8AlphaState>;
@@ -137,7 +137,7 @@ fn core8_alpha_resume(@builtin(global_invocation_id) id: vec3u, @builtin(local_i
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${GI_CORE8_ALPHA_STATE_WGSL}
-${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, 16, true, withWpo), partial)}
+${giMissingLeafFeedbackWgsl(giCwbvh8RefractTraceCore8InlineWgsl(GI_CWBVH8_WORKGROUP, 1, 16, true, withWpo,false,true,bankCount), partial)}
 @group(0) @binding(0) var<storage, read> rays: array<GiSceneRay>;
 @group(0) @binding(1) var<storage, read_write> hits: array<GiSceneHit>;
 @group(0) @binding(2) var<storage, read_write> state: array<Core8AlphaState>;

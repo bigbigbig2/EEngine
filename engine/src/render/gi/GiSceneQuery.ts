@@ -743,6 +743,8 @@ type CoreMetaOverrides = {
   readonly optics?: GPUBuffer;
   readonly smoothNormals?: boolean;
   readonly omitBanks?: boolean;
+  /** Actual compiled storage-bank binding layout; legacy single-bank consumers remain explicit. */
+  readonly bankCount?: number;
   readonly opticsEpoch?: number;
   readonly ommEpoch?: number;
 };
@@ -2760,6 +2762,11 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.primaryResidentBank !== null && this.residentBankCount === 1;
   }
 
+  /** The merged Core8 visibility kernel supports all retained product banks. */
+  get transportVisibilityReady(): boolean {
+    return this.primaryResidentBank !== null;
+  }
+
   /** Exposes resident V5 geometry banks, cluster directories, transforms, and source instances for post-hit attribute decode. */
   get geometryAttributeResources(): {
     readonly banks: readonly GPUBuffer[];
@@ -2898,7 +2905,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   /** Authoritative check that Core8 merged meta arena & uniform config fit device binding and owner byte limits. */
   canEncodeCoreMeta(opticsOverride?: GPUBuffer | null, ommOverride?: GPUBuffer | null): boolean {
-    if (!this.shadowInlineReady) {
+    if (!this.transportVisibilityReady) {
       return false;
     }
     const optics = opticsOverride ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics;
@@ -3064,7 +3071,7 @@ export class GiSceneQuery extends GiGpuOwner {
   }
 
   private prepareCoreMeta(command: GPUCommandContext, override?: CoreMetaOverrides): CoreMetaSnapshot | null {
-    if (!this.shadowInlineReady) {
+    if (!this.transportVisibilityReady) {
       return null;
     }
     if (this.coreMetaCommand !== null && this.coreMetaCommand !== command) {
@@ -3205,6 +3212,8 @@ export class GiSceneQuery extends GiGpuOwner {
     shade: boolean,
     override?: CoreMetaOverrides
   ): GPUBindGroup | null {
+    const bankCount=override?.bankCount??1;
+    if(bankCount!==this.residentBankCount||(shade&&bankCount!==1))return null;
     const snapshot = this.prepareCoreMeta(command, override);
     const bank0 = this.primaryResidentBank;
     if (snapshot === null || bank0 === null) {
@@ -3283,7 +3292,8 @@ export class GiSceneQuery extends GiGpuOwner {
         ];
     const group = this.device.createBindGroup({
       layout,
-      entries: [...entries, ...this.windEntries(command, 11)]
+      entries: [...entries, ...this.windEntries(command, 11),
+        ...(!shade&&!omitBanks?this.leases[0]!.banks.slice(1).map((buffer,i)=>({binding:14+i,resource:{buffer}})):[])]
     });
     if (variants === undefined) {
       variants = new Map();

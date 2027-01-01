@@ -121,14 +121,14 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     if(this.compacted&&this.device.limits.maxStorageBuffersPerShaderStage<12)return false;
     if(!this.frontierTask){
       let map=frontierPipelines.get(this.device);if(!map){map=new Map();frontierPipelines.set(this.device,map);}
-      const key=String(this.withWpo)+"/"+String(this.partial)+"/"+String(this.compacted)+"/"+String(this.capacity);
+      const key=String(this.withWpo)+"/"+String(this.partial)+"/"+String(this.compacted)+"/"+String(this.capacity)+"/"+String(this.bankCount);
       let task=map.get(key);
       if(!task){
         const queue=PipelineCompilationQueue.forDevice(this.device);
         const definitions=[
           ["final candidate",giCore8FrontierFinalizeWgsl(this.compacted)],
           ["reset",giCore8AlphaResetIndirectWgsl(SLOTS_PER_BANK,this.waveStride/4,true,this.capacity)],
-          ["actual finite candidates",giCore8FrontierTraceWgsl(this.withWpo,this.partial,this.compacted)],
+          ["actual finite candidates",giCore8FrontierTraceWgsl(this.withWpo,this.partial,this.compacted,this.bankCount)],
           ["candidate status",GI_CORE8_FRONTIER_CLEAR_WGSL],
           ["physical coverage reduction",GI_CORE8_FRONTIER_REDUCE_WGSL],
           ["resolve",giCore8FrontierFinishWgsl(this.compacted)]
@@ -141,7 +141,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     }
     if(!this.frontierReady)return false;
     this.frontierLayout??=this.frontierReady[2].getBindGroupLayout(1);
-    const group=query.encodeInlineCore8ShadowGroup(command,this.frontierLayout,{smoothNormals:false});if(!group)return false;
+    const group=query.encodeInlineCore8ShadowGroup(command,this.frontierLayout,{smoothNormals:false,bankCount:this.bankCount});if(!group)return false;
     if(!this.frontierRays){
       // Same existing actual candidate capacity, not a fixed per-ray layer cap.
       this.frontierRays=this.allocate("actual alpha tail candidate rays",this.capacity*GI_SCENE_RAY_BYTES,GPUBufferUsage.STORAGE);
@@ -193,7 +193,8 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     compacted: boolean,
     accounting?: ResourceAccounting,
     readonly withWpo=false,
-    readonly partial=false
+    readonly partial=false,
+    readonly bankCount=1
   ) {
     const bankBytes = SLOTS_PER_BANK * waveStride;
     super(
@@ -242,7 +243,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     }
   }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false, partial=false): Promise<GiCore8AlphaTrace> {
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting, withWpo=false, partial=false, bankCount=1): Promise<GiCore8AlphaTrace> {
     if (
       !Number.isSafeInteger(capacity) ||
       capacity < 1 ||
@@ -259,11 +260,11 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
       byStride = new Map();
       pipelinesByDevice.set(device, byStride);
     }
-    const profileKey=`${waveStride}/${withWpo}/${partial}/${compacted}`;
+    const profileKey=`${waveStride}/${withWpo}/${partial}/${compacted}/${bankCount}`;
     let pending = byStride.get(profileKey);
     if (pending === undefined) {
       const queue = PipelineCompilationQueue.forDevice(device);
-      const queryModule = device.createShaderModule({ label: "Core8 alpha candidate", code: giCore8AlphaQueryWgsl(withWpo,partial,compacted) });
+      const queryModule = device.createShaderModule({ label: "Core8 alpha candidate", code: giCore8AlphaQueryWgsl(withWpo,partial,compacted,bankCount) });
       const stepModule = device.createShaderModule({ label: "Core8 alpha finalize", code: giCore8AlphaStepWgsl(compacted) });
       const resetModule = device.createShaderModule({
         label: "Core8 alpha reset indirect",
@@ -284,7 +285,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
       const mapRef = byStride;
       void pending.catch(() => mapRef.delete(profileKey));
     }
-    return new GiCore8AlphaTrace(device, await pending, capacity, waveStride, compacted, accounting,withWpo,partial);
+    return new GiCore8AlphaTrace(device, await pending, capacity, waveStride, compacted, accounting,withWpo,partial,bankCount);
   }
 
   private getBatchBindGroups(
@@ -399,8 +400,8 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
    * shared compute pass; first-use metadata copies must not occur inside it. */
   prepare(command: GPUCommandContext, query: GiSceneQuery,
     shadow?: Parameters<GiSceneQuery["encodeInlineCore8ShadowGroup"]>[2]): boolean {
-    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial) return false;
-    const options = shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false };
+    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial||query.residentBankCount!==this.bankCount) return false;
+    const options = shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false, bankCount:this.bankCount } : { smoothNormals: false, bankCount:this.bankCount };
     return query.encodeInlineCore8ShadowGroup(command,this.firstCoreLayout,options) !== null &&
       query.encodeInlineCore8ShadowGroup(command,this.resumeCoreLayout,options) !== null;
   }
@@ -421,7 +422,7 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     options?: GiCore8AlphaEncodeOptions
   ): boolean {
     if (count === 0) return true;
-    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial) return false;
+    if (query.hasWindGeometry!==this.withWpo||query.hasMissingSubtrees!==this.partial||query.residentBankCount!==this.bankCount) return false;
     if (
       !Number.isSafeInteger(count) ||
       count < 0 ||
@@ -440,12 +441,12 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     const coreFirst = query.encodeInlineCore8ShadowGroup(
       command,
       this.firstCoreLayout,
-      shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false }
+      shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false, bankCount:this.bankCount } : { smoothNormals: false, bankCount:this.bankCount }
     );
     const coreResume = query.encodeInlineCore8ShadowGroup(
       command,
       this.resumeCoreLayout,
-      shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false } : { smoothNormals: false }
+      shadow !== undefined ? { ...shadow, smoothNormals: shadow.smoothNormals ?? false, bankCount:this.bankCount } : { smoothNormals: false, bankCount:this.bankCount }
     );
     if (coreFirst === null || coreResume === null) return false;
     this.observe(command);
