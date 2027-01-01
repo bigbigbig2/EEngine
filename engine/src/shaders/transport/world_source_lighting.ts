@@ -75,20 +75,21 @@ ${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_SURFACE_RECORD_WGSL}${W
 @group(0) @binding(1) var<storage,read> surfaces:array<WorldSurfaceRecord>;
 @group(0) @binding(2) var<storage,read> materials:array<GiSecondaryMaterial>;
 @group(0) @binding(3) var<storage,read> sourceArgs:array<u32>;
-@group(0) @binding(4) var<storage,read> field:array<WorldIncidentField>;
+@group(0) @binding(4) var<storage,read_write> field:array<WorldIncidentField>;
 @group(0) @binding(5) var<storage,read_write> work:array<atomic<u32>>;
 @group(0) @binding(6) var<storage,read_write> rays:array<GiSceneRay>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=sourceArgs[3]||i>=p.control.x{return;}
- let r=surfaces[i];let m=materials[i];let old=field[i];
+ let r=surfaces[i];let m=materials[i];var old=field[i];
+ if (p.control.w&2u)!=0u&&world_field_available(old){old.coeff[1].w=2.0;old.coeff[7].w=1.0;field[i]=old;}
  if r.geometric.w!=1.0||m.energy.w!=1.0||bitcast<u32>(m.glossy.w)!=0u||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
  let phase=i&15u;
  // Every real source is visited once per 16 frames, including source birth.
  // The deterministic partition bounds active work by ceil(capacity/16) for
  // every frame, while the independent angular sequence retains full support.
  if phase!=(p.control.y&15u){return;}
- let slot=atomicAdd(&work[0],1u);if slot>=p.control.x{return;}
- atomicStore(&work[8u+slot],i);atomicStore(&work[8u+2u*p.control.x+slot],0u);
+ let slot=atomicAdd(&work[0],1u);if slot>=u32(p.radius.w){return;}
+ atomicStore(&work[8u+slot],i);atomicStore(&work[8u+2u*u32(p.radius.w)+slot],0u);
  let seq=u32(min(old.coeff[5].w,16777214.0));let seed=sf_hash(i^sf_hash(r.identity.x)^r.identity.y);
  let u=fract(sf_rand(seed)+f32(seq)*0.7548776662466927);let v=fract(sf_rand(seed^0x9e3779b9u)+f32(seq)*0.5698402909980532);
  let z=u;let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;let n=r.geometric.xyz;
@@ -125,7 +126,7 @@ ${csm?"@group(0) @binding(8) var<uniform> vsm_constants:VsmSamplingConstants; @g
  var zero:SourceDirect;direct[i]=zero;let r=surfaces[i];let pos=r.positionSupport.xyz;
  let dirMask=directional_lights_iteration_mask(&node);let nd=countOneBits(dirMask);let nl=p.control.z;
  if nl>arrayLength(&active_local){return;}
- ${physical?`let hasSun=p.control.w!=0u&&physical_environment.solar_disabled==0u;let hasMoon=physical_environment.moon_intensity>0.0;`:"let hasSun=false;let hasMoon=false;"}
+ ${physical?`let hasSun=(p.control.w&1u)!=0u&&physical_environment.solar_disabled==0u;let hasMoon=physical_environment.moon_intensity>0.0;`:"let hasSun=false;let hasMoon=false;"}
  let cel=select(0u,1u,hasSun)+select(0u,1u,hasMoon);let count=nd+nl+cel;
  if count==0u{direct[i]=SourceDirect(vec4f(0.0),vec4f(0.0,0.0,0.0,1.0));return;}
  let seed=authored_light_hash(i^authored_light_hash(p.control.y)^0x69ab7f31u);var pick=ep_choose(count,seed);if pick>=count{return;}
@@ -158,8 +159,8 @@ ${csm?"@group(0) @binding(8) var<uniform> vsm_constants:VsmSamplingConstants; @g
   if vis.y==1.0{direct[i]=SourceDirect(vec4f(wi,1.0),vec4f(rgb*vis.x,1.0));return;}
  }`:""}
  let far=select(inc.distance-1e-5,1e20,infinite);if !(far>1e-5){return;}
- let dst=atomicAdd(&work[1],1u);if dst>=p.control.x{return;}
- atomicStore(&work[8u+p.control.x+dst],i);shadowRays[dst]=sf_source_ray(r,wi,far,true);direct[i]=SourceDirect(vec4f(wi,0.0),vec4f(rgb,2.0));
+ let dst=atomicAdd(&work[1],1u);if dst>=u32(p.radius.w){return;}
+ atomicStore(&work[8u+u32(p.radius.w)+dst],i);shadowRays[dst]=sf_source_ray(r,wi,far,true);direct[i]=SourceDirect(vec4f(wi,0.0),vec4f(rgb,2.0));
 }
 `;}
 export const WORLD_SOURCE_SHADOW_RESOLVE_WGSL=/* wgsl */`
@@ -170,7 +171,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,6)}${CO
 @group(0) @binding(3) var<storage,read> hits:array<WorldDistanceHit>;
 @group(0) @binding(4) var<storage,read_write> direct:array<SourceDirect>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[1]{return;}let i=work[8u+p.control.x+lane];let old=direct[i];if old.incident.w!=2.0{return;}
+ let lane=id.x;if lane>=work[1]{return;}let i=work[8u+u32(p.radius.w)+lane];let old=direct[i];if old.incident.w!=2.0{return;}
  let h=hits[lane];if h.identity.x==0u{direct[i].incident.w=1.0;return;}
  if h.identity.x==1u{
   let ray=rays[lane];let actual=worldSurfaceBlockerLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,ray.directionFar.xyz,ray.originNear.w-h.pointT.w,ray.directionFar.w-h.pointT.w,false);
@@ -194,9 +195,9 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,5)}${CO
  let lane=id.x;if lane>=work[0]{return;}let h=screen[lane];let r=rays[lane];
  if h.identity.x!=1u||h.identity.y>=arrayLength(&slotToOrdinal)||!(h.pointT.w>r.originNear.w&&h.pointT.w<r.directionFar.w){return;}
  let ordinal=slotToOrdinal[h.identity.y];if ordinal==0u{return;}
- let candidate=worldSurfacePrimaryLookupNormal(ordinal-1u,h.pointT.xyz,r.directionFar.xyz,h.normalScale.xyz);
+ let candidate=worldSurfacePrimaryLookupDescriptor(ordinal-1u,h.pointT.xyz,r.directionFar.xyz,h.normalScale.xyz,h.identity.z&0xffffffu);
  if candidate.status!=1u||dot(h.normalScale.xyz,world_surfaces[candidate.index].geometric.xyz)<0.95{return;}
- work[8u+2u*p.control.x+lane]=candidate.index+1u;rays[lane].directionFar.w=h.pointT.w;rays[lane].rules.y&=~2u;
+ work[8u+2u*u32(p.radius.w)+lane]=candidate.index+1u;rays[lane].directionFar.w=h.pointT.w;rays[lane].rules.y&=~2u;
 }
 `;
 export const WORLD_SOURCE_BOUNCE_WGSL=/* wgsl */`
@@ -214,13 +215,13 @@ ${INCIDENT_BRDF_CONSTANTS_WGSL}${LIGHTING_BRDF_TYPES_WGSL}${LIGHTING_BRDF_MATH_W
 @group(0) @binding(10) var sky:texture_2d<f32>;
 @group(0) @binding(11) var skySampler:sampler;
 @group(0) @binding(12) var dfg:texture_2d<f32>;
-fn sf_store(lane:u32,v:vec4f){let at=8u+3u*p.control.x+lane*4u;let raw=bitcast<vec4u>(v);work[at]=raw.x;work[at+1u]=raw.y;work[at+2u]=raw.z;work[at+3u]=raw.w;}
+fn sf_store(lane:u32,v:vec4f){let at=8u+3u*u32(p.radius.w)+lane*4u;let raw=bitcast<vec4u>(v);work[at]=raw.x;work[at+1u]=raw.y;work[at+2u]=raw.z;work[at+3u]=raw.w;}
 fn source_outgoing(index:u32,d:vec3f)->vec4f{
  if index>=p.control.x{return vec4f(0.0);}let r=world_surfaces[index];let m=materials[index];let sourceLight=direct[index];
- if m.energy.w!=1.0||sourceLight.incident.w!=1.0||bitcast<u32>(m.glossy.w)!=0u{return vec4f(0.0);}
+ if m.energy.w!=1.0||bitcast<u32>(m.glossy.w)!=0u{return vec4f(0.0);}
  let wo=-d;let ng=r.geometric.xyz;let n=m.normal.xyz;if dot(ng,wo)<=0.0{return vec4f(0.0);}
  var result=m.emission.xyz;let g=SurfaceGeometry(n,ng,r.positionSupport.xyz,wo);let mat=ep_material(m,0u);
- if any(sourceLight.incident.rgb>vec3f(0.0)){
+ if sourceLight.incident.w==1.0&&any(sourceLight.incident.rgb>vec3f(0.0)){
   let response=prepare_direct_physical(sourceLight.wi.xyz,g,mat);var reflected:ReflectedLight;apply_direct_physical(sourceLight.incident.rgb,response,&reflected);result+=reflected.diffuse+reflected.specular;
  }
  let previous=field[index];
@@ -235,11 +236,11 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
   let spec=world_field_specular(previous,reflect(d,n),m.normal.w)*e;
   result+=diffuse+spec;
  }
- return select(vec4f(0.0),vec4f(result,1.0),sf_finite(result)&&all(result>=vec3f(0.0)));
+ return select(vec4f(0.0),vec4f(result,select(2.0,1.0,sourceLight.incident.w==1.0)),sf_finite(result)&&all(result>=vec3f(0.0)));
 }
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}sf_store(lane,vec4f(0.0));let h=hits[lane];let r=rays[lane];let direction=r.directionFar.xyz;
- let screenIndex=work[8u+2u*p.control.x+lane];
+ let screenIndex=work[8u+2u*u32(p.radius.w)+lane];
  if h.identity.x==0u{
   if screenIndex!=0u{sf_store(lane,source_outgoing(screenIndex-1u,direction));return;}
   let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,1.0));}return;
@@ -262,20 +263,28 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
 @group(0) @binding(3) var<storage,read_write> field:array<WorldIncidentField>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}let index=work[8u+lane];let cap=(arrayLength(&work)-8u)/7u;let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index];
- old.coeff[5].w=min(old.coeff[5].w+1.0,16777214.0);
- if !(sampleValue.w==1.0||sampleValue.w==2.0){old.coeff[1].w=2.0;old.coeff[6].w=min(old.coeff[6].w+1.0,16777214.0);field[index]=old;return;}
- if sampleValue.w==2.0{old.coeff[6].w=min(old.coeff[6].w+1.0,16777214.0);}
- let count=old.coeff[0].w;let n=min(count+1.0,16777214.0);let c=dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722));
- let shortMean=mix(old.coeff[2].w,c,select(0.2,1.0,count==0.0));let longMean=old.coeff[3].w;
- let variance=mix(old.coeff[4].w,(c-shortMean)*(c-shortMean),select(0.2,1.0,count==0.0));
- // Same MSME principle as the published surfel implementation (MIT webgiya):
- // adapt to a statistically significant change rather than globally flushing.
+ let attempts=min(old.coeff[5].w+1.0,16777214.0);let valid=sampleValue.w==1.0||sampleValue.w==2.0;
+ let unresolved=sampleValue.w!=1.0;
+ // All actual sampled directions remain in the estimator's denominator.
+ // An unresolved sample contributes no *known* term and retains explicit
+ // missing support; dividing only by successful directions would brighten
+ // scenes when blocked or difficult directions are preferentially unknown.
+ let c=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722)),valid);
+ let shortMean=mix(old.coeff[2].w,c,select(0.2,1.0,attempts==1.0));let longMean=old.coeff[3].w;
+ let variance=mix(old.coeff[4].w,(c-shortMean)*(c-shortMean),select(0.2,1.0,attempts==1.0));
  let different=max(0.0,abs(shortMean-longMean)-sqrt(max(variance,0.0)));
  let adaptive=clamp(different/max(abs(shortMean)+sqrt(max(variance,0.0)),1e-4),0.0,1.0);
- let alpha=clamp(max(1.0/min(n,32.0),adaptive*0.5),0.0,1.0);
+ let alpha=clamp(max(1.0/min(attempts,32.0),adaptive*0.5),0.0,1.0);
  let basis=world_sh(rays[lane].directionFar.xyz);
- for(var j=0u;j<9u;j++){old.coeff[j]=vec4f(mix(old.coeff[j].rgb,sampleValue.rgb*(6.28318530718*basis[j]),alpha),old.coeff[j].w);}
- old.coeff[0].w=n;old.coeff[1].w=select(1.0,2.0,old.coeff[6].w>0.0);old.coeff[2].w=shortMean;old.coeff[3].w=mix(longMean,c,alpha);old.coeff[4].w=variance;field[index]=old;
+ for(var j=0u;j<9u;j++){
+  let known=select(vec3f(0.0),sampleValue.rgb*(6.28318530718*basis[j]),valid);
+  old.coeff[j]=vec4f(mix(old.coeff[j].rgb,known,alpha),old.coeff[j].w);
+ }
+ old.coeff[0].w=min(old.coeff[0].w+select(0.0,1.0,valid),16777214.0);
+ old.coeff[2].w=shortMean;old.coeff[3].w=mix(longMean,c,alpha);old.coeff[4].w=variance;old.coeff[5].w=attempts;
+ old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
+ old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
+ old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]=old;
 }
 `;
 export const WORLD_PRIMARY_SOURCE_MAP_WGSL=/* wgsl */`
@@ -286,16 +295,16 @@ struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 @group(0) @binding(2) var visibility:texture_2d<u32>;
 @group(0) @binding(3) var nativeSurface:texture_2d<u32>;
 @group(0) @binding(4) var<storage,read> slotToOrdinal:array<u32>;
-@group(0) @binding(5) var out:texture_storage_2d<r32uint,write>;
+@group(0) @binding(5) var out:texture_storage_2d<rgba32uint,write>;
 fn sf_unproject(pixel:vec2u,z:f32)->vec3f{
  let uv=(vec2f(pixel)+0.5)/vec2f(p.dimensions.xy);let h=p.inverse*vec4f(uv.x*2.0-1.0,1.0-uv.y*2.0,z,1.0);return h.xyz/h.w;
 }
 @compute @workgroup_size(8,8)fn main(@builtin(global_invocation_id) id:vec3u){
  let pix=id.xy;if any(pix>=p.dimensions.xy){return;}let xy=vec2i(pix);let flags=textureLoad(nativeSurface,xy,0).y;let z=textureLoad(depth,xy,0);let key=textureLoad(visibility,xy,0).xy;
  if !deferred_is_valid_pixel(flags,p.dimensions.z)||!(z>0.0){textureStore(out,xy,vec4u(0u));return;}
- textureStore(out,xy,vec4u(0xffffffffu,0u,0u,0u));if key.x>=arrayLength(&slotToOrdinal)||(key.y&0xffffffu)==0u||(key.y&0xffffffu)==0xffffffu{return;}
+ textureStore(out,xy,vec4u(0u));if key.x>=arrayLength(&slotToOrdinal)||(key.y&0xffffffu)==0u||(key.y&0xffffffu)==0xffffffu{return;}
  let ordinal=slotToOrdinal[key.x];if ordinal==0u{return;}
  let w=sf_unproject(pix,z);let nearPoint=sf_unproject(pix,1.0);let farPoint=sf_unproject(pix,0.001);let direction=normalize(farPoint-nearPoint);if !ws_finite(direction){return;}
- let actual=worldSurfacePrimaryLookupNormal(ordinal-1u,w,direction,deferred_unpack_oct8((flags>>8u)&0xffffu));if actual.status==1u{textureStore(out,xy,vec4u(actual.index+1u,0u,0u,0u));}
+ let gather=worldSurfacePrimaryGatherDescriptor(ordinal-1u,w,direction,deferred_unpack_oct8((flags>>8u)&0xffffu),key.y&0xffffffu);textureStore(out,xy,gather);
 }
 `;

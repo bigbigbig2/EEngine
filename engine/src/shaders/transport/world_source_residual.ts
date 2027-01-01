@@ -17,11 +17,18 @@ ${GI_SCENE_RAY_WGSL}${DEFERRED_OCT_CODEC_WGSL}
 @group(0) @binding(4) var<storage,read_write> indices:array<u32>;
 @group(0) @binding(5) var<storage,read_write> header:array<atomic<u32>>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[0]{return;}let status=bitcast<f32>(work[p.w+lane*4u+3u]);if status==1.0||status==2.0{return;}
+ let lane=id.x;if lane>=work[0]{return;}let status=bitcast<f32>(work[p.w+lane*4u+3u]);if status==1.0{return;}
  let dst=atomicAdd(&header[0],1u);if dst>=p.y{atomicAdd(&header[1],1u);return;}
  let r=sourceRays[lane];let n=deferred_oct_decode(unpack2x16snorm(r.rules.x));
  let magnitude=max(max(abs(r.originNear.x),abs(r.originNear.y)),abs(r.originNear.z));let bias=max(1e-5,magnitude*4.76837158203125e-7);
- rays[dst]=GiSceneRay(vec4f(r.originNear.xyz+n*bias,0.0),vec4f(r.directionFar.xyz,1e20),vec4u(0u,11u,bitcast<u32>(-1.0),0u));
+ // This residual belongs to a real finite surface patch, not a delta
+ // optical point. Preserve its physical world footprint through the exact
+ // Native endpoint. The actual attributes/VT resolve the corresponding
+ // projected derivatives; requesting arbitrary mip0 for every low-frequency
+ // direction both misrepresents its bandwidth and starves real VT residency.
+ // Only the existing source-footprint marker is set; closest geometry and
+ // Alpha still use the original exact low-four-bit rules.
+ rays[dst]=GiSceneRay(vec4f(r.originNear.xyz+n*bias,0.0),vec4f(r.directionFar.xyz,1e20),vec4u(0u,0x8000000bu,r.rules.z,0u));
  indices[dst]=lane;
 }
 `;
@@ -84,5 +91,52 @@ fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
  let diff=world_field_irradiance(f,n)*m.diffuse.xyz*RECIPROCAL_PI*environment_eon_diffuse_ratio(m.diffuse.xyz,nv,m.diffuse.w)*environment_ibl_diffuse_energy(spec);
  let glossy=world_field_specular(f,reflect(d,n),m.normal.w)*spec;
  let result=li[i].rgb+diff+glossy;if all(result>=vec3f(0.0))&&all(result<=vec3f(3.402823466e38)){li[i]=vec4f(result,1.0);}
+}
+`;
+
+/** Actual unresolved source visibility is a finite connection, not a second
+ * closest-surface/material solve. Reuse the same compact arena and existing
+ * primary visibility service; no new shadow atlas or persistent state. */
+export const WORLD_SOURCE_SHADOW_RESIDUAL_COMPACT_WGSL=/* wgsl */ `
+${GI_SCENE_RAY_WGSL}
+struct SourceDirect{wi:vec4f,incident:vec4f}
+@group(0) @binding(0) var<uniform> p:vec4u;
+@group(0) @binding(1) var<storage,read> work:array<u32>;
+@group(0) @binding(2) var<storage,read> sourceRays:array<GiSceneRay>;
+@group(0) @binding(3) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(4) var<storage,read_write> indices:array<u32>;
+@group(0) @binding(5) var<storage,read_write> header:array<atomic<u32>>;
+@group(0) @binding(6) var<storage,read> direct:array<SourceDirect>;
+@compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
+ let lane=id.x;if lane>=work[1]{return;}let i=work[8u+p.x+lane];
+ if direct[i].incident.w!=0.0{return;}
+ let dst=atomicAdd(&header[0],1u);if dst>=p.y{atomicAdd(&header[1],1u);return;}
+ let r=sourceRays[lane];rays[dst]=GiSceneRay(vec4f(r.originNear.xyz,max(r.originNear.w,0.0001)),r.directionFar,vec4u(0u,r.rules.y&15u,bitcast<u32>(-1.0),0u));
+ indices[dst]=i;
+}
+`;
+export const WORLD_SOURCE_SHADOW_RESIDUAL_GATHER_WGSL=/* wgsl */ `
+struct SourceDirect{wi:vec4f,incident:vec4f}
+struct State{base:vec4f,direct:vec4f}
+@group(0) @binding(0) var<uniform> p:vec4u; // first, n, actual dispatch count word
+@group(0) @binding(1) var<storage,read> indices:array<u32>;
+@group(0) @binding(2) var<storage,read> direct:array<SourceDirect>;
+@group(0) @binding(3) var<storage,read_write> states:array<State>;
+@group(0) @binding(4) var<storage,read> args:array<u32>;
+@compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
+ let lane=id.x;if lane>=p.y{return;}states[lane]=State(vec4f(0.0),vec4f(0.0));if lane>=args[p.z]{return;}
+ let i=indices[p.x+lane];states[lane]=State(vec4f(0.0,0.0,0.0,2.0),vec4f(direct[i].incident.rgb,0.0));
+}
+`;
+export const WORLD_SOURCE_SHADOW_RESIDUAL_SCATTER_WGSL=/* wgsl */ `
+struct SourceDirect{wi:vec4f,incident:vec4f}
+@group(0) @binding(0) var<uniform> p:vec4u;
+@group(0) @binding(1) var<storage,read> indices:array<u32>;
+@group(0) @binding(2) var<storage,read_write> direct:array<SourceDirect>;
+@group(0) @binding(3) var<storage,read> li:array<vec4f>;
+@group(0) @binding(4) var<storage,read> args:array<u32>;
+@compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
+ let lane=id.x;if lane>=min(p.y,args[p.z]){return;}let v=li[lane];
+ if v.w==1.0&&all(v.rgb>=vec3f(0.0))&&all(v.rgb<=vec3f(3.402823466e38)){direct[indices[p.x+lane]].incident=v;}
 }
 `;

@@ -20,10 +20,10 @@ import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { INCIDENT_ENDPOINT_PARAMS_BYTES, INCIDENT_ENDPOINT_STATE_BYTES, incidentEndpointWgsl } from "../../shaders/transport/incident_endpoint.js";
 
 import { WorldSourceLighting } from "./WorldSourceLighting.js";
-import { WORLD_SOURCE_RESIDUAL_COMPACT_WGSL,WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL,WORLD_SOURCE_RESIDUAL_SCATTER_WGSL,WORLD_SOURCE_EXACT_TERMINAL_WGSL } from "../../shaders/transport/world_source_residual.js";
+import { WORLD_SOURCE_RESIDUAL_COMPACT_WGSL,WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL,WORLD_SOURCE_RESIDUAL_SCATTER_WGSL,WORLD_SOURCE_EXACT_TERMINAL_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_COMPACT_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_GATHER_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_SCATTER_WGSL } from "../../shaders/transport/world_source_residual.js";
 interface IncidentPipelines {
   endpoint:GPUComputePipeline;
-  residual?:Readonly<{compact:GPUComputePipeline;dispatch:GPUComputePipeline;scatter:GPUComputePipeline;terminal:GPUComputePipeline}>;
+  residual?:Readonly<{compact:GPUComputePipeline;dispatch:GPUComputePipeline;scatter:GPUComputePipeline;terminal:GPUComputePipeline;shadowCompact:GPUComputePipeline;shadowGather:GPUComputePipeline;shadowScatter:GPUComputePipeline}>;
   optical?:Readonly<{demand:GPUComputePipeline;dispatch:GPUComputePipeline;weight:GPUComputePipeline}>;
   endpointNoShadow?:GPUComputePipeline;
   glass?:Readonly<{bounds:GPUComputePipeline;raster:GPURenderPipeline;initial:GPUComputePipeline;next:GPUComputePipeline;composite:GPURenderPipeline}>;
@@ -42,7 +42,7 @@ function pipelines(device:GPUDevice,extended:boolean,physical:boolean,mirror:boo
   },label,PipelineCompilationPriority.Material);
   const result=Promise.all([
     compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical)),
-    ordinary?Promise.all([compile("World source/necessary precise residual",WORLD_SOURCE_RESIDUAL_COMPACT_WGSL),compile("World source/actual residual dispatch",WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL),compile("World source/publish true unresolved residual",WORLD_SOURCE_RESIDUAL_SCATTER_WGSL),compile("Optical/shared terminal incident field",WORLD_SOURCE_EXACT_TERMINAL_WGSL)]).then(([compact,dispatch,scatter,terminal])=>({compact,dispatch,scatter,terminal})):Promise.resolve(undefined),
+    ordinary?Promise.all([compile("World source/necessary precise residual",WORLD_SOURCE_RESIDUAL_COMPACT_WGSL),compile("World source/actual residual dispatch",WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL),compile("World source/publish true unresolved residual",WORLD_SOURCE_RESIDUAL_SCATTER_WGSL),compile("Optical/shared terminal incident field",WORLD_SOURCE_EXACT_TERMINAL_WGSL),compile("World source/necessary precise shadow residual",WORLD_SOURCE_SHADOW_RESIDUAL_COMPACT_WGSL),compile("World source/finite visibility state",WORLD_SOURCE_SHADOW_RESIDUAL_GATHER_WGSL),compile("World source/publish actual finite visibility",WORLD_SOURCE_SHADOW_RESIDUAL_SCATTER_WGSL)]).then(([compact,dispatch,scatter,terminal,shadowCompact,shadowGather,shadowScatter])=>({compact,dispatch,scatter,terminal,shadowCompact,shadowGather,shadowScatter})):Promise.resolve(undefined),
     mirror||glass?Promise.all([compile("Optical/current actual demand",exactOpticalDemandWgsl(glass,mirror)),compile("Optical/actual dispatch",EXACT_OPTICAL_DISPATCH_WGSL),compile("Optical/qualified actual incident weight",EXACT_MIRROR_WEIGHT_WGSL)]).then(([demand,dispatch,weight])=>({demand,dispatch,weight})):Promise.resolve(undefined),
     shadow?Promise.resolve(undefined):compile("Incident/actual endpoint without shadow demand",ENDPOINT_NO_SHADOW_WGSL),
     glass?Promise.all([compile("Optical/conservative actual source bounds",OPTICAL_PRIMARY_BOUNDS_WGSL,"classify"),raster("Optical/conservative tile demand",OPTICAL_PRIMARY_BOUNDS_RASTER_WGSL),compile("Optical/actual first interface",opticalContinuationWgsl(true,extended,true)),compile("Optical/actual continuation",opticalContinuationWgsl(false,extended,true)),raster("Optical/current physical glass composite",OPTICAL_PRIMARY_COMPOSITE_WGSL,true)]).then(([bounds,raster,initial,next,composite])=>({bounds,raster,initial,next,composite})):Promise.resolve(undefined)
@@ -332,14 +332,32 @@ export class IncidentTransportPass {
       const residual=scratch.residual,program=psos.residual;
       if(!residual||!program)throw new Error("Actual source residual support unavailable");
       const product=this.source.encode({...input,rt2:input.rt2,representativeMap:input.representativeMap,textureRevision:input.physicalEpoch.textureRevision,
+        resolveShadowUnknown:scratch.shadow?work=>{
+          if(work.count>residual.capacity)throw new Error("Actual source visibility partition exceeds residual capacity");
+          command.clearBuffer(residual.header);
+          const params=command.allocateTransientBufferAndLoad(Uint32Array.of(work.count,residual.capacity,scratch.span,0).buffer,GPUBufferUsage.UNIFORM);
+          const shadowRays=residual.capacity<=scratch.span?scratch.visibilityRays:residual.rays;
+          const compact=command.beginComputePass({label:"World source/compact unresolved selected light visibility"},408);
+          compact.setPipeline(program.shadowCompact);compact.setBindGroup(0,this.device.createBindGroup({layout:program.shadowCompact.getBindGroupLayout(0),entries:[b(0,params),b(1,work.work),b(2,work.rays),b(3,shadowRays),b(4,residual.indices),b(5,residual.header),b(6,work.direct)]}));compact.dispatchWorkgroupsIndirect(work.args,16);compact.end();
+          dispatch("World source/actual unresolved visibility dispatch",program.dispatch,[b(0,params),b(1,residual.header),b(2,residual.args),b(3,shadowRays)],Math.ceil(residual.capacity/scratch.span));
+          for(let first=0;first<residual.capacity;first+=scratch.span){
+            const n=Math.min(scratch.span,residual.capacity-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
+            if(shadowRays!==scratch.visibilityRays)command.copyBufferToBuffer(shadowRays,first*GI_SCENE_RAY_BYTES,scratch.visibilityRays,0,n*GI_SCENE_RAY_BYTES);
+            const sp=command.allocateTransientBufferAndLoad(Uint32Array.of(first,n,(argsOffset+16)/4+3,0).buffer,GPUBufferUsage.UNIFORM);
+            let pass=command.beginComputePass({label:"World source/actual finite visibility state"},408);pass.setPipeline(program.shadowGather);pass.setBindGroup(0,this.device.createBindGroup({layout:program.shadowGather.getBindGroupLayout(0),entries:[b(0,sp),b(1,residual.indices),b(2,work.direct),b(3,scratch.state),b(4,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
+            if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n,{buffer:residual.args,offset:argsOffset+16}))throw new Error("Actual world source selected visibility residual unavailable");
+            pass=command.beginComputePass({label:"World source/publish actual selected visibility"},408);pass.setPipeline(program.shadowScatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.shadowScatter.getBindGroupLayout(0),entries:[b(0,sp),b(1,residual.indices),b(2,work.direct),b(3,scratch.localRadiance),b(4,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
+          }
+        }:undefined,
         resolveUnknown:work=>{
-          if(Math.ceil(work.count/16)>residual.capacity)throw new Error("Actual source partition exceeds precise residual capacity");
+          if(work.count>residual.capacity)throw new Error("Actual source partition exceeds precise residual capacity");
           command.clearBuffer(residual.header);
           const params=command.allocateTransientBufferAndLoad(Uint32Array.of(work.count,residual.capacity,scratch.span,work.updatesWordOffset).buffer,GPUBufferUsage.UNIFORM);
+          const preciseRays=residual.capacity<=scratch.span?scratch.localRays:residual.rays;
           const compact=command.beginComputePass({label:"World source/compact necessary precise residual"},408);
-          compact.setPipeline(program.compact);compact.setBindGroup(0,this.device.createBindGroup({layout:program.compact.getBindGroupLayout(0),entries:[b(0,params),b(1,work.work),b(2,work.rays),b(3,residual.rays),b(4,residual.indices),b(5,residual.header)]}));compact.dispatchWorkgroupsIndirect(work.args,0);compact.end();
-          dispatch("World source/necessary precise dispatch",program.dispatch,[b(0,params),b(1,residual.header),b(2,residual.args),b(3,residual.rays)],Math.ceil(residual.capacity/scratch.span));
-          resolve(residual.rays,residual.capacity,residual.args,0,"World source residual",(first,n,argsOffset)=>{
+          compact.setPipeline(program.compact);compact.setBindGroup(0,this.device.createBindGroup({layout:program.compact.getBindGroupLayout(0),entries:[b(0,params),b(1,work.work),b(2,work.rays),b(3,preciseRays),b(4,residual.indices),b(5,residual.header)]}));compact.dispatchWorkgroupsIndirect(work.args,0);compact.end();
+          dispatch("World source/necessary precise dispatch",program.dispatch,[b(0,params),b(1,residual.header),b(2,residual.args),b(3,preciseRays)],Math.ceil(residual.capacity/scratch.span));
+          resolve(preciseRays,residual.capacity,residual.args,0,"World source residual",(first,n,argsOffset)=>{
             const scatterParams=command.allocateTransientBufferAndLoad(Uint32Array.of(first,n,work.updatesWordOffset,(argsOffset+16)/4+3).buffer,GPUBufferUsage.UNIFORM);
             const pass=command.beginComputePass({label:"World source/publish actual residual"},408);pass.setPipeline(program.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.scatter.getBindGroupLayout(0),entries:[b(0,scatterParams),b(1,work.work),b(2,residual.indices),b(3,scratch.localRadiance),b(4,scratch.hits),b(5,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
           });

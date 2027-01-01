@@ -1298,8 +1298,8 @@ export function compileSceneFrameGraph(
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth])
       if(id!==undefined&&id!==null)incident.read(id);
-    if(request.incidentTransport)incidentMap=incident.create("Transport/current physical world source index",{
-      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
+    if(request.incidentTransport)incidentMap=incident.create("Transport/current physical world source gather",{
+      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"rgba32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
     if(request.exactOptical||request.glassOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",

@@ -193,7 +193,7 @@ export class WorldDistanceField{
     if(actualDispatch!==undefined&&groups>maximum)return false;
     const cfg=Uint32Array.of(count,word,0,x*WORLD_DISTANCE_WORKGROUP);
     command.writeBuffer(field.control,0,cfg.buffer,0,16);
-    const pass=command.beginComputePass({label:"Transport/world distance field"},400);
+    const pass=command.beginComputePass({label:"Transport/world distance field"},415);
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0,this.device.createBindGroup({layout:this.pipeline.getBindGroupLayout(0),entries:[
       {binding:0,resource:{buffer:candidates.top}},{binding:1,resource:{buffer:candidates.limits,size:16}},

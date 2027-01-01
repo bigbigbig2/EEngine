@@ -4788,52 +4788,59 @@ fn main(
     // the low-frequency incident hemisphere. Known partial illumination is
     // retained while outstanding/unsupported physical components remain
     // explicitly incomplete (reactive and actual completion channel).
-    let key=textureLoad(current_incident_representative,vec2i(pixel),0).x;
+    let gather=textureLoad(current_incident_representative,vec2i(pixel),0);
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
-      if key!=0u&&key<0xfffffffeu&&(key-1u)<arrayLength(&current_incident_field){
-        let field=current_incident_field[key-1u];
-        var available=world_field_available(field);
-        for(var i=0u;i<9u;i++){available=available&&deferred_finite_vec3(field.coeff[i].rgb);}
-        if available{
-          incident_complete=world_field_known(field);
-          if wants_diffuse{
-            // Cosine-convolved order-2 incident SH -> physical diffuse
-            // response. EON directional-albedo ratio is the Native low-
-            // frequency approximation, exact for uniform incident/furnace
-            // limits; it does not claim the missing high angular moments.
-            diffuse=world_field_irradiance(field,normal)*mat_diffuse*RECIPROCAL_PI;
-            diffuse*=environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough);
-            diffuse*=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
-            if !deferred_finite_vec3(diffuse)||any(diffuse<vec3f(0.0)){diffuse=vec3f(0.0);incident_complete=false;}
-          }
-          if wants_continuous_specular{
-            // Heat-kernel reconstruction in world_field_specular is band-
-            // limited to l<=2. The first omitted degree l=3 has factor
-            // exp(-6*r^4); we do not certify narrower lobes for which this
-            // factor exceeds 0.1. Still retain the represented component;
-            // missing angular detail is explicitly unresolved, not black.
-            let broad_supported=mat_roughness>=0.787075;
-            ${independentSource?`if independent_kind!=0u {
-              if independent_kind==1u{
-                let nvg=max(dot(independent_glossy_n,direction),0.0);
-                incident_specular=world_field_specular(field,reflect(-direction,independent_glossy_n),mat_roughness)*
-                  mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
-                if !broad_supported{incident_complete=false;}
-              }else{incident_complete=false;} // authored Beckmann/other lobes require their own directional support
-            }else`:""}{
-              if n_dot_v>0.0{
-                var dfg_inc=unpack2x16float(cached_dfg_u);
-                if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
-                incident_specular=world_field_specular(field,reflect(-direction,normal),mat_roughness)*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
-                if !broad_supported{incident_complete=false;}
-              }
+      var irradiance=vec3f(0.0);var glossyIncident=vec3f(0.0);
+      var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;
+      let specNormal=${independentSource?"select(normal,independent_glossy_n,independent_kind!=0u)":"normal"};
+      let specDirection=reflect(-direction,specNormal);
+      // Actual local-chart support, not a nearest-neighbor screen color.
+      // Each packed tap owns an actual world surface sample and quantized
+      // physical spatial weight. Missing or unresolved taps are distinct from
+      // completed black and produce only a qualified partial reconstruction.
+      for(var tap=0u;tap<4u;tap++){
+        let packed=gather[tap];let key=packed&0x3ffffu;let weight=f32(packed>>18u)*(1.0/16383.0);
+        if key==0u||weight<=0.0{continue;}
+        geometricWeight+=weight;if key-1u>=arrayLength(&current_incident_field){continue;}
+        let field=current_incident_field[key-1u];var available=world_field_available(field);
+        for(var j=0u;j<9u;j++){available=available&&deferred_finite_vec3(field.coeff[j].rgb);}
+        if !available{continue;}
+        represented+=weight;if world_field_known(field){completeWeight+=weight;}
+        if wants_diffuse{irradiance+=weight*world_field_irradiance(field,normal);}
+        if wants_continuous_specular{glossyIncident+=weight*world_field_specular(field,specDirection,mat_roughness);}
+      }
+      if represented>0.0{
+        incident_complete=geometricWeight>=0.9998&&completeWeight>=geometricWeight-0.0002;
+        irradiance/=represented;glossyIncident/=represented;
+        if wants_diffuse{
+          diffuse=irradiance*mat_diffuse*RECIPROCAL_PI;
+          diffuse*=environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough);
+          diffuse*=native_diffuse_multi_bounce(mat_occ,mat_diffuse);
+          if !deferred_finite_vec3(diffuse)||any(diffuse<vec3f(0.0)){diffuse=vec3f(0.0);incident_complete=false;}
+        }
+        if wants_continuous_specular{
+          // Only the represented low-frequency angular product is returned.
+          // Narrower/higher-order support must come from actual optical work.
+          let broad_supported=mat_roughness>=0.787075;
+          ${independentSource?`if independent_kind!=0u {
+            if independent_kind==1u{
+              let nvg=max(dot(independent_glossy_n,direction),0.0);
+              incident_specular=glossyIncident*mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
+              if !broad_supported{incident_complete=false;}
+            }else{incident_complete=false;}
+          }else`:""}{
+            if n_dot_v>0.0{
+              var dfg_inc=unpack2x16float(cached_dfg_u);
+              if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
+              incident_specular=glossyIncident*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
+              if !broad_supported{incident_complete=false;}
             }
-            if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
           }
+          if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
         }
       }
     }

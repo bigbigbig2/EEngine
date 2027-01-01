@@ -81,7 +81,7 @@ export class IncidentScreenTrace {
     f.set(input.viewProjection, 0); f.set(input.inverseViewProjection, 16);
     u.set([count, input.frameIndex >>> 0, actualDispatch ? actualDispatch.offset / 4 + 3 : 0xffffffff, 0], 32);
     const settings = command.allocateTransientBufferAndLoad(data, GPUBufferUsage.UNIFORM);
-    const pass = command.beginComputePass({ label: "Incident/current screen candidates" }, 408);
+    const pass = command.beginComputePass({ label: "Incident/current screen candidates" }, 419);
     pass.setPipeline(p.pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: p.pipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: settings } },

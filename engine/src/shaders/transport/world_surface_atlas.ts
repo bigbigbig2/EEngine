@@ -10,7 +10,7 @@ import { GI_SECONDARY_MATERIAL_WGSL } from "../gi/gi_secondary_material.js";
 
 export const WORLD_SURFACE_RECORD_BYTES=48;
 export const WORLD_SURFACE_CARD_WORDS=12;
-export const WORLD_SURFACE_HEADER_WORDS=8;
+export const WORLD_SURFACE_HEADER_WORDS=12;
 export const WORLD_SURFACE_FACT_BYTES=96;
 export const WORLD_SURFACE_TRIANGLE_WORDS=9;
 export const WORLD_SURFACE_TRANSFORM_WORDS=24;
@@ -132,28 +132,31 @@ fn ws_record_index(mapBase:u32,texel:u32,ordinal:u32,count:u32)->u32{
  let ix=encoded-1u;if ix>=count{return 0xffffffffu;}
  return ix;
 }
-fn ws_primary(ordinal:u32,worldPos:vec3f,direction:vec3f,normalHint:vec3f,hasNormal:bool)->WorldSurfaceLookup{
- var best=ws_empty_choice();var memo:WsMemo;
- if !ws_usable(ordinal,worldPos,direction){return ws_result(best);}
- let coord=ws_coordinates(ordinal,worldPos,direction);if !ws_finite(coord.local){return ws_result(best);}
- let mapBase=world_surface_index[5];let count=min(world_surface_index[2],arrayLength(&world_surfaces));
- if count==0u{return ws_result(best);}
- let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
- // Geometry normal is the actual primary face normal (oct8 in NativeSurface).
- // Conservatively bound its quantization error after an arbitrary affine;
- // every capture axis with possible >=0.25 local facing is still searched.
- let useNormal=hasNormal&&ws_finite(normalHint)&&abs(dot(normalHint,normalHint)-1.0)<0.02;
- let normal=select(normalHint,-normalHint,dot(normalHint,direction)>0.0);
- let facingUncertain=abs(dot(normal,direction))<0.035;
- var localNormal=vec3f(0.0);var upperError=vec3f(0.0);var facingLower=0.0;
- if useNormal{
-  let model=ws_linear(world_surface_index[7]+ordinal*${WORLD_SURFACE_TRANSFORM_WORDS}u);
-  localNormal=transpose(model)*normal;
-  upperError=0.035*vec3f(length(model[0]),length(model[1]),length(model[2]));
-  facingLower=0.25*max(0.0,length(localNormal)-length(upperError));
+fn ws_node_intersects(node:u32,lo:vec3f,hi:vec3f)->bool{
+ let at=world_surface_index[10]+node*8u;
+ return all(ws_read3(at)<=hi)&&all(ws_read3(at+4u)>=lo);
+}
+fn ws_ordinal_range(ordinal:u32)->vec4u{
+ let at=world_surface_index[8]+ordinal*4u;
+ return vec4u(world_surface_index[at],world_surface_index[at+1u],world_surface_index[at+2u],world_surface_index[at+3u]);
+}
+fn ws_find_descriptor(range:vec4u,descriptor:u32)->u32{
+ if descriptor==0u{return 0xffffffffu;}
+ var lo=range.x;var hi=range.x+range.y;
+ while lo<hi{
+  let mid=lo+(hi-lo)/2u;let key=world_surface_index[world_surface_index[9]+mid*2u];
+  if key<descriptor{lo=mid+1u;}else{hi=mid;}
  }
+ if lo<range.x+range.y&&world_surface_index[world_surface_index[9]+lo*2u]==descriptor{return lo;}
+ return 0xffffffffu;
+}
+struct WsGatherChoice{words:vec4u,weight:f32,distanceSq:f32}
+fn ws_choose_task(task:u32,ordinal:u32,worldPos:vec3f,direction:vec3f,coord:WsCoordinates,normal:vec3f,useNormal:bool,
+ facingUncertain:bool,localNormal:vec3f,upperError:vec3f,facingLower:f32,epsilon:f32,best:ptr<function,WsGatherChoice>){
+ let mapBase=world_surface_index[5];let count=min(world_surface_index[2],arrayLength(&world_surfaces));
+ if task>=world_surface_index[11]{return;}
  for(var face=0u;face<6u;face++){
-  let card=ordinal*6u+face;let axis=ws_axis(card);
+  let card=task*6u+face;let axis=ws_axis(card);
   if useNormal {
    let facing=select(localNormal[axis]*ws_sign(card),abs(localNormal[axis]),facingUncertain);
    if facing+upperError[axis]<facingLower{continue;}
@@ -163,30 +166,78 @@ fn ws_primary(ordinal:u32,worldPos:vec3f,direction:vec3f,normalHint:vec3f,hasNor
   let dims=vec2u(world_surface_index[at+1u],world_surface_index[at+2u]);if any(dims==vec2u(0u)){continue;}
   let lo=ws_read3(at+4u);let hi=ws_read3(at+8u);let u=ws_u(axis);let v=ws_v(axis);
   let span=vec2f(hi[u]-lo[u],hi[v]-lo[v]);if any(span<=vec2f(0.0)){continue;}
-  let xy=vec2f(coord.local[u]-lo[u],coord.local[v]-lo[v])/span*vec2f(dims)-0.5;
-  let base=vec2i(floor(xy));let texelBase=world_surface_index[at];
+  let uv=vec2f(coord.local[u]-lo[u],coord.local[v]-lo[v])/span;
+  let uvEpsilon=epsilon*vec2f(length(transpose(coord.inverse)[u]),length(transpose(coord.inverse)[v]))*1.732051/span;
+  if any(uv < -uvEpsilon)||any(uv>vec2f(1.0)+uvEpsilon){continue;}
+  let xy=clamp(uv*vec2f(dims)-0.5,vec2f(0.0),vec2f(dims)-1.0);
+  let base=vec2i(floor(xy));let frac=fract(xy);let texelBase=world_surface_index[at];
+  var words=vec4u(0u);var sum=0.0;var closest=3.402823466e38;
+  var anchor=vec3f(0.0);var anchorPlane=0.0;var material=0u;var have=false;
   for(var oy=0;oy<2;oy++){for(var ox=0;ox<2;ox++){
+   let weight=select(1.0-frac.x,frac.x,ox==1)*select(1.0-frac.y,frac.y,oy==1);
+   if weight<=0.0{continue;}
    let q=base+vec2i(ox,oy);if any(q<vec2i(0))||any(q>=vec2i(dims)){continue;}
    let ix=ws_record_index(mapBase,texelBase+u32(q.y)*dims.x+u32(q.x),ordinal,count);if ix==0xffffffffu{continue;}
    let r=world_surfaces[ix];if r.identity.x!=ordinal||r.geometric.w!=1.0||!(r.positionSupport.w>0.0){continue;}
-   if useNormal&&select(dot(r.geometric.xyz,normal),abs(dot(r.geometric.xyz,normal)),facingUncertain)<0.998{continue;}
-   if useNormal{
-    // This point and its geometric normal are independently established by
-    // the actual current raster or exact hit. Neighboring coplanar triangles
-    // on the same true side may share a low-frequency incident signal.
-    // Repeating triangle intersection per pixel is neither necessary nor a
-    // visibility proof. Different depth layers/normal/material still reject.
-    let ng=r.geometric.xyz;let plane=dot(ng,r.positionSupport.xyz-worldPos);
-    if abs(plane)>epsilon||dot(ng,direction)>=-1e-5{continue;}
-    let projected=worldPos+ng*plane;let delta=projected-r.positionSupport.xyz;let distanceSq=dot(delta,delta);
-    if distanceSq>r.positionSupport.w*r.positionSupport.w*1.0201{continue;}
-    let ambiguous=best.ambiguous||(best.index!=0xffffffffu&&r.identity.y!=best.primitive&&
-      (abs(plane-best.t)>epsilon||dot(ng,best.normal)<0.9995||r.identity.z!=best.material));
-    if distanceSq<best.score{best=WsChoice(ix,r.identity.y,r.identity.z,ng,plane,projected,distanceSq,ambiguous);}else{best.ambiguous=ambiguous;}
-   }else{_=ws_consider(ix,r,coord,worldPos,direction,true,vec2f(0.0),epsilon,false,&memo,&best);}
+   let ng=r.geometric.xyz;
+   if useNormal&&select(dot(ng,normal),abs(dot(ng,normal)),facingUncertain)<0.998{continue;}
+   let plane=dot(ng,r.positionSupport.xyz-worldPos);
+   if abs(plane)>epsilon||dot(ng,direction)>=-1e-5{continue;}
+   if have&&(r.identity.z!=material||dot(ng,anchor)<0.9995||abs(plane-anchorPlane)>max(1e-6,epsilon*0.25)){continue;}
+   if !useNormal{
+    let ti=world_surface_index[6]+ix*9u;
+    if ti+8u>=arrayLength(&world_surface_index)||!ws_inside_triangle(coord.local+coord.inverse*ng*plane,ws_read3(ti),ws_read3(ti+3u),ws_read3(ti+6u),false){continue;}
+   }
+   let delta=worldPos+ng*plane-r.positionSupport.xyz;let distanceSq=dot(delta,delta);
+   if distanceSq>r.positionSupport.w*r.positionSupport.w*1.0201{continue;}
+   if !have{anchor=ng;anchorPlane=plane;material=r.identity.z;have=true;}
+   let integerWeight=u32(round(weight*16383.0));
+   if integerWeight==0u{continue;}
+   words[u32(oy*2+ox)]=(ix+1u)|(integerWeight<<18u);
+   sum+=weight;closest=min(closest,distanceSq);
   }}
+  if sum>(*best).weight+1e-5||(abs(sum-(*best).weight)<=1e-5&&closest<(*best).distanceSq){
+   *best=WsGatherChoice(words,sum,closest);
+  }
  }
- return ws_result(best);
+}
+fn ws_gather(ordinal:u32,worldPos:vec3f,direction:vec3f,normalHint:vec3f,hasNormal:bool,descriptor:u32)->vec4u{
+ var best=WsGatherChoice(vec4u(0u),0.0,3.402823466e38);
+ if !ws_usable(ordinal,worldPos,direction){return best.words;}
+ let coord=ws_coordinates(ordinal,worldPos,direction);if !ws_finite(coord.local){return best.words;}
+ let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
+ let useNormal=hasNormal&&ws_finite(normalHint)&&abs(dot(normalHint,normalHint)-1.0)<0.02;
+ let normal=select(normalHint,-normalHint,dot(normalHint,direction)>0.0);
+ let facingUncertain=abs(dot(normal,direction))<0.035;
+ var localNormal=vec3f(0.0);var upperError=vec3f(0.0);var facingLower=0.0;
+ if useNormal{
+  let model=ws_linear(world_surface_index[7]+ordinal*24u);
+  localNormal=transpose(model)*normal;
+  upperError=0.035*vec3f(length(model[0]),length(model[1]),length(model[2]));
+  facingLower=0.25*max(0.0,length(localNormal)-length(upperError));
+ }
+ let range=ws_ordinal_range(ordinal);let task=ws_find_descriptor(range,descriptor);
+ if task!=0xffffffffu{
+  ws_choose_task(task,ordinal,worldPos,direction,coord,normal,useNormal,facingUncertain,localNormal,upperError,facingLower,epsilon,&best);
+  if best.weight>0.0{return best.words;}
+ }
+ // Unknown/coarse raster or exact hit without a supported descriptor: conservative local BVH.
+ let margin=vec3f(length(transpose(coord.inverse)[0]),length(transpose(coord.inverse)[1]),length(transpose(coord.inverse)[2]))*epsilon*1.732051;
+ var node=range.z;
+ while node<range.w{
+  let at=world_surface_index[10]+node*8u;
+  if !ws_node_intersects(node,coord.local-margin,coord.local+margin){node=world_surface_index[at+3u];continue;}
+  let leaf=world_surface_index[at+7u];node++;
+  if leaf!=0u&&leaf-1u!=task{ws_choose_task(leaf-1u,ordinal,worldPos,direction,coord,normal,useNormal,facingUncertain,localNormal,upperError,facingLower,epsilon,&best);}
+ }
+ return best.words;
+}
+fn ws_gather_best(words:vec4u)->WorldSurfaceLookup{
+ var word=0u;
+ for(var i=0u;i<4u;i++){if (words[i]>>18u)>(word>>18u){word=words[i];}}
+ let index=word&0x3ffffu;
+ if index==0u{return WorldSurfaceLookup(0xffffffffu,0u);}
+ return WorldSurfaceLookup(index-1u,1u);
 }
 // Distance-locator uncertainty is a geometric interval, not the bandwidth
 // of the low-frequency source representation. Trace the entire projected
@@ -201,8 +252,17 @@ fn ws_sdf(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f,range:vec2f,b
  let count=min(world_surface_index[2],arrayLength(&world_surfaces));
  let mapBase=world_surface_index[5]+select(0u,world_surface_index[0],blocker&&geometryOnly);
  let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
+ let domain=ws_ordinal_range(ordinal);
+ let pa=coord.local+coord.ray*interval.x;let pb=coord.local+coord.ray*interval.y;
+ let margin=vec3f(length(transpose(coord.inverse)[0]),length(transpose(coord.inverse)[1]),length(transpose(coord.inverse)[2]))*epsilon*1.732051;
+ var node=domain.z;
+ while node<domain.w{
+  let na=world_surface_index[10]+node*8u;
+  if !ws_node_intersects(node,min(pa,pb)-margin,max(pa,pb)+margin){node=world_surface_index[na+3u];continue;}
+  let leaf=world_surface_index[na+7u];node++;
+  if leaf==0u{continue;}let task=leaf-1u;
  for(var face=0u;face<6u;face++){
-  let card=ordinal*6u+face;let axis=ws_axis(card);let at=ws_card_offset(card);
+  let card=task*6u+face;let axis=ws_axis(card);let at=ws_card_offset(card);
   if at+11u>=arrayLength(&world_surface_index)||world_surface_index[at+3u]!=1u{continue;}
   let dims=vec2u(world_surface_index[at+1u],world_surface_index[at+2u]);if any(dims==vec2u(0u)){continue;}
   let lo=ws_read3(at+4u);let hi=ws_read3(at+8u);let u=ws_u(axis);let v=ws_v(axis);
@@ -256,16 +316,23 @@ fn ws_sdf(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f,range:vec2f,b
    if any(base<vec2i(-1))||any(base>vec2i(dims)){break;}
   }
  }
+ }
  return ws_result(best);
 }
 fn worldSurfaceLookup(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f)->WorldSurfaceLookup{
  return ws_sdf(ordinal,worldPos,footprint,direction,vec2f(-footprint,footprint),false,false);
 }
 fn worldSurfacePrimaryLookup(ordinal:u32,worldPos:vec3f,direction:vec3f)->WorldSurfaceLookup{
- return ws_primary(ordinal,worldPos,direction,vec3f(0.0),false);
+ return ws_gather_best(ws_gather(ordinal,worldPos,direction,vec3f(0.0),false,0u));
 }
 fn worldSurfacePrimaryLookupNormal(ordinal:u32,worldPos:vec3f,direction:vec3f,worldGeomNormal:vec3f)->WorldSurfaceLookup{
- return ws_primary(ordinal,worldPos,direction,worldGeomNormal,true);
+ return ws_gather_best(ws_gather(ordinal,worldPos,direction,worldGeomNormal,true,0u));
+}
+fn worldSurfacePrimaryGatherDescriptor(ordinal:u32,worldPos:vec3f,direction:vec3f,worldGeomNormal:vec3f,descriptor:u32)->vec4u{
+ return ws_gather(ordinal,worldPos,direction,worldGeomNormal,true,descriptor);
+}
+fn worldSurfacePrimaryLookupDescriptor(ordinal:u32,worldPos:vec3f,direction:vec3f,worldGeomNormal:vec3f,descriptor:u32)->WorldSurfaceLookup{
+ return ws_gather_best(worldSurfacePrimaryGatherDescriptor(ordinal,worldPos,direction,worldGeomNormal,descriptor));
 }
 // geometryOnly is permitted only with an independently proven opaque caster
 // domain. Otherwise the ordinary Native-qualified map remains authoritative.
@@ -293,7 +360,6 @@ ${residentGeometryBanks(0,0,bankCount)}
 struct WorldSurfaceFact {hit:GiSceneHitFact,texel:vec4u}
 @group(0) @binding(11) var<storage,read_write> facts:array<WorldSurfaceFact>;
 @group(0) @binding(12) var<uniform> params:vec4u; // capacity, ordinals, tasks, map base
-@group(0) @binding(13) var<storage,read> admitted:array<u32>;
 
 const FORMAT_ADDRESS:u32=0x80000000u;
 var<private> gBank:u32;var<private> gFormat:u32;
@@ -311,12 +377,15 @@ fn ws_atomic_read3(at:u32)->vec3f{return bitcast<vec3f>(vec3u(atomicLoad(&atlas[
  if id.x>=params.x{return;}atomicStore(&depthOwner[id.x*2u],0xffffffffu);atomicStore(&depthOwner[id.x*2u+1u],0xffffffffu);
 }
 @compute @workgroup_size(64)fn cards(@builtin(global_invocation_id) id:vec3u){
- let card=id.x;let ordinal=card/6u;
- if ordinal>=params.y||ordinal>=arrayLength(&admitted)||admitted[ordinal]==0u{return;}
+ let card=id.x;let taskIndex=card/6u;
+ if taskIndex>=params.z{return;}let task=tasks[taskIndex];let ordinal=task.x;
  let transform=transforms[ordinal];
  if (transform.shardGenerationMaskFlags[3]&0x80000000u)!=0u{return;}
- let instance=instances[ordinal];let lo=instance.bounds_min.xyz;let hi=instance.bounds_max.xyz;
- if card%6u==0u{
+ let row=task.y+8u+task.z*28u;
+ let lo=bitcast<vec3f>(vec3u(dirs[row+8u],dirs[row+9u],dirs[row+10u]));
+ let hi=bitcast<vec3f>(vec3u(dirs[row+11u],dirs[row+12u],dirs[row+13u]));
+ let range=atomicLoad(&atlas[8])+ordinal*4u;
+ if card%6u==0u&&taskIndex==atomicLoad(&atlas[range]){
   let tbase=atomicLoad(&atlas[7])+ordinal*${WORLD_SURFACE_TRANSFORM_WORDS}u;
   for(var k=0u;k<12u;k++){atomicStore(&atlas[tbase+k],bitcast<u32>(transform.objectToWorld[k]));atomicStore(&atlas[tbase+12u+k],bitcast<u32>(transform.worldToObject[k]));}
  }
@@ -332,14 +401,14 @@ fn ws_atomic_read3(at:u32)->vec3f{return bitcast<vec3f>(vec3u(atomicLoad(&atlas[
  let dim=vec2u(clamp(ceil(extent*vec2f(wu,wv)/0.125),vec2f(1),vec2f(128)));
  let at=ws_card_offset(card);
  atomicStore(&atlas[at+1u],dim.x);atomicStore(&atlas[at+2u],dim.y);
- ws_write3(at+4u,lo);ws_write3(at+8u,hi);atomicStore(&atlas[at+3u],1u);
+ ws_write3(at+4u,lo);ws_write3(at+8u,hi);atomicStore(&atlas[at+3u],2u);
 }
 fn ws_scaled_card(at:u32,scale:f32)->vec2u{
  return vec2u(max(vec2f(1.0),floor(vec2f(f32(atomicLoad(&atlas[at+1u])),f32(atomicLoad(&atlas[at+2u])))*scale)));
 }
 fn ws_layout_count(scale:f32)->u32{
  var total=0u;
- for(var card=0u;card<params.y*6u;card++){
+ for(var card=0u;card<params.z*6u;card++){
   let at=ws_card_offset(card);if atomicLoad(&atlas[at+3u])!=1u{continue;}
   let size=ws_scaled_card(at,scale);let n=size.x*size.y;
   if n>params.x-total{return params.x+1u;}total+=n;
@@ -358,7 +427,7 @@ fn ws_layout_count(scale:f32)->u32{
   scale=low;
  }
  var total=0u;var shortfall=0u;
- for(var card=0u;card<params.y*6u;card++){
+ for(var card=0u;card<params.z*6u;card++){
   let at=ws_card_offset(card);if atomicLoad(&atlas[at+3u])!=1u{continue;}
   let desired=atomicLoad(&atlas[at+1u])*atomicLoad(&atlas[at+2u]);
   let size=ws_scaled_card(at,scale);let n=size.x*size.y;
@@ -374,6 +443,33 @@ fn ws_triangle_indices(bank:u32,triBase:u32,primitive:u32)->vec3u{
  let w=resident_bank_word(bank,triBase+primitive);
  let a=w&255u;let b=(w>>8u)&255u;let c=(w>>16u)&255u;let rot=(w>>24u)&3u;
  if rot==1u{return vec3u(c,a,b);}if rot==2u{return vec3u(b,c,a);}return vec3u(a,b,c);
+}
+// Clip actual triangle to cell; subpixel geometry still has a real sample.
+fn ws_cell_sample(a:vec2f,b:vec2f,c:vec2f,cell:vec2f,den:f32)->vec3f{
+ let q=cell+0.5;let center=vec2f(ws_cross2(q-a,c-a),ws_cross2(b-a,q-a))/den;
+ if all(center>=vec2f(0.0))&&center.x+center.y<=1.0{return vec3f(center,1.0);}
+ var points:array<vec2f,8>;points[0]=a;points[1]=b;points[2]=c;var count=3u;
+ for(var edge=0u;edge<4u;edge++){
+  var next:array<vec2f,8>;var n=0u;let axis=edge>>1u;let sign=select(1.0,-1.0,(edge&1u)!=0u);
+  let bound=cell[axis]+f32(edge&1u);
+  if count==0u{return vec3f(0.0);}
+  var prev=points[count-1u];var pd=sign*(prev[axis]-bound);
+  for(var i=0u;i<count;i++){
+   let now=points[i];let nd=sign*(now[axis]-bound);
+   if (pd>0.0&&nd<0.0)||(pd<0.0&&nd>0.0){next[n]=mix(prev,now,pd/(pd-nd));n++;}
+   if nd>=0.0{next[n]=now;n++;}
+   prev=now;pd=nd;
+  }
+  points=next;count=n;
+ }
+ if count<3u{return vec3f(0.0);}
+ var avg=vec2f(0.0);var area=0.0;
+ for(var i=0u;i<count;i++){avg+=points[i];area+=ws_cross2(points[i]-points[0],points[(i+1u)%count]-points[0]);}
+ if abs(area)<=1e-12{return vec3f(0.0);}
+ avg/=f32(count);let bary=vec2f(ws_cross2(avg-a,c-a),ws_cross2(b-a,avg-a))/den;
+ if any(bary<vec2f(-1e-5))||bary.x+bary.y>1.00001{return vec3f(0.0);}
+ let positive=max(bary,vec2f(0.0));
+ return vec3f(positive/max(1.0,positive.x+positive.y),1.0);
 }
 fn raster(taskIndex:u32,local:u32,phase:u32){
  if taskIndex>=params.z{return;}let task=tasks[taskIndex];if local>=task.w{return;}
@@ -401,10 +497,12 @@ fn raster(taskIndex:u32,local:u32,phase:u32){
  let ticket=taskIndex*128u+local;
  let remap=dir+dirs[at+18u]+local;if remap>=arrayLength(&dirs){return;}
  for(var face=0u;face<6u;face++){
-  let card=ordinal*6u+face;let ca=ws_card_offset(card);
-  if atomicLoad(&atlas[ca+3u])!=1u{continue;}
+  let card=taskIndex*6u+face;let ca=ws_card_offset(card);
+  if phase==3u{if atomicLoad(&atlas[ca+3u])==0u{continue;}}
+  else if atomicLoad(&atlas[ca+3u])!=1u{continue;}
   let ax=ws_axis(card);let u=ws_u(ax);let v=ws_v(ax);let sign=ws_sign(card);
   let localFacing=authored[ax]*sign;let facing=localFacing*orientation;if abs(localFacing)<0.25||(!doubleSided&&facing<=0.0){continue;}
+  if phase==3u{atomicStore(&atlas[ca+3u],1u);continue;}
   let ng=select(-worldAuthored,worldAuthored,facing>0.0);
   let dim=vec2u(atomicLoad(&atlas[ca+1u]),atomicLoad(&atlas[ca+2u]));
   let lo=ws_atomic_read3(ca+4u);let hi=ws_atomic_read3(ca+8u);
@@ -413,7 +511,7 @@ fn raster(taskIndex:u32,local:u32,phase:u32){
   let b=(vec2f(p1[u],p1[v])-vec2f(lo[u],lo[v]))*scale;
   let c2=(vec2f(p2[u],p2[v])-vec2f(lo[u],lo[v]))*scale;
   let den=ws_cross2(b-a,c2-a);if abs(den)<1e-12{continue;}
-  let fmin=max(vec2f(0),ceil(min(a,min(b,c2))-0.5));let fmax=min(vec2f(dim)-1.0,floor(max(a,max(b,c2))-0.5));
+  let fmin=max(vec2f(0),floor(min(a,min(b,c2))));let fmax=min(vec2f(dim)-1.0,floor(max(a,max(b,c2))));
   if any(fmax<fmin){continue;}
   let mn=vec2u(fmin);let mx=vec2u(fmax);
   let localDu1=p1[u]-p0[u];let localDv1=p1[v]-p0[v];let localDu2=p2[u]-p0[u];let localDv2=p2[v]-p0[v];
@@ -421,12 +519,14 @@ fn raster(taskIndex:u32,local:u32,phase:u32){
   if abs(localDen)<1e-12{continue;}
   let du=((w1-w0)*localDv2-(w2-w0)*localDv1)/localDen;
   let dv=((w2-w0)*localDu1-(w1-w0)*localDu2)/localDen;
-  let radius=0.5*(length(du)*span.x/f32(dim.x)+length(dv)*span.y/f32(dim.y));
-  if !(radius>0.0&&radius<4.0){continue;}
+  let cellU=length(du)*span.x/f32(dim.x);let cellV=length(dv)*span.y/f32(dim.y);
   let depthSpan=max(hi[ax]-lo[ax],1e-6);
   for(var y=mn.y;y<=mx.y;y++){for(var x=mn.x;x<=mx.x;x++){
-   let q=vec2f(f32(x)+0.5,f32(y)+0.5);let bary=vec2f(ws_cross2(q-a,c2-a),ws_cross2(b-a,q-a))/den;
-   if any(bary<vec2f(0.0))||bary.x+bary.y>1.0{continue;}
+   let cell=vec2f(f32(x),f32(y));let sample=ws_cell_sample(a,b,c2,cell,den);if sample.z==0.0{continue;}
+   let bary=sample.xy;let sampleUV=a+(b-a)*bary.x+(c2-a)*bary.y-cell;
+   let distanceToEdge=max(sampleUV,1.0-sampleUV);
+   let radius=cellU*distanceToEdge.x+cellV*distanceToEdge.y;
+   if !(radius>0.0&&radius<4.0){continue;}
    let p=p0+(p1-p0)*bary.x+(p2-p0)*bary.y;
    let depth=clamp(select(p[ax]-lo[ax],hi[ax]-p[ax],sign>0.0)/depthSpan,0.0,1.0);
    let key=bitcast<u32>(depth);let texel=atomicLoad(&atlas[ca])+y*dim.x+x;
@@ -448,6 +548,7 @@ fn raster(taskIndex:u32,local:u32,phase:u32){
   }}
  }
 }
+@compute @workgroup_size(128)fn mark(@builtin(workgroup_id) gid:vec3u,@builtin(num_workgroups) wg:vec3u,@builtin(local_invocation_index) lid:u32){raster(gid.y*wg.x+gid.x,lid,3u);}
 @compute @workgroup_size(128)fn depth(@builtin(workgroup_id) gid:vec3u,@builtin(num_workgroups) wg:vec3u,@builtin(local_invocation_index) lid:u32){raster(gid.y*wg.x+gid.x,lid,0u);}
 @compute @workgroup_size(128)fn winner(@builtin(workgroup_id) gid:vec3u,@builtin(num_workgroups) wg:vec3u,@builtin(local_invocation_index) lid:u32){raster(gid.y*wg.x+gid.x,lid,1u);}
 @compute @workgroup_size(128)fn capture(@builtin(workgroup_id) gid:vec3u,@builtin(num_workgroups) wg:vec3u,@builtin(local_invocation_index) lid:u32){raster(gid.y*wg.x+gid.x,lid,2u);}
@@ -549,7 +650,7 @@ fn ws_move_valid(ordinal:u32)->bool{
  return abs(determinant(old))>0.0&&error<=0.0002&&abs(determinant(delta)-1.0)<=0.0002;
 }
 @compute @workgroup_size(64)fn move_cards(@builtin(workgroup_id) g:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
- let ci=g.y*groups.x+g.x;let i=ci/6u;if i>=p.x{return;}let ordinal=moved[i];let card=ordinal*6u+ci%6u;let ca=ws_card_offset(card);
+ let ci=g.y*groups.x+g.x;let i=ci/6u;if i>=p.x{return;}let task=moved[i];let ordinal=atlas[atlas[9]+task*2u+1u];let card=task*6u+ci%6u;let ca=ws_card_offset(card);
  if atlas[ca+3u]!=1u{return;}
  // This card's own mapped texels, not every other scene source. Each captured
  // source belongs to precisely one card so these writes do not overlap.
@@ -576,7 +677,8 @@ fn ws_move_valid(ordinal:u32)->bool{
  }
 }
 @compute @workgroup_size(64)fn move_transforms(@builtin(global_invocation_id) id:vec3u){
- if id.x>=p.x{return;}let ordinal=moved[id.x];if !ws_move_valid(ordinal){for(var face=0u;face<6u;face++){atlas[ws_card_offset(ordinal*6u+face)+3u]=0u;}return;}
+ if id.x>=p.x{return;}let ordinal=moved[id.x];if !ws_move_valid(ordinal){let range=atlas[8]+ordinal*4u;let begin=atlas[range];let count=atlas[range+1u];
+  for(var task=begin;task<begin+count;task++){for(var face=0u;face<6u;face++){atlas[ws_card_offset(task*6u+face)+3u]=0u;}}return;}
  let tr=transforms[ordinal];let at=atlas[7]+ordinal*${WORLD_SURFACE_TRANSFORM_WORDS}u;
  for(var k=0u;k<12u;k++){atlas[at+k]=bitcast<u32>(tr.objectToWorld[k]);atlas[at+12u+k]=bitcast<u32>(tr.worldToObject[k]);}
 }

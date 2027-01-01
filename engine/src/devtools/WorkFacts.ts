@@ -80,9 +80,10 @@ const FACTS = [
     "Complete IBL publication staged; effective only on submit",
   ],
   ["transport.worldPreparationOnly","WorldSceneQuery","count","Number of observations held only for their actual scene preparation"],
-  ["transport.incidentAllocatedDirections","IncidentTransport","count","Allocated directional arena capacity, not actual active rays"],
-  ["transport.incidentPreviousRequestedRepresentatives","IncidentTransport","count","Most recent fenced GPU geometry representative demand, not the currently measured frame"],
-  ["transport.incidentPreviousOverflowPixels","IncidentTransport","count","Most recent fenced actual receiver pixels without admitted representative storage"],
+  ["transport.sourceCapacity","WorldSourceLighting","count","Allocated physical world source records, not actual represented surfaces"],
+  ["transport.sourcePhaseCapacity","WorldSourceLighting","count","Actual deterministic per-submitted-update source domain upper bound, not measured active rays"],
+  ["transport.sourceAtlasBytes","WorldSurfaceAtlas","bytes","Current accounted source chart resources"],
+  ["transport.sourceLightingBytes","WorldSourceLighting","bytes","Current accounted compact source lighting and directional field resources"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];
