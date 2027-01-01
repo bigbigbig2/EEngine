@@ -1,7 +1,7 @@
 import {
   WRF_COMMON_WGSL, WRF_ACTIVE_FACE_WGSL, WRF_TOTAL_VOXELS, WRF_TOTAL_FACES, WRF_MAX_ACTIVE_FACES,
   WRF_OCC_ARENA_WORDS, WRF_TOTAL_MASK, WRF_TOTAL_COARSE_WORDS, WRF_ACTIVE_DENSE_FLAG,
-  wrfBuildMipsAndCompactWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl, wrfPropagateBounceWgsl,
+  wrfBuildMipsAndCompactWgsl, wrfClearRegionWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl, wrfPropagateBounceWgsl,
 } from "../../.test-dist/shaders/gi/world_radiance_field.js";
 import {
   GI_LIGHT_GRID_DIM, GI_LIGHT_GRID_K_LIGHT, GI_LIGHT_GRID_GLOBAL_MAX, GI_LIGHT_GRID_COUNTS_OFFSET,
@@ -142,6 +142,33 @@ ${wrfDdaHelpersWgsl("wrf_occ",null)}
     const ray=await words(rayOut,4), t=new Float32Array(ray.buffer)[1];
     check(ray[0]===1 && Math.abs(t-49.9)<0.01 && ray[2]===0,"DDA remote blocker or finite interval incorrect: "+ray+" t="+t);
 
+    // Execute the local clear production kernel with an independently enumerated box.
+    // No neighboring field (including face radiance) may be overwritten.
+    const vCount=256, fCount=vCount*6;
+    const localOcc=make(vCount*4), localEm=make(vCount*4);
+    const localAlb=make(fCount*4), localDir=make(fCount*4), localTotal=make(fCount*4);
+    const sentinel=0xdeadbeef;
+    for (const [b,n] of [[localOcc,vCount],[localEm,vCount],[localAlb,fCount],[localDir,fCount],[localTotal,fCount]]) {
+      put(b,new Uint32Array(n).fill(sentinel));
+    }
+    const clearParams = new Uint32Array(40);
+    clearParams.set([3,1,0],33);
+    clearParams.set([7,4,1,1],36);
+    const cp=make(160,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+    put(cp,clearParams);
+    const clearP=await pipeline(device.createShaderModule({code:wrfClearRegionWgsl()}),"wrf_clear_region");
+    await compute(clearP,group(clearP,[cp,localOcc,localAlb,localEm,localDir,localTotal]),1);
+    let checkedWords=0;
+    for (const [b,n,stride] of [[localOcc,vCount,1],[localEm,vCount,1],[localAlb,fCount,6],[localDir,fCount,6],[localTotal,fCount,6]]) {
+      const results=await words(b,n);
+      for(let k=0;k<n;k++) {
+        const v=Math.floor(k/stride), x=v%64, y=Math.floor(v/64);
+        const inside=x>=3&&x<7&&y>=1&&y<4;
+        check(results[k]===(inside?0:sentinel),"dirty-region reset touched wrong word "+k);
+        checkedWords++;
+      }
+    }
+
     // Execute the actual direct shader with 70 global sources + 40 local sources.
     // Both mandatory tail lists must contribute; CPU independent light integral is analytic.
     const lights=[];
@@ -174,7 +201,7 @@ ${wrfDdaHelpersWgsl("wrf_occ",null)}
     const rebased=closeRgb(totalWord,expected+1,"previous indirect retained");
     // Compile snapshot propagation's real production shader for both environment variants.
     await Promise.all(["atlas","phys-fallback"].map(mode=>pipeline(device.createShaderModule({code:wrfPropagateBounceWgsl(mode)}),"wrf_propagate_bounce")));
-    return { domains, longDda:{hit:true,t,shortIntervalMiss:true}, lightGrid:{count:lights.length,globalTail:built.globalTailCount,pageOverflow:built.pageOverflows,expected,directRgb,rebased}, propagationShadersCompiled:2 };
+    return { dirtyRegion: { clearedVoxels: 12, checkedWords, outsidePreserved: true }, domains, longDda:{hit:true,t,shortIntervalMiss:true}, lightGrid:{count:lights.length,globalTail:built.globalTailCount,pageOverflow:built.pageOverflows,expected,directRgb,rebased}, propagationShadersCompiled:2 };
   } finally {
     for(const b of buffers) b.destroy();
     for(const t of textures) t.destroy();

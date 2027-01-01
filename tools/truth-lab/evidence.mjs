@@ -53,6 +53,8 @@ export async function runtimeEvidence(session) {
       const r = globalThis.__EENGINE_ECP__?.renderer;
       if (!r) throw new Error("renderer missing");
       const camera = globalThis.__EENGINE_ECP__?.camera;
+      const scene = globalThis.__EENGINE_ECP__?.scene;
+      const mem = r.memoryEvidence?.();
       return {
         frame: r.frame_count,
         adapter: r.adapter_info,
@@ -63,6 +65,8 @@ export async function runtimeEvidence(session) {
         resolution: r.resolutionEvidence?.() ?? null,
         deviceLost: r.deviceLost,
         giSettings: r.globalIlluminationSettings,
+        giEvidence: r.globalIlluminationEvidence?.(scene) ?? null,
+        resourceAccounting: mem ? { allocatedBytes: mem.allocatedBytes, transientPoolBytes: mem.transientPoolBytes, retiringBytes: mem.retiringBytes, vramGovernor: mem.vramGovernor } : null,
         reflectionSettings: r.screenSpaceReflectionsSettings,
         camera: camera ? {
           position: [camera.position.x, camera.position.y, camera.position.z],

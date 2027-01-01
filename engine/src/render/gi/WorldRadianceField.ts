@@ -25,6 +25,7 @@ import {
   WRF_TOTAL_VOXELS,
   WRF_VOXEL_SIZES,
   wrfBuildMipsAndCompactWgsl,
+  wrfClearRegionWgsl,
   wrfInjectDirectWgsl,
   wrfInjectGbufWgsl,
   wrfPropagateBounceWgsl,
@@ -68,6 +69,39 @@ export interface WrfStepInput {
   };
 }
 
+export interface WrfRegion {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+}
+const WRF_FULL_REGION: WrfRegion = { min: [0, 0, 0], max: [WRF_DIM_X, WRF_DIM_Y, WRF_DIM_Z] };
+
+/** Union of the actual old/new geometry boxes clipped to this cascade.
+ * Two voxels cover the conservative stamp neighborhood; not the light influence radius.
+ * Missing/invalid bounds trigger full refresh, never an invisible drop.
+ */
+export function wrfDirtyRegion(
+  origin: readonly [number, number, number], voxelSize: number,
+  bounds: readonly Pick<GiDirtyBox, "min" | "max">[]
+): WrfRegion | null {
+  if (!bounds.length || !origin.every(Number.isFinite)) return WRF_FULL_REGION;
+  const dim = WRF_FULL_REGION.max;
+  const lo: [number, number, number] = [...dim];
+  const hi: [number, number, number] = [0, 0, 0];
+  for (const box of bounds) {
+    if (!box.min.every(Number.isFinite) || !box.max.every(Number.isFinite) ||
+      box.min.some((v, i) => v > box.max[i]!)) return WRF_FULL_REGION;
+    const min = [0, 1, 2].map(i => Math.max(0, Math.floor(box.min[i]! / voxelSize - origin[i]!) - 2));
+    const max = [0, 1, 2].map(i => Math.min(dim[i]!, Math.floor(box.max[i]! / voxelSize - origin[i]!) + 3));
+    if (min.some((v, i) => v >= max[i]!)) continue;
+    for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i]!, min[i]!); hi[i] = Math.max(hi[i]!, max[i]!); }
+  }
+  return lo.some((v, i) => v >= hi[i]!) ? null : { min: lo, max: hi };
+}
+export function wrfRegionWork(region: WrfRegion): { voxels: number; rays: number } {
+  const [x, y, z] = region.max.map((v, i) => v - region.min[i]!);
+  return { voxels: x!*y!*z!, rays: 2*(x!*y!+y!*z!+x!*z!) };
+}
+
 export interface WrfReadResources {
   readonly params: GPUBuffer;
   readonly occArena: GPUBuffer;
@@ -76,6 +110,8 @@ export interface WrfReadResources {
 }
 
 interface WrfSharedPipelines {
+  readonly clearRegion: GPUComputePipeline;
+  readonly clearRegionG0: GPUBindGroupLayout;
   readonly shiftCascade: GPUComputePipeline;
   readonly shiftCascadeG0: GPUBindGroupLayout;
   readonly voxelize: GPUComputePipeline;
@@ -118,6 +154,7 @@ function compileSharedPipelines(
   let pending = sharedPipelinesCache.get(device);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
+    const clearMod = lazyPipelineShaderModule(device, () => ({ label: "WRF/clear-region", code: wrfClearRegionWgsl() }));
     const shiftMod = lazyPipelineShaderModule(device, () => ({
       label: "WRF/shift-cascade",
       code: wrfShiftCascadeWgsl(),
@@ -167,6 +204,7 @@ function compileSharedPipelines(
         priority
       );
     pending = Promise.all([
+      run("WRF/clearRegion", clearMod, "wrf_clear_region"),
       run("WRF/shiftCascade", shiftMod, "wrf_shift_cascade"),
       run("WRF/voxelize", voxMod, "wrf_voxelize"),
       run("WRF/buildMip1", mipMod, "wrf_build_mip1", mipCompactLayout),
@@ -175,7 +213,9 @@ function compileSharedPipelines(
       run("WRF/finalizeArgs", mipMod, "wrf_finalize_active_args", mipCompactLayout),
       run("WRF/injectGbuf", gbufMod, "wrf_inject_gbuf"),
       run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
-    ]).then(([shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
+    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
+      clearRegion,
+      clearRegionG0: clearRegion.getBindGroupLayout(0),
       shiftCascade,
       shiftCascadeG0: shiftCascade.getBindGroupLayout(0),
       voxelize,
@@ -325,6 +365,7 @@ export class WorldRadianceField {
   private voxelizedOnce = false;
   private bootstrapped = false;
   private stepsCount = 0;
+  private lastGeometryRefresh = { fullCascades: 0, partialCascades: 0, voxels: 0, rayColumns: 0 };
   private stopped = false;
 
   private constructor(
@@ -456,6 +497,8 @@ export class WorldRadianceField {
     return !this.stopped && this.shared !== null;
   }
 
+  get geometryRefreshEvidence() { return { ...this.lastGeometryRefresh }; }
+
   get hasPublishedField(): boolean {
     return this.ready && this.voxelizedOnce && this.bootstrapped;
   }
@@ -484,38 +527,6 @@ export class WorldRadianceField {
     };
   }
 
-  private intersectsCascade(cascade: number, boxes: readonly GiDirtyBox[]): boolean {
-    if (!this.voxelizedOnce) {
-      return true;
-    }
-    const orig = this.cascadeOriginVoxel[cascade]!;
-    if (!Number.isFinite(orig[0])) {
-      return true;
-    }
-    const s = WRF_VOXEL_SIZES[cascade]!;
-    const margin = 2 * s;
-    const cMinX = orig[0] * s - margin;
-    const cMinY = orig[1] * s - margin;
-    const cMinZ = orig[2] * s - margin;
-    const cMaxX = (orig[0] + WRF_DIM_X) * s + margin;
-    const cMaxY = (orig[1] + WRF_DIM_Y) * s + margin;
-    const cMaxZ = (orig[2] + WRF_DIM_Z) * s + margin;
-    for (let i = 0; i < boxes.length; i++) {
-      const b = boxes[i]!;
-      if (
-        b.max[0] >= cMinX &&
-        b.min[0] <= cMaxX &&
-        b.max[1] >= cMinY &&
-        b.min[1] <= cMaxY &&
-        b.max[2] >= cMinZ &&
-        b.min[2] <= cMaxZ
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   requestFullReset(): void {
     this.voxelizedOnce = false;
     this.bootstrapped = false;
@@ -533,7 +544,8 @@ export class WorldRadianceField {
     bouncePassIdx: number,
     activeCascade: number,
     fullUpdate: boolean,
-    shiftInfo?: readonly [number, number, number, number]
+    shiftInfo?: readonly [number, number, number, number],
+    region?: WrfRegion
   ): void {
     this.paramsF32.fill(0);
     for (let c = 0; c < WRF_CASCADES; c++) {
@@ -578,6 +590,11 @@ export class WorldRadianceField {
       this.paramsU32[35] = (shiftInfo[3] | 0) >>> 0;
     }
 
+    if (region !== undefined) {
+      this.paramsU32.set(region.min, 33);
+      this.paramsU32.set(region.max, 36);
+      this.paramsU32[39] = 1;
+    }
     command.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, WRF_PARAMS_BYTES);
   }
 
@@ -622,6 +639,8 @@ export class WorldRadianceField {
       readonly dx: number;
       readonly dy: number;
       readonly dz: number;
+      readonly region: WrfRegion;
+      readonly partial: boolean;
     }> = [];
     for (let c = 0; c < WRF_CASCADES; c++) {
       const s = WRF_VOXEL_SIZES[c]!;
@@ -647,8 +666,9 @@ export class WorldRadianceField {
           Math.abs(cy - curCenterY) > deadband ||
           Math.abs(cz - curCenterZ) > deadband;
       }
-      const geometryDirty = input.dirtyGeometryBounds !== undefined &&
-        (input.dirtyGeometryBounds.length === 0 || this.intersectsCascade(c, input.dirtyGeometryBounds));
+      const dirtyRegion = input.dirtyGeometryBounds !== undefined
+        ? wrfDirtyRegion(prev, s, input.dirtyGeometryBounds) : null;
+      const geometryDirty = dirtyRegion !== null;
       if (needShift || geometryDirty) {
         const nx = needShift ? Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1) : prev[0];
         const ny = needShift ? Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1) : prev[1];
@@ -657,7 +677,9 @@ export class WorldRadianceField {
         const dy = hasPrev ? ny - prev[1] : 0;
         const dz = hasPrev ? nz - prev[2] : 0;
         this.cascadeOriginVoxel[c] = [nx, ny, nz];
-        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !geometryDirty, dx, dy, dz });
+        const region = needShift ? WRF_FULL_REGION : dirtyRegion!;
+        const partial = wrfRegionWork(region).voxels < WRF_CASCADE_VOXELS;
+        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !geometryDirty, dx, dy, dz, region, partial });
       }
     }
 
@@ -668,6 +690,7 @@ export class WorldRadianceField {
     }
 
     const needRevoxelize = dirtyCascades.length > 0;
+    this.lastGeometryRefresh = { fullCascades: 0, partialCascades: 0, voxels: 0, rayColumns: 0 };
     const coldBootstrap = !this.bootstrapped || input.forceBootstrap || (!this.voxelizedOnce && needRevoxelize);
     const doBootstrap = coldBootstrap || sunCsmBecameReady;
     const fullDirectBounce = doBootstrap || needRevoxelize || input.hasSceneChange === true;
@@ -720,7 +743,7 @@ export class WorldRadianceField {
       });
       const shiftBuffers = [this.totalBuf, this.directBuf, this.albedoBuf];
       for (const dirty of dirtyCascades) {
-        const { c, canShift, dx, dy, dz } = dirty;
+        const { c, canShift, dx, dy, dz, region, partial } = dirty;
         const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
         const occBytes = (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
         const emBytes = occBytes;
@@ -736,18 +759,34 @@ export class WorldRadianceField {
             shift.end();
             command.copyBufferToBuffer(this.previousTotalBuf, cFaceOff, buffer, cFaceOff, cFaceBytes);
           }
-        } else if (!canShift) {
-          for (const buffer of shiftBuffers) command.clearBuffer(buffer, cFaceOff, cFaceBytes);
         }
-        command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
-        command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
-        this.writeParams(command, input, 1.0, 0, c, true);
+        if (partial) {
+          this.writeParams(command, input, 1.0, 0, c, true, undefined, region);
+          const clear = beginNativeComputePass(command, 316, { label: `WRF/clear dirty region c${c}` });
+          clear.setPipeline(this.shared.clearRegion);
+          clear.setBindGroup(0, this.bindGroups.create(this.device, {
+            layout: this.shared.clearRegionG0,
+            entries: [this.paramsBuf, this.occArenaBuf, this.albedoBuf,
+              this.emissiveBuf, this.directBuf, this.totalBuf].map((buffer, binding) => ({ binding, resource: { buffer } })),
+          }));
+          clear.dispatchWorkgroups(Math.ceil(wrfRegionWork(region).voxels / 64));
+          clear.end();
+        } else {
+          if (!canShift) for (const buffer of shiftBuffers) command.clearBuffer(buffer, cFaceOff, cFaceBytes);
+          command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
+          command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
+        }
+        this.writeParams(command, input, 1.0, 0, c, true, undefined, partial ? region : undefined);
         const pass = beginNativeComputePass(command, 316, { label: `WRF/voxelize c${c}` });
         pass.setPipeline(voxPipeline);
         pass.setBindGroup(0, voxG0);
         pass.setBindGroup(1, voxG1);
-        pass.dispatchWorkgroups(16384 / 64);
+        const work = wrfRegionWork(region);
+        pass.dispatchWorkgroups(Math.ceil(work.rays / 64));
         pass.end();
+        this.lastGeometryRefresh[partial ? "partialCascades" : "fullCascades"]++;
+        this.lastGeometryRefresh.voxels += work.voxels;
+        this.lastGeometryRefresh.rayColumns += work.rays;
       }
 
       // Build occupancy mips + compact active voxels.

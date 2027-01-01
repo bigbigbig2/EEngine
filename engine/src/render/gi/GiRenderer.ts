@@ -777,6 +777,7 @@ export class GiRenderer {
       leaseSupport: generation?.support ?? null,
       worldEpoch: this.changeSources.sunEpoch,
       worldUpdates: this.worldField?.steps ?? 0,
+      wrfGeometryRefresh: this.worldField?.geometryRefreshEvidence ?? null,
       epochCycles: 0,
       probesPerUpdate: this.screenProbes?.ready ? this.screenProbes.probeCount : 0,
       viewSnapshot: false,

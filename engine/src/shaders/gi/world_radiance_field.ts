@@ -447,13 +447,52 @@ fn wrf_trace_dda(
 }
 
 /**
- * Pass W0: 6-axis coherent multi-hit Core8 triangle voxelizer.
- * Dispatched once per dirty cascade with 3 axis pairs x 2 directions x 2 diagonal sub-rays:
- *   - Axis 0 (±X): 32 x 64 = 2,048 columns
- *   - Axis 1 (±Y): 64 x 64 = 4,096 columns
- *   - Axis 2 (±Z): 64 x 32 = 2,048 columns
- * Total = 8,192 columns x 4 (2 dirs x 2 sub-rays) = 32,768 coherent rays per cascade.
+ * Pass W0: sample the current proxy with centered six-axis multi-hit columns.
+ * Full cascade: 16,384 rays. A dirty subregion traces only its projected columns
+ * and only the finite interval inside that region; it does not re-stamp neighbors.
  */
+// Reuse existing parameter padding for one clipped integer box (exclusive max).
+// The full-build fast domain uses the original dimensions by default.
+const WRF_REGION_WGSL = /* wgsl */ `
+fn wrf_region_min() -> vec3u {
+  return select(vec3u(0u), wrf_params.pad0.yzw, wrf_params.pad1.w != 0u);
+}
+fn wrf_region_max() -> vec3u {
+  return select(vec3u(WRF_DIM_X, WRF_DIM_Y, WRF_DIM_Z), wrf_params.pad1.xyz, wrf_params.pad1.w != 0u);
+}
+`;
+
+/** Reset every field whose ownership changes in one local geometry refresh. */
+export function wrfClearRegionWgsl(): string {
+  return /* wgsl */ `
+${WRF_COMMON_WGSL}
+@group(0) @binding(0) var<uniform> wrf_params: WrfParams;
+@group(0) @binding(1) var<storage, read_write> occ: array<u32>;
+@group(0) @binding(2) var<storage, read_write> albedo: array<u32>;
+@group(0) @binding(3) var<storage, read_write> emission: array<u32>;
+@group(0) @binding(4) var<storage, read_write> direct: array<u32>;
+@group(0) @binding(5) var<storage, read_write> total: array<u32>;
+${WRF_REGION_WGSL}
+@compute @workgroup_size(64)
+fn wrf_clear_region(@builtin(global_invocation_id) gid: vec3u) {
+  let lo = wrf_region_min();
+  let n = wrf_region_max() - lo;
+  let i = gid.x;
+  if (i >= n.x * n.y * n.z) { return; }
+  let xyz = lo + vec3u(i % n.x, (i / n.x) % n.y, i / (n.x * n.y));
+  let v = wrf_voxel_index(wrf_params.ctrl.z, xyz.x, xyz.y, xyz.z);
+  occ[v] = 0u;
+  emission[v] = 0u;
+  for (var f = 0u; f < 6u; f++) {
+    let j = v * 6u + f;
+    albedo[j] = 0u;
+    direct[j] = 0u;
+    total[j] = 0u;
+  }
+}
+`;
+}
+
 export function wrfVoxelizeWgsl(withWpo = false): string {
   return /* wgsl */ `
 ${WRF_COMMON_WGSL}
@@ -465,6 +504,7 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1
 @group(0) @binding(3) var<storage, read_write> wrf_emissive: array<u32>;
 
 ${WRF_CASCADE_INFO_WGSL}
+${WRF_REGION_WGSL}
 
 fn wrf_stamp_hit(c: u32, pHit: vec3f, nOut: vec3f, albedo: vec3f, roughness: f32, emissive: vec3f) {
   let info = wrf_cascade_info(c);
@@ -477,7 +517,9 @@ fn wrf_stamp_hit(c: u32, pHit: vec3f, nOut: vec3f, albedo: vec3f, roughness: f32
   if (vi.x < 0 || vi.x >= i32(WRF_DIM_X) || vi.y < 0 || vi.y >= i32(WRF_DIM_Y) || vi.z < 0 || vi.z >= i32(WRF_DIM_Z)) {
     return;
   }
-  let vIdx = wrf_voxel_index(c, u32(vi.x), u32(vi.y), u32(vi.z));
+  let coord = vec3u(vi);
+  if (any(coord < wrf_region_min()) || any(coord >= wrf_region_max())) { return; }
+  let vIdx = wrf_voxel_index(c, coord.x, coord.y, coord.z);
   // Alpha 0.25 marks untextured fallback albedo from voxelizer; wrf_inject_gbuf writes alpha 1.0 (255u).
   // Preserve already-stamped textured albedos across world-aligned cascade shifts!
   let packedAlb = pack4x8unorm(vec4f(clamp(albedo, vec3f(0.0), vec3f(1.0)), 0.25));
@@ -523,51 +565,43 @@ fn wrf_voxelize(
   if (c >= WRF_CASCADES) {
     return;
   }
-  // Dispatch layout: 16,384 coherent rays per cascade (1 centered ray per voxel column x 2 directions):
-  //   [0 .. 4095]      : Axis X (2048 cols x 2 dirs)
-  //   [4096 .. 12287]  : Axis Y (4096 cols x 2 dirs)
-  //   [12288 .. 16383] : Axis Z (2048 cols x 2 dirs)
+  let extent = wrf_region_max() - wrf_region_min();
+  let axisX = 2u * extent.y * extent.z;
+  let axisY = 2u * extent.x * extent.z;
+  let axisZ = 2u * extent.x * extent.y;
   let tid = gid.x;
-  if (tid >= 16384u) {
-    return;
-  }
+  if (tid >= axisX + axisY + axisZ) { return; }
   let info = wrf_cascade_info(c);
   let s = info.w;
-  let boxMin = info.xyz;
-  let boxSize = vec3f(f32(WRF_DIM_X), f32(WRF_DIM_Y), f32(WRF_DIM_Z)) * s;
+  let boxMin = info.xyz + vec3f(wrf_region_min()) * s;
+  let boxSize = vec3f(extent) * s;
 
   var ro = vec3f(0.0);
   var rd = vec3f(0.0);
   var tMax = 0.0;
-  if (tid < 4096u) {
+  if (tid < axisX) {
     let neg = tid & 1u;
     let col = tid >> 1u;
-    let vy = col & 31u;
-    let vz = col >> 5u;
-    let y = boxMin.y + (f32(vy) + 0.5) * s;
-    let z = boxMin.z + (f32(vz) + 0.5) * s;
+    let y = boxMin.y + (f32(col % extent.y) + 0.5) * s;
+    let z = boxMin.z + (f32(col / extent.y) + 0.5) * s;
     ro = vec3f(select(boxMin.x - 0.05 * s, boxMin.x + boxSize.x + 0.05 * s, neg != 0u), y, z);
     rd = vec3f(select(1.0, -1.0, neg != 0u), 0.0, 0.0);
     tMax = boxSize.x + 0.10 * s;
-  } else if (tid < 12288u) {
-    let local = tid - 4096u;
+  } else if (tid < axisX + axisY) {
+    let local = tid - axisX;
     let neg = local & 1u;
     let col = local >> 1u;
-    let vx = col & 63u;
-    let vz = col >> 6u;
-    let x = boxMin.x + (f32(vx) + 0.5) * s;
-    let z = boxMin.z + (f32(vz) + 0.5) * s;
+    let x = boxMin.x + (f32(col % extent.x) + 0.5) * s;
+    let z = boxMin.z + (f32(col / extent.x) + 0.5) * s;
     ro = vec3f(x, select(boxMin.y - 0.05 * s, boxMin.y + boxSize.y + 0.05 * s, neg != 0u), z);
     rd = vec3f(0.0, select(1.0, -1.0, neg != 0u), 0.0);
     tMax = boxSize.y + 0.10 * s;
   } else {
-    let local = tid - 12288u;
+    let local = tid - axisX - axisY;
     let neg = local & 1u;
     let col = local >> 1u;
-    let vx = col & 63u;
-    let vy = col >> 6u;
-    let x = boxMin.x + (f32(vx) + 0.5) * s;
-    let y = boxMin.y + (f32(vy) + 0.5) * s;
+    let x = boxMin.x + (f32(col % extent.x) + 0.5) * s;
+    let y = boxMin.y + (f32(col / extent.x) + 0.5) * s;
     ro = vec3f(x, y, select(boxMin.z - 0.05 * s, boxMin.z + boxSize.z + 0.05 * s, neg != 0u));
     rd = vec3f(0.0, 0.0, select(1.0, -1.0, neg != 0u));
     tMax = boxSize.z + 0.10 * s;
