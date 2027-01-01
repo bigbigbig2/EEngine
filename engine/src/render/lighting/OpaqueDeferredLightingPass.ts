@@ -189,6 +189,21 @@ function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): stri
   ].join("/");
 }
 
+/** Screen-space AO remains an actual consumer only for the legacy environment,
+ * unshadowed physical-sun contact, or explicit diagnostics. The physical
+ * incident product already owns directional visibility; Native material
+ * micro-occlusion is independently evaluated by the shading kernel. */
+function environmentAo(
+  profile: OpaqueDeferredLightingDescriptorProfile,
+  incident: boolean,
+  sunShadows: boolean,
+  debugView: boolean,
+  lightingTerms: boolean
+): OpaqueDeferredLightingDescriptorProfile["ambientOcclusion"] {
+  return !incident || (profile.physicalSun && !sunShadows) || debugView || lightingTerms
+    ? profile.ambientOcclusion : "off";
+}
+
 function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
@@ -492,11 +507,18 @@ export class OpaqueDeferredLightingPass {
     }
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
+      ambientOcclusion: environmentAo(profile, profile.incidentTransport === true,
+        profile.physicalSun && profile.sunShadows === true, profile.debugView === true,
+        profile.lightingTerms === true && profile.debugView !== true),
+      // Do not change the independent aerial/fog routing just because the
+      // environment no longer consumes screen AO.
+      inlineAerial: profile.inlineAerial === true && profile.ambientOcclusion === "off",
+      inlineAnalyticFog: profile.inlineAnalyticFog === true && profile.ambientOcclusion === "off",
       hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures,
       hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
-    if (profile.ambientOcclusion !== "off") {
+    if (primaryEnvProfile.ambientOcclusion !== "off") {
       const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
       const vbaoProfile =
         demand?.aoMode !== undefined
@@ -2567,19 +2589,19 @@ export class OpaqueDeferredLightingPass {
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const hasSlab2 = debugView || (frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true);
     const hasThinFilm = debugView || (frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true);
-    const vbaoConsumedByEnv = frame.profile.ambientOcclusion !== "off";
-    const effectiveAo = frame.profile.ambientOcclusion;
+    const effectiveAo = environmentAo(frame.profile, frame.incidentSamples !== undefined,
+      effectiveSunShadows, debugView, lightingTerms);
     const wantInlineAerial =
       frame.profile.physicalSun &&
       frame.inlineAerial !== undefined &&
-      effectiveAo === "off" &&
+      frame.profile.ambientOcclusion === "off" &&
       !clouds &&
       !debugView &&
       !lightingTerms;
     const wantInlineAnalyticFog =
       frame.profile.physicalSun &&
       frame.inlineFog !== undefined &&
-      effectiveAo === "off" &&
+      frame.profile.ambientOcclusion === "off" &&
       !clouds &&
       !debugView &&
       !lightingTerms;
@@ -2631,20 +2653,20 @@ export class OpaqueDeferredLightingPass {
         if (this.getReadyEnvOrKickAsync(nonAerialProfile, envProfileKey(nonAerialProfile)) !== null) {
           envProfile = nonAerialProfile;
         } else {
-          if (frame.profile.ambientOcclusion === "off") {
+          if (effectiveAo === "off") {
             this.destroyVbaoHalfResources();
           }
           return null;
         }
       } else {
-        if (frame.profile.ambientOcclusion === "off") {
+        if (effectiveAo === "off") {
           this.destroyVbaoHalfResources();
         }
         return null;
       }
     }
     const hasAo = envProfile.ambientOcclusion !== "off";
-    if (frame.profile.ambientOcclusion === "off") {
+    if (!hasAo) {
       this.destroyVbaoHalfResources();
     }
     if (frame.incidentSamples?.opticalMap && !frame.incidentSamples.received) {
@@ -2732,9 +2754,7 @@ export class OpaqueDeferredLightingPass {
       const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
       const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
       const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
-      const compiledVbaoHalf = vbaoConsumedByEnv
-        ? this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao)
-        : null;
+      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao);
       if (compiledVbaoHalf !== null) {
         const vbaoInput: InlineVbaoParamsInput = {
           ...(frame.vbaoParams ?? {

@@ -10,7 +10,7 @@ import { acquireIncidentTransfer } from "./IncidentTransferResource.js";
 import { WorldProbeSpatial } from "./WorldProbeSpatial.js";
 import { WORLD_PROBE_LIMIT } from "../../shaders/transport/world_probe_spatial.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
-import { WORLD_PROBE_RAY_CAPACITY,WORLD_PROBE_RECORD_BYTES,WORLD_PROBE_SELECT_WGSL,WORLD_PROBE_REQUEST_WGSL,WORLD_PROBE_DISPATCH_WGSL,WORLD_PROBE_PUBLISH_WGSL,WORLD_PROBE_VIEW_PUBLISH_WGSL } from "../../shaders/transport/incident_directional_field.js";
+import { WORLD_PROBE_RAY_CAPACITY,WORLD_PROBE_RECORD_BYTES,WORLD_PROBE_STATS_BYTES,WORLD_PROBE_SELECT_WGSL,WORLD_PROBE_REQUEST_WGSL,worldProbeDispatchWgsl,WORLD_PROBE_PUBLISH_WGSL,WORLD_PROBE_VIEW_PUBLISH_WGSL } from "../../shaders/transport/incident_directional_field.js";
 
 export interface WorldProbeLightingInput{
  readonly command:GPUCommandContext;readonly snapshot:WorldSceneQuerySnapshot;
@@ -37,22 +37,23 @@ function programs(device:GPUDevice):Promise<Programs>{
  const task=Promise.all([
   compile("World probes/actual dirty and angular variance",WORLD_PROBE_SELECT_WGSL),
   compile("World probes/actual four-ray buckets",WORLD_PROBE_REQUEST_WGSL),
-  compile("World probes/actual compact count",WORLD_PROBE_DISPATCH_WGSL),
+  compile("World probes/actual compact count",worldProbeDispatchWgsl(true)),
   compile("World probes/actual radiance and direction integration",WORLD_PROBE_PUBLISH_WGSL),
   compile("World probes/actual uncovered local integration",WORLD_PROBE_VIEW_PUBLISH_WGSL)
  ]).then(([select,request,dispatch,publish,publishView])=>({select,request,dispatch,publish,publishView}));
  programsByDevice.set(device,task);void task.catch(()=>programsByDevice.delete(device));return task;
 }
 const CAP=WORLD_PROBE_LIMIT,RAYS=WORLD_PROBE_RAY_CAPACITY;
-function bytes(slots:number):number{return CAP*(WORLD_PROBE_RECORD_BYTES+12+16)+RAYS*GI_SCENE_RAY_BYTES+(8+7*RAYS)*4+32+Math.max(16,slots*4);}
+function bytes(slots:number):number{return CAP*(WORLD_PROBE_RECORD_BYTES+WORLD_PROBE_STATS_BYTES+12+16)+RAYS*GI_SCENE_RAY_BYTES+(8+7*RAYS)*4+32+Math.max(16,slots*4);}
 class WorldProbeAllocation extends GiGpuOwner{
- readonly field:GPUBuffer;readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
+ readonly field:GPUBuffer;readonly stats:GPUBuffer;readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
  readonly priority:GPUBuffer;readonly ranges:GPUBuffer;readonly slotToOrdinal:GPUBuffer;
  constructor(device:GPUDevice,readonly slotCapacity:number,accounting?:ResourceAccounting){
   super(device,"Transport/one bounded world directional probe field",bytes(slotCapacity),accounting);
   const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
   try{
    this.field=this.allocate("actual world direction moments and stratified observations",CAP*WORLD_PROBE_RECORD_BYTES,S);
+   this.stats=this.allocate("actual projected RGB directional scheduling statistics",CAP*WORLD_PROBE_STATS_BYTES,S);
    this.rays=this.allocate("actual bounded probe angular queries",RAYS*GI_SCENE_RAY_BYTES,S);
    this.work=this.allocate("actual angular work indices and results",(8+7*RAYS)*4,S);
    this.args=this.allocate("actual compact angular count",32,S|GPUBufferUsage.INDIRECT);
@@ -130,7 +131,7 @@ export class WorldProbeTransport{
    if(this.pending||this.encoding)return false;
    const count=Math.max(maxSlot,old?.slotCapacity??0);
    const requested=bytes(count);
-   if(count*4>this.device.limits.maxStorageBufferBindingSize)return false;
+   if(count*4>this.device.limits.maxStorageBufferBindingSize||CAP*WORLD_PROBE_STATS_BYTES>this.device.limits.maxStorageBufferBindingSize)return false;
    if(this.governor&&requested>this.governor.transportAvailableBytes){
     if(old){this.release(old);this.allocation=null;this.published=null;}return false;
    }
@@ -175,13 +176,15 @@ export class WorldProbeTransport{
    pass.setPipeline(pipeline);pass.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries}));pass.dispatchWorkgroups(x);pass.end();
   };
   command.clearBuffer(a.work,0,32);
-  dispatch("actual fresh and variance classification",p.select,[b(0,params),b(1,this.states),b(2,a.field),b(3,a.work),b(4,a.priority),b(5,a.ranges)],Math.ceil(CAP/64));
+  dispatch("actual fresh and variance classification",p.select,[b(0,params),b(1,this.states),b(2,a.field),b(3,a.work),b(4,a.priority),b(5,a.ranges),b(6,a.stats)],Math.ceil(CAP/64));
   dispatch("actual bounded angular work",p.request,[b(0,params),b(1,this.states),b(2,a.field),b(3,a.work),b(4,a.priority),b(5,a.ranges),b(6,a.rays)],Math.ceil(CAP/64));
   dispatch("actual compact dispatch",p.dispatch,[b(0,a.work),b(1,a.args)],1);
   // All actual endpoints consume the previous field. Publish only after the
   // exact geometry, Native, selected visibility and terminal work is done.
   resolve({rays:a.rays,work:a.work,args:a.args,count:RAYS,field:a.field,params});
-  dispatch("actual directional radiance publication",p.publish,[b(0,params),b(1,a.ranges),b(2,a.field),b(3,a.work),b(4,a.rays)],Math.ceil(CAP/64));
+  const publish=command.beginComputePass({label:"World probes/actual compact directional radiance publication"},417);
+  publish.setPipeline(p.publish);publish.setBindGroup(0,this.device.createBindGroup({layout:p.publish.getBindGroupLayout(0),entries:[b(0,params),b(1,a.ranges),b(2,a.field),b(3,a.work),b(4,a.rays),b(5,a.stats)]}));
+  publish.dispatchWorkgroupsIndirect(a.args,16);publish.end();
   const receipt:PendingPublication={allocation:a,frame,physical,lighting,geometryRevision,casterRevision:input.physicalEpoch.casterRevision,mappingGeneration:input.textureMappingGeneration,sequence,slots:slots.slice(),command};
   this.encoding=receipt;command.observeSubmission({
    submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
