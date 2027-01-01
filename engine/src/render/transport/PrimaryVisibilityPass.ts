@@ -19,8 +19,8 @@ const programs=new WeakMap<GPUDevice,Map<string,Entry>>();
 const COMPUTE=4;
 const ALPHA_WANTED=65536;
 
-function buffer(binding:number,type:GPUBufferBindingType,hasDynamicOffset=false):GPUBindGroupLayoutEntry{
-  return {binding,visibility:COMPUTE,buffer:{type,hasDynamicOffset,...(hasDynamicOffset?{minBindingSize:16}:{})}};
+function buffer(binding:number,type:GPUBufferBindingType,hasDynamicOffset=false,minBindingSize=16):GPUBindGroupLayoutEntry{
+  return {binding,visibility:COMPUTE,buffer:{type,hasDynamicOffset,...(hasDynamicOffset?{minBindingSize}:{})}};
 }
 function layoutEntry(device:GPUDevice,key:string,entries:readonly GPUBindGroupLayoutEntry[][],source:()=>string):Entry{
   let variants=programs.get(device);
@@ -47,7 +47,7 @@ function traceEntry(device:GPUDevice,alpha:boolean,withWpo:boolean,partial:boole
     {binding:4,visibility:COMPUTE,texture:{sampleType:"uint"}},
     buffer(5,"read-only-storage")
   ];
-  if(alpha)group0.push(buffer(6,"storage"),buffer(7,"storage"),buffer(8,"uniform",true));
+  if(alpha)group0.push(buffer(6,"storage"),buffer(7,"storage"),buffer(8,"uniform",true,32));
   const read=(binding:number)=>buffer(binding,"read-only-storage");
   const group1:GPUBindGroupLayoutEntry[]=[
     read(0),buffer(1,partial?"storage":"read-only-storage"),read(2),read(3),buffer(4,"uniform"),
