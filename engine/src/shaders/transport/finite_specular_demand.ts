@@ -99,7 +99,7 @@ fn fd_cell(q:vec2u,side:u32)->u32{
 // Deterministic cell permutation independent of generated BRDF directions.
 // Missing representatives cause subdivision, never a fake supported sample.
 fn fd_rep(q:vec2u,side:u32,seed:u32)->u32 {
- let phase=fd_hash(seed^fd_cell(q,side)*0x9e3779b9u^side)%(side*side);
+ let phase=fd_hash(seed^(fd_cell(q,side)*0x9e3779b9u)^side)%(side*side);
  return fd_index((q/side)*side+vec2u(phase%side,phase/side));
 }
 fn fd_abs_finite(v:vec3f)->bool{return all(abs(v)<vec3f(3.402823466e38));}
