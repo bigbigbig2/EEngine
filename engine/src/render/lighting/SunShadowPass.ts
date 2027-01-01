@@ -16,7 +16,6 @@ import {
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
-import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import {
   packSunShadowResolveParams,
   SUN_SHADOW_FLAGS,
@@ -90,7 +89,6 @@ export interface SunShadowEncodeInputs {
   readonly contactEnabled: boolean;
   readonly contactThicknessM?: number;
   readonly transparentCasterBounds?: TransparentShadowCasterBounds | null;
-  readonly shadowQuery?: GiSceneQuery | null;
 }
 
 export class SunShadowPass {

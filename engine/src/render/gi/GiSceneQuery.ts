@@ -1028,10 +1028,12 @@ export class GiSceneQuery extends GiGpuOwner {
   // the complete continuation envelope but neither pays diagnostic per-ray counters.
   private productionIndirectTrace:TracePipelinePair|null=null;
   private productionIndirectSolidSpawnTrace:TracePipelinePair|null=null;
+  private readonly indirectSpecializationRequested=new Set<boolean>();
   private async prepareProductionIndirectTrace(base:TracePipelinePair|null,solidSpawn:boolean,priority:PipelineCompilationPriority):Promise<void>{
     const depth=giCertifiedIndirectStackDepth(this.retainedStackCertificate?.maxEntries??null,this.stackDepth,this.maxWaves,this.leafCount);
     // Explicit finite-stack and capacity controls retain full diagnostic conservation.
-    if(!base?.multiWave||this.stackOptions!==undefined)return;
+    if(!base?.multiWave||this.stackOptions!==undefined||this.indirectSpecializationRequested.has(solidSpawn))return;
+    this.indirectSpecializationRequested.add(solidSpawn);
     try{
       const bankCount=this.residentBankCount;
       const compile=this.clusterHeadersEnabled?compileCachedTracePipeline:compileUncachedTracePipeline;
@@ -1087,7 +1089,7 @@ export class GiSceneQuery extends GiGpuOwner {
     if(this.solidSpawnPending)return this.solidSpawnPending;
     const bankCount = this.leases[0]?.banks.length ?? 1;
     const task=(this.clusterHeadersEnabled?compileCachedTracePipeline(this.device,bankCount,priority,this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry,true):compileUncachedTracePipeline(this.device,bankCount,priority,this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry,true)).then(async pipe=>{
-      if(pipe!==null){if(pipe.multiWave)this.ensureMinimumMultiWave();this.solidSpawnTrace=pipe;await this.prepareProductionIndirectTrace(pipe,true,priority);}
+      if(pipe!==null){if(pipe.multiWave)this.ensureMinimumMultiWave();this.solidSpawnTrace=pipe;}
     }).finally(()=>{if(this.solidSpawnPending===task)this.solidSpawnPending=null;});
     this.solidSpawnPending=task;return task;
   }
@@ -1106,6 +1108,9 @@ export class GiSceneQuery extends GiGpuOwner {
     if(compactFacts&&!specialized)return false;
     const pair=specialized??(solidSpawn?this.solidSpawnTrace:(this.clusterHeadersEnabled?this.standaloneTraceCached:this.standaloneTraceUncached));
     if(!pair)return false;
+    if (!compactFacts && specialized === null) {
+      void this.prepareProductionIndirectTrace(pair,solidSpawn,PipelineCompilationPriority.Background);
+    }
     let layout:QueryArenaLayout|null=null;
     if(pair.multiWave){
       const reserve=alignedAllocBytes(this.maxWaves*QUERY_HEADER_BYTES);
@@ -1654,6 +1659,10 @@ export class GiSceneQuery extends GiGpuOwner {
     needStandaloneTrace = true,
     stackOptions?: GiSceneQueryStackOptions
   ): Promise<GiSceneQuery> {
+    // Never truncate source ordinals when sizing the TLAS. Until a larger
+    // acceleration structure is implemented, this owner is unavailable
+    // above the real instance limit rather than publishing false misses.
+    if (source.count > GI_SCENE_INSTANCE_LIMIT) throw new RangeError("World query exceeds exact TLAS instance capacity");
     const banks = leases[0]?.banks;
     const bankCount = banks?.length ?? 0;
     // A retained geometry generation may still serve inline consumers on a
@@ -1743,8 +1752,6 @@ export class GiSceneQuery extends GiGpuOwner {
       wpoPlan,
       membershipKey
     );
-    const base=query.clusterHeadersEnabled?query.standaloneTraceCached:query.standaloneTraceUncached;
-    await query.prepareProductionIndirectTrace(base,false,PipelineCompilationPriority.Normal);
     return query;
   }
 
@@ -1840,7 +1847,7 @@ export class GiSceneQuery extends GiGpuOwner {
       : this.standaloneTraceUncached !== null;
   }
 
-  /** Lazily prepares standalone `encode()` trace pipelines when a query originally created for inline-only consumers gains a standalone consumer (e.g. GI toggle OFF -> ON). */
+  /** Lazily prepares standalone `encode()` trace pipelines when a query originally created for inline-only consumers gains an actual standalone consumer. */
   ensureStandaloneTrace(priority = PipelineCompilationPriority.Normal): Promise<void> {
     if (!this.standaloneTraceSupported || this.standaloneTraceReady) {
       return Promise.resolve();
@@ -1856,14 +1863,12 @@ export class GiSceneQuery extends GiGpuOwner {
             if (pipe !== null) {
               if(pipe.multiWave)this.ensureMinimumMultiWave();
               this.standaloneTraceCached = pipe;
-              await this.prepareProductionIndirectTrace(pipe,false,priority);
             }
           })
         : compileUncachedTracePipeline(this.device, bankCount, priority, this.stackDepth,this.hasMissingSubtrees,this.hasWindGeometry).then(async (pipe) => {
             if (pipe !== null) {
               if(pipe.multiWave)this.ensureMinimumMultiWave();
               this.standaloneTraceUncached = pipe;
-              await this.prepareProductionIndirectTrace(pipe,false,priority);
             }
           })
     ).then(async () => {
@@ -2414,6 +2419,10 @@ export class GiSceneQuery extends GiGpuOwner {
     const tracePair = shared?this.sharedPrepared!.pair:specialized??(solidSpawn ? this.solidSpawnTrace : (useCache ? this.standaloneTraceCached : this.standaloneTraceUncached));
     if (tracePair === null) {
       throw new Error(this.standaloneTraceSupported ? "Full GI standalone trace is pending" : `Full GI standalone trace requires maxStorageBuffersPerShaderStage >= ${this.standaloneTraceRequiredStorageBuffers}`);
+    }
+    if (!shared && !compactFacts && !fullHeaderDiagnostics && specialized === null &&
+        indirectDispatch !== undefined && timestampWrites === undefined && stageTimestamps === undefined) {
+      void this.prepareProductionIndirectTrace(tracePair,solidSpawn,PipelineCompilationPriority.Background);
     }
     const wantSorted =
       !solidSpawn && useCache &&

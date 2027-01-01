@@ -99,7 +99,6 @@ export type WorldSceneQueryUnreadyReason =
   | "uninitialized"
   | "building"
   | "no-inline-cache"
-  | "geometry-support-incomplete"
   | "stale-epoch"
   | "retired";
 
@@ -131,7 +130,7 @@ export interface WorldSceneQuerySnapshot {
   readonly standaloneReady: boolean;
   readonly unreadyReason: WorldSceneQueryUnreadyReason;
   /** Actual failing qualifier; never substitutes a readiness boolean for current input identity. */
-  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | `instance-source-stale:${string}` | "ordinal-omm-unaligned" | "inline-cache-unavailable" | "product-generation-mismatch" | "wind-publication-unavailable" | "geometry-support-incomplete";
+  readonly qualificationFailure?: "lease-invalid" | "instance-source-stale" | `instance-source-stale:${string}` | "ordinal-omm-unaligned" | "inline-cache-unavailable" | "product-generation-mismatch" | "wind-publication-unavailable";
   readonly epochs: WorldSceneQueryEpochs;
   readonly epochsConsistent: boolean;
 }
@@ -805,20 +804,17 @@ export class WorldSceneQuery {
       return snap;
     }
 
-    const support=Object.freeze({...rawGeneration.support,pendingInstanceCount:rawGeneration.source.pendingInstanceCount});
-    // A partially resident asset is traceable only when its exact missing
-    // subtree bounds exist. An absent Product/asset or pending instance has
-    // no sufficient request-domain certificate. Retain the lease for recovery
-    // but expose neither a query nor a fallback as a completed physical result.
-    if(support.unrepresentedAssetCount>0||support.unmatchedInstanceCount>0||support.pendingInstanceCount>0){
-      this.inlineAlphaDemand=false;
-      this.inlineAlphaProfile="";
-      const snap=this.buildUnreadySnapshot(command,serial,demand,"geometry-support-incomplete",
-        opticsIdentity,opticsRevision,"geometry-support-incomplete",support);
-      this.lastSnapshot=snap;
-      return snap;
-    }
-
+    const pendingInstanceCount = rawGeneration.source.pendingInstanceCount;
+    const support = Object.freeze({
+      ...rawGeneration.support,
+      scope: pendingInstanceCount > 0 ? "partial-exact-assets" as const : rawGeneration.support.scope,
+      pendingInstanceCount
+    });
+    // The TLAS contains every active source ordinal. Missing asset roots
+    // carry the explicit Missing sentinel, and pending/invalid transforms
+    // have conservative unbounded leaves. Traversal resolves only rays
+    // whose actual intervals are supported, never turns missing into escape.
+    // These facts qualify individual rays, not the whole frame.
     let activeWind:{revision:number;activeMaxDisplacement:number}|null=null;
     if(rawGeneration.query.hasWindGeometry){
       if(input.windOwner===undefined||input.windSnapshot===undefined){
@@ -912,7 +908,7 @@ export class WorldSceneQuery {
       support,
       windQualification:activeWind===null?null:Object.freeze({...activeWind,sourceAttributesReady:query.wpoAuxiliaryReady}),
       inlineReady: inlineQuery !== null,
-      standaloneReady: demand.standalone && query.standaloneTraceReady,
+      standaloneReady: demand.standalone && epochsConsistent && query.standaloneTraceReady,
       unreadyReason,
       qualificationFailure: !query.leasesValid ? "lease-invalid" : !ommAligned ? "ordinal-omm-unaligned" : inlineQuery === null ? "inline-cache-unavailable" : undefined,
       epochs,

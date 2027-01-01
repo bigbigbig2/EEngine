@@ -1507,8 +1507,7 @@ export function compileSceneFrameGraph(
           tanSunAngularRadius: sceneSunTanAngularRadius(frame),
           frameIndex: frame.aoSampleIndex,
           contactEnabled,
-          contactThicknessM,
-          shadowQuery: resolveInlineQuery(frame)
+          contactThicknessM
         });
       })
     );
@@ -1673,7 +1672,6 @@ export function compileSceneFrameGraph(
           temporalIdentity: texture(identity),
           temporalJitter: frame.frameJitter ?? [0, 0],
           previousDepth: frame.previousDepth?.gpu_texture,
-          shadowQuery: resolveInlineQuery(frame),
           command,
           vbaoParams:
             request.aoProfile === "off"

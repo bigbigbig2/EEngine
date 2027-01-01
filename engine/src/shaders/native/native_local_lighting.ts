@@ -1,7 +1,6 @@
 import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_READ_CHUNK,
-  LIGHT_FLAG_CASTS_SHADOW,
   LIGHT_FLAG_SOURCE_SHADOW,
   LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
@@ -284,35 +283,59 @@ fn native_sample_half_local_shadow_mask(pixel_u: vec2u, dims: vec2u, rz: f32) ->
   }
   let dmax = vec2i(dims) - vec2i(1);
   let z_c = textureLoad(scene_depth, clamp(vec2i(hc * 2u), vec2i(0), dmax), 0);
-  if (abs(rz - z_c) <= max(rz, z_c) * 0.04) {
+  let target_geom=(textureLoad(deferred_rt2,vec2i(pixel_u),0).y>>8u)&0xffffu;
+  let sample_geom=(textureLoad(deferred_rt2,clamp(vec2i(hc*2u),vec2i(0),dmax),0).y>>8u)&0xffffu;
+  if (rz>0.0 && z_c>0.0 && sample_geom==target_geom && abs(rz - z_c) <= max(rz,z_c)*0.04) {
     return textureLoad(local_shadow_mask, vec2i(hc), 0);
   }
-  var best_hc = hc;
-  var best_dz = abs(rz - z_c);
+  var best_hc=hc;
+  var best_dz=1e30;
   let sx = select(-1, 1, (pixel_u.x & 1u) != 0u);
   let sy = select(-1, 1, (pixel_u.y & 1u) != 0u);
   let hmax = vec2i(hdims) - vec2i(1);
   let c1 = vec2u(clamp(vec2i(hc) + vec2i(sx, 0), vec2i(0), hmax));
-  let dz1 = abs(rz - textureLoad(scene_depth, clamp(vec2i(c1 * 2u), vec2i(0), dmax), 0));
-  if (dz1 < best_dz) { best_dz = dz1; best_hc = c1; }
+  let p1=clamp(vec2i(c1*2u),vec2i(0),dmax);
+  let z1=textureLoad(scene_depth,p1,0);
+  let dz1=abs(rz-z1);
+  let n1=(textureLoad(deferred_rt2,p1,0).y>>8u)&0xffffu;
+  if(rz>0.0&&z1>0.0&&n1==target_geom&&dz1<=max(rz,z1)*0.04&&dz1<best_dz){best_dz=dz1;best_hc=c1;}
   let c2 = vec2u(clamp(vec2i(hc) + vec2i(0, sy), vec2i(0), hmax));
-  let dz2 = abs(rz - textureLoad(scene_depth, clamp(vec2i(c2 * 2u), vec2i(0), dmax), 0));
-  if (dz2 < best_dz) { best_dz = dz2; best_hc = c2; }
+  let p2=clamp(vec2i(c2*2u),vec2i(0),dmax);
+  let z2=textureLoad(scene_depth,p2,0);
+  let dz2=abs(rz-z2);
+  let n2=(textureLoad(deferred_rt2,p2,0).y>>8u)&0xffffu;
+  if(rz>0.0&&z2>0.0&&n2==target_geom&&dz2<=max(rz,z2)*0.04&&dz2<best_dz){best_dz=dz2;best_hc=c2;}
   let c3 = vec2u(clamp(vec2i(hc) + vec2i(sx, sy), vec2i(0), hmax));
-  let dz3 = abs(rz - textureLoad(scene_depth, clamp(vec2i(c3 * 2u), vec2i(0), dmax), 0));
-  if (dz3 < best_dz) { best_hc = c3; }
-  return textureLoad(local_shadow_mask, vec2i(best_hc), 0);
+  let p3=clamp(vec2i(c3*2u),vec2i(0),dmax);
+  let z3=textureLoad(scene_depth,p3,0);
+  let dz3=abs(rz-z3);
+  let n3=(textureLoad(deferred_rt2,p3,0).y>>8u)&0xffffu;
+  if(rz>0.0&&z3>0.0&&n3==target_geom&&dz3<=max(rz,z3)*0.04&&dz3<best_dz){best_dz=dz3;best_hc=c3;}
+  if(best_dz==1e30)return vec4u(0xffffffffu);
+  return textureLoad(local_shadow_mask,vec2i(best_hc),0);
 }` : ""}` : "";
   const localShadowEval =
     finalPixel && localShadows
       ? usePrecomputedMask
-        ? `if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.y > 0u && light_shadow_id < 16u) {
-      let sh_word = native_local_sh_mask[light_shadow_id >> 2u];
-      shadow = min(shadow, f32((sh_word >> ((light_shadow_id & 3u) * 8u)) & 0xffu) * (1.0 / 255.0));
+        ? `if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)!=0u && shadow>0.0) {
+      let visibility_route=local_light_visibility_route(light_flags,light_shadow_id);
+      if(visibility_route==LIGHT_VISIBILITY_EXACT || (visibility_route==LIGHT_VISIBILITY_ATLAS && light_shadow_id>=lighting_ranges.local_shadow_meta.y)){
+        native_local_visibility_pending=true; shadow=0.0;
+      }else if(visibility_route==LIGHT_VISIBILITY_ATLAS){
+        let sh_word=native_local_sh_mask[light_shadow_id>>2u];
+        let q=(sh_word>>((light_shadow_id&3u)*8u))&0xffu;
+        if(q==255u){native_local_visibility_pending=true;shadow=0.0;}
+        else{shadow=min(shadow,f32(q)*(1.0/254.0));}
+      }
     }`
-        : `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.y > 0u) {
-      let qv = vsm_sample_local_shadow_qualified(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, geometry.shading_normal, pixel, false, -1.0);
-      shadow = min(shadow, qv.visibility);
+        : `if(shadow>0.0){
+      let visibility_route=local_light_visibility_route(light_flags,light_shadow_id);
+      if(visibility_route==LIGHT_VISIBILITY_EXACT){native_local_visibility_pending=true;shadow=0.0;}
+      else if(visibility_route==LIGHT_VISIBILITY_ATLAS){
+        let qv=vsm_sample_local_shadow_qualified(light_shadow_id,light_pos,geometry.position,geometry.geometric_normal,geometry.shading_normal,pixel,false,-1.0);
+        if(!qv.valid){native_local_visibility_pending=true;shadow=0.0;}
+        else{shadow=min(shadow,qv.visibility);}
+      }
     }`
       : "";
   const ltcDecl = includeRectLights ? ltcGgxWgsl(ltcTexture) : "";
@@ -862,7 +885,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     // Shadowed authored sources require a qualified actual visibility route at frame admission.
     if (${"authored_rect_needs_sample(source) || material.independentKind != 0u"}) {
       ${""}
-      ${`if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
+      ${finalPixel&&localShadows?`if ((source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u) != 0u) { native_local_visibility_pending=true; return; }`:""}
       let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
       ${"re_direct_physical(authored_rect_sample_incident(&node,slot,source,geometry.position,xi),geometry,material,reflected);"}
       return;
@@ -910,7 +933,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       ${""}
       if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
-        ${`if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
+        ${finalPixel&&localShadows?`if ((source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u) != 0u) { native_local_visibility_pending=true; return; }`:""}
         let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
         ${"re_direct_physical(sample_finite_point_incident(source,geometry.position,xi),geometry,material,reflected);"}
         return;
@@ -923,7 +946,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
       ${""}
       if (source.quadratic_smooth > 0.0 || (material.independentKind != 0u && source.radius > 0.0)) {
-        ${`if ((source.flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u) { return; }`}
+        ${finalPixel&&localShadows?`if ((source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u) != 0u) { native_local_visibility_pending=true; return; }`:""}
         let xi=authored_light_sample_xi(vec2u(pixel),shading_view.frame_index,tuple);
         ${"re_direct_physical(sample_finite_spot_incident(source,geometry.position,xi),geometry,material,reflected);"}
         return;

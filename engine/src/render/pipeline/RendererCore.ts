@@ -70,7 +70,6 @@ import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import { SunShadowPass } from "../lighting/SunShadowPass.js";
 import {
   hasActiveWorldSceneQueryConsumer,
-  mergeWorldSceneQueryDemands,
   WorldSceneQuery,
   type WorldSceneQueryDemand,
   type WorldSceneQuerySnapshot
@@ -236,7 +235,7 @@ export interface ViewFrameBatch {
   readonly aborts: ((cause: unknown) => void)[];
   readonly targets: Map<object, GPUTexture>;
   readonly observations: readonly ViewObservation[];
-  readonly lastVirtualTextureView: ViewObservation | undefined;
+  lastVirtualTextureView: ViewObservation | undefined;
   readonly devicePrepared: Set<object>;
   publishedGeometryPages:number;
 }
@@ -508,17 +507,8 @@ export class Renderer {
       () => {
         try {
       const wantSharedShadowVolume=world.physical!==null&&froxelFogActive&&fogShadows&&scene.physical_environment.solarEnabled;
-      const wantShadowCwbvh =
-        (froxelFogActive && publication.bins.length > 0) ||
-        (this._shadowVisibilityEnabled &&
-          (hasSunShadow ||
-            localLightDemand.hasShadowedRectAreaLights ||
-            localLightDemand.hasShadowedSpotCoverageRisk ||
-            (localLightDemand.hasIndependentSourceClosures && rawLocalLightDemand.localSourceShadowCasters) ||
-            (rawLocalLightDemand.localSourceShadowCasters&&publication.transparentRoutes.some(route=>!route.unlit&&
-              ((route.order==="oit"&&hasOit)||(route.order==="separate"&&hasSeparateTranslucency)))) ||
-            localLightDemand.authoredSourceShadowsRequired ||
-            (this._vsmSettings.localShadowsEnabled&&rawLocalLightDemand.localSourceShadowCasters)));
+      const wantShadowCwbvh=world.physical!==null&&froxelFogActive&&fogShadows&&
+        (scene.physical_environment.solarEnabled||fogLocalLighting&&rawLocalLightDemand.localSourceShadowCasters);
       jobs.push(
         this._visibilityFeature.preparePipelines(
           {
@@ -3709,7 +3699,7 @@ export class Renderer {
         missing.push("directional medium sky radiance / multiple scattering");
       if(!native&&(scene.instanceCount||scene.hasModelInstances||scene.sources.length))pending.push("current scene material publication");
       const activeQuery=this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
-      if(activeQuery?.demand.visibility&&(!activeQuery.inlineReady||!activeQuery.epochsConsistent||activeQuery.query?.hasMissingSubtrees))pending.push("current geometry visibility support");
+      if(activeQuery?.demand.visibility&&(!activeQuery.inlineReady||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
     }
     const debug=this._render_debug_view;
     if(/(?:ssr|sssr|reflection|^gi-|refract|caustic)/i.test(String(debug))&&debug!==RenderDebugViewValue.None)
@@ -4240,15 +4230,16 @@ export class Renderer {
     const observations = [...views]
       .sort((a, b) => a.id - b.id)
       .map((view) => this.captureObservation(view, views.length > 1));
-    let pending = false;
+    const pendingScenes=new Set<Scene>();
+    const pendingViews=new Set<ViewObservation>();
     for (const scene of new Set(observations.map((o) => o.scene))) {
       const attached = this.releaseAttachments.get(scene);
       if (this.explicitPreparation.has(scene) || (attached?.pending && !attached.attachment)) {
-        pending = true;
+        pendingScenes.add(scene);
         continue;
       }
       if (this._preparingScenes.has(scene)) {
-        pending ||= !this._graphics.render_world.runtime(scene);
+        if(!this._graphics.render_world.runtime(scene))pendingScenes.add(scene);
         this._publications.get(scene)?.capturePublishedMotion(this._frame_count);
         continue;
       }
@@ -4289,21 +4280,21 @@ export class Renderer {
             this._sceneRefinement.get(scene)?.fail(error);
           });
         }
-        pending ||= !runtime;
+        if(!runtime)pendingScenes.add(scene);
         publication?.capturePublishedMotion(this._frame_count);
       }
     }
     for (const observation of observations) {
-      if (this.explicitPreparation.has(observation.scene)) {
-        continue;
+      if (pendingScenes.has(observation.scene)||this.explicitPreparation.has(observation.scene)) {
+        pendingViews.add(observation);continue;
       }
       if (!this._graphics.render_world_if_created?.runtime(observation.scene) &&
           (this._preparingScenes.has(observation.scene) || this.explicitPreparation.has(observation.scene) ||
             this.releaseAttachments.get(observation.scene)?.pending)) {
-        continue;
+        pendingViews.add(observation);continue;
       }
       if (!this.canRenderObservation(observation)) {
-        pending = true;
+        pendingViews.add(observation);
       }
       if (observation.state.output) {
         let ready = this.viewOutputReady.get(observation.state.format);
@@ -4324,17 +4315,19 @@ export class Renderer {
           throw ready.error;
         }
         if (!ready.ready) {
-          pending = true;
+          pendingViews.add(observation);
         }
       }
     }
-    if (pending) {
+    const pendingTargets=new Set([...pendingViews].map(o=>o.view.target));
+    const renderable=observations.filter(o=>!pendingViews.has(o)&&!pendingTargets.has(o.view.target));
+    if (renderable.length===0) {
       this._lastFrameDeferral = "publication-ready";
       if (this._frameCoordinator.hasPendingTransactions) this.submitPreparationFrame();
       return true;
     }
     this._lastGovernorPreflightFrame = this._frame_count;
-    return this.renderViewsFrame(observations, timeDeltaSeconds);
+    return this.renderViewsFrame(renderable, timeDeltaSeconds);
   }
 
   private tickVramGovernor(frameIndex: number, includeGeometryEviction: boolean): boolean {
@@ -4580,7 +4573,6 @@ export class Renderer {
       const facts=sceneLightFacts(scene.lights), environment=this._environments.obtain(scene);
       const mediaEnabled=group.media.height.enabled||group.media.volumes.length>0;
       const fogActive=mediaEnabled&&group.media.height.froxelEnabled;
-      const fogShadows=fogActive&&scene.volumetrics.heightFog.shadows&&scene.volumetrics.heightFog.localLighting;
       // Transparent shadow consumers are not implemented, and have already
       // been rejected in transportAvailability. Do not assign atlas maps to
       // forward paths that cannot evaluate them.
@@ -4589,7 +4581,6 @@ export class Renderer {
       const priority=groupPriority(group.observations);
       const prepared=world.localVsmDirector.prepare(scene.lights,priority.center,world.casterRevision>>>0,{
         enabled:localVsmAllowed,
-        raytracedShadowsEnabled:(material.hasLit||fogShadows)&&this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled,
         filterMode:this._vsmSettings.localShadowFilterMode, normalBias:this._vsmSettings.localShadowNormalBias,
         maxLights:16,maxFaces:64,mapEligible:()=>material.hasOpaqueLit
       });
@@ -4597,27 +4588,23 @@ export class Renderer {
       this._lastLocalVsmPlan=prepared.plan;
       if(material.hasLit||mediaEnabled||scene.physical_environment.source==="authored"){
         environment.lights.update(command,prepared.shadowIdsChanged,scene.physical_environment.source==="authored");
+        if(this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&environment.lights.hasUnmappedShadowedLocalSources)
+          throw new Error("EEngine transport unavailable: exact visibility is required by "+environment.lights.unmappedShadowedLocalIds.length+" actual local light sources outside the raster atlas support");
       }
       const needWind=material.hasWindAnimated||(scene.groundCoverSurface!==null&&scene.groundCoverLayers.some(l=>l.enabled));
       group.windOwner=needWind?this._graphics.windFieldForScene(scene):null;
       const windSnapshot=scene.wind.snapshot();
       if(group.windOwner!==null)group.windOwner.encode(command,windSnapshot);
-      const sun=scene.physical_environment;
-      const shadowGeometry=this._shadowVisibilityEnabled&&material.hasLit&&
-        ((world.physical!==null&&sun.solarEnabled&&sun.sunDirectionWorld[1]!>-.15)||
-          facts.hasShadowedRectAreaLights||facts.localSourceShadowCasters||
-          facts.authoredSourceShadowsRequired);
-      // Independent consumers express physical support need; merge once for
-      // all cameras. No per-view scan or duplicate query preparation.
-      const mediumGeometry=fogActive&&scene.volumetrics.heightFog.shadows;
-      const demand=mergeWorldSceneQueryDemands([
-        {visibility:shadowGeometry,surface:false,standalone:false,materials:shadowGeometry?"coverage":"none"},
-        {visibility:mediumGeometry,surface:false,standalone:false,materials:mediumGeometry?"coverage":"none"}
-      ]);
+      // CSM and local VSM raster their own actual visibility; neither consumes
+      // a world ray query. Only the froxel optical consumers currently need it.
+      // Geometry residency for these consumers is an exact per-segment fact.
+      const mediumGeometry=world.physical!==null&&fogActive&&scene.volumetrics.heightFog.shadows&&
+        (scene.physical_environment.solarEnabled||scene.volumetrics.heightFog.localLighting&&facts.localSourceShadowCasters);
+      const demand:WorldSceneQueryDemand={visibility:mediumGeometry,surface:false,standalone:false,materials:mediumGeometry?"coverage":"none"};
       let query:WorldSceneQuerySnapshot|null=null;
       if(hasActiveWorldSceneQueryConsumer(demand)){
         const products=this._publications.get(scene)?.products??[];
-        if(products.length===0)throw new Error("EEngine transport unavailable: shadow/medium query requires published queryable geometry");
+        if(products.length===0)return false; // actual geometry publication is pending for this scene only
         if(world.worldQuery?.retired){world.worldQuery.retire(world.lastFence);world.worldQuery=null;}
         world.worldQuery??=new WorldSceneQuery(this._graphics,()=>this._modelResidency?.streaming??undefined);
         const queryDeps=this.scenePreparationJobIds.length>0?this.scenePreparationJobIds:this.initialPreparationJobIds;
@@ -4635,7 +4622,7 @@ export class Renderer {
         runtime,lights:environment.lights,query,lightRevision:environment.lights.publicationRevision,
         materialIdentity:material.identity,materialRevision:material.revision
       });
-      return !hasActiveWorldSceneQueryConsumer(demand)||!!(query?.inlineReady&&query.epochsConsistent&&!query.query?.hasMissingSubtrees&&(!query.query?.hasAlphaTestedGeometry||query.coverageMaterials!==null));
+      return !hasActiveWorldSceneQueryConsumer(demand)||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedGeometry||query.coverageMaterials!==null));
     }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}
   }
 
@@ -5953,7 +5940,7 @@ export class Renderer {
       targets: new Map(),
       commits: [],
       aborts: [],
-      lastVirtualTextureView: [...observations].reverse().find(o=>this._graphics.render_world_if_created?.runtime(o.scene)?.nativeMaterials?.usesVirtualTextures),
+      lastVirtualTextureView: undefined,
       devicePrepared: new Set(),
       publishedGeometryPages:0,
       observations
@@ -6032,8 +6019,8 @@ export class Renderer {
         }
       }
       // Device work occurs once. Scene work occurs once per world, before
-      // any view contribution is encoded; an unavailable query can defer all
-      // views without committing a partial frame or advancing view history.
+      // any view contribution is encoded. A missing physical producer defers
+      // only its consuming scene, not independent views of other scenes.
       const bankGrew=GeometryProductBytePool.prepareDeviceFrame(this.device,command);
       this._graphics.encodeFrameMaintenance(command);
       const streaming=this._modelResidency?.streaming;
@@ -6042,19 +6029,16 @@ export class Renderer {
         batch.publishedGeometryPages=streaming.preparePublication(command,performance.now(),frameIndex);
       }
       command.diagnostics?.add(RendererMetric.PublishedGeometryPages,batch.publishedGeometryPages);
-      let worldReady=true;
-      for(const [scene,group] of batch.scenes)worldReady=this.prepareSceneWorld(scene,group,batch)&&worldReady;
-      if(!worldReady){
+      const readyScenes=new Set<Scene>();
+      for(const [scene,group] of batch.scenes)if(this.prepareSceneWorld(scene,group,batch))readyScenes.add(scene);
+      const unreadyTargets=new Set(observations.filter(o=>!readyScenes.has(o.scene)).map(o=>o.view.target));
+      const readyViews=observations.filter(view=>readyScenes.has(view.scene)&&!unreadyTargets.has(view.view.target));
+      batch.lastVirtualTextureView=[...readyViews].reverse().find(o=>this._graphics.render_world_if_created?.runtime(o.scene)?.nativeMaterials?.usesVirtualTextures);
+      if(readyViews.length!==observations.length){
         this._lastFrameDeferral="publication-ready";this._publicationDeferredTicks++;
-        command.diagnostics?.hostFact("transport.worldPreparationOnly",1);
-        for(const commit of batch.commits)command.observeSubmission({submitted:commit,aborted:()=>{},failed:()=>{}});
-        if(!this.observationsCurrent(observations))throw new Error("Observation changed during world preparation; retry");
-        this._frameCoordinator.submitFrame(frame);
-        return true; // a real preparation submission, not a completed scene frame
+        command.diagnostics?.hostFact("transport.worldPreparationOnly",observations.length-readyViews.length);
       }
-      for (const observation of observations) {
-        this.renderFrame(observation, batch, timeDeltaSeconds);
-      }
+      const renderedViews=readyViews.filter(observation=>this.renderFrame(observation,batch,timeDeltaSeconds));
       // Retire only after the one scene transaction and all its views are encoded.
       for(const group of batch.scenes.values()){
         const world=group.world;
@@ -6063,10 +6047,10 @@ export class Renderer {
         });
       }
       // Canvas textures expire at presentation; acquire them after every View.
-      for (const observation of observations) {
+      for (const observation of renderedViews) {
         this.encodeObservationOutput(observation, batch);
       }
-      const convenience = observations.find((o) => o.view === this.pendingDefaultView);
+      const convenience = renderedViews.find((o) => o.view === this.pendingDefaultView);
       if (convenience) {
         batch.commits.push(() => {
           const old = this.defaultView;
@@ -6085,7 +6069,7 @@ export class Renderer {
         throw new Error("Observation changed during frame preparation; retry the frame");
       }
       this._frameCoordinator.submitFrame(frame);
-      this.onFrameFinished.send1(this._frame_count);
+      if(renderedViews.length>0)this.onFrameFinished.send1(this._frame_count);
       return true;
     } catch (error) {
       failed = true;

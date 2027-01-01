@@ -5,8 +5,7 @@ import { SpotLight } from "../../.test-dist/light/SpotLight.js";
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import "../webgpu-test-globals.mjs";
 import {
-  GPULightCollection,
-  LIGHT_FLAG_SOURCE_SHADOW, LIGHT_FLAG_CASTS_SHADOW,
+  LIGHT_FLAG_SOURCE_SHADOW, LIGHT_FLAG_CASTS_SHADOW, LIGHT_SHADOW_SLOT_NONE, LIGHT_VISIBILITY_ROUTE, localLightVisibilityRoute, supportsLocalShadowAtlas,
   packPointLightRecord,
   packSpotLightRecord,
   packDirectionalLightRecord
@@ -24,7 +23,7 @@ test("finite spherical support is cutoff plus emitter radius; zero cutoff is unb
   assert.equal(spotLightAttenuation(0.5, 0.5, 0.49), 0);
 });
 
-test("default casts_shadow with no published provider ID is not a shadow request", () => {
+test("authored shadow request without an actual atlas slot remains exact-demand", () => {
   for (const [Type, pack] of [
     [PointLight, packPointLightRecord],
     [SpotLight, packSpotLightRecord],
@@ -33,26 +32,41 @@ test("default casts_shadow with no published provider ID is not a shadow request
     const light = new Type();
     assert.equal(light.casts_shadow, true);
     assert.equal(light._gpu_shadowmap_id, -1);
-    const flags=pack(light).flags;
-    assert.equal(flags & LIGHT_FLAG_CASTS_SHADOW,0);
-    assert.equal((flags & LIGHT_FLAG_SOURCE_SHADOW)!==0, Type!==DirectionalLight);
+    const record=pack(light);
+    assert.equal(record.flags & LIGHT_FLAG_CASTS_SHADOW,0);
+    assert.ok((record.flags & LIGHT_FLAG_SOURCE_SHADOW)!==0);
+    assert.equal(record.shadow_id,LIGHT_SHADOW_SLOT_NONE);
+    assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.exact);
   }
 });
 
-test("R2 local VSM providers publish Point/Spot while unsupported authored Directional still fails before mutation", () => {
-  for (const [Type,pack] of [[PointLight,packPointLightRecord],[SpotLight,packSpotLightRecord]]) {
-    const light=new Type();light._gpu_shadowmap_id=0;
-    assert.equal(pack(light).shadow_id,0);
-    assert.ok((pack(light).flags & LIGHT_FLAG_CASTS_SHADOW)!==0);
-    assert.ok((pack(light).flags & LIGHT_FLAG_SOURCE_SHADOW)!==0);
+test("only finite actual Point/Spot atlas slots carry atlas visibility", () => {
+  for(const [Type,pack] of [[PointLight,packPointLightRecord],[SpotLight,packSpotLightRecord]]){
+    const light=new Type();
+    light.distance=4;
+    light._gpu_shadowmap_id=0;
+    assert.ok(supportsLocalShadowAtlas(light));
+    let record=pack(light);
+    assert.equal(record.shadow_id,0);
+    assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.atlas);
+    light._gpu_shadowmap_id=0x7fffffff; // previously a false raster slot
+    record=pack(light);
+    assert.equal(record.shadow_id,LIGHT_SHADOW_SLOT_NONE);
+    assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.exact);
+    light._gpu_shadowmap_id=0;
+    light.distance=0; // physical unbounded support cannot fit a guessed far plane
+    record=pack(light);
+    assert.equal(record.shadow_id,LIGHT_SHADOW_SLOT_NONE);
+    assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.exact);
+    light.casts_shadow=false;
+    record=pack(light);
+    assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.unshadowed);
   }
-  const light = new DirectionalLight();
-  light._gpu_shadowmap_id = 0;
-  const owner = Object.create(GPULightCollection.prototype);
-  owner.source = { elements: [light] };
-  owner.lightingRevision = 7;
-  assert.throws(() => owner.build({}), /unsupported.*shadow/i);
-  assert.equal(owner.lightingRevision, 7);
+  const directional=new DirectionalLight();
+  directional._gpu_shadowmap_id=0;
+  const record=packDirectionalLightRecord(directional);
+  assert.equal(record.shadow_id,LIGHT_SHADOW_SLOT_NONE);
+  assert.equal(localLightVisibilityRoute(record.flags,record.shadow_id),LIGHT_VISIBILITY_ROUTE.exact);
 });
 
 test("local-light identity rejects unrepresentable slots without truncation", async () => {

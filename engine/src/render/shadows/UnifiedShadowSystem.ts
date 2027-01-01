@@ -1367,14 +1367,20 @@ export class UnifiedShadowSystem {
       }
     }
 
-    // Determine desired tile size per face (512x512 for Spot/Rect lights with <= 2 faces, 256x256 for 6-face Point cubes).
-    const facePreferLarge = new Uint8Array(faceCount);
+    // Actual header-selected faces, not every index up to the high-water
+    // mark. A hole must neither allocate an atlas tile nor become a source.
+    const faceActive=new Uint8Array(faceCount);
+    const facePreferLarge=new Uint8Array(faceCount);
     for (let li = 0; li < lightCount; li++) {
       const firstFace = headerWordsIn[li * LOCAL_VSM_LIGHT_HEADER_WORDS + 0] ?? 0;
       const fc = headerWordsIn[li * LOCAL_VSM_LIGHT_HEADER_WORDS + 1] ?? 0;
-      const preferLarge = fc <= 2 ? 1 : 0;
-      for (let k = 0; k < fc && firstFace + k < faceCount; k++) {
-        facePreferLarge[firstFace + k] = preferLarge;
+      if(fc===0||firstFace+fc>faceCount)throw new Error("Local shadow header has no complete atlas faces");
+      const preferLarge=fc===1?1:0;
+      for(let k=0;k<fc;k++){
+        const face=firstFace+k;
+        if(faceActive[face])throw new Error("Local shadow atlas face has more than one source");
+        faceActive[face]=1;
+        facePreferLarge[face]=preferLarge;
       }
     }
 
@@ -1393,6 +1399,12 @@ export class UnifiedShadowSystem {
       const base = fi * LOCAL_VSM_FACE_PROJ_WORDS;
       const transformGen = faceWordsIn[base + 22] ?? 0;
       const cache = this.localFaceCache[fi]!;
+      if(!faceActive[fi]){
+        if(cache.rect!==null)this.freeLocalTile(cache.rect);
+        cache.rect=null;cache.valid=false;cache.staticValid=false;cache.prevDynScissor=null;
+        this.localFaceStaging.fill(0,base,base+LOCAL_VSM_FACE_PROJ_WORDS);
+        continue;
+      }
       const wantLarge = facePreferLarge[fi] === 1;
       if (cache.rect === null || (wantLarge && cache.rect.cellSpan === 1 && faceCount <= 16)) {
         if (cache.rect !== null) {
@@ -1409,21 +1421,14 @@ export class UnifiedShadowSystem {
       for (let w = 0; w < 20; w++) {
         this.localFaceStaging[base + w] = faceWordsIn[base + w]!;
       }
-      if (rect !== null) {
-        this.localFaceStagingF32[base + 20] = rect.ox * invAtlas;
-        this.localFaceStagingF32[base + 21] = rect.oy * invAtlas;
-        this.localFaceStagingF32[base + 22] = rect.size * invAtlas;
-        this.localFaceStagingF32[base + 23] = rect.size * invAtlas;
-      } else {
-        this.localFaceStagingF32[base + 20] = 0;
-        this.localFaceStagingF32[base + 21] = 0;
-        this.localFaceStagingF32[base + 22] = 0;
-        this.localFaceStagingF32[base + 23] = 0;
+      if(rect===null){
+        throw new Error("EEngine transport unavailable: local shadow atlas has no physical tile for an admitted source face");
       }
+      this.localFaceStagingF32[base+20]=rect.ox*invAtlas;
+      this.localFaceStagingF32[base+21]=rect.oy*invAtlas;
+      this.localFaceStagingF32[base+22]=rect.size*invAtlas;
+      this.localFaceStagingF32[base+23]=rect.size*invAtlas;
 
-      if (rect === null) {
-        continue;
-      }
       const lx = faceFloatsIn[base + 16]!;
       const ly = faceFloatsIn[base + 17]!;
       const lz = faceFloatsIn[base + 18]!;
@@ -1450,7 +1455,10 @@ export class UnifiedShadowSystem {
       const needsErasePrev = !staticDirty && canUseStaticSplit && cache.staticValid && cache.prevDynScissor !== null;
       const dirty = staticDirty || dynamicHit || needsErasePrev;
 
-      if (dirty && dirtyViews.length < UNIFIED_SHADOW_MAX_VIEWS) {
+      if(dirty && dirtyViews.length>=UNIFIED_SHADOW_MAX_VIEWS){
+        throw new Error("EEngine transport unavailable: required local shadow raster views exceed current work domain");
+      }
+      if(dirty){
         if (staticDirty) {
           cache.staticValid = false;
           cache.prevDynScissor = null;
@@ -1466,6 +1474,16 @@ export class UnifiedShadowSystem {
         });
       }
     }
+
+    // A later graph/query failure aborts the command. The old atlas
+    // contents must not be accepted under a source revision that never
+    // executed, even if all CPU staging completed.
+    command.onAborted.addOne(()=>{
+      for(const face of dirtyFaces){
+        const cache=this.localFaceCache[face]!;
+        cache.valid=false;cache.staticValid=false;cache.prevDynScissor=null;
+      }
+    });
 
     // Always publish lightweight light headers & face projections into FinalPixel lighting directory (~5 KiB total).
     const headerBytes = lightCount * LOCAL_VSM_LIGHT_HEADER_WORDS * 4;

@@ -123,8 +123,7 @@ fn local_shadow_sample_face_core(
   rot_cs: vec2f,
   atlas_dims: vec2f,
   inv_atlas: vec2f,
-  tap_count: u32,
-  is_rect: bool
+  tap_count: u32
 ) -> f32 {
   let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
   let rect = vec4f(
@@ -134,13 +133,10 @@ fn local_shadow_sample_face_core(
     bitcast<f32>(lighting_directory[base + 23u])
   );
   if (rect.z <= 0.0 || rect.w <= 0.0) {
-    return 1.0;
+    return -1.0;
   }
 
-  let raw_ndl = dot(geom_normal, l_dir);
-  if (is_rect && raw_ndl <= 0.02) {
-    return 1.0;
-  }
+  let raw_ndl = abs(dot(geom_normal,l_dir));
 
   // Single-load face projection matrix (16 words once instead of 35 redundant storage reads).
   let c0 = vec4f(
@@ -170,12 +166,12 @@ fn local_shadow_sample_face_core(
 
   let clip0 = c0 * world_pos.x + c1 * world_pos.y + c2 * world_pos.z + c3;
   if (clip0.w <= 1e-4) {
-    return 1.0;
+    return -1.0;
   }
   // Early frustum cull (zero texture fetches on out-of-cone SpotLight / out-of-frustum Rect pixels).
   let margin_w = clip0.w * 1.08;
   if (abs(clip0.x) > margin_w || abs(clip0.y) > margin_w || clip0.z < -0.05 * clip0.w) {
-    return 1.0;
+    return -1.0;
   }
 
   let tile_px = max(rect.z * atlas_dims.x, 1.0);
@@ -190,15 +186,16 @@ fn local_shadow_sample_face_core(
   );
   let slope_comp = (1.0 - ndl) / max(ndl, 0.22);
   let bias_m = world_texel * (1.25 + normal_bias_scale * 0.75 * (1.0 - ndl) + radius_tx * min(0.55 + 0.35 * slope_comp, 1.65));
-  let p_bias = world_pos + geom_normal * bias_m + l_dir * (world_texel * 0.65);
+  let bias_n=select(-geom_normal,geom_normal,dot(geom_normal,l_dir)>=0.0);
+  let p_bias=world_pos+bias_n*bias_m+l_dir*(world_texel*0.65);
 
   let clip = c0 * p_bias.x + c1 * p_bias.y + c2 * p_bias.z + c3;
   if (clip.w <= 1e-4) {
-    return 1.0;
+    return -1.0;
   }
   let ndc = clip.xyz / clip.w;
   if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-    return 1.0;
+    return -1.0;
   }
 
   let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -362,24 +359,20 @@ fn sample_cached_face(
   rot_cs: vec2f,
   atlas_dims: vec2f,
   inv_atlas: vec2f,
-  tap_count: u32,
-  is_rect: bool
+  tap_count: u32
 ) -> f32 {
   let rect = fp.atlas_rect;
   if (rect.z <= 0.0 || rect.w <= 0.0) {
-    return 1.0;
+    return -1.0;
   }
-  let raw_ndl = dot(geom_normal, l_dir);
-  if (is_rect && raw_ndl <= 0.02) {
-    return 1.0;
-  }
+  let raw_ndl = abs(dot(geom_normal,l_dir));
   let clip0 = fp.c0 * world_pos.x + fp.c1 * world_pos.y + fp.c2 * world_pos.z + fp.c3;
   if (clip0.w <= 1e-4) {
-    return 1.0;
+    return -1.0;
   }
   let margin_w = clip0.w * 1.08;
   if (abs(clip0.x) > margin_w || abs(clip0.y) > margin_w || clip0.z < -0.05 * clip0.w) {
-    return 1.0;
+    return -1.0;
   }
   let tile_px = max(rect.z * atlas_dims.x, 1.0);
   let world_texel = (2.0 * clip0.w * fp.light_pos_tan.w) / tile_px;
@@ -387,15 +380,16 @@ fn sample_cached_face(
   let radius_tx = clamp((light_radius / max(world_texel, 1e-4)) * 0.72, 1.15, 5.25);
   let slope_comp = (1.0 - ndl) / max(ndl, 0.22);
   let bias_m = world_texel * (1.25 + normal_bias_scale * 0.75 * (1.0 - ndl) + radius_tx * min(0.55 + 0.35 * slope_comp, 1.65));
-  let p_bias = world_pos + geom_normal * bias_m + l_dir * (world_texel * 0.65);
+  let bias_n=select(-geom_normal,geom_normal,dot(geom_normal,l_dir)>=0.0);
+  let p_bias=world_pos+bias_n*bias_m+l_dir*(world_texel*0.65);
 
   let clip = fp.c0 * p_bias.x + fp.c1 * p_bias.y + fp.c2 * p_bias.z + fp.c3;
   if (clip.w <= 1e-4) {
-    return 1.0;
+    return -1.0;
   }
   let ndc = clip.xyz / clip.w;
   if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-    return 1.0;
+    return -1.0;
   }
   let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let pad = inv_atlas * 1.5;
@@ -479,10 +473,8 @@ fn main(
   if (lid < light_count) {
     let hdr = local_shadow_read_header(lid);
     wg_hdr[lid] = hdr;
-    let light_type = (hdr.info.w >> 8u) & 0xffu;
     let far_d = max(hdr.params.y, 0.1);
-    let light_radius = max(hdr.params.z, 0.02);
-    let cull_r = far_d + select(0.0, light_radius * 2.0, light_type == LOCAL_VSM_LIGHT_TYPE_RECT);
+    let cull_r=far_d;
     let lpos = select(vec3f(0.0), local_shadow_face_light_pos(hdr.info.x).xyz, hdr.info.y > 0u);
     wg_light_pos[lid] = vec4f(lpos, cull_r * cull_r);
   }
@@ -562,7 +554,6 @@ fn main(
     } else {
       let world_pos = deferred_reconstruct_position(pixel, dims, rz, settings.inverse_view_projection);
       let geom_n = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-      let shade_n = deferred_oct_decode(unpack2x16snorm(rt2.x));
       let atlas_dims = vec2f(textureDimensions(vsm_atlas_depth));
       let inv_atlas = vec2f(1.0) / max(atlas_dims, vec2f(1.0));
 
@@ -570,10 +561,6 @@ fn main(
       let p_ign = vec2f(gid.xy) + vec2f(frame_f * 5.588238, frame_f * 5.588238);
       let ang = fract(52.9829189 * fract(0.06711056 * p_ign.x + 0.00583715 * p_ign.y)) * 6.2831853;
       let rot_cs = vec2f(cos(ang), sin(ang));
-
-      let cos_gs = clamp(dot(geom_n, shade_n), 0.0, 1.0);
-      let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
-      let max_back = min(0.12, sin_gs * 0.55);
 
       var p0 = 0xffffffffu;
       var p1 = 0xffffffffu;
@@ -592,63 +579,25 @@ fn main(
         let light_radius = max(hdr.params.z, 0.02);
         let bias_scale = max(hdr.params.w, 1.0);
         let light_pos_cull = wg_light_pos[li].xyz;
-        var vis = 1.0;
-
-        if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT) {
-          if (face_count > 1u) {
-            var vis_sum = 0.0;
-            var w_sum = 0.0;
-            for (var k = 0u; k < face_count; k++) {
-              let fi = first_face + k;
-              let fp = get_face(fi, face_count_lds);
-              let to_l = fp.light_pos_tan.xyz - world_pos;
-              let d2 = dot(to_l, to_l);
-              if (d2 >= far_d * far_d) {
-                continue;
-              }
-              let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-              if (dot(geom_n, l_dir) <= -0.06) {
-                continue;
-              }
-              let v = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
-              let w = max(dot(shade_n, l_dir), 0.05) / max(d2, 0.25);
-              vis_sum += v * w;
-              w_sum += w;
-            }
-            if (w_sum > 0.0) {
-              vis = vis_sum / w_sum;
-            }
-          } else {
-            let to_l = light_pos_cull - world_pos;
-            let d2 = dot(to_l, to_l);
-            if (d2 < far_d * far_d) {
-              let l_dir = to_l * inverseSqrt(max(d2, 1e-6));
-              let fp_cull = get_face(first_face, face_count_lds);
-              vis = sample_cached_face(fp_cull, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, true);
-            }
+        var vis=-1.0;
+        let to_l=light_pos_cull-world_pos;
+        let d2=dot(to_l,to_l);
+        if(d2<far_d*far_d && face_count>0u){
+          let l_dir=to_l*inverseSqrt(max(d2,1e-8));
+          var face_index=first_face;
+          if(light_type==LOCAL_VSM_LIGHT_TYPE_POINT && face_count>=6u){
+            face_index=first_face+local_shadow_cube_face(-to_l);
           }
-        } else {
-          let to_l = light_pos_cull - world_pos;
-          let d2 = dot(to_l, to_l);
-          if (d2 < far_d * far_d) {
-            let l_dir = to_l * inverseSqrt(max(d2, 1e-8));
-            let ndl_g = dot(geom_n, l_dir);
-            if (ndl_g <= -max_back) {
-              vis = 0.0;
-            } else {
-              var face_index = first_face;
-              if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
-                face_index = first_face + local_shadow_cube_face(-to_l);
-              }
-              let fp = get_face(face_index, face_count_lds);
-              let sampled = sample_cached_face(fp, world_pos, geom_n, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, 4u, false);
-              let horizon = smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g);
-              vis = sampled * horizon;
-            }
+          // LDS caches only the prefix; get_face reads the complete actual
+          // atlas directory for later faces, never truncates to that cache.
+          if(face_index<lighting_ranges.local_shadow_meta.w){
+            let fp=get_face(face_index,face_count_lds);
+            vis=sample_cached_face(fp,world_pos,geom_n,l_dir,light_radius,bias_scale,rot_cs,atlas_dims,inv_atlas,4u);
           }
         }
-
-        let q = u32(round(clamp(vis, 0.0, 1.0) * 255.0));
+        // 0..254: actual sampled visibility. 255: no valid support, not light.
+        // Unknown stays in the tile work domain for the exact tail.
+        let q=select(255u,u32(round(clamp(vis,0.0,1.0)*254.0)),vis>=0.0);
         if (q > 0u) {
           lit_bits |= (1u << li);
         }
@@ -715,15 +664,19 @@ fn vsm_sample_local_shadow_qualified(
 ) -> LocalVsmVisibility {
   let count = lighting_ranges.local_shadow_meta.y;
   if (shadow_id >= count) {
-    return LocalVsmVisibility(1.0, true);
+    return LocalVsmVisibility(0.0,false);
   }
   let hdr = local_shadow_read_header(shadow_id);
   let first_face = hdr.info.x;
   let face_count = hdr.info.y;
-  if (face_count == 0u) {
-    return LocalVsmVisibility(1.0, true);
+  if(face_count==0u||first_face+face_count>lighting_ranges.local_shadow_meta.w){
+    return LocalVsmVisibility(0.0,false);
   }
   let light_type = (hdr.info.w >> 8u) & 0xffu;
+  if((light_type!=LOCAL_VSM_LIGHT_TYPE_POINT||face_count!=6u) &&
+     (light_type!=LOCAL_VSM_LIGHT_TYPE_SPOT||face_count!=1u)){
+    return LocalVsmVisibility(0.0,false);
+  }
   let light_radius = max(hdr.params.z, 0.02);
   let bias_scale = max(hdr.params.w, 1.0);
   let taps = select(4u, 1u, ${singleTapOnly ? "true" : "single_tap"});
@@ -732,42 +685,9 @@ fn vsm_sample_local_shadow_qualified(
   let ang = fract(52.9829189 * fract(0.06711056 * pixel_xy.x + 0.00583715 * pixel_xy.y)) * 6.2831853;
   let rot_cs = vec2f(cos(ang), sin(ang));
 
-  if (light_type == LOCAL_VSM_LIGHT_TYPE_RECT && face_count > 1u) {
-    var vis_sum = 0.0;
-    var w_sum = 0.0;
-    for (var k = 0u; k < face_count; k++) {
-      let fi = first_face + k;
-      let fp = local_shadow_face_light_pos(fi).xyz;
-      let to_l = fp - world_pos;
-      let d2 = max(dot(to_l, to_l), 1e-6);
-      let l_dir = to_l * inverseSqrt(d2);
-      if (dot(geom_normal, l_dir) <= -0.06) {
-        continue;
-      }
-      let v = local_shadow_sample_face_core(
-        fi, world_pos, geom_normal, l_dir, light_radius, bias_scale, rot_cs, atlas_dims, inv_atlas, taps, true
-      );
-      let w = max(dot(shading_normal, l_dir), 0.05) / max(d2, 0.25);
-      vis_sum += v * w;
-      w_sum += w;
-    }
-    if (w_sum <= 0.0) {
-      return LocalVsmVisibility(1.0, true);
-    }
-    return LocalVsmVisibility(vis_sum / w_sum, true);
-  }
-
   let to_light = light_pos - world_pos;
   let dist2 = max(dot(to_light, to_light), 1e-8);
   let l_dir = to_light * inverseSqrt(dist2);
-  let ndl_g = dot(geom_normal, l_dir);
-  let cos_gs = clamp(dot(geom_normal, shading_normal), 0.0, 1.0);
-  let sin_gs = sqrt(max(1.0 - cos_gs * cos_gs, 0.0));
-  let max_back = min(0.12, sin_gs * 0.55);
-  if (ndl_g <= -max_back && light_type != LOCAL_VSM_LIGHT_TYPE_RECT) {
-    return LocalVsmVisibility(0.0, true);
-  }
-
   var face_index = first_face;
   if (light_type == LOCAL_VSM_LIGHT_TYPE_POINT && face_count >= 6u) {
     face_index = first_face + local_shadow_cube_face(-to_light);
@@ -782,56 +702,11 @@ fn vsm_sample_local_shadow_qualified(
     rot_cs,
     atlas_dims,
     inv_atlas,
-    taps,
-    light_type == LOCAL_VSM_LIGHT_TYPE_RECT
+    taps
   );
-  let horizon = select(
-    smoothstep(-max_back, max(max_back * 0.5, 0.03), ndl_g),
-    1.0,
-    light_type == LOCAL_VSM_LIGHT_TYPE_RECT
-  );
-  return LocalVsmVisibility(vis * horizon, true);
+  return LocalVsmVisibility(max(vis,0.0),vis>=0.0);
 }
 
-fn vsm_sample_local_shadow_mode(
-  shadow_id: u32,
-  light_pos: vec3f,
-  world_pos: vec3f,
-  geom_normal: vec3f,
-  shading_normal: vec3f,
-  pixel_xy: vec2f,
-  single_tap: bool
-) -> f32 {
-  return vsm_sample_local_shadow_qualified(
-    shadow_id,
-    light_pos,
-    world_pos,
-    geom_normal,
-    shading_normal,
-    pixel_xy,
-    single_tap,
-    -1.0
-  ).visibility;
-}
-
-fn vsm_sample_local_shadow(
-  shadow_id: u32,
-  light_pos: vec3f,
-  world_pos: vec3f,
-  geom_normal: vec3f,
-  shading_normal: vec3f,
-  pixel_xy: vec2f
-) -> f32 {
-  return vsm_sample_local_shadow_mode(
-    shadow_id,
-    light_pos,
-    world_pos,
-    geom_normal,
-    shading_normal,
-    pixel_xy,
-    false
-  );
-}
 `;
 }
 

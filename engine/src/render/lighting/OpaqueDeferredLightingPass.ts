@@ -1,6 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/AppearanceProgramRegistry.js";
-import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import {
@@ -539,6 +538,7 @@ export class OpaqueDeferredLightingPass {
       };
       jobs.push(
         this.prepareLocal(directProfile, PipelineCompilationPriority.Material),
+        ...(!hasLocalShadows?[
         this.prepareLocalTileCull(
           {
             hasRectLights: hasRect,
@@ -603,7 +603,8 @@ export class OpaqueDeferredLightingPass {
           },
           PipelineCompilationPriority.Material
         ),
-        ...(profile.localShadows ? [this.prepareLocalShadowResolve(PipelineCompilationPriority.Material)] : [])
+        ]:[]),
+        ...(hasLocalShadows ? [this.prepareLocalShadowResolve(PipelineCompilationPriority.Material)] : [])
       );
     }
     return Promise.all(jobs).then(() => undefined);
@@ -1966,7 +1967,6 @@ export class OpaqueDeferredLightingPass {
       readonly temporalIdentity?: GPUTexture;
       readonly temporalJitter?: readonly [number, number];
       readonly previousDepth?: GPUTexture;
-      readonly shadowQuery?: GiSceneQuery | null;
       readonly command?: GPUCommandContext;
       readonly hasCoat?: boolean;
       readonly hasTranslucency?: boolean;
@@ -2023,7 +2023,7 @@ export class OpaqueDeferredLightingPass {
       const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const hasShadowedRect = frame.hasShadowedRectAreaLights === true && localShadows;
       const hasUnshadowedRect = frame.hasUnshadowedRectAreaLights === true;
-      const hasRectLights = hasShadowedRect || hasUnshadowedRect;
+      const hasRectLights=frame.hasShadowedRectAreaLights===true||hasUnshadowedRect;
       const hasPunctualOrDir =
         frame.hasPunctualLocalLights !== false || frame.hasDirectionalLights === true || !hasRectLights;
       const hasIndLocal = frame.hasIndependentSourceClosures === true;
@@ -2046,7 +2046,7 @@ export class OpaqueDeferredLightingPass {
 
       const needsLocalWave = frame.consumeLocalClosureWaves !== undefined;
       const skipEmptyLocalTiles = !needsLocalWave && !debugView && !localTerms;
-      const useFastDirect = !localTerms && admittedCount <= 24 && frame.depthPyramid !== undefined;
+      const useFastDirect = !localProfile.localShadows && !localTerms && admittedCount <= 24 && frame.depthPyramid !== undefined;
       // Per-tile CLOSURE_TILE_FLAG_F90 (256) strictly isolates fractional-F90 tiles from pure-independent tiles.
       const directIndRoute = hasIndLocal && hasPunctualOrDir;
       const compiledTileCull = useFastDirect

@@ -4,7 +4,7 @@ import "../webgpu-test-globals.mjs";
 import { RectAreaLight } from "../../.test-dist/light/RectAreaLight.js";
 import { localLightId } from "../../.test-dist/gpu/GpuLocalLightWorkAbi.js";
 import {
-  LIGHT_FLAG_CASTS_SHADOW,
+  LIGHT_SHADOW_SLOT_NONE, LIGHT_VISIBILITY_ROUTE, localLightVisibilityRoute,
   LIGHT_FLAG_TWO_SIDED,
   LIGHT_FLAG_SOURCE_SHADOW,
   RECT_AREA_LIGHT_DESCRIPTOR,
@@ -83,8 +83,9 @@ test("packRectAreaLightRecord produces orthonormal axes and exact Lambertian rad
   // Two-sided surface radiance = Phi / (2 * pi * 36)
   const expectedRadiance = 6500 / (2 * Math.PI * 36);
   assert.ok(Math.abs(rec.color[0] - expectedRadiance) < 1e-3);
-  assert.equal(rec.flags, LIGHT_FLAG_CASTS_SHADOW | LIGHT_FLAG_TWO_SIDED | LIGHT_FLAG_SOURCE_SHADOW);
-  assert.equal(rec.shadow_id, 3);
+  assert.equal(rec.flags, LIGHT_FLAG_TWO_SIDED | LIGHT_FLAG_SOURCE_SHADOW);
+  assert.equal(rec.shadow_id,LIGHT_SHADOW_SLOT_NONE);
+  assert.equal(localLightVisibilityRoute(rec.flags,rec.shadow_id),LIGHT_VISIBILITY_ROUTE.exact);
 });
 
 test("volumetric fog local-light kernel fuses RectAreaLight area floor with finite-froxel kernel", () => {

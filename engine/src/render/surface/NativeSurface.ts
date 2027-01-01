@@ -14,7 +14,6 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -232,7 +231,6 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly temporalIdentity?: GPUTexture;
   readonly temporalJitter?: readonly [number, number];
   readonly previousDepth?: GPUTexture;
-  readonly shadowQuery?: GiSceneQuery | null;
   readonly command?: GPUCommandContext;
 
 
@@ -3736,7 +3734,6 @@ export class NativeSurface {
         temporalIdentity: resolve?.temporalIdentity,
         temporalJitter: resolve?.temporalJitter,
         previousDepth: resolve?.previousDepth,
-        shadowQuery: resolve?.shadowQuery,
         command: resolve?.command,
         hasCoat: this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,

@@ -27,16 +27,27 @@ import type { SceneLights } from "../scene/Scene.js";
 import { GPUDatabase, GPUDatabaseDefinition, type GPUTypedTable } from "./GPUDatabase.js";
 import { GpuAuthoredEnvironment } from "./GpuAuthoredEnvironment.js";
 import { localLightId } from "./GpuLocalLightWorkAbi.js";
+import { LOCAL_VSM_MASK_LIGHT_CAPACITY } from "./GpuLocalVsmAbi.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 import { LIGHT_ATTENUATION_WGSL } from "../shaders/light_attenuation.js";
 
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
+/** Actual admitted raster-atlas slot, not an authored shadow request. */
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
 export const LIGHT_FLAG_TWO_SIDED = 2;
 export const LIGHT_FLAG_AUTHORED_DIRECTIONAL = 4;
 /** Explicit source shadow participation, independent of the current VSM slot. */
 export const LIGHT_FLAG_SOURCE_SHADOW = 8;
+export const LIGHT_SHADOW_SLOT_NONE = 0xffffffff;
+export const LIGHT_VISIBILITY_ROUTE = Object.freeze({unshadowed:0,atlas:1,exact:2} as const);
+/** Physical authored visibility request is independent of the atlas slot. */
+export function localLightVisibilityRoute(flags:number,slot:number):0|1|2 {
+  if((flags&LIGHT_FLAG_SOURCE_SHADOW)===0)return LIGHT_VISIBILITY_ROUTE.unshadowed;
+  return (flags&LIGHT_FLAG_CASTS_SHADOW)!==0 && Number.isInteger(slot) && slot>=0 && slot<LOCAL_VSM_MASK_LIGHT_CAPACITY
+    ? LIGHT_VISIBILITY_ROUTE.atlas : LIGHT_VISIBILITY_ROUTE.exact;
+}
+
 
 export type DirectionalLightRecord = {
   direction: ArrayLike<number>;
@@ -159,6 +170,15 @@ export const SPOT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_spot")
 export const RECT_AREA_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_rect_area")!;
 
 const lightPageAccessChunk = CodeChunk.from(`
+const LIGHT_VISIBILITY_UNSHADOWED:u32=${LIGHT_VISIBILITY_ROUTE.unshadowed}u;
+const LIGHT_VISIBILITY_ATLAS:u32=${LIGHT_VISIBILITY_ROUTE.atlas}u;
+const LIGHT_VISIBILITY_EXACT:u32=${LIGHT_VISIBILITY_ROUTE.exact}u;
+fn local_light_visibility_route(flags:u32,slot:u32)->u32 {
+  if((flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)==0u){return LIGHT_VISIBILITY_UNSHADOWED;}
+  if((flags & ${LIGHT_FLAG_CASTS_SHADOW}u)!=0u && slot<${LOCAL_VSM_MASK_LIGHT_CAPACITY}u){return LIGHT_VISIBILITY_ATLAS;}
+  return LIGHT_VISIBILITY_EXACT;
+}
+
 fn directional_lights_iteration_mask(database: ptr<storage, array<u32>, read>) -> u32 {
     let page_address = (*database)[${DIRECTIONAL_LIGHT_DESCRIPTOR.page_lookup_address}u];
     if (page_address == ~0u) {
@@ -596,8 +616,25 @@ function lightFlags(castsShadow: boolean): number {
 }
 
 function hasShadow(light: Light): boolean {
-  const shadowId = light._gpu_shadowmap_id;
-  return light.casts_shadow && shadowId !== undefined && shadowId >= 0;
+  const slot=light._gpu_shadowmap_id;
+  return light.casts_shadow && Number.isInteger(slot) && slot>=0 && slot<LOCAL_VSM_MASK_LIGHT_CAPACITY;
+}
+/** A point/spot map is finite and covers the authored cone. Infinite range,
+ * broad nonprojectable spot cones, and finite-area sources need a true ray
+ * to the selected emitter point instead of an approximate pinhole. */
+export function supportsLocalShadowAtlas(light:Light): light is PointLight|SpotLight {
+  if(!(light as PointLight).isPointLight && !(light as SpotLight).isSpotLight)return false;
+  const source=light as PointLight|SpotLight;
+  const range=source.distance;
+  // Author-specific source sampling must query its actual emitter endpoint,
+  // not center-based atlas visibility.
+  if(internalQuadraticSmooth(light)>0)return false;
+  if(!Number.isFinite(source.radius)||source.radius<0||!Number.isFinite(range)||range<=0||range>=1e18||Math.fround(range+source.radius)<=0.07)return false;
+  if((source as SpotLight).isSpotLight){
+    const angle=(source as SpotLight).angle;
+    if(!Number.isFinite(angle)||angle<=0||angle>=(Math.PI-0.05)*0.5)return false;
+  }
+  return true;
 }
 
 function writeLightColor(out: Float32Array, light: Light): Float32Array {
@@ -626,14 +663,13 @@ export function packDirectionalLightRecord(light: DirectionalLight): Directional
   directionalDirectionScratch[1] = direction.y;
   directionalDirectionScratch[2] = direction.z;
   writeLightColor(directionalColorScratch, light);
-  const castsShadow = hasShadow(light);
   return {
     direction: directionalDirectionScratch,
     color: directionalColorScratch,
     disk_radius: light.radius,
-    flags: lightFlags(castsShadow),
+    flags:light.casts_shadow ? LIGHT_FLAG_SOURCE_SHADOW : 0,
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
+    shadow_id: LIGHT_SHADOW_SLOT_NONE,
   };
 }
 
@@ -644,7 +680,7 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
   pointPositionScratch[2] = world[14]!;
   writeLightColor(pointColorScratch, light);
   const smooth=internalQuadraticSmooth(light);
-  const castsShadow = smooth>0?light.casts_shadow:hasShadow(light);
+  const castsShadow = supportsLocalShadowAtlas(light)&&hasShadow(light);
   return {
     position: pointPositionScratch,
     color: pointColorScratch,
@@ -652,7 +688,7 @@ export function packPointLightRecord(light: PointLight): PointLightRecord {
     radius: light.radius,
     flags: lightFlags(castsShadow) | (light.casts_shadow ? LIGHT_FLAG_SOURCE_SHADOW : 0),
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
+    shadow_id: castsShadow ? light._gpu_shadowmap_id : LIGHT_SHADOW_SLOT_NONE,
     quadratic_smooth: smooth,
   };
 }
@@ -668,7 +704,7 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
   spotDirectionScratch[2] = direction.z;
   writeLightColor(spotColorScratch, light);
   const smooth=internalQuadraticSmooth(light);
-  const castsShadow = smooth>0?light.casts_shadow:hasShadow(light);
+  const castsShadow = supportsLocalShadowAtlas(light)&&hasShadow(light);
   return {
     position: spotPositionScratch,
     direction: spotDirectionScratch,
@@ -679,7 +715,7 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
     penumbraCos: Math.cos(light.angle * (1 - light.penumbra)),
     flags: lightFlags(castsShadow) | (light.casts_shadow ? LIGHT_FLAG_SOURCE_SHADOW : 0),
     near_clip_distance: light.near_clip_distance,
-    shadow_id: castsShadow && hasShadow(light) ? light._gpu_shadowmap_id : smooth>0?0xffffffff:0,
+    shadow_id: castsShadow ? light._gpu_shadowmap_id : LIGHT_SHADOW_SLOT_NONE,
     quadratic_smooth: smooth,
   };
 }
@@ -755,16 +791,15 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
   rectColorScratch[1] = rectColorScratch[1]! * invPiArea;
   rectColorScratch[2] = rectColorScratch[2]! * invPiArea;
 
-  const hasVsm = hasShadow(light);
-  // Card H2 Pillar 2: RectAreaLight shadows bypass Local VSM (158 deg fake pinhole retired) and
-  // route directly to Heitz GGX VNDF split-lobe MegaLightsV2 + inline Merged-CWBVH-8.
+  // Area-source visibility must correspond to the actual sampled endpoint.
+  // A shifted projection is not evidence of a rectangle's visible measure.
   const castsShadow = light.casts_shadow;
   const authored=internalAuthoredDirectionalEmitter(light);
   if(authored){
     if(light.twoSided)throw new Error("Authored directional rect requires its actual one-sided geometry");
     assertAuthoredRectGeometry(light,rectPositionScratch,rectDirectionScratch,rectRightHalfScratch,rectUpHalfScratch);
   }
-  const flags = lightFlags(castsShadow) | (castsShadow ? LIGHT_FLAG_SOURCE_SHADOW : 0) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
+  const flags = (castsShadow ? LIGHT_FLAG_SOURCE_SHADOW : 0) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
   return {
     position: rectPositionScratch,
     direction: rectDirectionScratch,
@@ -774,7 +809,7 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
     distance: light.distance,
     flags,
     near_clip_distance: light.near_clip_distance,
-    shadow_id: hasVsm ? light._gpu_shadowmap_id : 0xffffffff,
+    shadow_id: LIGHT_SHADOW_SLOT_NONE,
     quadratic_smooth: internalQuadraticSmooth(light),
   };
 }
@@ -782,8 +817,14 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
 /** Source facts are evaluated once per SceneLights revision, before GPU
  * admission. Source shadows are authored requests, not readiness of an atlas
  * slot. No effect-specific classification or ambient-fill execution role. */
+export interface ShadowedLocalLight {
+  readonly tuple:number;
+  readonly light:PointLight|SpotLight|RectAreaLight;
+}
 export interface SceneLightFacts {
   readonly localLightCount: number;
+  /** Every actual positive local emitter whose authored transport needs visibility. */
+  readonly shadowedLocalLights:readonly ShadowedLocalLight[];
   readonly localShadowCasters: boolean;
   readonly localSourceShadowCasters: boolean;
   readonly hasShadowedSpotCoverageRisk: boolean;
@@ -835,6 +876,7 @@ function sceneLightSource(source: SceneLights): SceneLightSource {
   const groups: SceneLightEntry[][] = [[],[],[],[]];
   const ids: number[][] = [[],[],[]];
   const authoredRadiometry: Light[] = [];
+  const shadowedLocalLights:ShadowedLocalLight[]=[];
   let shadowedRect = 0;
   let localShadowCasters = false;
   let localSourceShadowCasters = false;
@@ -866,10 +908,12 @@ function sceneLightSource(source: SceneLights): SceneLightSource {
       hasShadowedDirectionalSources ||= light.casts_shadow;
       continue;
     }
-    ids[entry.kind]!.push(localLightId(entry.slot,entry.kind));
+    const tuple=localLightId(entry.slot,entry.kind);
+    ids[entry.kind]!.push(tuple);
+    if(light.casts_shadow)shadowedLocalLights.push({tuple,light:entry.light});
     localSourceShadowCasters ||= light.casts_shadow;
     hasShadowedSpotCoverageRisk ||= entry.kind === 1 && light.casts_shadow;
-    localShadowCasters ||= light.casts_shadow && (entry.kind !== 2 || !entry.light.twoSided);
+    localShadowCasters ||= light.casts_shadow && supportsLocalShadowAtlas(light);
     if (entry.kind === 2 && light.casts_shadow) shadowedRect++;
     if (internalQuadraticSmooth(light) > 0 || (entry.kind === 2 && entry.authored !== undefined)) {
       authoredRadiometry.push(light);
@@ -884,6 +928,7 @@ function sceneLightSource(source: SceneLights): SceneLightSource {
     entries:groups.flat(),
     activeLocalIds,
     localLightCount:activeLocalIds.length,
+    shadowedLocalLights:Object.freeze(shadowedLocalLights),
     localShadowCasters,
     localSourceShadowCasters,
     hasShadowedSpotCoverageRisk,
@@ -917,6 +962,13 @@ export class GPULightCollection {
   private lastTopologySignature = "";
   private publishedSource: SceneLightSource | null = null;
   private armedShadowedSpotSources = false;
+  private mappedShadowIds = new Uint32Array(0);
+  private unresolvedShadowIds = new Uint32Array(0);
+  /** Exact visibility producer must resolve these actual emitter tuples. */
+  get unmappedShadowedLocalIds():Uint32Array { return this.unresolvedShadowIds; }
+  get hasUnmappedShadowedLocalSources():boolean {return this.unresolvedShadowIds.length>0;}
+  get atlasShadowedLocalIds():Uint32Array {return this.mappedShadowIds;}
+
   /** Actual positive published SpotLights with armed shadow flag. */
   get hasArmedShadowedSpotSources(): boolean { return this.armedShadowedSpotSources; }
   get hasShadowedLocalSources(): boolean { return this.publishedSource?.localSourceShadowCasters ?? false; }
@@ -990,6 +1042,8 @@ export class GPULightCollection {
     const previousTopologyRevision = this.topologyRevision;
     const previousTopologySignature = this.lastTopologySignature;
     const previousArmedShadowedSpotSources = this.armedShadowedSpotSources;
+    const previousMapped=this.mappedShadowIds;
+    const previousUnresolved=this.unresolvedShadowIds;
     const previousSourceVersion = this.lastSourceVersion;
     const previousSource = this.publishedSource;
     const previousAuthoredSlots = this.authoredSlots;
@@ -1001,6 +1055,8 @@ export class GPULightCollection {
         this.topologyRevision = previousTopologyRevision;
         this.lastTopologySignature = previousTopologySignature;
         this.armedShadowedSpotSources = previousArmedShadowedSpotSources;
+        this.mappedShadowIds=previousMapped;
+        this.unresolvedShadowIds=previousUnresolved;
         this.lastSourceVersion = previousSourceVersion;
         this.publishedSource = previousSource;
         this.authoredSlots = previousAuthoredSlots;
@@ -1016,6 +1072,7 @@ export class GPULightCollection {
     const authoredLutTable = this.database.get("light_rect_directional_lut") as GPUTypedTable<ArrayLike<number>>;
     const nextAuthoredSlots = new Set<number>();
     let armedShadowedSpotSources = false;
+    const mapped:number[]=[], unresolved:number[]=[];
     const identities: number[][] = [[],[],[],[]];
     const sourceRouteSemantics: string[] = [];
 
@@ -1027,8 +1084,12 @@ export class GPULightCollection {
         if (entry.kind === 0) pointTable.set(slot,record);
         else spotTable.set(slot,record as SpotLightRecord);
         if (active) {
-          sourceRouteSemantics.push([localLightId(slot,kind),record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(record.radius>0)].join("/"));
-          armedShadowedSpotSources ||= kind===1 && (record.flags & LIGHT_FLAG_CASTS_SHADOW)!==0;
+          const tuple=localLightId(slot,kind);
+          const route=localLightVisibilityRoute(record.flags,record.shadow_id);
+          if(route===LIGHT_VISIBILITY_ROUTE.atlas)mapped.push(tuple);
+          else if(route===LIGHT_VISIBILITY_ROUTE.exact)unresolved.push(tuple);
+          sourceRouteSemantics.push([tuple,record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(record.radius>0)].join("/"));
+          armedShadowedSpotSources ||= kind===1 && route===LIGHT_VISIBILITY_ROUTE.atlas;
         }
       } else if (entry.kind === 2) {
         const record = packRectAreaLightRecord(entry.light);
@@ -1038,14 +1099,20 @@ export class GPULightCollection {
           nextAuthoredSlots.add(slot);
         }
         rectAreaTable.set(slot,record);
-        if (active) sourceRouteSemantics.push([localLightId(slot,2),record.flags,Number(record.quadratic_smooth>0),Number(entry.authored!==undefined)].join("/"));
+        if (active) {
+          const tuple=localLightId(slot,2);
+          if(localLightVisibilityRoute(record.flags,record.shadow_id)===LIGHT_VISIBILITY_ROUTE.exact)unresolved.push(tuple);
+          sourceRouteSemantics.push([tuple,record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(entry.authored!==undefined)].join("/"));
+        }
       } else {
-        // A physical sun is not an authored directional shadow slot.
-        if (hasShadow(entry.light)) throw new Error(`Unsupported authored shadow reference for ${entry.light.type}: ${entry.light._gpu_shadowmap_id}`);
+        // Authored directional visibility is independent of the physical sun
+        // atlas; a stale local slot cannot manufacture support.
         directionalTable.set(slot,packDirectionalLightRecord(entry.light));
       }
     }
     this.armedShadowedSpotSources = armedShadowedSpotSources;
+    this.mappedShadowIds=Uint32Array.from(mapped);
+    this.unresolvedShadowIds=Uint32Array.from(unresolved);
     // Source entries are already grouped by kind and increasing slot, so the
     // topology fingerprint has deterministic order without another sort.
     const nextTopologySig = [...identities,facts.activeLocalIds,sourceRouteSemantics].map(ids => ids.join(",")).join(":");

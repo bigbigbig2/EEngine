@@ -477,10 +477,21 @@ export class GiSceneLease {
     }
     const product = pending.products[index]!, cut = pending.cuts[index];
     if (streaming === undefined || cut === undefined || !product.publicationActive) return;
-    if (!pending.requested[index] || !product.queryPagesAvailable(cut.pages)) {
-      streaming.requestQueryCut(product, cut, performance.now(), pending, pending.requested[index]);
+    // Only actual missing-ray feedback authorizes additional query pages.
+    // Raster/other consumers may already have made exact pages resident.
+    // A full affordable metadata cut must not itself trigger a full scene
+    // streaming request.
+    const feedback = this.feedbackPages.get(product);
+    if (feedback === undefined) return;
+    const pages = cut.pages.filter(page => feedback.has(page));
+    if (pages.length === 0) return;
+    if (!pending.requested[index] || !product.queryPagesAvailable(pages)) {
+      // requestQueryCut reads only descriptor/pages; preserve the selected
+      // query geometry cut and restrict its streaming intent to observed demand.
+      streaming.requestQueryCut(product, { ...cut, pages }, performance.now(), pending, pending.requested[index]);
       pending.requested[index] = true;
     }
+
   }
 
   private releaseCandidateDemand(pending: Pending): void {
@@ -631,8 +642,44 @@ export class GiSceneLease {
       return;
     }
     if(!this.matchesPendingProducts(pending,pending.products)){this.abandon(pending);this.resetCutRecovery();return;}
-    const cuts = pending.cuts;
-    if (cuts.some((cut) => cut === undefined)) {
+    if (pending.cuts.some(cut => cut === undefined)) return;
+    // Freeze only the committed resident subset. Every omitted branch becomes
+    // a bounded missing-subtree leaf instead of delaying all exact queries.
+    // If a page transaction is currently in flight, its candidate is not
+    // readable asynchronously; retry after it publishes.
+    if (!pending.products.every(product => product.queryPagesAvailable([]))) return;
+    const cuts = pending.cuts.map((selected, index) => {
+      const cut = selected!, product = pending.products[index]!;
+      if (product.queryPagesAvailable(cut.pages)) return cut;
+      const available = new Set(cut.pages.filter(page => product.queryPagesAvailable([page])));
+      const directory = geometryQueryIndex(cut.descriptor);
+      return geometryQueryPartialExactCut(cut, new Set(cut.clusters.filter(cluster => {
+        const group = directory.groups + geometryQueryClusterGroup(directory,cluster) * 64;
+        return available.has(directory.view.getUint32(group,true));
+      })));
+    });
+    // Do not repeatedly rebuild exactly the same immutable acceleration
+    // structure while IO for genuine missing feedback is still pending.
+    const previous = this.current;
+    if (previous !== null && this.recoveringGeneration !== previous &&
+        previous.source.valid && previous.source.count === pending.source.count && previous.query.leasesValid &&
+        previous.query.wpoMembershipCurrent && this.matchesGenerationProducts(previous,pending.products) &&
+        previous.source.currentContentRevision === pending.source.currentContentRevision &&
+        previous.leases.every((lease,index) => {
+          const cut = cuts[index]!;
+          return lease.cut.assets.length === cut.assets.length &&
+            lease.cut.assets.every((asset,i) => asset.active === cut.assets[i]!.active) &&
+            lease.cut.clusters.length === cut.clusters.length &&
+            lease.cut.clusters.every((cluster,i) => cluster === cut.clusters[i]);
+        })) {
+      const stillMissingFeedback = pending.products.some((product,index) => {
+        const feedback = this.feedbackPages.get(product);
+        return pending.cuts[index]!.pages.some(page => feedback?.has(page) && !product.queryPagesAvailable([page]));
+      });
+      if (!stillMissingFeedback) {
+        this.priorityWindow = pending.priorityWindow;
+        this.abandon(pending);
+      }
       return;
     }
     const topReserveBytes = estimateTopReserveBytes(pending.source.count);
@@ -645,11 +692,6 @@ export class GiSceneLease {
       else { pending.budgetBlocked=true; this.releaseCandidateDemand(pending); }
       // Even the legal root/metadata floor does not fit. This candidate
       // remains explicitly pending until a different budget or Product arrives.
-      return;
-    }
-    const ready = pending.products.every((product, index) => product.queryPagesAvailable(cuts[index]!.pages));
-    if (!ready) {
-      for (let index = 0; index < pending.products.length; index++) this.requestCut(pending, index);
       return;
     }
     const leases: GeometryQueryGeometryLease[] = [];
@@ -769,7 +811,7 @@ export class GiSceneLease {
       const unrepresentedAssetCount=Math.max(0,requiredAssetCount-represented);
       const unmatched=pending.unmatchedInstanceCount;
       const support:GiSceneGeometrySupport=Object.freeze({exactAssetCount,omittedAssetCount,unrepresentedAssetCount,unmatchedInstanceCount:unmatched,missingSubtreeCount,
-        scope:omittedAssetCount===0&&unmatched===0?"global-exact-assets":"partial-exact-assets"});
+        scope:omittedAssetCount===0&&unmatched===0&&pending.source.pendingInstanceCount===0?"global-exact-assets":"partial-exact-assets"});
       this.current = Object.freeze({
         serial: ++this.serial,
         source: pending.source,
@@ -784,6 +826,11 @@ export class GiSceneLease {
       for(const [i,lease] of leases.entries()){
         const feedback=this.feedbackPages.get(pending.products[i]!);
         if(feedback!==undefined)for(const page of lease.cut.pages)feedback.delete(page);
+      }
+      // Keep unresolved feedback eligible for the next generation instead of
+      // consuming its revision when only some requested pages have arrived.
+      if (this.feedbackPages.size > 0 && [...this.feedbackPages.values()].some(pages => pages.size > 0)) {
+        this.feedbackRevision++;
       }
       this.releaseCandidateDemand(pending);
       // The previous generation may still be read by an in-flight frame.
