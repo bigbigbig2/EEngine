@@ -222,12 +222,14 @@ fn worldSurfaceExactLookup(ordinal:u32,worldPos:vec3f,direction:vec3f,worldGeomN
 fn ws_sdf(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f,range:vec2f,blocker:bool,geometryOnly:bool)->WorldSurfaceLookup{
  var best=ws_empty_choice();var memo:WsMemo;
  if !ws_usable(ordinal,worldPos,direction)||!(footprint>0.0&&footprint<=3.402823466e38){return ws_result(best);}
- let interval=vec2f(max(-footprint,range.x),min(footprint,range.y));
+ // Support radius is not the ray segment. Never accept a real triangle
+ // behind the originating surface or beyond a known finite endpoint.
+ let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
+ let interval=vec2f(max(-footprint,range.x+epsilon),min(footprint,range.y-epsilon));
  if interval.x>interval.y{return ws_result(best);}
  let coord=ws_coordinates(ordinal,worldPos,direction);if !ws_finite(coord.local)||!ws_finite(coord.ray){return ws_result(best);}
  let count=min(world_surface_index[2],arrayLength(&world_surfaces));
  let mapBase=world_surface_index[5]+select(0u,world_surface_index[0],blocker&&geometryOnly);
- let epsilon=max(1e-5,2e-5*max(1.0,max(max(abs(worldPos.x),abs(worldPos.y)),abs(worldPos.z))));
  let domain=ws_ordinal_range(ordinal);
  let pa=coord.local+coord.ray*interval.x;let pb=coord.local+coord.ray*interval.y;
  let margin=vec3f(length(transpose(coord.inverse)[0]),length(transpose(coord.inverse)[1]),length(transpose(coord.inverse)[2]))*epsilon*1.732051;
@@ -295,8 +297,8 @@ fn ws_sdf(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f,range:vec2f,b
  }
  return ws_result(best);
 }
-fn worldSurfaceLookup(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f)->WorldSurfaceLookup{
- return ws_sdf(ordinal,worldPos,footprint,direction,vec2f(-footprint,footprint),false,false);
+fn worldSurfaceLookup(ordinal:u32,worldPos:vec3f,footprint:f32,direction:vec3f,nearDelta:f32,farDelta:f32)->WorldSurfaceLookup{
+ return ws_sdf(ordinal,worldPos,footprint,direction,vec2f(nearDelta,farDelta),false,false);
 }
 // geometryOnly is permitted only with an independently proven opaque caster
 // domain. Otherwise the ordinary Native-qualified map remains authoritative.

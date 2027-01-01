@@ -185,6 +185,8 @@ export class PrimaryIncidentGather{
   if(this.stopped||command.closed||input.snapshot.command!==command||input.viewProjection.length!==16||input.inverseViewProjection.length!==16)return undefined;
   const a=this.allocation,p=this.programs;if(!a?.valid||a.width!==width||a.height!==height||!p||this.pending)return undefined;
   if(this.encoding)return undefined;
+  const sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
+  if(!sky)return undefined;
   const previous=this.published,physical=source.physicalIdentity,lighting=source.lightingIdentity,geometryRevision=source.geometryRevision;
   const history=!!previous&&previous.allocation===a&&previous.source===source&&previous.physical===physical&&input.cameraCut!==true;
   const provisional=history&&(previous!.lighting!==lighting||previous!.geometryRevision!==geometryRevision);
@@ -193,7 +195,7 @@ export class PrimaryIncidentGather{
   const cur=a.histories[index],old=a.histories[index===0?1:0];
   a.observe(command);source.observe(command);
   const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
-  const t=(binding:number,resource:GPUTextureView):GPUBindGroupEntry=>({binding,resource});
+  const t=(binding:number,resource:GPUTextureView|GPUSampler):GPUBindGroupEntry=>({binding,resource});
   const dispatch=(name:string,program:GPUComputePipeline,entries:GPUBindGroupEntry[],x:number,y=1,indirect?:Readonly<{buffer:GPUBuffer;offset:number}>)=>{
    const pass=command.beginComputePass({label:"PrimaryIncident/"+name},414);
    pass.setPipeline(program);pass.setBindGroup(0,this.device.createBindGroup({layout:program.getBindGroupLayout(0),entries}));
@@ -225,8 +227,11 @@ export class PrimaryIncidentGather{
   // All reads of the previous independent field have finished. Reuse that
   // bank as this frame's display-only spatial reconstruction, keeping cur
   // untouched for the next independent physical/history solve.
-  const sp=command.allocateTransientBufferAndLoad(Uint32Array.of(width,height,a.capacity,((sequence<<1)>>>0)|Number(history&&!provisional)).buffer,GPUBufferUsage.UNIFORM);
-  dispatch("geometry-compatible directional spatial reconstruction",p.spatial,[b(0,sp),b(1,cur.probes),b(2,cur.subcells),b(3,cur.header),b(4,cur.field),b(5,old.field)],0,1,extent);
+  const spatialSettings=new ArrayBuffer(32),sf=new Float32Array(spatialSettings),su=new Uint32Array(spatialSettings);
+  su.set([width,height,a.capacity,((sequence<<1)>>>0)|Number(history&&!provisional)],0);
+  sf.set(input.cameraPosition.slice(0,3),4);su[7]=input.frameIndex>>>0;
+  const sp=command.allocateTransientBufferAndLoad(spatialSettings,GPUBufferUsage.UNIFORM);
+  dispatch("geometry-compatible directional spatial reconstruction",p.spatial,[b(0,sp),b(1,cur.probes),b(2,cur.subcells),b(3,cur.header),b(4,cur.field),b(5,old.field),t(6,input.rt0),t(7,input.rt1),t(8,input.rt2),b(9,input.closurePool),t(10,source.transferView),t(11,sky.sampler)],0,1,extent);
   this.observeDemand(command,a,cur.header);
 
 

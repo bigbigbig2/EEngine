@@ -4,7 +4,7 @@
  * existing opaque consumer. No full-resolution probe index texture/pass.
  *
  * Requires current_incident_representative: texture_2d<u32> (8x8 tile,
- * four adaptive index+1), current_incident_field: array<WorldIncidentField>
+ * four adaptive index+1), current_incident_field: array<ViewIncidentField>
  * (filtered DISPLAY bank), and deferred_unpack_oct8(). Base index is
  * tileLinear+1. The DISPLAY metadata is deliberately NOT estimator state:
  * w0 valid count, w1 completion, w2..4 world position, w5 measured support
@@ -22,18 +22,21 @@
  * opaque workgroup. Scattered extended work uses direct storage reads.
  * No extra pass or resource. */
 const PRIMARY_PROBE_TILE_CACHE_WGSL=/* wgsl */`
-var<workgroup> pp_cache:array<ViewIncidentField,45>;
+// Display consumers need only the actual selected draw, not the three
+// other historical estimator draws (only raw bank and spatial pass own).
+struct ProbeDisplayCache{field:WorldIncidentField,sample:IncidentAngularSample}
+var<workgroup> pp_cache:array<ProbeDisplayCache,45>;
 var<workgroup> pp_origin:vec2i;
 fn primary_probe_prefetch(tile:vec2u,lane:u32){
  let origin=vec2i(tile)-vec2i(1);if lane==0u{pp_origin=origin;}
  if lane<45u{
   let t=lane/5u;let j=lane%5u;let cell=origin+vec2i(i32(t%3u),i32(t/3u));
   let grid=textureDimensions(current_incident_representative);
-  var f:ViewIncidentField;
+  var f:ProbeDisplayCache;
   if all(cell>=vec2i(0))&&all(cell<vec2i(grid)){
    let base=vec2u(cell);var index=base.y*grid.x+base.x+1u;
    if j>0u{index=textureLoad(current_incident_representative,cell,0)[j-1u];}
-   if index>0u&&index-1u<arrayLength(&current_incident_field){f=current_incident_field[index-1u];}
+   if index>0u&&index-1u<arrayLength(&current_incident_field){f.field=current_incident_field[index-1u].field;f.sample=current_incident_field[index-1u].samples[0];}
   }
   pp_cache[lane]=f;
  }
@@ -44,13 +47,13 @@ fn pp_index(tile:vec2u,j:u32)->u32{
  if any(rel<vec2i(0))||any(rel>=vec2i(3)){return 0u;}
  return (u32(rel.y)*3u+u32(rel.x))*5u+j+1u;
 }
-fn primary_probe_load(index:u32)->WorldIncidentField{return pp_cache[index].field;}
+fn primary_probe_coeff(index:u32,j:u32)->vec4f{return pp_cache[index].field.coeff[j];}
 fn primary_probe_sample(index:u32)->IncidentAngularSample{return pp_cache[index].sample;}
 fn pp_count()->u32{return 45u;}
 `;
 const PRIMARY_PROBE_DIRECT_WGSL=/* wgsl */ `
-fn primary_probe_load(index:u32)->WorldIncidentField{return current_incident_field[index].field;}
-fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].sample;}
+fn primary_probe_coeff(index:u32,j:u32)->vec4f{return current_incident_field[index].field.coeff[j];}
+fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].samples[0];}
 fn pp_count()->u32{return arrayLength(&current_incident_field);}
 `;
 export function primaryProbeReconstructWgsl(shared=false):string{return (shared?PRIMARY_PROBE_TILE_CACHE_WGSL:PRIMARY_PROBE_DIRECT_WGSL)+/* wgsl */`
@@ -61,21 +64,21 @@ struct PrimaryProbeTap{
 }
 fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0,false);}
 // Scalar component loads only: no aggregate WorldIncidentField load or SH
-// arithmetic until the actual four selected taps reach the opaque consumer.
+// arithmetic in the geometric support test; display taps are preintegrated.
 fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
  if index==0u||index>0x3ffffu||index-1u>=pp_count(){return pp_reconstruct_empty();}
- let i=index-1u;let field=primary_probe_load(i);
- let key=field.coeff[7].w;
+ let i=index-1u;
+ let key=primary_probe_coeff(i,7u).w;
  if !(key>=1.0&&key<=16777216.0)||u32(key)!=slot{return pp_reconstruct_empty();}
- let oct=field.coeff[6].w;
+ let oct=primary_probe_coeff(i,6u).w;
  if !(oct>=0.0&&oct<=65535.0){return pp_reconstruct_empty();}
  let pn=deferred_unpack_oct8(u32(oct));
  let normal=dot(ng,pn);
  if normal<0.97{return pp_reconstruct_empty();}
- let radius=field.coeff[5].w;
+ let radius=primary_probe_coeff(i,5u).w;
  if !(radius>0.0&&radius<3.402823466e38){return pp_reconstruct_empty();}
- let point=vec3f(field.coeff[2].w,
-  field.coeff[3].w,field.coeff[4].w);
+ let point=vec3f(primary_probe_coeff(i,2u).w,
+  primary_probe_coeff(i,3u).w,primary_probe_coeff(i,4u).w);
  if !all(abs(point)<vec3f(3.402823466e38)){return pp_reconstruct_empty();}
  let delta=point-worldPos;
  let span=length(delta);
@@ -103,7 +106,7 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)-
  let radial=max(0.0,1.0-extra*extra);
  let support=plane*plane*n*n*radial*radial;
  if !(support>0.0){return pp_reconstruct_empty();}
- let count=field.coeff[0].w;
+ let count=primary_probe_coeff(i,0u).w;
  return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
 }
 fn pp_reconstruct_tile(tile:vec2u,pixel:vec2u,grid:vec2u,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{

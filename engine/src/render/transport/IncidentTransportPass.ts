@@ -140,7 +140,6 @@ class IncidentScratch extends GiGpuOwner {
 export interface IncidentDirectionalProduct {
   readonly representativeMap:GPUTexture; // actual tile adaptive indices
   readonly visibility:GPUTexture;
-  readonly transfer:GPUTextureView;
   readonly field:GPUBuffer;
   readonly received?:GPUBuffer;
   readonly opticalMap?:GPUTexture;
@@ -436,7 +435,7 @@ export class IncidentTransportPass {
     if(!this.currentField)throw new Error("Current world incident product unavailable");
     const received=opticalMap?this.current?.radiance??undefined:undefined;
     if(opticalMap&&!received)throw new Error("Current necessary optical product unavailable");
-    return {representativeMap,visibility,transfer:this.source.transferView,field:this.currentField,...(opticalMap?{opticalMap,received}: {})};
+    return {representativeMap,visibility,field:this.currentField,...(opticalMap?{opticalMap,received}: {})};
   }
   compositeGlass(command:GPUCommandContext,map:GPUTexture,hdr:GPUTexture,response:GPUTexture,preExposure:GPUBuffer):void{
     const s=this.current,glass=this.readyPrograms?.glass;if(!s?.optical||!s.radiance||!glass)throw new Error("No true current optical composite");

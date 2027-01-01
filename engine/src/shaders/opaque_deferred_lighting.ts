@@ -81,7 +81,7 @@ import {
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/world_source_lighting.js";
-import { INCIDENT_HEMISPHERE_TRANSFER_WGSL,INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
+import { INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
 import { primaryProbeReconstructWgsl } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
@@ -150,7 +150,6 @@ export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
 export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
 export const OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING=24;
-export const OPAQUE_DEFERRED_INCIDENT_TRANSFER_BINDING=26;
 export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
@@ -3680,7 +3679,7 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${OPENPBR_CLOSURE_MATH_WGSL}
-${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_HEMISPHERE_TRANSFER_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
+${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
 ${independentSource||profile.incidentTransport?AUTHORED_INDEPENDENT_CLOSURE_WGSL:""}
 ${independentSource?AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL:""}
 ${ENVIRONMENT_BRDF_WGSL}
@@ -3784,7 +3783,6 @@ ${
 ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<ViewIncidentField>;
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_TRANSFER_BINDING}) var current_incident_transfer:texture_2d_array<f32>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
 ${primaryProbeReconstructWgsl(!extSplit)}
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
@@ -4794,15 +4792,13 @@ fn main(
         : ""
     }
     ${profile.incidentTransport?`
-    // The primary map points to a real world source's angular moments, not
-    // a receiver's four rays or the previous view RGB. SH2 represents only
-    // the low-frequency incident hemisphere. Known partial illumination is
-    // retained while outstanding/unsupported physical components remain
-    // explicitly incomplete (reactive and actual completion channel).
-    // The final Native receiver already knows its actual position, geometric
-    // normal and visibility slot. Reconstruct the low-frequency directional
-    // field from four nearby *real* tile supports here, not a redundant
-    // full-resolution map pass or block-constant lighting.
+    // The display bank owns the actual shared directional estimate already
+    // integrated against each representative kernel, including observed
+    // higher-order remainder. One uniformly selected actual angle corrects
+    // to the pixel Native BRDF; matching materials need no high-band
+    // resampling. No per-pixel LUT, SH rotation, or new physical ray.
+    // Unknown angular work stays incomplete; this is not a claim of
+    // complete high-frequency radiance or exact spatial visibility.
     let rv=(vec2f(pixel)+0.5)/vec2f(dims);let inv=settings.inverse_view_projection;
     let hw=(inv*vec4f(rv.x*2.0-1.0,1.0-rv.y*2.0,reverse_z,1.0)).w;
     let mx=inv[0]*(2.0/f32(dims.x));let my=-inv[1]*(2.0/f32(dims.y));
@@ -4816,7 +4812,7 @@ fn main(
 
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
-      var incidentField:WorldIncidentField;var angular:IncidentAngularSample;
+      var diffuseBaseline=vec3f(0.0);var specularBaseline=vec3f(0.0);var sampledProbe=0u;
       var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;var temporalSupport=0.0;
 
       // Actual geometry-adaptive screen probe support, not previous camera color.
@@ -4827,16 +4823,21 @@ fn main(
         let packed=gather[tap];let key=packed&0x3ffffu;let weight=f32(packed>>18u)*(1.0/16383.0);
         if key==0u||weight<=0.0{continue;}
         geometricWeight+=weight;if key-1u>=pp_count(){continue;}
-        let field=primary_probe_load(key-1u);var available=world_field_available(field);
-        for(var j=0u;j<9u;j++){available=available&&deferred_finite_vec3(field.coeff[j].rgb);}
-        if !available{continue;}
-        // Select one actual reservoir from the SAME positive weights as
-        // the SH reconstruction, not a scene-dependent brightness proposal.
+        let index=key-1u;
+        let specProbe=primary_probe_coeff(index,0u);let diffuseProbe=primary_probe_coeff(index,1u);
+        let count=specProbe.w;
+        let lowSpec=specProbe.rgb;let lowDiffuse=diffuseProbe.rgb;
+        if !(count>0.0&&count<=16777214.0)||!deferred_finite_vec3(lowSpec)||!deferred_finite_vec3(lowDiffuse){continue;}
+        // Weighted mixture of the per-probe response integrals and one
+        // uniformly selected actual historical angle from precisely the
+        // same directional estimator. Subtract the representative actual
+        // response, NOT just its low-band projection.
         let nextWeight=represented+weight;
         let random=incident_sample_rand((pixel.y*dims.x+pixel.x)^incident_sample_hash(shading_view.frame_index)^incident_sample_hash(tap));
-        if represented==0.0||random<weight/nextWeight{angular=primary_probe_sample(key-1u);}
-        represented=nextWeight;temporalSupport+=weight*clamp(field.coeff[8].w,0.0,1.0);if world_field_known(field){completeWeight+=weight;}
-        for(var j=0u;j<9u;j++){incidentField.coeff[j]=vec4f(incidentField.coeff[j].rgb+weight*field.coeff[j].rgb,incidentField.coeff[j].w);}
+        if represented==0.0||random<weight/nextWeight{sampledProbe=index;}
+        represented=nextWeight;temporalSupport+=weight*clamp(primary_probe_coeff(index,8u).w,0.0,1.0);
+        if diffuseProbe.w==1.0{completeWeight+=weight;}
+        diffuseBaseline+=weight*lowDiffuse;specularBaseline+=weight*lowSpec;
       }
       // Actual support and the display field's compatible physical history
       // control temporal reconstruction, independently of unresolved lobes.
@@ -4844,16 +4845,17 @@ fn main(
       incident_reactivity=1.0-clamp(temporalSupport,0.0,1.0);
       if represented>0.0{
         incident_complete=geometricWeight>=0.9998&&completeWeight>=geometricWeight-0.0002;
-        // One physical directional reconstruction before receiver response.
-        for(var j=0u;j<9u;j++){incidentField.coeff[j]=vec4f(incidentField.coeff[j].rgb/represented,incidentField.coeff[j].w);}
-        var irradiance=world_field_irradiance_signed(incidentField,normal);
+        let angular=primary_probe_sample(sampledProbe);
+        // The same actual draw corrects the representative diffuse and
+        // specular kernels to this pixel's real material, normals and view.
+        var irradiance=diffuseBaseline/represented;
         if wants_diffuse&&angular.weightedLi.w==1.0{
           let wi=angular.directionState.xyz;
           let actualCosine=select(0.0,max(dot(normal,wi),0.0),dot(currentNg,wi)>0.0);
-          irradiance+=angular.weightedLi.xyz*(actualCosine-world_irradiance_kernel_projected(normal,wi));
+          let representativeCosine=primary_probe_coeff(sampledProbe,3u).x;
+          irradiance+=angular.weightedLi.xyz*(actualCosine-representativeCosine);
           if angular.directionState.w!=1.0{incident_complete=false;}
         }else if wants_diffuse{incident_complete=false;}
-        incidentField.coeff[0].w=1.0; // one represented normalized physical reconstruction
         if wants_diffuse{
           diffuse=irradiance*mat_diffuse*RECIPROCAL_PI;
           diffuse*=environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough);
@@ -4873,15 +4875,14 @@ fn main(
            m.fuzzWeight=closure_slab2_fuzz_weight(env_s2);m.translucencyWeight=select(0.0,closure_slab2_translucency_weight(env_s2),has_translucent);
           }`}
           let g=SurfaceGeometry(normal,currentNg,position,direction);
-          let projection=incident_hemisphere_transfer(incidentField,m,g,current_incident_transfer,environment_sampler);
-          incident_specular=projection.radiance;
+          incident_specular=specularBaseline/represented;
           if angular.weightedLi.w==1.0{
             let wi=angular.directionState.xyz;
             // Exactly the same actual direction and Li/q account for the
             // high-band kernel remainder. No second light path or duplicate
             // finite reflection history, and no roughness-based omission.
             let physical=incident_base_projected_kernel(m,g,wi);
-            incident_specular+=angular.weightedLi.xyz*(physical-iht_kernel_projected(projection,wi));
+            incident_specular+=angular.weightedLi.xyz*(physical-primary_probe_coeff(sampledProbe,2u).rgb);
             if angular.directionState.w!=1.0{incident_complete=false;}
           }else{incident_complete=false;}
           // The residual is intentionally signed until physical composition;

@@ -12,10 +12,10 @@ import { SHARED_WORLD_SUN_VISIBILITY_WGSL } from "../lighting/world_sun_visibili
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL,INCIDENT_SOURCE_MATERIAL_WGSL } from "./incident_source_math.js";
 import { WORLD_SURFACE_RECORD_WGSL,worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
-import { WORLD_DISTANCE_HIT_WGSL,WORLD_DISTANCE_SHADOW_BIT } from "./world_distance_field.js";
+import { WORLD_DISTANCE_HIT_WGSL,WORLD_DISTANCE_DEPARTURE_BIT,WORLD_DISTANCE_SHADOW_BIT } from "./world_distance_field.js";
 
 export const WORLD_INCIDENT_FIELD_BYTES=144;
-export const VIEW_INCIDENT_FIELD_BYTES=176;
+export const VIEW_INCIDENT_FIELD_BYTES=272;
 export const WORLD_SOURCE_DIRECT_BYTES=32;
 export const WORLD_SOURCE_SETTINGS_BYTES=48;
 
@@ -27,11 +27,14 @@ export const WORLD_SOURCE_SETTINGS_BYTES=48;
  * reproduces the low-frequency projection, not unrepresented delta signals. */
 export const WORLD_INCIDENT_FIELD_WGSL=/* wgsl */`
 struct WorldIncidentField{coeff:array<vec4f,9>}
-// Same actual angular draw that contributes to the SH estimator; the View
-// carries one representative of the same EMA distribution for the unresolved
-// higher-frequency kernel integral. No new ray or pixel-resolution history.
+// Four independent draws of the SAME actual positive-weight angular
+// estimator (no extra ray). Raw field is SH; a display record reuses its
+// RGB positions for representative response integrals and selected response:
+// coeff0/1.rgb specular/irradiance integral, coeff2.rgb sampled specular
+// kernel, coeff3.x sampled cosine kernel. Geometry/status w stays intact.
+// Display samples[0] is uniformly selected from the four raw draws.
 struct IncidentAngularSample{directionState:vec4f,weightedLi:vec4f}
-struct ViewIncidentField{field:WorldIncidentField,sample:IncidentAngularSample}
+struct ViewIncidentField{field:WorldIncidentField,samples:array<IncidentAngularSample,4>}
 fn incident_sample_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn incident_sample_rand(x:u32)->f32{return(f32(incident_sample_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 
@@ -53,9 +56,8 @@ fn world_field_irradiance(f:WorldIncidentField,n:vec3f)->vec3f{
  return max(world_field_irradiance_signed(f,n),vec3f(0.0));
 }
 fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
- let p=world_sh(n);let q=world_sh(wi);var k=p[0]*q[0]*3.141592653589793;
- for(var j=1u;j<4u;j++){k+=p[j]*q[j]*2.094395102393195;}
- for(var j=4u;j<9u;j++){k+=p[j]*q[j]*0.7853981633974483;}return k;
+ // SH addition theorem, exactly the three cosine-band factors above.
+ let c=dot(n,wi);return 0.25+0.5*c+0.15625*(3.0*c*c-1.0);
 }
 
 `;
@@ -184,7 +186,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,6)}${CO
 @group(0) @binding(4) var<storage,read_write> direct:array<SourceDirect>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[1]{return;}let i=work[8u+u32(p.radius.w)+lane];let old=direct[i];if old.incident.w!=2.0{return;}
- let h=hits[lane];if h.identity.x==0u{direct[i].incident.w=1.0;return;}
+ let h=hits[lane];if h.identity.x==0u&&(h.identity.w&${WORLD_DISTANCE_DEPARTURE_BIT}u)==0u{direct[i].incident.w=1.0;return;}
  if h.identity.x==1u{
   let ray=rays[lane];let actual=worldSurfaceBlockerLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,ray.directionFar.xyz,ray.originNear.w-h.pointT.w,ray.directionFar.w-h.pointT.w,false);
   if actual.status==1u{direct[i].incident=vec4f(0.0,0.0,0.0,1.0);return;}
@@ -280,12 +282,14 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  // evaluation. World misses before a finite screen bound are not sky.
  if (r.rules.y&0x40000000u)!=0u{return;}
  if h.identity.x==0u{
-  if screenIndex!=0u{return;}
-  let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,select(1.0,2.0,(r.rules.y&0x10000000u)!=0u)));}return;
+  // An approximate source-departure or screen prefix may have skipped
+  // a nearer surface. A miss in that suffix is not physical escape.
+  if screenIndex!=0u||(r.rules.y&0x10000000u)!=0u||(h.identity.w&${WORLD_DISTANCE_DEPARTURE_BIT}u)!=0u{return;}
+  let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,1.0));}return;
  }
  if h.identity.x!=1u{return;}
- let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction);
- if src.status==1u&&(dot(h.normalScale.xyz,h.normalScale.xyz)==0.0||dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5){work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
+ let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction,r.originNear.w-h.pointT.w,r.directionFar.w-h.pointT.w);
+ if src.status==1u&&(dot(h.normalScale.xyz,h.normalScale.xyz)==0.0||dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5){work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&((r.rules.y&0x10000000u)!=0u||(h.identity.w&${WORLD_DISTANCE_DEPARTURE_BIT}u)!=0u){v.w=2.0;}sf_store(lane,v);}
 }
 `;
 /** Actual selected direction contributes its equal-area hemisphere integral.
@@ -338,12 +342,14 @@ ${view?"@group(0) @binding(6) var<storage,read> proposalInverse:array<f32>;":""}
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]${view?".field":""}=old;
- ${view?`// The sample remains in the same estimator's distribution, with the
- // exact update alpha and actual proposal PDF used to make every SH term.
- let random=incident_sample_rand(index^incident_sample_hash(usageParams.x)^incident_sample_hash(u32(attempts)));
- if alpha>=1.0||random<alpha||field[index].sample.weightedLi.w==0.0{
-  let weighted=select(vec3f(0.0),sampleValue.rgb*inversePdf,valid);
-  field[index].sample=IncidentAngularSample(vec4f(rays[lane].directionFar.xyz,select(0.0,sampleValue.w,pdfValid)),vec4f(weighted,1.0));
+ ${view?`// Each independent reservoir follows the identical EMA distribution
+ // and actual solid-angle proposal. Duplicate draws are legal, not claimed
+ // to be four new or independent physical rays. Unknown draws retain support.
+ let weighted=select(vec3f(0.0),sampleValue.rgb*inversePdf,valid);
+ let sample=IncidentAngularSample(vec4f(rays[lane].directionFar.xyz,select(0.0,sampleValue.w,pdfValid)),vec4f(weighted,1.0));
+ for(var j=0u;j<4u;j++){
+  let random=incident_sample_rand(index^incident_sample_hash(usageParams.x)^incident_sample_hash(u32(attempts))^incident_sample_hash(j+0x7939b989u));
+  if alpha>=1.0||random<alpha||field[index].samples[j].weightedLi.w==0.0{field[index].samples[j]=sample;}
  }`:""}
 }
 `;}

@@ -1,5 +1,9 @@
 import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
-import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
+import { DEFERRED_LOCAL_UNPACK_WGSL,OPAQUE_DEFERRED_EXT_MASK } from "../deferred_surface_read.js";
+import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
+import { INCIDENT_BRDF_CONSTANTS_WGSL } from "./incident_source_math.js";
+import { INCIDENT_HEMISPHERE_TRANSFER_WGSL,INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./incident_hemisphere_transfer.js";
 import { PRIMARY_PROBE_RECORD_WGSL } from "./primary_incident_gather.js";
 
 /**
@@ -9,26 +13,38 @@ import { PRIMARY_PROBE_RECORD_WGSL } from "./primary_incident_gather.js";
  * This is an independent SH-domain implementation, not a radiance cache
  * update, a pixel-resolution blur or a second temporal history.
  *
- * Uniform 16 B: width, height, actual probe capacity, current sequence (upper 31 bits) plus compatible history bit0.
+ * Uniform 32 B: width, height, actual probe capacity, sequence/history; camera xyz and current frame bits.
  * Bindings: b0 params; b1 current 48 B probes; b2 current adaptive subcells
- * (base*4+sub, index+1); b3 current header; b4 unfiltered 176 B field+sample;
- * b5 distinct filtered output 176 B field+sample. Dispatch indirect actual
+ * (base*4+sub, index+1); b3 current header; b4 unfiltered 272 B field+four samples;
+ * b5 distinct filtered output 272 B field+four samples. Dispatch indirect actual
  * header[7] extent, ceil(extent/64) workgroups. Output may reuse the
  * previous field bank only *after* every current history read finishes.
  * Only b4 is an independent estimator; b5 must never feed recurrence.
  */
-export const PRIMARY_PROBE_SPATIAL_SETTINGS_BYTES=16;
+export const PRIMARY_PROBE_SPATIAL_SETTINGS_BYTES=32;
 export const PRIMARY_PROBE_SPATIAL_WGSL=/* wgsl */`
 ${PRIMARY_PROBE_RECORD_WGSL}
 ${WORLD_INCIDENT_FIELD_WGSL}
-${DEFERRED_OCT_CODEC_WGSL}
-struct ProbeSpatialParams{dims:vec4u}
+${INCIDENT_BRDF_CONSTANTS_WGSL}
+struct GpuPrimitiveTypeTable{direction:vec3f,color:vec3f,radius:f32,distance:f32}
+${LIGHTING_BRDF_TYPES_WGSL}
+${LIGHTING_BRDF_MATH_WGSL}
+${DEFERRED_LOCAL_UNPACK_WGSL}
+${INCIDENT_HEMISPHERE_TRANSFER_WGSL}
+${INCIDENT_BASE_PROJECTED_KERNEL_WGSL}
+struct ProbeSpatialParams{dims:vec4u,camera:vec4f}
 @group(0) @binding(0) var<uniform> p:ProbeSpatialParams;
 @group(0) @binding(1) var<storage,read> probes:array<PrimaryProbeRecord>;
 @group(0) @binding(2) var<storage,read> subcellMap:array<u32>;
 @group(0) @binding(3) var<storage,read> header:array<u32>;
 @group(0) @binding(4) var<storage,read> source:array<ViewIncidentField>;
 @group(0) @binding(5) var<storage,read_write> display:array<ViewIncidentField>;
+@group(0) @binding(6) var deferred_rt0:texture_2d<f32>;
+@group(0) @binding(7) var deferred_rt1:texture_2d<f32>;
+@group(0) @binding(8) var deferred_rt2:texture_2d<u32>;
+@group(0) @binding(9) var<storage,read> deferred_closure_pool:array<vec4u>;
+@group(0) @binding(10) var transfer:texture_2d_array<f32>;
+@group(0) @binding(11) var transferSampler:sampler;
 
 fn ps_extent()->u32{
  return min(min(header[7],p.dims.z),min(arrayLength(&probes),min(arrayLength(&source),arrayLength(&display))));
@@ -81,13 +97,85 @@ fn ps_count(f:WorldIncidentField)->f32{return clamp(f.coeff[0].w,0.0,32.0);}
 fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->ViewIncidentField{
  var out=f;
  let n=select(0.0,ps_count(f.field),centerValid&&(p.dims.w&1u)!=0u);
- // Display bank only. The actual receiver's geometry and measured support
- // are packed into otherwise unused metadata lanes, not duplicated buffers.
- // The raw independent 9 SH estimator and its variance/debt live in b4.
- out.field.coeff[2].w=r.positionRadius.x;out.field.coeff[3].w=r.positionRadius.y;out.field.coeff[4].w=r.positionRadius.z;
- out.field.coeff[5].w=r.positionRadius.w;out.field.coeff[6].w=f32(deferred_pack_oct8(r.geometric.xyz));
+ var projection:IncidentHemisphereTransferResult;
+ var material:StandardMaterial;var geometry:SurfaceGeometry;var specValid=false;
+ var diffuse=vec3f(0.0);var specular=vec3f(0.0);
+ var normalBits=0u;
+ let valid=ps_probe_valid(r)&&world_field_available(f.field);
+ if ps_probe_valid(r){normalBits=deferred_pack_oct8(r.geometric.xyz);}
+ let ng=deferred_unpack_oct8(normalBits);
+ if valid{
+  diffuse=world_field_irradiance_signed(f.field,ng);
+  if !iht_finite(diffuse){diffuse=vec3f(0.0);}
+  if p.dims.x!=0u&&p.dims.y!=0u&&r.identity.z<p.dims.x*p.dims.y{
+   let pixel=vec2u(r.identity.z%p.dims.x,r.identity.z/p.dims.x);
+   let rt2=textureLoad(deferred_rt2,vec2i(pixel),0).xy;
+   if deferred_is_valid_pixel(rt2.y,bitcast<u32>(p.camera.w)){
+    var s1=ClosureSlab1Load(false,vec4u(0u),0u,0u,0u);
+    if closure_pool_active(){s1=closure_pool_load_slab1(pixel);}
+    let needsSlab=(rt2.y&${OPAQUE_DEFERRED_EXT_MASK}u)!=0u&&!deferred_is_water_coat(rt2.y);
+    let validSlab=(!needsSlab||s1.valid)&&(!s1.valid||(s1.pixel_flags&${CLOSURE_PIXEL_FLAG_SLAB2}u)==0u||closure_pool_load_slab2(s1).valid);
+    if validSlab&&!closure_slab1_independent_delta(s1){
+     let native=deferred_surface_unpack_local_with_s1(pixel,rt2,s1);
+     let view=normalize(p.camera.xyz-r.positionRadius.xyz);
+     material=native.material;material.opacity=1.0;
+     if iht_unit(view)&&iht_unit(native.mapped_normal){
+      geometry=SurfaceGeometry(native.mapped_normal,ng,r.positionRadius.xyz,view);
+      specValid=true;
+      projection=incident_hemisphere_transfer(f.field,material,geometry,transfer,transferSampler);
+      if projection.supported{specular=projection.radiance;}
+     }
+    }
+   }
+  }
+ }
+ if !projection.supported{var empty:IncidentHemisphereTransferResult;projection=empty;}
+ // Each of the four independent reservoirs has the same realized angular
+ // EMA and spatial weights as SH. Never renormalize by represented draws.
+ // The outgoing pixel will subtract one uniformly selected representative
+ // kernel and add its own true kernel on exactly that same draw.
+ let selectedIndex=min(3u,u32(ps_random(r.identity.z,p.dims.w>>1u,0xa341316cu)*4.0));
+ var selected:IncidentAngularSample;
+ var selectedSpec=vec3f(0.0);var selectedDiffuse=0.0;
+ var allSamplesKnown=valid;
+ if valid{
+  for(var j=0u;j<4u;j++){
+   let s=f.samples[j];let wi=s.directionState.xyz;
+   if s.weightedLi.w!=1.0||!iht_finite(s.weightedLi.xyz)||!iht_unit(wi){
+    allSamplesKnown=false;continue;
+   }
+   if s.directionState.w!=1.0{allSamplesKnown=false;}
+   let kd=max(0.0,dot(ng,wi));
+   var ks=vec3f(0.0);
+   if specValid{
+    ks=incident_base_projected_kernel(material,geometry,wi);
+    if !iht_finite(ks){ks=vec3f(0.0);allSamplesKnown=false;}
+   }
+   let dl=s.weightedLi.xyz*(kd-world_irradiance_kernel_projected(ng,wi))*0.25;
+   let sl=s.weightedLi.xyz*(ks-iht_kernel_projected(projection,wi))*0.25;
+   // A non-finite physical term is explicit debt, not a new proposal or
+   // reason to remove this draw from the denominator.
+   if iht_finite(dl){diffuse+=dl;}else{allSamplesKnown=false;}
+   if iht_finite(sl){specular+=sl;}else{allSamplesKnown=false;}
+   if j==selectedIndex{selected=s;selectedSpec=ks;selectedDiffuse=kd;}
+  }
+ }
+ if !iht_finite(specular){specular=vec3f(0.0);allSamplesKnown=false;}
+ if !iht_finite(diffuse){diffuse=vec3f(0.0);allSamplesKnown=false;}
+ if !allSamplesKnown&&valid{out.field.coeff[1].w=2.0;}
+ // Display-only ABI: complete representative response then actual chosen
+ // Krep. Every other RGB is zero; no raw SH can be mistaken for a kernel.
+ for(var j=0u;j<9u;j++){out.field.coeff[j]=vec4f(vec3f(0.0),out.field.coeff[j].w);}
+ out.field.coeff[0]=vec4f(specular,out.field.coeff[0].w);
+ out.field.coeff[1]=vec4f(diffuse,out.field.coeff[1].w);
+ out.field.coeff[2]=vec4f(selectedSpec,r.positionRadius.x);
+ out.field.coeff[3]=vec4f(selectedDiffuse,0.0,0.0,r.positionRadius.y);
+ out.field.coeff[4].w=r.positionRadius.z;out.field.coeff[5].w=r.positionRadius.w;
+ out.field.coeff[6].w=f32(normalBits);
  out.field.coeff[7].w=select(0.0,f32(r.identity.w),ps_probe_valid(r)&&r.identity.w<=16777216u);
  out.field.coeff[8].w=n/(1.0+n);
+ var cleared:array<IncidentAngularSample,4>;
+ out.samples=cleared;out.samples[0]=selected;
  return out;
 }
 fn ps_confidence(f:WorldIncidentField)->f32{
@@ -140,11 +228,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  var wTotal=0.0;var samples=0.0;var debt=0.0;
  var allKnown=centerValid&&world_field_known(centerField);
  var usedNeighbour=false;
- var selected:IncidentAngularSample;
+ var selected:array<IncidentAngularSample,4>;
  var randomIndex=0u;
  if centerValid{
   let w=ps_confidence(centerField);
-  wTotal=w;samples=w*centerField.coeff[0].w;debt=w*centerField.coeff[7].w;selected=center.sample;
+  wTotal=w;samples=w*centerField.coeff[0].w;debt=w*centerField.coeff[7].w;selected=center.samples;
   for(var k=0u;k<9u;k++){sum[k]=centerField.coeff[k].rgb*w;}
  }
  // At most 9 additional real field loads: choose one best geometrically
@@ -184,8 +272,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   // the selected angular sample's brightness, state or known/unknown term.
   // A real unknown draw must remain in the same sampling denominator.
   randomIndex++;
-  let u=ps_random(i,p.dims.w>>1u,randomIndex);
-  if u*wTotal<w{selected=record.sample;}
+  for(var j=0u;j<4u;j++){
+   let u=ps_random(i,p.dims.w>>1u,randomIndex*4u+j);
+   if u*wTotal<w{selected[j]=record.samples[j];}
+  }
   // Same raw primitive retains current geometric qualification. A
   // coplanar neighbouring primitive is useful but provisional support,
   // and may not upgrade an unresolved center's completion state.
@@ -193,7 +283,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   for(var k=0u;k<9u;k++){sum[k]+=w*f.coeff[k].rgb;}
  }}
  if !(wTotal>0.0&&wTotal<3.402823466e38)||!usedNeighbour{display[i]=ps_display(center,centerValid,a);return;}
- var out=center;out.sample=selected;
+ var out=center;out.samples=selected;
  // The same normalized positive weights apply to every signed angular
  // coefficient. Do NOT clamp SH coefficients, divide by accepted angular
  // mass, or infer failed directions from the neighbour's represented RGB.

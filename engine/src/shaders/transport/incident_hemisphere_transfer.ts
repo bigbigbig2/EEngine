@@ -52,7 +52,20 @@ export async function loadIncidentHemisphereTransferTexture(device:GPUDevice):Pr
  * strict scene radiance bounds (actual high-order incident energy is needed).
  * supported indicates the LUT's material/normal/angle contract only.
  */
-export const INCIDENT_HEMISPHERE_TRANSFER_WGSL=/* wgsl */`
+/** The single polynomial basis shared by probe integration and the
+ * actual receiver kernel remainder. Outside the representative hemisphere
+ * the polynomial remains signed; the real receiver kernel is zero there.
+ */
+export const INCIDENT_TRANSFER_KERNEL_WEIGHTS_WGSL=/* wgsl */`
+fn iht_kernel_weights(n:vec3f,t:vec3f,mode:u32,wi:vec3f)->array<f32,6>{
+ let z=dot(n,wi);let x=dot(t,wi);let y=dot(cross(n,t),wi);
+ if mode==2u{return array<f32,6>(0.2820947918,z*0.4886025119,x*0.4886025119,
+  (3.0*z*z-1.0)*0.3153915653,x*z*1.0925484306,(x*x-y*y)*0.5462742153);}
+ return array<f32,6>(0.3989422804,(2.0*z-1.0)*0.6909882989,x*0.6909882989,
+  (6.0*z*z-6.0*z+1.0)*0.8920620581,(x*z-0.375*x)*2.8357561450,(x*x-y*y)*0.7725484040);
+}
+`;
+export const INCIDENT_HEMISPHERE_TRANSFER_WGSL=INCIDENT_TRANSFER_KERNEL_WEIGHTS_WGSL+/* wgsl */`
 struct IncidentHemisphereTransferResult {
  radiance:vec3f,
  projectedL2:vec3f,
@@ -124,18 +137,10 @@ fn iht_dot(t:IhtTransfer,m:IhtMoments)->vec3f{
  return t.lo.x*m.m0+t.lo.y*m.mz+t.lo.z*m.mx+t.lo.w*m.m2z+t.hi.x*m.mxz+t.hi.y*m.m2xy;
 }
 // Evaluate exactly the same represented kernel used in the field dot.
-// In mode 2 this is a full-sphere polynomial, even below Ns; do NOT clamp.
-// The caller supplies actual radiance (zero outside its physical Ng domain).
 fn iht_kernel_projected(t:IncidentHemisphereTransferResult,wi:vec3f)->vec3f{
  if !t.supported{return vec3f(0.0);}
- let z=dot(t.normal,wi);let x=dot(t.tangent,wi);let y=dot(cross(t.normal,t.tangent),wi);
- var b=vec4f(0.3989422804,(2.0*z-1.0)*0.6909882989,x*0.6909882989,(6.0*z*z-6.0*z+1.0)*0.8920620581);
- var c=vec2f((x*z-0.375*x)*2.8357561450,(x*x-y*y)*0.7725484040);
- // The polynomial control term is evaluated at the SAME actual shared
- // draw even if a neighbouring receiver normal puts it outside its own
- // hemisphere. The true kernel is zero there; its residual cancels it.
- if t.projectionMode==2u{b=vec4f(0.2820947918,z*0.4886025119,x*0.4886025119,(3.0*z*z-1.0)*0.3153915653);c=vec2f(x*z*1.0925484306,(x*x-y*y)*0.5462742153);}
- return t.kernel[0]*b.x+t.kernel[1]*b.y+t.kernel[2]*b.z+t.kernel[3]*b.w+t.kernel[4]*c.x+t.kernel[5]*c.y;
+ let b=iht_kernel_weights(t.normal,t.tangent,t.projectionMode,wi);
+ var k=vec3f(0.0);for(var j=0u;j<6u;j++){k+=t.kernel[j]*b[j];}return k;
 }
 fn iht_load(lut:texture_2d_array<f32>,s:sampler,uv:vec2f,curve:u32)->IhtTransfer{
  let base=i32(curve*2u);

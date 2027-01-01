@@ -22,6 +22,8 @@ type Pipelines = readonly [
   clearCoverage: GPUComputePipeline|null,
   resetMaskArgs: GPUComputePipeline|null,
   resetQuery: GPUComputePipeline,
+  padMask: GPUComputePipeline|null,
+  unavailableMask: GPUComputePipeline|null,
 ];
 const cache = new WeakMap<GPUDevice, Promise<Pipelines>>();
 const resetCache=new WeakMap<GPUDevice,Promise<GPUComputePipeline>>();
@@ -54,10 +56,10 @@ function compileQueryReset(device:GPUDevice,priority:PipelineCompilationPriority
 export class GiExactTrace extends GiGpuOwner {
   static allocationBytes(capacity: number,zeroAlpha=false): number {
     if(zeroAlpha)return 0;
-    // Continuation, hit, coverage and three 48-byte indirect/reset records.
-    return capacity * (GI_SCENE_RAY_BYTES + GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES) + 3 * 48;
+    // Two compact ray/index banks, one compact hit/coverage bank and headers.
+    return capacity * (2*GI_SCENE_RAY_BYTES + 8 + GI_SCENE_HIT_BYTES + GI_SCENE_MATERIAL_BYTES) + 3 * 48;
   }
-  private readonly continuation!: GPUBuffer;
+  private readonly continuation!: readonly [GPUBuffer,GPUBuffer];
   private readonly continuedHits!: GPUBuffer;
   private readonly coverage!: GPUBuffer;
   private readonly continuationReset!: GPUBuffer;
@@ -79,15 +81,18 @@ export class GiExactTrace extends GiGpuOwner {
     try {
       const storage = GPUBufferUsage.STORAGE;
       const indirectUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
-      this.continuation = this.allocate("MASK continuation rays", capacity * GI_SCENE_RAY_BYTES, storage);
+      this.continuation = [
+        this.allocate("MASK compact rays A", capacity*GI_SCENE_RAY_BYTES,storage),
+        this.allocate("MASK compact rays B", capacity*GI_SCENE_RAY_BYTES,storage)
+      ];
       this.continuedHits = this.allocate("MASK continuation hits", capacity * GI_SCENE_HIT_BYTES, storage);
       this.coverage = this.allocate("MASK coverage", capacity * GI_SCENE_MATERIAL_BYTES, storage | GPUBufferUsage.COPY_DST);
       this.continuationReset = this.allocate("MASK continuation reset", 48, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
       // Two distinct GPUBuffer objects for ping-pong indirect dispatch: WebGPU validates Indirect vs Storage(read-write)
       // synchronization scopes per whole GPUBuffer object rather than per subrange offset.
       this.continuationIndirect = [
-        this.allocate("MASK continuation indirect A", 48, indirectUsage),
-        this.allocate("MASK continuation indirect B", 48, indirectUsage),
+        this.allocate("MASK continuation indirect A", 48+capacity*4, indirectUsage),
+        this.allocate("MASK continuation indirect B", 48+capacity*4, indirectUsage),
       ];
       device.queue.writeBuffer(this.continuationReset, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0,0,1,1,0]));
     } catch (error) {
@@ -113,8 +118,7 @@ export class GiExactTrace extends GiGpuOwner {
       const compile = PipelineCompilationQueue.forDevice(device);
       const run = (entryPoint: string) => compile.run(() => device.createComputePipelineAsync({
         label: entryPoint, layout: "auto", compute: { module, entryPoint } }), `GI/exact trace ${entryPoint}`, priority);
-      // Same 32-lane actual indirect span as MASK consumption. Continuation
-      // span may include holes, so clearing only a compact count is unsafe.
+      // Clear only the actual rounded 32-lane coverage frontier.
       const clearModule=device.createShaderModule({label:"GI active MASK coverage clear",code:`
 @group(0) @binding(0) var<storage,read_write> words:array<u32>;
 @compute @workgroup_size(${GI_MASK_CONTINUATION_WORKGROUP})
@@ -130,7 +134,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
 @compute @workgroup_size(1) fn main(){for(var i=0u;i<12u;i++){args[i]=select(0u,1u,(i&3u)==1u||(i&3u)==2u);}}`);
       const resetQuery=compileQueryReset(device,priority);
 
-      pending = Promise.all([run("gi_continue_mask"), run("gi_step_mask"), run("gi_resolve_mask"),clear,resetMask,resetQuery]);
+      pending = Promise.all([run("gi_continue_mask"), run("gi_step_mask"), run("gi_resolve_mask"),clear,resetMask,resetQuery,run("gi_mask_padding"),run("gi_unavailable_mask")]);
       cache.set(device, pending);
       void pending.catch(() => { cache.delete(device); });
     }
@@ -141,7 +145,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     if (!Number.isSafeInteger(capacity) || capacity < 1) {
       throw new RangeError("GI exact trace capacity must be a positive integer");
     }
-    const pipelines:Pipelines=zeroAlpha?[null,null,null,null,null,await compileQueryReset(device,PipelineCompilationPriority.Normal)]:await GiExactTrace.compilePipelines(device);
+    const pipelines:Pipelines=zeroAlpha?[null,null,null,null,null,await compileQueryReset(device,PipelineCompilationPriority.Normal),null,null]:await GiExactTrace.compilePipelines(device);
     return new GiExactTrace(device,pipelines,capacity,accounting,zeroAlpha);
   }
 
@@ -223,6 +227,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
         actualGate !== undefined &&
         !captureAmortizationOff("revert.transport-shared-exact-pass") &&
         query.prepareSharedIndirect(command, count, solidSpawn,screenCandidates));
+    // Actual incoming count is in the caller's 32-lane header word3.
+    // The uniform is private to this invocation, including an existing pass.
+    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
+    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+    const maskInit=skipMask?undefined:command.allocateTransientBuffer(GPUBufferUsage.UNIFORM,16);
+    if(maskInit)this.device.queue.writeBuffer(maskInit,0,Uint32Array.of(actualCountIndirect&&indirectDispatch!==undefined?indirectOffset/4+3:0xffffffff,count,0,0));
     const ownPass =
       externalPass === undefined && fused
         ? command.beginComputePass({ label: "Shared exact query and MASK continuation" }, 400)
@@ -237,27 +247,26 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     };
     // With a current zero-Alpha proof, initial closest hit IS the final physical
     // hit. Resolve any required source-height sidecar in this one final attr pass.
-    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
-    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
     const resolveHeightWithFirst=skipMask&&sourceHeightContext&&timings===undefined;
     const currentDemand=skipMask&&timings===undefined&&resolveAttributes?(materialDemand??materials.geometryAttributeDemand?.(command)):undefined;
     if(currentDemand)void query.prepareAttributeDemand(resolveHeightWithFirst);
     query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`), indirectDispatch, indirectOffset, uncachedQueryIndirectOffset,undefined,resolveHeightWithFirst,sharedQuery,solidSpawn,timings!==undefined,resolveAttributes,currentDemand,screenCandidates);
     const coverageBytes = count * GI_SCENE_MATERIAL_BYTES;
     const clearCoverage=(dispatch?:GPUBuffer,offset=0,gate?:GPUBuffer)=>{
-      const exclusive=timings===undefined&&actualCountIndirect&&dispatch!==undefined&&
+      const counted=actualCountIndirect||dispatch===this.continuationIndirect[0]||dispatch===this.continuationIndirect[1];
+      const exclusive=timings===undefined&&counted&&dispatch!==undefined&&
         !captureAmortizationOff("revert.transport-coverage-clear")&&materials.hasExclusiveCoverageWriter(feedback,dispatch,gate);
       query.recordExactCoverageClear(command,exclusive);
       // MASK continuation consumes coverage only on actual Alpha hits; the
       // exclusive current Native path overwrites every such status, while
       // ordinary/Unknown/continuation holes cannot read stale coverage.
       if(exclusive)return;
-      if(!actualCountIndirect||dispatch===undefined){command.clearBuffer(this.coverage,0,coverageBytes);return;}
+      if((!counted||dispatch===undefined)&&!sharedPass){command.clearBuffer(this.coverage,0,coverageBytes);return;}
       const pipeline=this.pipelines[3]!;
       const pass=sharedPass??command.beginComputePass({label:"GI clear actual MASK coverage"},323);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,this.groups.create(this.device,{layout:this.groupLayouts[3]!,entries:[{binding:0,resource:{buffer:this.coverage,size:coverageBytes}}]}));
-      pass.dispatchWorkgroupsIndirect(dispatch,offset);
+      if(dispatch!==undefined)pass.dispatchWorkgroupsIndirect(dispatch,offset);else pass.dispatchWorkgroups(Math.ceil(count/GI_MASK_CONTINUATION_WORKGROUP));
       if(!sharedPass)pass.end();
     };
     const rayBytes = count * GI_SCENE_RAY_BYTES;
@@ -281,113 +290,47 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       ownPass?.end();
       return;
     }
+    const initialArgs=actualCountIndirect&&indirectDispatch!==undefined?indirectDispatch:this.continuationIndirect[1];
+    const initialBindings= [[8,initialArgs,0,initialArgs.size],[9,maskInit!,0,16]] as const;
     if (!materials.hasCoverage) {
-      // Anchor A3: if no coverage routes were compiled yet an AlphaTested instance was struck,
-      // convert that unresolved MASK hit to GI_LEAF_UNKNOWN (2u) instead of leaving solid GI_LEAF_HIT.
-      clearCoverage(indirectDispatch, indirectOffset);
-      resetArgs(this.continuationIndirect[0]);
-      this.pass(
-        command,
-        0,
-        count,
-        [
-          [0, rays, 0, rayBytes],
-          [1, hits, 0, hitBytes],
-          [2, this.coverage, 0, coverageBytes],
-          [3, this.continuation, 0, rayBytes],
-          [5, this.continuationIndirect[0], 0, 48]
-        ],
-        timings?.(`${stage} mask`),
-        indirectDispatch,
-        indirectOffset,
-        sharedPass
-      );
-      resolveHeight();
-      ownPass?.end();
-      return;
+      // No physical coverage result exists; never accept a MASK as opaque.
+      this.pass(command,7,count,[[1,hits,0,hitBytes],...initialBindings],timings?.(`${stage} unavailable MASK`),indirectDispatch,indirectOffset,sharedPass);
+      resolveHeight();ownPass?.end();return;
     }
     clearCoverage(indirectDispatch,indirectOffset,actualGate?.buffer);
     materials.encode(command,hits,this.coverage,true,feedback,count,timings?.(`${stage} coverage`),indirectDispatch,indirectOffset,324,"GI",sharedPass,0,0,actualGate?.buffer,actualGate?.offset??0);
+    const queueBytes=48+count*4;
     resetArgs(this.continuationIndirect[0]);
-    this.pass(command, 0, count, [[0, rays, 0, rayBytes], [1, hits, 0, hitBytes], [2, this.coverage, 0, coverageBytes],
-      [3, this.continuation, 0, rayBytes], [5, this.continuationIndirect[0], 0, 48]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset,sharedPass);
-
-    let activeSlot = 0 as 0 | 1;
-    for (let step = 0; step < GI_MAX_MASK_CONTINUATION_STEPS; step++) {
-      const isLast = step === GI_MAX_MASK_CONTINUATION_STEPS - 1;
-      const stepTag = step === 0 ? "" : ` ${step + 1}`;
-      const activeIndirect = this.continuationIndirect[activeSlot];
-      query.encode(
-        command,
-        this.continuation,
-        this.continuedHits,
-        count,
-        0,
-        0,
-        timings?.(`${stage} continuation${stepTag}`),
-        activeIndirect,
-        0,
-        16,undefined,false,sharedQuery,solidSpawn,timings!==undefined
-      );
+    this.pass(command,0,count,[[0,rays,0,rayBytes],[1,hits,0,hitBytes],[2,this.coverage,0,coverageBytes],
+      [3,this.continuation[0],0,rayBytes],[5,this.continuationIndirect[0],0,queueBytes],...initialBindings],timings?.(`${stage} mask`),indirectDispatch,indirectOffset,sharedPass);
+    let activeSlot=0 as 0|1;
+    for(let step=0;step<GI_MAX_MASK_CONTINUATION_STEPS;step++){
+      const isLast=step===GI_MAX_MASK_CONTINUATION_STEPS-1;
+      const tag=step===0?"":` ${step+1}`;
+      const activeIndirect=this.continuationIndirect[activeSlot];
+      // Clear at most 63 inactive lanes of the actual rounded Core8 dispatch.
+      this.pass(command,6,count,[[3,this.continuation[activeSlot],0,rayBytes],[8,activeIndirect,0,queueBytes]],undefined,activeIndirect,32,sharedPass);
+      query.encode(command,this.continuation[activeSlot],this.continuedHits,count,0,0,timings?.(`${stage} continuation${tag}`),
+        activeIndirect,0,16,undefined,false,sharedQuery,solidSpawn,timings!==undefined);
       clearCoverage(activeIndirect,0,activeIndirect);
-      materials.encode(
-        command,
-        this.continuedHits,
-        this.coverage,
-        true,
-        feedback,
-        count,
-        timings?.(`${stage} second coverage${stepTag}`),
-        activeIndirect,
-        0,324,"GI",sharedPass,0,0,activeIndirect,32
-      );
-      if (!isLast) {
-        const nextSlot = (1 - activeSlot) as 0 | 1;
-        const nextIndirect = this.continuationIndirect[nextSlot];
+      materials.encode(command,this.continuedHits,this.coverage,true,feedback,count,timings?.(`${stage} second coverage${tag}`),activeIndirect,0,324,"GI",sharedPass,0,0,activeIndirect,32);
+      const consume=[[1,hits,0,hitBytes],[2,this.coverage,0,coverageBytes],[4,this.continuedHits,0,hitBytes],[8,activeIndirect,0,queueBytes]] as const;
+      if(!isLast){
+        const nextSlot=(1-activeSlot) as 0|1;const nextIndirect=this.continuationIndirect[nextSlot];
         resetArgs(nextIndirect);
-        this.pass(
-          command,
-          1,
-          count,
-          [
-            [0, rays, 0, rayBytes],
-            [1, hits, 0, hitBytes],
-            [2, this.coverage, 0, coverageBytes],
-            [3, this.continuation, 0, rayBytes],
-            [4, this.continuedHits, 0, hitBytes],
-            [5, nextIndirect, 0, 48],
-          ],
-          timings?.(`${stage} mask step${stepTag}`),
-          activeIndirect,
-          0,sharedPass
-        );
-        activeSlot = nextSlot;
-      } else {
-        this.pass(
-          command,
-          2,
-          count,
-          [
-            [1, hits, 0, hitBytes],
-            [2, this.coverage, 0, coverageBytes],
-            [3, this.continuation, 0, rayBytes],
-            [4, this.continuedHits, 0, hitBytes],
-          ],
-          timings?.(`${stage} mask`),
-          activeIndirect,
-          0,sharedPass
-        );
-      }
+        this.pass(command,1,count,[[0,rays,0,rayBytes],...consume,[3,this.continuation[nextSlot],0,rayBytes],[5,nextIndirect,0,queueBytes]],timings?.(`${stage} mask step${tag}`),activeIndirect,0,sharedPass);
+        activeSlot=nextSlot;
+      }else this.pass(command,2,count,consume,timings?.(`${stage} mask resolve`),activeIndirect,0,sharedPass);
     }
     resolveHeight();
     ownPass?.end();
   }
 
-  private pass(command: GPUCommandContext, stage: 0 | 1 | 2, count: number,
+  private pass(command: GPUCommandContext, stage: 0 | 1 | 2 | 6 | 7, count: number,
     buffers: readonly (readonly [number, GPUBuffer, number, number])[], timestampWrites?: GPUComputePassTimestampWrites,
     indirectDispatch?: GPUBuffer, indirectOffset = 0,sharedPass?:GPUComputePassEncoder): void {
     const pipeline = this.pipelines[stage]!;
-    const label = stage === 0 ? "GI continue MASK" : stage === 1 ? "GI step MASK" : "GI resolve MASK";
+    const label = stage === 0 ? "GI continue MASK" : stage === 1 ? "GI step MASK" : stage===6?"GI compact MASK tail":"GI resolve MASK";
     const pass = sharedPass??(timestampWrites === undefined
       ? command.beginComputePass({ label }, 323)
       : command.gpu_encoder.beginComputePass({ label, timestampWrites }));
