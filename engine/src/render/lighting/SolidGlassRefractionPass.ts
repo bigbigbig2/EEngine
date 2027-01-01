@@ -1,3 +1,5 @@
+import type { SparseWorldBatch } from "../gi/SparseWorldBatch.js";
+import type { ActiveWorldMaterials } from "../WorldSceneQuery.js";
 /**
  * Sparse Active-Tile In-Place Physical Glass & Water GPU Owner (`Transparency/SolidGlassRefract`, Scope 386).
  *
@@ -23,7 +25,7 @@ import {
   glassScatterTilesWgsl,
   packSolidGlassParams,
   SOLID_GLASS_PARAMS_BYTES,
-  unifiedGlassWaterWgsl,
+  unifiedGlassWaterWgsl,glassTerminalShadeWgsl,glassCompositeTerminalWgsl,
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import type { WrfReadResources } from "../gi/WorldRadianceField.js";
@@ -39,6 +41,7 @@ export interface SolidGlassRefractionEncodeInput {
   readonly command: GPUCommandContext;
   readonly width: number;
   readonly height: number;
+  readonly maximumVisibleTiles?:number;
   readonly inverseViewProjection: Float32Array;
   readonly viewProjection: Float32Array;
   readonly prevViewProjection?: Float32Array | null;
@@ -60,6 +63,8 @@ export interface SolidGlassRefractionEncodeInput {
   readonly tileVmBuffer: GPUBuffer;
   readonly skySpecIbl?: GPUTextureView | null;
   readonly query: GiSceneQuery | null;
+  readonly sparseBatch?:SparseWorldBatch|null;
+  readonly activeMaterials?:ActiveWorldMaterials|null;
   readonly wrf?: WrfReadResources | null;
   readonly lightGrid?:GiLightGridResources|null;
   readonly transmissionTermsBuffer?: GPUBuffer | null;
@@ -89,6 +94,8 @@ const INDIRECT_INIT = new Uint32Array([0, 1, 1, 0]);
 export class SolidGlassRefractionPass {
   private readonly shadePipelines=new Map<string,GlassShadePipelineEntry>();
   private auxPipelines: GlassAuxPipelines | null = null;
+  private terminalShade:GlassShadePipelineEntry|null=null;
+  private compositeShade=new Map<boolean,GlassShadePipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache(96);
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly paramsData = new ArrayBuffer(SOLID_GLASS_PARAMS_BYTES);
@@ -254,7 +261,8 @@ export class SolidGlassRefractionPass {
     }
     const aux = this.ensureAuxPipelines(priority);
     const shade = this.ensureShadePipeline(false, priority);
-    return Promise.all([aux.ready, shade.ready]).then(() => undefined);
+    const tail=this.ensureTerminalPipelines(false,priority);
+    return Promise.all([aux.ready,shade.ready,tail.shade.ready,tail.composite.ready]).then(()=>undefined);
   }
 
   private ensureAuxPipelines(priority = PipelineCompilationPriority.Normal): GlassAuxPipelines {
@@ -339,7 +347,7 @@ export class SolidGlassRefractionPass {
   }
 
   private ensureShadePipeline(lightingTerms:boolean,priority=PipelineCompilationPriority.Normal,withWpo=false):GlassShadePipelineEntry {
-    const key=`${Number(lightingTerms)}/${Number(withWpo)}`;
+    const key=`${Number(withWpo)}`;
     const existing=this.shadePipelines.get(key);if(existing!==undefined)return existing;
     const entry:GlassShadePipelineEntry={ready:Promise.resolve()};
     const code=unifiedGlassWaterWgsl(lightingTerms,withWpo);
@@ -373,6 +381,20 @@ export class SolidGlassRefractionPass {
     return entry;
   }
 
+  private ensureTerminalPipelines(terms:boolean,priority=PipelineCompilationPriority.Normal){
+    const compile=(label:string,code:string):GlassShadePipelineEntry=>{
+      const entry:GlassShadePipelineEntry={ready:Promise.resolve()};
+      const ready=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({
+        label,layout:"auto",compute:{module:this.device.createShaderModule({label,code}),entryPoint:"main"}
+      }),label,priority).then(p=>{entry.pipeline=p;});
+      Object.assign(entry,{ready});return entry;
+    };
+    if(!this.terminalShade)this.terminalShade=compile("Glass/actual Native endpoint and direct sample",glassTerminalShadeWgsl());
+    let composite=this.compositeShade.get(terms);
+    if(!composite){composite=compile("Glass/publish physical terminal "+Number(terms),glassCompositeTerminalWgsl(terms));this.compositeShade.set(terms,composite);}
+    return {shade:this.terminalShade,composite};
+  }
+
   encode(input: SolidGlassRefractionEncodeInput): boolean {
     if (this.destroyed || input.width <= 0 || input.height <= 0) {
       this._lastOpticalVirtualMotionPopulated = false;
@@ -380,13 +402,14 @@ export class SolidGlassRefractionPass {
     }
     const lightingTerms = input.transmissionTermsBuffer !== null && input.transmissionTermsBuffer !== undefined;
     const aux = this.ensureAuxPipelines(PipelineCompilationPriority.Material);
-    const query=input.query;
-    if(query===null||!query.shadowInlineReady)return false;
+    const query=input.query,batch=input.sparseBatch,materials=input.activeMaterials;
+    if(query===null||!query.shadowInlineReady||!batch||!materials||!batch.readyFor(query,materials,true))return false;
+    const capacity=batch.capacityFor(materials),tail=this.ensureTerminalPipelines(lightingTerms,PipelineCompilationPriority.Material);
     const shade=this.ensureShadePipeline(lightingTerms,PipelineCompilationPriority.Material,query.hasWindGeometry);
     if (
       aux.compactPipeline === undefined ||
       aux.scatterPipeline === undefined ||
-      shade.pipeline === undefined
+      shade.pipeline === undefined ||tail.shade.pipeline===undefined||tail.composite.pipeline===undefined
     ) {
       this._lastOpticalVirtualMotionPopulated = false;
       return false;
@@ -458,8 +481,7 @@ export class SolidGlassRefractionPass {
         { binding: 8, resource: { buffer: this.indirectArgsBuf! } },
         { binding: 9, resource: { buffer: input.activeTilesBuffer } },
         { binding: 10, resource: { buffer: input.tileColorBuffer } },
-        { binding: 11, resource: { buffer: input.tileVmBuffer } },
-        ...(lightingTerms ? [{ binding: 12, resource: { buffer: input.transmissionTermsBuffer! } }] : [])
+        { binding: 11, resource: { buffer: input.tileVmBuffer } }
       ]
     });
 
@@ -469,9 +491,8 @@ export class SolidGlassRefractionPass {
       entries: [
         { binding: 0, resource: { buffer: input.wrf?.params ?? this.dummyWrfParamsBuf! } },
         { binding: 1, resource: { buffer: input.wrf?.arena ?? this.dummyWrfStorageBuf! } },
-        {binding:2,resource:{buffer:input.lightGrid?.uniform??this.dummyWrfParamsBuf!}},
-        {binding:3,resource:{buffer:input.lightGrid?.records??this.dummyWrfStorageBuf!}},
-        {binding:4,resource:{buffer:input.lightGrid?.gridData??this.dummyWrfStorageBuf!}}
+        {binding:2,resource:{buffer:batch.rays}},{binding:3,resource:{buffer:batch.hits}},
+        {binding:4,resource:{buffer:batch.result}},{binding:5,resource:{buffer:batch.args}}
       ]
     });
 
@@ -489,19 +510,47 @@ export class SolidGlassRefractionPass {
       ]
     });
 
-    // Pass 1: Compact active glass tiles + Indirect shade reading opaqueHdr (read-only).
-    const shadePass = beginNativeComputePass(input.command, 386, {
-      label: "Transparency/SolidGlassRefract"
-    });
-    shadePass.setPipeline(aux.compactPipeline);
-    shadePass.setBindGroup(0, compactBg);
-    shadePass.dispatchWorkgroups(Math.ceil(input.width / 16), Math.ceil(input.height / 16));
-    shadePass.setPipeline(shade.pipeline);
-    shadePass.setBindGroup(0, shadeG0);
-    shadePass.setBindGroup(1, shadeG1);
-    shadePass.setBindGroup(2,queryGroup);
-    shadePass.dispatchWorkgroupsIndirect(this.indirectArgsBuf!, 0);
-    shadePass.end();
+    const bi=(binding:number,buffer:GPUBuffer)=>({binding,resource:{buffer}});
+    const tc={buffer:batch.args,offset:0,size:16};
+    const tailG0=this.bindGroups.create(this.device,{layout:tail.shade.pipeline.getBindGroupLayout(0),entries:[
+      bi(0,this.paramsBuf!),{binding:1,resource:tc},bi(2,batch.hits),bi(3,batch.material),bi(4,batch.rays),bi(5,batch.result),
+      {binding:6,resource:createNativeTextureView(input.glassGbuf)},{binding:7,resource:glassDepthView}
+    ]});
+    const tailG1=this.bindGroups.create(this.device,{layout:tail.shade.pipeline.getBindGroupLayout(1),entries:[
+      bi(0,input.wrf?.params??this.dummyWrfParamsBuf!),bi(1,input.wrf?.arena??this.dummyWrfStorageBuf!),
+      bi(2,input.lightGrid?.uniform??this.dummyWrfParamsBuf!),bi(3,input.lightGrid?.records??this.dummyWrfStorageBuf!),bi(4,input.lightGrid?.gridData??this.dummyWrfStorageBuf!)
+    ]});
+    const compositeG=this.bindGroups.create(this.device,{layout:tail.composite.pipeline.getBindGroupLayout(0),entries:[
+      bi(0,this.paramsBuf!),bi(1,this.indirectArgsBuf!),bi(2,input.activeTilesBuffer),bi(3,input.tileColorBuffer),bi(4,input.tileVmBuffer),
+      bi(5,batch.result),bi(6,batch.hits),
+      ...(lightingTerms?[{binding:7,resource:createNativeTextureView(input.opaqueHdr)},bi(8,input.transmissionTermsBuffer!)]:[])
+    ]});
+    // The true current GPU list is compacted once. The CPU bound is
+    // conservative projected geometry; when unavailable the full tile domain
+    // is processed. Each batch can emit ALL three real requests per lane.
+    const compactPass=beginNativeComputePass(input.command,386,{label:"Glass/compact actual active tiles"});
+    compactPass.setPipeline(aux.compactPipeline);compactPass.setBindGroup(0,compactBg);
+    compactPass.dispatchWorkgroups(Math.ceil(input.width/16),Math.ceil(input.height/16));compactPass.end();
+    const fullTiles=Math.ceil(input.width/8)*Math.ceil(input.height/8);
+    const tileUpper=Math.min(fullTiles,Math.max(1,input.maximumVisibleTiles??fullTiles));
+    const batchTiles=Math.max(1,Math.floor(capacity/(64*3)));
+    for(let start=0;start<tileUpper;start+=batchTiles){
+      const n=Math.min(batchTiles,tileUpper-start);
+      input.command.writeBuffer(this.paramsBuf!,256,new Uint32Array([start,n,0,0]).buffer,0,16);
+      batch.reset(input.command,capacity);
+      const geometry=beginNativeComputePass(input.command,386,{label:"Glass/current bounded optical geometry"});
+      geometry.setPipeline(shade.pipeline);geometry.setBindGroup(0,shadeG0);geometry.setBindGroup(1,shadeG1);geometry.setBindGroup(2,queryGroup);
+      geometry.dispatchWorkgroups(n);geometry.end();
+      batch.finishRays(input.command);batch.replay(input.command,query,materials,capacity);
+      const terminal=beginNativeComputePass(input.command,386,{label:"Glass/actual Native endpoint and direct sample"});
+      terminal.setPipeline(tail.shade.pipeline);terminal.setBindGroup(0,tailG0);terminal.setBindGroup(1,tailG1);
+      terminal.dispatchWorkgroupsIndirect(batch.args,0);terminal.end();
+      batch.trace(input.command,query,materials,capacity,false);
+      const composite=beginNativeComputePass(input.command,386,{label:"Glass/publish actual terminal radiance"});
+      composite.setPipeline(tail.composite.pipeline);composite.setBindGroup(0,compositeG);
+      composite.dispatchWorkgroups(n);composite.end();
+    }
+    input.command.writeBuffer(this.paramsBuf!,256,new Uint32Array(4).buffer,0,16);
 
     // Pass 2: Indirect in-place scatter into opaqueHdr (STORAGE_BINDING) & opticalVirtualMotionOut.
     const scatterPass = beginNativeComputePass(input.command, 386, {

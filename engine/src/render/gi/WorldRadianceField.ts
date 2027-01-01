@@ -1,3 +1,4 @@
+import type { SparseWorldBatch } from "./SparseWorldBatch.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -28,9 +29,9 @@ import {
   WRF_VOXEL_SIZES,
   wrfBuildMipsAndCompactWgsl,
   wrfClearRegionWgsl,
-  wrfInjectDirectWgsl,
+  wrfInjectDirectWgsl,wrfResolveDirectWgsl,
   wrfSurfaceMaterialWgsl,
-  wrfPropagateBounceWgsl,
+  wrfPropagateBounceWgsl,wrfCollectLinksWgsl,wrfResolveLinksWgsl,
   wrfShiftCascadeWgsl,
   wrfVoxelizeWgsl,
 } from "../../shaders/gi/world_radiance_field.js";
@@ -41,6 +42,7 @@ import type { ActiveWorldMaterials } from "../WorldSceneQuery.js";
 
 export interface WrfStepInput {
   readonly query: GiSceneQuery;
+  readonly sparseBatch:SparseWorldBatch|null;
   readonly referenceCamera: readonly [number, number, number];
   readonly referenceForward?: readonly [number, number, number];
   readonly sunDirection: readonly [number, number, number];
@@ -121,10 +123,12 @@ interface WrfSharedPipelines {
   readonly finalizeSamplesG0: GPUBindGroupLayout;
   readonly resolveSurface: GPUComputePipeline;
   readonly resolveSurfaceG0: GPUBindGroupLayout;
+  readonly collectLinks:GPUComputePipeline;
+  readonly resolveLinks:GPUComputePipeline;
   readonly injectDirect: GPUComputePipeline;
   readonly injectDirectG0: GPUBindGroupLayout;
   readonly injectDirectG1: GPUBindGroupLayout;
-  readonly injectDirectG2: GPUBindGroupLayout;
+  readonly resolveDirect:GPUComputePipeline;
 }
 
 interface WrfVoxelizeEntry {
@@ -145,7 +149,6 @@ type WrfEnvMode = "atlas" | "phys-fallback";
 const sharedPipelinesCache = new WeakMap<GPUDevice, Promise<WrfSharedPipelines>>();
 const voxelizeWpoCache = new WeakMap<GPUDevice, Promise<WrfVoxelizeEntry>>();
 const propagateCache=new WeakMap<GPUDevice,Map<string,Promise<WrfPropagateEntry>>>();
-const directWpoCache=new WeakMap<GPUDevice,Promise<GPUComputePipeline>>();
 
 function compileSharedPipelines(
   device: GPUDevice,
@@ -167,7 +170,10 @@ function compileSharedPipelines(
       label: "WRF/mips-compact",
       code: wrfBuildMipsAndCompactWgsl(),
     }));
+    const linkCollectMod=lazyPipelineShaderModule(device,()=>({label:"WRF/collect links",code:wrfCollectLinksWgsl()}));
+    const linkResolveMod=lazyPipelineShaderModule(device,()=>({label:"WRF/resolve links",code:wrfResolveLinksWgsl()}));
     const surfaceMod = lazyPipelineShaderModule(device, () => ({ label: "WRF/Native-surface", code: wrfSurfaceMaterialWgsl() }));
+    const resolveDirectMod=lazyPipelineShaderModule(device,()=>({label:"WRF/resolve sampled direct",code:wrfResolveDirectWgsl()}));
     const dirMod = lazyPipelineShaderModule(device, () => ({
       label: "WRF/inject-direct",
       code: wrfInjectDirectWgsl(),
@@ -211,7 +217,8 @@ function compileSharedPipelines(
       run("WRF/finalizeSamples", surfaceMod, "wrf_finalize_samples"),
       run("WRF/resolveSurface", surfaceMod, "wrf_resolve_surface"),
       run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
-    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, finalizeSamples, resolveSurface, injectDirect]) => ({
+      run("WRF/collectLinks",linkCollectMod,"main"),run("WRF/resolveLinks",linkResolveMod,"main"),run("WRF/resolveDirect",resolveDirectMod,"main"),
+    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, finalizeSamples, resolveSurface, injectDirect,collectLinks,resolveLinks,resolveDirect]) => ({
       clearRegion,
       clearRegionG0: clearRegion.getBindGroupLayout(0),
       shiftCascade,
@@ -228,10 +235,11 @@ function compileSharedPipelines(
       finalizeSamplesG0: finalizeSamples.getBindGroupLayout(0),
       resolveSurface,
       resolveSurfaceG0: resolveSurface.getBindGroupLayout(0),
+      collectLinks,resolveLinks,
       injectDirect,
       injectDirectG0: injectDirect.getBindGroupLayout(0),
       injectDirectG1: injectDirect.getBindGroupLayout(1),
-      injectDirectG2:injectDirect.getBindGroupLayout(2),
+      resolveDirect,
     }));
     sharedPipelinesCache.set(device, pending);
     void pending.catch(() => {
@@ -276,17 +284,6 @@ function compileVoxelizeWpoPipeline(
   return pending;
 }
 
-function compileDirectWpo(device:GPUDevice):Promise<GPUComputePipeline>{
- let pending=directWpoCache.get(device);
- if(!pending){
-   pending=PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({
-     label:"WRF/direct WPO",layout:"auto",compute:{module:device.createShaderModule({code:wrfInjectDirectWgsl(true)}),entryPoint:"wrf_inject_direct"},
-   }),"WRF/direct WPO",PipelineCompilationPriority.Normal);
-   directWpoCache.set(device,pending);
-   void pending.catch(()=>directWpoCache.delete(device));
- }
- return pending;
-}
 function compilePropagatePipeline(
   device: GPUDevice,
   mode: WrfEnvMode,
@@ -297,7 +294,7 @@ function compilePropagatePipeline(
     byMode = new Map();
     propagateCache.set(device, byMode);
   }
-  const key=`${mode}/${Number(withWpo)}`;
+  const key=mode;
   let pending=byMode.get(key);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
@@ -368,10 +365,6 @@ export class WorldRadianceField {
   private voxelizeWpoPending = false;
   private readonly propagate = new Map<WrfEnvMode, WrfPropagateEntry>();
   private readonly propagatePending = new Set<WrfEnvMode>();
-  private readonly wpoPropagate=new Map<WrfEnvMode,WrfPropagateEntry>();
-  private readonly wpoPropagatePending=new Set<WrfEnvMode>();
-  private directWpo:GPUComputePipeline|null=null;
-  private directWpoPending=false;
 
   private readonly cascadeOriginVoxel: [number, number, number][] = [
     [Number.NaN, Number.NaN, Number.NaN],
@@ -634,31 +627,12 @@ export class WorldRadianceField {
     const envMode: WrfEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
     const query=input.query;
     if(!query.shadowInlineReady)return false;
-    const wantWind=query.hasWindGeometry;
-    if(wantWind&&!this.directWpo){
-      if(!this.directWpoPending){
-        this.directWpoPending=true;void compileDirectWpo(this.device).then(p=>{if(!this.stopped)this.directWpo=p;})
-          .catch(()=>undefined).finally(()=>{this.directWpoPending=false;});
-      }
-      return false;
-    }
-    const propEntry=(wantWind?this.wpoPropagate:this.propagate).get(envMode);
-    if(!propEntry){
-      if(wantWind){
-        if(!this.wpoPropagatePending.has(envMode)){
-          this.wpoPropagatePending.add(envMode);
-          void compilePropagatePipeline(this.device,envMode,PipelineCompilationPriority.Normal,true)
-            .then(p=>{if(!this.stopped)this.wpoPropagate.set(envMode,p);}).catch(()=>undefined)
-            .finally(()=>this.wpoPropagatePending.delete(envMode));
-        }
-      }else this.ensureMode(physical,hasPhysicalIbl);
-      return false;
-    }
-    const directPipeline=wantWind?this.directWpo!:this.shared.injectDirect;
+    const propEntry=this.propagate.get(envMode);
+    if(!propEntry){this.ensureMode(physical,hasPhysicalIbl);return false;}
+    const batch=input.sparseBatch;
+    if(!batch||!batch.readyFor(query,input.materials,false))return false;
+    const directPipeline=this.shared.injectDirect;
     query.ensureTopLevelBuilt(command);
-    const directQuery=query.encodeInlineCore8ShadowGroup(command,directPipeline.getBindGroupLayout(2),{smoothNormals:false});
-    const bounceQuery=query.encodeInlineCore8ShadowGroup(command,propEntry.g1,{smoothNormals:false});
-    if(!directQuery||!bounceQuery)return false;
     const sourceHeight=input.materials.materials.hasSourceHeight;
     if(sourceHeight&&!query.sourceHeightContextReady){
       void query.prepareSourceHeightContext().catch(()=>undefined);
@@ -928,39 +902,54 @@ export class WorldRadianceField {
     if(this.dirtySweeps>0&&!fullDirectBounce)this.dirtySweeps--;
 
     const activeArgsOffset = fullDirectBounce ? 0 : 16;
-    // Direct light is a separately owned stable product. A convergence sweep
-    // is not a lighting change and must not repeat the entire direct solver.
-    if(fullDirectBounce){
-      // 4. Direct Sun + Local + Emissive injection (instant F0, zero PENDING deadlock!).
-      this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
-      const dirG0 = this.bindGroups.create(this.device, {
-        layout:directPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: this.fieldBuf } },
-          { binding: 4, resource: { buffer: this.activeVoxelsBuf } },
-        ],
-      });
-      const dirG1 = this.bindGroups.create(this.device, {
-        layout:directPipeline.getBindGroupLayout(1),
-        entries: [
-          { binding: 0, resource: { buffer: input.lightGrid.uniform } },
-          { binding: 1, resource: { buffer: input.lightGrid.records } },
-          { binding: 2, resource: { buffer: input.lightGrid.gridData } },
-          { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstantsBuf } },
-          { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
-          { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmCompareSampler },
-        ],
-      });
-      const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
-      dirPass.setPipeline(directPipeline);
-      dirPass.setBindGroup(0, dirG0);
-      dirPass.setBindGroup(1, dirG1);
-      dirPass.setBindGroup(2,directQuery);
-      dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
-      dirPass.end();
+    const linkCapacity=batch.capacityFor(input.materials);
+    const bi=(binding:number,buffer:GPUBuffer)=>({binding,resource:{buffer}});
+    // Direct light samples use real projected sun visibility where supported,
+    // and the single sparse physical segment product otherwise. Convergence
+    // updates only the selected face slice; no loop of full-light ray traces.
+    this.writeParams(command,input,fullDirectBounce?1.0:0.25,0,0,fullDirectBounce,undefined,undefined,[0,0,linkCapacity]);
+    batch.reset(command);
+    const dirG0=this.bindGroups.create(this.device,{layout:directPipeline.getBindGroupLayout(0),entries:[
+      bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.activeVoxelsBuf),bi(3,batch.rays),bi(4,batch.result),bi(5,batch.args)
+    ]});
+    const dirG1=this.bindGroups.create(this.device,{layout:directPipeline.getBindGroupLayout(1),entries:[
+      bi(0,input.lightGrid.uniform),bi(1,input.lightGrid.records),bi(2,input.lightGrid.gridData),
+      bi(3,input.sunCsm?.constants??this.dummyCsmConstantsBuf),
+      {binding:4,resource:input.sunCsm?.atlasView??this.dummyCsmAtlasView},
+      {binding:5,resource:input.sunCsm?.compareSampler??this.dummyCsmCompareSampler},
+    ]});
+    const dir=beginNativeComputePass(command,318,{label:"WRF/sample direct physical demand"});
+    dir.setPipeline(directPipeline);dir.setBindGroup(0,dirG0);dir.setBindGroup(1,dirG1);
+    dir.dispatchWorkgroupsIndirect(this.activeArgsBuf,activeArgsOffset);dir.end();
+    batch.finishRays(command);batch.trace(command,query,input.materials,linkCapacity,false);
+    const directResolve=beginNativeComputePass(command,318,{label:"WRF/publish current sampled direct"});
+    directResolve.setPipeline(this.shared.resolveDirect);directResolve.setBindGroup(0,this.bindGroups.create(this.device,{
+      layout:this.shared.resolveDirect.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,batch.result),bi(3,batch.hits),{binding:4,resource:{buffer:batch.args,offset:0,size:16}}]
+    }));directResolve.dispatchWorkgroupsIndirect(batch.args,0);directResolve.end();
 
+    // Geometric connectivity is a distinct once-per-update product; only
+    // unresolved anchored broad links issue actual sparse world queries.
+    this.writeParams(command,input,0.30,0,0,fullDirectBounce,undefined,undefined,[0,0,linkCapacity]);
+    // Preserve actual swept boxes and batch capacity in the same uniform.
+    this.paramsU32[28]=Number(input.forceRevoxelize||dirtyCascades.some(d=>!d.partial));
+    if(!this.paramsU32[28]&&input.dirtyGeometryBounds?.length){
+      this.paramsU32[28]=2;
+      const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+      for(const box of input.dirtyGeometryBounds)for(let i=0;i<3;i++){lo[i]=Math.min(lo[i]!,box.min[i]!);hi[i]=Math.max(hi[i]!,box.max[i]!);}
+      if(!lo.every(Number.isFinite)||!hi.every(Number.isFinite))this.paramsU32[28]=1;
+      else{this.paramsF32.set(lo,32);this.paramsF32.set(hi,36);}
     }
+    command.writeBuffer(this.paramsBuf,0,this.paramsData,0,WRF_PARAMS_BYTES);
+    batch.reset(command);
+    const collector=beginNativeComputePass(command,318,{label:"WRF/collect sparse physical links"});
+    collector.setPipeline(this.shared.collectLinks);collector.setBindGroup(0,this.bindGroups.create(this.device,{
+      layout:this.shared.collectLinks.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.activeVoxelsBuf),bi(3,this.linksBuf),bi(4,batch.rays),bi(5,batch.result),bi(6,batch.args)]
+    }));collector.dispatchWorkgroupsIndirect(this.activeArgsBuf,activeArgsOffset);collector.end();
+    batch.finishRays(command);batch.trace(command,query,input.materials,linkCapacity,false);
+    const resolver=beginNativeComputePass(command,318,{label:"WRF/publish resolved physical links"});
+    resolver.setPipeline(this.shared.resolveLinks);resolver.setBindGroup(0,this.bindGroups.create(this.device,{
+       layout:this.shared.resolveLinks.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.linksBuf),bi(3,batch.rays),bi(4,batch.hits),bi(5,batch.result),{binding:6,resource:{buffer:batch.args,offset:0,size:16}}]
+    }));resolver.dispatchWorkgroupsIndirect(batch.args,0);resolver.end();
 
     // 5. Each sweep samples only the completed previous field.
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
@@ -1009,7 +998,6 @@ export class WorldRadianceField {
       const pass = beginNativeComputePass(command, 318, { label: `WRF/propagate bounce ${sweep}` });
       pass.setPipeline(propEntry.pipeline);
       pass.setBindGroup(0, propG0);
-      pass.setBindGroup(1,bounceQuery);
       pass.setBindGroup(GI_WORLD_ENVIRONMENT_BINDINGS.group, envG2);
       pass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
       pass.end();

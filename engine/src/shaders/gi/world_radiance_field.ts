@@ -1,13 +1,8 @@
+import { sparseDirectSampleWgsl } from "./sparse_direct_sample.js";
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
-import {
-  GI_LIGHT_GRID_COARSE_SPAN, GI_LIGHT_GRID_COUNTS_OFFSET,
-  GI_LIGHT_GRID_INDICES_OFFSET, GI_LIGHT_GRID_TAIL_META_OFFSET, GI_LIGHT_GRID_TAIL_POOL_OFFSET,
-} from "../../gpu/GiLightGridAbi.js";
-import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
-import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
 import { AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL } from "../authored_independent_directional_energy.js";
 import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
@@ -319,35 +314,6 @@ export function wrfSurfaceLookupHelpersWgsl(occBuf:string,radBuf:string,surfaceB
  * are consumed by the same BRDF as primary lighting. Unsupported extensions
  * remain bounded by the legacy material qualification, not invented.
  */
-export const WRF_MATERIAL_DIRECT_WGSL=/* wgsl */ `
-const PI:f32=3.14159265358979323846;
-const RECIPROCAL_PI:f32=0.31830988618379067154;
-const EPSILON:f32=1.0e-6;
-fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
-struct GpuPrimitiveTypeTable{direction:vec3f,color:vec3f,radius:f32,distance:f32}
-${LIGHTING_BRDF_TYPES_WGSL}
-${LIGHTING_BRDF_MATH_WGSL}
-struct WrfDirectReceiver{n:vec3f,gn:vec3f,glossy:vec3f,v:vec3f,kd:vec3f,sp:vec4f,flags:u32}
-fn wrf_direct_response(r:WrfDirectReceiver,l:vec3f,radius:f32)->vec3f{
- if dot(r.gn,l)<=-sin(max(radius,0.0))||dot(r.gn,r.v)<=0.0{return vec3f(0.0);}
- var m:StandardMaterial;
- m.diffuse=r.kd;m.roughness=max(r.sp.a*r.sp.a,0.002);m.occlusion=1.0;
- m.specularF0=r.sp.rgb*r.sp.rgb;m.specularF90=select(1.0,0.0,(r.flags&0x20000000u)!=0u);
- m.energyCompensation=vec3f(1.0);m.opacity=1.0;m.f82Tint=vec3f(1.0);m.coatTint=vec3f(1.0);
- m.coatNormal=r.n;m.independentGlossyNormal=r.glossy;m.independentKind=(r.flags>>24u)&3u;
- let coat=unpack4x8unorm(r.flags);
- if m.independentKind==0u{
-   m.coatFactor=coat.x;m.coatRoughness=max(coat.y*coat.y,0.002);m.coatIor=1.0+1.5*coat.z;
-   if (r.flags&0x04000000u)!=0u{m.diffuseRoughness=coat.y;}
- }
- if (r.flags&0xc0000000u)==0xc0000000u{return vec3f(0.0);}
- let g=SurfaceGeometry(r.n,r.gn,vec3f(0.0),r.v);
- var result:ReflectedLight;
- apply_direct_physical(vec3f(1.0),prepare_direct_physical_sphere(l,radius,g,m),&result);
- return result.diffuse+result.specular;
-}
-`;
-
 /** Exact residual only when the surface representation cannot resolve a ray.
  * Status: 0 unknown, 1 real hit with shared low-frequency radiance, 2 true
  * geometry miss, 3 real hit with only partial source lighting available.
@@ -1027,244 +993,46 @@ fn wrf_active_face(work: u32) -> u32 {
 }
 `;
 
-/** One physically shared local-light consumer for field, exact reflection and
- * transmissive surface hits. No fixed-prefix light culling; grid and global
- * overflow support is identical at every actual receiver. */
-export function wrfSharedLocalLightingWgsl(group:number,offset:number):string{
- return /* wgsl */ `
-${LIGHT_ATTENUATION_WGSL}
-struct WrfLightGridUniform {
-  origin: vec4i,
-  counts: vec4u,
-}
-
-struct WrfLightRecord {
-  posOrDirType: vec4f,
-  colorRange: vec4f,
-  spotDirCone: vec4f,
-  penumbraRadius: vec4f,
-}
-
-@group(${group}) @binding(${offset}) var<uniform> wrf_light_uniform:WrfLightGridUniform;
-@group(${group}) @binding(${offset+1}) var<storage,read> wrf_lights:array<WrfLightRecord>;
-@group(${group}) @binding(${offset+2}) var<storage,read> wrf_light_grid_data:array<u32>;
-fn wrf_shadow(pos:vec3f,gn:vec3f,dir:vec3f,distance:f32,lid:u32,pending:ptr<function,bool>)->bool{
- let q=rfr_trace_with_alpha_candidate(pos+gn*0.0005,dir,0.0001,max(distance-0.0005,0.0002),3u,0xffffffffu,false,true,true,lid,vec3u(0u));
- if q.status==RFR_QUERY_ALPHA||q.status==RFR_QUERY_UNRESOLVED{*pending=true;}
- return q.status==RFR_QUERY_MISS;
-}
-${WRF_MATERIAL_DIRECT_WGSL}
-fn wrf_eval_local_light_irr(
-  rec: WrfLightRecord,
-  pos: vec3f,
-  receiver:WrfDirectReceiver,
-  lid:u32,pending:ptr<function,bool>
-) -> vec3f {
-  let rawTag = light_grid_decode_tag(rec.posOrDirType.w);
-  let castsShadow = light_grid_casts_shadow(rec.posOrDirType.w);
-  let ltype = rawTag & 3u;
-  let smoothM2 = light_grid_quadratic_smooth(&wrf_light_grid_data, rec.posOrDirType.w);
-  let range = rec.colorRange.w;
-  let normal=receiver.n;
-
-  if (ltype == 2u) {
-    // Non-sun directional light
-    let toLight = normalize(rec.posOrDirType.xyz);
-    let ndl = max(dot(normal, toLight), 0.0);
-    if (ndl <= 0.0) {
-      return vec3f(0.0);
-    }
-    if (castsShadow) {
-      if !wrf_shadow(pos,receiver.gn,toLight,1e6,lid,pending) {
-        return vec3f(0.0);
-      }
-    }
-    return rec.colorRange.xyz*wrf_direct_response(receiver,toLight,0.0);
-  }
-
-  if (ltype == 3u) {
-    // RectAreaLight: 4-tap stratified (2x2) integration for noise-free area direct & soft shadow.
-    let dir = rec.spotDirCone.xyz;
-    let twoSided = rec.spotDirCone.w < 0.0;
-    let halfW = abs(rec.spotDirCone.w);
-    let halfH = rec.penumbraRadius.w;
-    let right = rec.penumbraRadius.xyz;
-    let up = cross(dir, right);
-    let toPoint = pos - rec.posOrDirType.xyz;
-    if (!twoSided && dot(toPoint, dir) <= 0.0) {
-      return vec3f(0.0);
-    }
-    var rangeWin = 1.0;
-    if (range > 0.0 && range < 1.0e18) {
-      let cu = clamp(dot(toPoint, right), -halfW, halfW);
-      let cv = clamp(dot(toPoint, up), -halfH, halfH);
-      let closest = rec.posOrDirType.xyz + right * cu + up * cv;
-      let distToRect = length(closest - pos);
-      if (distToRect >= range) {
-        return vec3f(0.0);
-      }
-      let ratio = distToRect / range;
-      let r2 = ratio * ratio;
-      let win = max(1.0 - r2 * r2, 0.0);
-      rangeWin = win * win;
-    }
-    let sides = select(1.0, 2.0, twoSided);
-    let hasAuthoredSky = light_grid_has_authored_sky(rec.posOrDirType.w);
-    var irrSum = vec3f(0.0);
-    let offs = array<vec2f, 4>(
-      vec2f(-0.5, -0.5),
-      vec2f(0.5, -0.5),
-      vec2f(-0.5, 0.5),
-      vec2f(0.5, 0.5)
-    );
-    for (var sIdx = 0u; sIdx < 4u; sIdx++) {
-      let o = offs[sIdx];
-      let samplePos = rec.posOrDirType.xyz + right * (o.x * halfW) + up * (o.y * halfH);
-      let delta = samplePos - pos;
-      let dist2 = dot(delta, delta);
-      if (dist2 <= 1.0e-5) {
-        continue;
-      }
-      let dist = sqrt(dist2);
-      let toLight = delta / dist;
-      let ndl = max(dot(normal, toLight), 0.0);
-      if (ndl <= 0.0) {
-        continue;
-      }
-      let rawCosL = dot(-toLight, dir);
-      let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
-      if (cosL <= 0.0) {
-        continue;
-      }
-      if castsShadow&&!wrf_shadow(pos,receiver.gn,toLight,dist,lid,pending){continue;}
-      let qSmooth = light_quadratic_smooth_factor(dist2, smoothM2);
-      if (hasAuthoredSky) {
-        let le = light_grid_authored_sky_le(&wrf_light_grid_data, rec.posOrDirType.w, -toLight, dir);
-        irrSum+=le*wrf_direct_response(receiver,toLight,0.0)*(4.0*halfW*halfH*cosL*rangeWin*qSmooth/max(dist2,0.04));
-      } else {
-        let atten = (cosL * rangeWin * qSmooth) / (WRF_PI * sides * max(dist2, 0.04));
-        irrSum+=rec.colorRange.xyz*atten*wrf_direct_response(receiver,toLight,0.0);
-      }
-    }
-    return irrSum * 0.25;
-  }
-
-  // Point (0) or Spot (1)
-  let delta = rec.posOrDirType.xyz - pos;
-  let dist2 = dot(delta, delta);
-  if (dist2 <= 1.0e-5) {
-    return vec3f(0.0);
-  }
-  let dist = sqrt(dist2);
-  let radius = max(rec.penumbraRadius.y, 0.0);
-  let cutoff = select(0.0, range, range > 0.0 && range < 1.0e18);
-  if (cutoff > 0.0 && dist >= radius + cutoff) {
-    return vec3f(0.0);
-  }
-  let toLight = delta / dist;
-  let ndl = max(dot(normal, toLight), 0.0);
-  if (ndl <= 0.0) {
-    return vec3f(0.0);
-  }
-  var atten = light_sphere_distance_attenuation(dist, radius, cutoff) * light_quadratic_smooth_factor(dist2, smoothM2);
-  if (ltype == 1u) {
-    atten *= light_get_sphere_spot_attenuation(
-      rec.spotDirCone.w,
-      rec.penumbraRadius.x,
-      dot(-toLight, rec.spotDirCone.xyz),
-      radius / max(dist, max(radius, 0.01))
-    );
-  }
-  if (atten <= 0.0) {
-    return vec3f(0.0);
-  }
-  if castsShadow&&!wrf_shadow(pos,receiver.gn,toLight,max(dist-radius,0.001),lid,pending){return vec3f(0.0);}
-  return rec.colorRange.xyz*atten*wrf_direct_response(receiver,toLight,asin(clamp(radius/dist,0.0,1.0)));
-}
-
-fn wrf_grid_direct(fpos:vec3f,receiver:WrfDirectReceiver,lid:u32,pending:ptr<function,bool>)->vec3f{
- var irr=vec3f(0.0);
-  let totalLights=min(wrf_light_uniform.counts.x,arrayLength(&wrf_lights));
-  // The grid's primary and overflow lists are disjoint. Query at the actual
-  // face receiver, and use the full light list outside the spatial grid.
-  let dim = wrf_light_uniform.counts.w;
-  let kLight = wrf_light_uniform.counts.z;
-  let globalCount = wrf_light_uniform.counts.y;
-  let globalTailCount = light_grid_global_tail_count(wrf_light_uniform.origin.w);
-  var useGrid = totalLights > 16u && dim > 0u;
-  var pageCount = 0u;
-  var pageSlot = 0u;
-  var pageTailOffset = 0u;
-  var pageTailCount = 0u;
-  if (useGrid) {
-    let halfDim = i32(dim / 2u);
-    let cCoord = vec3i(floor(fpos / ${GI_LIGHT_GRID_COARSE_SPAN}));
-    let deltaC = cCoord - wrf_light_uniform.origin.xyz;
-    if (all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim))) {
-      let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
-      let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
-      let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
-      pageSlot = (wz * dim + wy) * dim + wx;
-      pageCount = wrf_light_grid_data[${GI_LIGHT_GRID_COUNTS_OFFSET}u + pageSlot];
-      pageTailOffset = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_META_OFFSET}u + pageSlot * 2u];
-      pageTailCount = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_META_OFFSET}u + pageSlot * 2u + 1u];
-    } else {
-      useGrid = false;
-    }
-  }
-
-  if (totalLights > 0u) {
-    if (!useGrid) {
-      for (var li = 0u; li < totalLights; li++) {
-        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos,receiver,lid,pending);
-      }
-    } else {
-      for (var m = 0u; m < pageCount; m++) {
-        let li = wrf_light_grid_data[${GI_LIGHT_GRID_INDICES_OFFSET}u + pageSlot * kLight + m];
-        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos,receiver,lid,pending);
-      }
-      for (var m = 0u; m < globalCount; m++) {
-        let li = wrf_light_grid_data[m];
-        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos,receiver,lid,pending);
-      }
-      for (var m = 0u; m < pageTailCount; m++) {
-        let li = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_POOL_OFFSET}u + pageTailOffset + m];
-        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos,receiver,lid,pending);
-      }
-      for (var m = 0u; m < globalTailCount; m++) {
-        let li = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_POOL_OFFSET}u + m];
-        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos,receiver,lid,pending);
-      }
-    }
-  }
-
- return irr;
+const WRF_DIRECT_COMMIT_WGSL=/* wgsl */ `
+struct DirectFieldTask{known:vec4f,sampled:vec4f,taskState:vec4u}
+fn wrf_commit_direct(face:u32,light:vec3f,complete:bool){
+ let le=wrf_unpack_rgb9e5(wrf_occ[WRF_SURFACE_OFF+face*9u+3u]);
+ let prevDirect=wrf_unpack_rgb9e5(wrf_occ[WRF_DIRECT_OFF+face]);
+ let prevTotal=wrf_unpack_rgb9e5(wrf_occ[WRF_TOTAL_OFF+face]);
+ let oldQuality=wrf_occ[WRF_QUALITY_OFF+face];
+ let previousIndirect=max(prevTotal-prevDirect,vec3f(0.0));
+ let alpha=select(1.0,wrf_params.sunIrradiance.w,(oldQuality&4u)!=0u);
+ // No stale direct light is advertised after actual source change. Incomplete
+ // visibility is a known partial response, not a successful sample.
+ let current=le+max(light,vec3f(0.0));
+ let next=select(current,mix(prevDirect,current,alpha),complete);
+ wrf_occ[WRF_DIRECT_OFF+face]=wrf_pack_rgb9e5(next);
+ wrf_occ[WRF_TOTAL_OFF+face]=wrf_pack_rgb9e5(next+previousIndirect);
+ wrf_occ[WRF_QUALITY_OFF+face]=(oldQuality&2u)|4u|u32(!complete);
 }
 `;
-}
-
-/**
- * Pass W3: actual anchored surface direct light and emission. Native closures,
- * shared full light domain and real shadow queries; main CSM only within
- * its projected support. A finite source quadrature is still approximate.
+/** Actual low-frequency world direct producer. A current projected sun
+ * consumes existing CSM; local/unsupported shadow work becomes one sampled
+ * physical segment with complete source support and explicit compensation.
+ * No geometric traversal is part of the BRDF shader.
  */
-export function wrfInjectDirectWgsl(withWpo=false):string {
-  return /* wgsl */ `
+export function wrfInjectDirectWgsl(_withWpo=false):string{return /* wgsl */ `
 ${WRF_COMMON_WGSL}
+${GI_SCENE_RAY_WGSL}
 ${VSM_SAMPLING_TYPES_WGSL}
-
-@group(0) @binding(0) var<uniform> wrf_params: WrfParams;
+@group(0) @binding(0) var<uniform> wrf_params:WrfParams;
 @group(0) @binding(1) var<storage,read_write> wrf_occ:array<u32>;
-@group(0) @binding(4) var<storage, read> wrf_active: array<u32>;
-
-@group(1) @binding(3) var<uniform> wrf_sun_csm: VsmSamplingConstants;
-@group(1) @binding(4) var wrf_sun_atlas: texture_depth_2d;
-@group(1) @binding(5) var wrf_sun_compare_sampler: sampler_comparison;
-
+@group(0) @binding(2) var<storage,read> wrf_active:array<u32>;
+@group(0) @binding(3) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(4) var<storage,read_write> records:array<DirectFieldTask>;
+@group(0) @binding(5) var<storage,read_write> args:array<atomic<u32>>;
+@group(1) @binding(3) var<uniform> wrf_sun_csm:VsmSamplingConstants;
+@group(1) @binding(4) var wrf_sun_atlas:texture_depth_2d;
+@group(1) @binding(5) var wrf_sun_compare_sampler:sampler_comparison;
 ${WRF_CASCADE_INFO_WGSL}
-${giCwbvh8RefractTraceCore8InlineWgsl(64,2,8,false,withWpo)}
-${wrfSharedLocalLightingWgsl(1,0)}
 ${WRF_ACTIVE_FACE_WGSL}
+${WRF_DIRECT_COMMIT_WGSL}
+${sparseDirectSampleWgsl(1,0)}
 fn wrf_csm_texel_world(c: u32) -> f32 {
   let v = wrf_sun_csm.cascade_texel_world;
   return select(select(v.x, v.y, c == 1u), select(v.z, v.w, c == 3u), c >= 2u);
@@ -1302,60 +1070,69 @@ fn wrf_sample_sun_csm(worldPos: vec3f, normal: vec3f, sunDir: vec3f, voxelSize: 
   return -1.0;
 }
 
+
 @compute @workgroup_size(64)
-fn wrf_inject_direct(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32){
-  let packedFace = wrf_active_face(gid.x);
-  if (packedFace == 0xffffffffu) { return; }
-  let vIdx = packedFace >> 3u;
-  let f = packedFace & 7u;
-
-  let c = vIdx / WRF_CASCADE_VOXELS;
-  let rem = vIdx - c * WRF_CASCADE_VOXELS;
-  let vx = rem % WRF_DIM_X;
-  let vy = (rem / WRF_DIM_X) % WRF_DIM_Y;
-  let vz = rem / (WRF_DIM_X * WRF_DIM_Y);
-  let info = wrf_cascade_info(c);
-  let s = info.w;
-  let center = info.xyz + (vec3f(f32(vx), f32(vy), f32(vz)) + vec3f(0.5)) * s;
-
-
-  let hasSun = wrf_params.sunDirection.w > 0.5;
-  let sunDir = wrf_params.sunDirection.xyz;
-  let sunIrr = wrf_params.sunIrradiance.xyz;
-  let faceIdx = vIdx * 6u + f;
-  let anchor=wrf_occ[WRF_SURFACE_OFF+faceIdx*9u];
-  let geomN=wrf_anchor_normal(anchor);
-  let fnrm=wrf_shading_normal(wrf_occ[WRF_SURFACE_OFF+faceIdx*9u+1u]);
-  let fpos=wrf_anchor_pos(anchor,center,f,s);
-  let emissive=wrf_unpack_rgb9e5(wrf_occ[WRF_SURFACE_OFF+faceIdx*9u+3u]);
-
-  let sw=WRF_SURFACE_OFF+faceIdx*9u;
-  let receiver=WrfDirectReceiver(fnrm,geomN,wrf_glossy_normal(wrf_occ[sw+1u]),wrf_face_normal(f),wrf_unpack_rgb9e5(wrf_occ[sw+6u]),unpack4x8unorm(wrf_occ[sw+7u]),wrf_occ[sw+8u]);
-  var pending=false;var irr=vec3f(0.0);
-
-  if (hasSun) {
-    let ndl = select(0.0,dot(fnrm,sunDir),dot(geomN,sunDir)>0.0);
-    if (ndl > 0.0) {
-      let csmVis = wrf_sample_sun_csm(fpos, geomN, sunDir, s);
-      if (csmVis >= 0.0) {
-        irr+=sunIrr*wrf_direct_response(receiver,sunDir,wrf_params.cameraWorld.w)*csmVis;
-      } else {
-        if wrf_shadow(fpos,geomN,sunDir,1e6,lid,&pending){irr+=sunIrr*wrf_direct_response(receiver,sunDir,wrf_params.cameraWorld.w);}
-      }
-    }
-  }
-
-  irr+=wrf_grid_direct(fpos,receiver,lid,&pending);
-
-  let loDirect=max(emissive+irr,vec3f(0.0));
-  wrf_occ[WRF_QUALITY_OFF+faceIdx]=(wrf_occ[WRF_QUALITY_OFF+faceIdx]&2u)|4u|u32(pending);
-  // Rebase against the OLD direct field before replacing it.
-  let previousIndirect = max(wrf_unpack_rgb9e5(wrf_occ[WRF_TOTAL_OFF+faceIdx]) - wrf_unpack_rgb9e5(wrf_occ[WRF_DIRECT_OFF+faceIdx]), vec3f(0.0));
-  wrf_occ[WRF_DIRECT_OFF+faceIdx] = wrf_pack_rgb9e5(loDirect);
-  wrf_occ[WRF_TOTAL_OFF+faceIdx] = wrf_pack_rgb9e5(loDirect + previousIndirect);
+fn wrf_inject_direct(@builtin(global_invocation_id) id:vec3u){
+ let packed=wrf_active_face(id.x);if packed==0xffffffffu{return;}
+ let v=packed>>3u;let f=packed&7u;let face=v*6u+f;let c=v/WRF_CASCADE_VOXELS;
+ let rem=v-c*WRF_CASCADE_VOXELS;let xyz=vec3u(rem%WRF_DIM_X,(rem/WRF_DIM_X)%WRF_DIM_Y,rem/(WRF_DIM_X*WRF_DIM_Y));
+ let info=wrf_cascade_info(c);let w=WRF_SURFACE_OFF+face*9u;
+ let anchor=wrf_occ[w];let gn=wrf_anchor_normal(anchor);let n=wrf_shading_normal(wrf_occ[w+1u]);
+ let pos=wrf_anchor_pos(anchor,info.xyz+(vec3f(xyz)+0.5)*info.w,f,info.w);
+ let r=WrfDirectReceiver(n,gn,wrf_glossy_normal(wrf_occ[w+1u]),wrf_face_normal(f),wrf_unpack_rgb9e5(wrf_occ[w+6u]),unpack4x8unorm(wrf_occ[w+7u]),wrf_occ[w+8u]);
+ let sun=wrf_params.sunDirection.xyz;var sunIrr=wrf_params.sunIrradiance.xyz;
+ var known=vec3f(0.0);
+ if wrf_params.sunDirection.w>0.5&&dot(gn,sun)>0.0{
+   let vis=wrf_sample_sun_csm(pos,gn,sun,info.w);
+   if vis>=0.0{known=sunIrr*wrf_direct_response(r,sun,wrf_params.cameraWorld.w)*vis;sunIrr=vec3f(0.0);}
+ }
+ let s=sparse_direct_sample(pos,r,sun,sunIrr,wrf_params.cameraWorld.w,face^(wrf_params.ctrl.x*0x9e3779b9u));
+ if !s.shadow{wrf_commit_direct(face,known+s.rgb,true);return;}
+ let slot=atomicAdd(&args[11],1u);let cap=min(arrayLength(&rays),wrf_params.extra.z);
+ if slot>=cap{wrf_commit_direct(face,known,false);return;}
+ records[slot]=DirectFieldTask(vec4f(known,0.0),vec4f(s.rgb,0.0),vec4u(face,0u,0u,0u));
+ rays[slot]=GiSceneRay(vec4f(pos+gn*0.0005,0.0001),vec4f(s.dir,max(s.distance-0.0005,0.0002)),vec4u(0u,5u,0u,0u));
+ atomicMax(&args[0],(slot+64u)/64u);atomicMax(&args[3],slot+1u);
+ atomicMax(&args[4],(slot+32u)/32u);atomicMax(&args[7],slot+1u);atomicStore(&args[8],1u);
 }
+`;}
+export function wrfResolveDirectWgsl():string{return /* wgsl */ `
+${WRF_COMMON_WGSL}
+${GI_SCENE_RAY_WGSL}
+@group(0) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(0) @binding(1) var<storage,read_write> wrf_occ:array<u32>;
+@group(0) @binding(2) var<storage,read> records:array<DirectFieldTask>;
+@group(0) @binding(3) var<storage,read> hits:array<GiSceneHit>;
+@group(0) @binding(4) var<uniform> count:vec4u;
+${WRF_DIRECT_COMMIT_WGSL}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=count.w{return;}
+ let r=records[i];let status=hits[i].identity.x;
+ wrf_commit_direct(r.taskState.x,r.known.rgb+select(vec3f(0.0),r.sampled.rgb,status==0u),status<=1u);
+}
+`;}
+
+const WRF_LINK_HELPERS=/* wgsl */ `
+const WRF_LINK_SKY:u32=0x3fffffu;
+const WRF_LINK_UNKNOWN:u32=0x3ffffeu;
+const WRF_LINK_NULL:u32=0x3ffffdu;
+fn wrf_link_direction(n:vec3f,face:u32,slot:u32,seed:u32)->vec3f{
+ let h=wrf_hash32(face*31u+seed*0x9e3779b9u);
+ let a=vec2f(f32(h&65535u),f32(h>>16u))*(1.0/65536.0);
+ let strat=vec2f((f32(slot&1u)+fract(a.x+f32(slot)*0.7548776662))*0.5,(f32(slot>>1u)+fract(a.y+f32(slot)*0.5698402910))*0.25);
+ return wrf_cosine_dir(n,strat);
+}
+fn wrf_link_dirty(origin:vec3f,dir:vec3f)->bool{
+ if (wrf_params.extra.x&1u)!=0u{return true;}
+ if (wrf_params.extra.x&2u)==0u{return false;}
+ let lo=bitcast<vec3f>(wrf_params.pad0.xyz);let hi=bitcast<vec3f>(wrf_params.pad1.xyz);
+ let safe=select(dir,select(vec3f(-1.0e-12),vec3f(1.0e-12),dir>=vec3f(0.0)),abs(dir)<vec3f(1.0e-12));
+ let t0=(lo-origin)/safe;let t1=(hi-origin)/safe;let a=min(t0,t1);let b=max(t0,t1);
+ return min(b.x,min(b.y,b.z))>=max(0.0,max(a.x,max(a.y,a.z)));
+}
+
 `;
-}
 
 /**
  * Pass W4: immutable previous-sweep snapshot, one writer per destination face.
@@ -1375,39 +1152,11 @@ ${envWgsl}
 @group(0) @binding(1) var<storage,read_write> wrf_occ:array<u32>;
 @group(0) @binding(3) var<storage, read> wrf_active: array<u32>;
 @group(0) @binding(6) var<storage, read> wrf_previous_total: array<u32>;
-@group(0) @binding(7) var<storage,read_write> wrf_links:array<u32>;
+@group(0) @binding(7) var<storage,read> wrf_links:array<u32>;
 
 ${WRF_CASCADE_INFO_WGSL}
 ${wrfFaceSampleHelpersWgsl("wrf_occ","wrf_previous_total",false,"wrf_occ")}
-${giCwbvh8RefractTraceCore8InlineWgsl(64,1,8,false,withWpo)}
-const WRF_LINK_SKY:u32=0x3fffffu;
-const WRF_LINK_UNKNOWN:u32=0x3ffffeu;
-const WRF_LINK_NULL:u32=0x3ffffdu;
-fn wrf_link_ray(origin:vec3f,dir:vec3f,lid:u32)->u32{
- let q=rfr_trace_with_alpha_candidate(origin,dir,0.0001,1e6,7u,0xffffffffu,false,false,false,lid,vec3u(0u));
- if q.status==RFR_QUERY_MISS{return WRF_LINK_SKY;}
- if q.status!=RFR_QUERY_HIT{return WRF_LINK_UNKNOWN;}
- let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1e6),dir,q.barycentric,false,false);
- if !h.hit{return WRF_LINK_UNKNOWN;}
- let n=select(h.worldGeomNormal,-h.worldGeomNormal,dot(h.worldGeomNormal,dir)>0.0);
- let destination=wrf_surface_face(origin+dir*h.hitT,n,h.ordinal);
- return select(destination+1u,WRF_LINK_UNKNOWN,destination==0xffffffffu);
-}
-fn wrf_link_direction(n:vec3f,face:u32,slot:u32,seed:u32)->vec3f{
- let h=wrf_hash32(face*31u+seed*0x9e3779b9u);
- let a=vec2f(f32(h&65535u),f32(h>>16u))*(1.0/65536.0);
- let strat=vec2f((f32(slot&1u)+fract(a.x+f32(slot)*0.7548776662))*0.5,(f32(slot>>1u)+fract(a.y+f32(slot)*0.5698402910))*0.25);
- return wrf_cosine_dir(n,strat);
-}
-fn wrf_link_dirty(origin:vec3f,dir:vec3f)->bool{
- if (wrf_params.extra.x&1u)!=0u{return true;}
- if (wrf_params.extra.x&2u)==0u{return false;}
- let lo=bitcast<vec3f>(wrf_params.pad0.xyz);let hi=bitcast<vec3f>(wrf_params.pad1.xyz);
- let safe=select(dir,select(vec3f(-1.0e-12),vec3f(1.0e-12),dir>=vec3f(0.0)),abs(dir)<vec3f(1.0e-12));
- let t0=(lo-origin)/safe;let t1=(hi-origin)/safe;let a=min(t0,t1);let b=max(t0,t1);
- return min(b.x,min(b.y,b.z))>=max(0.0,max(a.x,max(a.y,a.z)));
-}
-
+${WRF_LINK_HELPERS}
 ${WRF_ACTIVE_FACE_WGSL}
 
 @compute @workgroup_size(64)
@@ -1441,31 +1190,10 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid:vec3u,@builtin(local_
   let prevInd = max(prevTotal - loDirect, vec3f(0.0));
   let effAlpha = select(alpha, 1.0, rawPrevTotal == 0u);
 
-  let origin=fpos+geomN*(0.001);
-  let firstSweep=wrf_params.ctrl.y==0u;
   var radSum=vec3f(0.0);var sampled=0u;var unresolved=false;
-  // Each cell owns eight stratified physical transport links. Light changes
-  // only re-evaluate radiance; geometry changes invalidate rays intersecting
-  // actual old/new swept bounds. One stratified direction is advanced per
-  // update to avoid freezing angular quadrature.
   for(var r=0u;r<8u;r++){
-    let addr=faceIdx*8u+r;
-    var word=wrf_links[addr];var destination=word&0x3fffffu;
-    var seed=word>>22u;
-    var dir=wrf_link_direction(fnrm,faceIdx,r,seed);
-    // Four independent angular strata on first appearance, then one rotating
-    // stratum per selected face. Existing links change only when their
-    // actual swept region intersects or the scheduled angular refresh occurs.
-    let phase=select(wrf_params.ctrl.x>>2u,wrf_params.ctrl.x,wrf_params.extra.w!=0u)&7u;
-    let initialHalf=((r+(wrf_hash32(faceIdx)&7u))&7u)<4u;
-    let invalidated=destination!=0u&&wrf_link_dirty(origin,dir);
-    let refresh=firstSweep&&(invalidated||r==phase||(destination==0u&&initialHalf));
-    if refresh{
-      seed=wrf_params.ctrl.x&1023u;dir=wrf_link_direction(fnrm,faceIdx,r,seed);
-      if dot(geomN,dir)<=0.0{destination=WRF_LINK_NULL;}
-      else{destination=wrf_link_ray(origin,dir,lid);}
-      word=(seed<<22u)|destination;wrf_links[addr]=word;
-    }
+    let word=wrf_links[faceIdx*8u+r];let destination=word&0x3fffffu;
+    let seed=(word>>22u)&511u;let dir=wrf_link_direction(fnrm,faceIdx,r,seed);
     if destination==0u{unresolved=true;continue;}
     sampled+=1u;
     if destination==WRF_LINK_NULL||dot(geomN,dir)<=0.0{continue;}
@@ -1481,3 +1209,76 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid:vec3u,@builtin(local_
 }
 `;
 }
+/** The broad world representation supplies real anchored approximate
+ * connections. Only unresolved geometry becomes a sparse exact segment;
+ * this lightweight collector never inlines Core8 into the radiance solver. */
+export function wrfCollectLinksWgsl():string{return /* wgsl */ `
+${WRF_COMMON_WGSL}
+${GI_SCENE_RAY_WGSL}
+@group(0) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(0) @binding(1) var<storage,read> wrf_occ:array<u32>;
+@group(0) @binding(2) var<storage,read> wrf_active:array<u32>;
+@group(0) @binding(3) var<storage,read_write> wrf_links:array<u32>;
+@group(0) @binding(4) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(5) var<storage,read_write> metadata:array<u32>;
+@group(0) @binding(6) var<storage,read_write> args:array<atomic<u32>>;
+${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
+${WRF_LINK_HELPERS}
+${WRF_ACTIVE_FACE_WGSL}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3u){
+ let packed=wrf_active_face(id.x);if packed==0xffffffffu{return;}
+ let v=packed>>3u;let f=packed&7u;let face=v*6u+f;let c=v/WRF_CASCADE_VOXELS;
+ let rem=v-c*WRF_CASCADE_VOXELS;let xyz=vec3u(rem%WRF_DIM_X,(rem/WRF_DIM_X)%WRF_DIM_Y,rem/(WRF_DIM_X*WRF_DIM_Y));
+ let info=wrf_cascade_info(c);let center=info.xyz+(vec3f(xyz)+0.5)*info.w;
+ let anchor=wrf_occ[WRF_SURFACE_OFF+face*9u];let gn=wrf_anchor_normal(anchor);
+ let n=wrf_shading_normal(wrf_occ[WRF_SURFACE_OFF+face*9u+1u]);let pos=wrf_anchor_pos(anchor,center,f,info.w)+gn*0.001;
+ for(var r=0u;r<8u;r++){
+   let addr=face*8u+r;let old=wrf_links[addr];var dest=old&0x3fffffu;
+   var seed=(old>>22u)&511u;var dir=wrf_link_direction(n,face,r,seed);
+   let phase=select(wrf_params.ctrl.x>>2u,wrf_params.ctrl.x,wrf_params.extra.w!=0u)&7u;
+   let refresh=(dest!=0u&&wrf_link_dirty(pos,dir))||r==phase||(dest==0u&&((r+(wrf_hash32(face)&7u))&7u)<4u);
+   if !refresh{continue;}
+   seed=wrf_params.ctrl.x&511u;dir=wrf_link_direction(n,face,r,seed);
+   if dot(gn,dir)<=0.0{wrf_links[addr]=(seed<<22u)|WRF_LINK_NULL;continue;}
+   let d=wrf_trace_dda(pos,dir,0.0,110.0,0u,false,true);
+   if d.hit&&(wrf_occ[WRF_SURFACE_OFF+d.face*9u+2u]>>24u)>=2u{
+     // Low-frequency approximate plane transfer, not exact triangle evidence.
+     wrf_links[addr]=0x80000000u|(seed<<22u)|(d.face+1u);continue;
+   }
+   wrf_links[addr]=(seed<<22u)|WRF_LINK_UNKNOWN;
+   let slot=atomicAdd(&args[11],1u);let cap=min(arrayLength(&rays),wrf_params.extra.z);
+   if slot>=cap{continue;} // pending remains explicitly unknown; rotating domain retries
+   rays[slot]=GiSceneRay(vec4f(pos,0.0001),vec4f(dir,1e6),vec4u(0u,11u,bitcast<u32>(info.w*0.5),0u));
+   metadata[slot]=addr;
+   atomicMax(&args[0],(slot+64u)/64u);atomicMax(&args[3],slot+1u);
+   atomicMax(&args[4],(slot+32u)/32u);atomicMax(&args[7],slot+1u);atomicStore(&args[8],1u);
+ }
+}
+`;}
+export function wrfResolveLinksWgsl():string{return /* wgsl */ `
+${WRF_COMMON_WGSL}
+${GI_SCENE_RAY_WGSL}
+@group(0) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(0) @binding(1) var<storage,read> wrf_occ:array<u32>;
+@group(0) @binding(2) var<storage,read_write> links:array<u32>;
+@group(0) @binding(3) var<storage,read> rays:array<GiSceneRay>;
+@group(0) @binding(4) var<storage,read> hits:array<GiSceneHit>;
+@group(0) @binding(5) var<storage,read> metadata:array<u32>;
+@group(0) @binding(6) var<uniform> count:vec4u;
+${wrfSurfaceLookupHelpersWgsl("wrf_occ","wrf_occ","wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
+${WRF_LINK_HELPERS}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=count.w{return;}
+ let addr=metadata[i];let seed=(links[addr]>>22u)&511u;
+ let h=hits[i];var dest=WRF_LINK_UNKNOWN;
+ if h.identity.x==0u{dest=WRF_LINK_SKY;}
+ else if h.identity.x==1u{
+   let p=rays[i].originNear.xyz+rays[i].directionFar.xyz*h.surface.x;
+   let face=wrf_surface_face(p,normalize(h.attributes.geometric.xyz),h.identity.y);
+   if face!=0xffffffffu{dest=face+1u;}
+ }
+ links[addr]=(seed<<22u)|dest;
+}
+`;}

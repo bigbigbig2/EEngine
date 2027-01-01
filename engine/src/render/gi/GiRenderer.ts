@@ -599,6 +599,7 @@ export class GiRenderer {
 
         const fieldEncoded = activeMaterials !== null && dfg !== undefined && this.worldField.step(command, {
           query,
+          sparseBatch:wq.owner.acquireSparseWorldBatch(),
           referenceCamera: refCam,
           referenceForward: view?.forward,
           sunDirection: input.sunDirection,

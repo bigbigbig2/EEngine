@@ -95,6 +95,7 @@ export type SceneFrameBindings = Readonly<{
   forwardVisibilityEnabled?: boolean;
   solidGlassRefractionOwner?: import("../lighting/SolidGlassRefractionPass.js").SolidGlassRefractionPass;
   hasVisibleRefractiveSurface?: boolean;
+  glassTileUpperBound?:Readonly<{count:number;width:number;height:number}>;
   transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
   /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
   localLightsOverlapTransparentCasters?: boolean;

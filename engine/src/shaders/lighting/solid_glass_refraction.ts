@@ -18,13 +18,16 @@
  */
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../native/native_environment_sample.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../working_color.js";
+import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
+import { GI_SCENE_MATERIAL_WGSL } from "../gi/gi_scene_material.js";
+import { sparseDirectSampleWgsl } from "../gi/sparse_direct_sample.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
-import { WRF_FIELD_TOTAL_OFFSET, WRF_COMMON_WGSL, wrfDdaHelpersWgsl,wrfSharedLocalLightingWgsl } from "../gi/world_radiance_field.js";
+import { WRF_FIELD_TOTAL_OFFSET, WRF_COMMON_WGSL,wrfSurfaceLookupHelpersWgsl } from "../gi/world_radiance_field.js";
 
-export const SOLID_GLASS_PARAMS_BYTES = 256; // 16 x vec4
+export const SOLID_GLASS_PARAMS_BYTES = 272; // frame + exact bounded batch
 export const SOLID_GLASS_DISPATCH_X_STRIDE = 16384;
 export const SOLID_GLASS_TILE_RECORD_BYTES = 16; // vec4u(packedTile, maskLo, maskHi, 0)
-export const SOLID_GLASS_TILE_COLOR_BYTES = 64 * 8; // 64 pixels * vec2u (rgba16float packed)
+export const SOLID_GLASS_TILE_COLOR_BYTES = 64 * 16; // 64 pixels * vec2u (rgba16float packed)
 export const SOLID_GLASS_TILE_VM_BYTES = 16 * 8; // 16 half-res pixels * vec2u (rgba16float packed)
 
 export interface SolidGlassPunctualLightInput {
@@ -125,6 +128,7 @@ struct SolidGlassParams {
   sun_dir_active: vec4f,
   sun_irr_sky_scale: vec4f,
   dims_flags: vec4u, // x=width, y=height, z=flags|(frame<<16), w=bitcast solar radius
+  batch:vec4u, // actual tile range, not a quality cap
 }
 `;
 
@@ -205,7 +209,7 @@ ${SOLID_GLASS_PARAMS_STRUCT_WGSL}
 @group(0) @binding(0) var<uniform> params: SolidGlassParams;
 @group(0) @binding(1) var<uniform> glass_indirect: vec4u;
 @group(0) @binding(2) var<storage, read> active_tiles: array<vec4u>;
-@group(0) @binding(3) var<storage, read> tile_color: array<vec2u>;
+@group(0) @binding(3) var<storage, read> tile_color: array<u32>;
 @group(0) @binding(4) var<storage, read> tile_vm: array<vec2u>;
 @group(0) @binding(5) var output_hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var optical_vmotion_out: texture_storage_2d<rgba16float, write>;
@@ -230,7 +234,7 @@ fn glass_scatter_tiles(
   if (pixel.x >= dims.x || pixel.y >= dims.y) {
     return;
   }
-  let c_packed = tile_color[job * 64u + lid];
+  let ci=(job*64u+lid)*4u;let c_packed=vec2u(tile_color[ci],tile_color[ci+1u]);
   textureStore(output_hdr, vec2i(pixel), vec4f(unpack2x16float(c_packed.x), unpack2x16float(c_packed.y)));
 
   if (((local_id.x | local_id.y) & 1u) == 0u && (params.dims_flags.z & 8u) != 0u) {
@@ -245,34 +249,7 @@ fn glass_scatter_tiles(
 `;
 }
 
-export function unifiedGlassWaterWgsl(lightingTerms=false,withWpo=false):string {
-  return /* wgsl */ `
-${OPTICAL_TRANSPORT_WGSL}
-${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
-${WRF_COMMON_WGSL}
-${SOLID_GLASS_PARAMS_STRUCT_WGSL}
-
-${giCwbvh8RefractTraceCore8InlineWgsl(64,2,12,false,withWpo)}
-// Group 0: G-Buffer, post-sky HDR (read-only), optics, sky IBL, sparse tile buffers
-@group(0) @binding(0) var<uniform> params: SolidGlassParams;
-@group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
-@group(0) @binding(2) var glass_depth: texture_depth_2d;
-@group(0) @binding(3) var opaque_hdr: texture_2d<f32>;
-@group(0) @binding(4) var opaque_depth: texture_depth_2d;
-@group(0) @binding(6) var sky_spec_ibl: texture_2d<f32>;
-@group(0) @binding(7) var linear_sampler: sampler;
-@group(0) @binding(8) var<uniform> glass_indirect: vec4u;
-@group(0) @binding(9) var<storage, read> active_tiles: array<vec4u>;
-@group(0) @binding(10) var<storage, read_write> tile_color: array<vec2u>;
-@group(0) @binding(11) var<storage, read_write> tile_vm: array<vec2u>;
-${lightingTerms ? "@group(0) @binding(12) var<storage, read_write> trans_terms: array<vec2u>;" : ""}
-
-// Group 1: Shared WorldRadianceField + Sun CSM (same world truth as GI & Reflections)
-@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
-@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
-
-${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
-
+const GLASS_SURFACE_READ_WGSL=/* wgsl */ `
 fn glass_oct_decode(e: vec2f) -> vec3f {
   var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
   let t = max(-n.z, 0.0);
@@ -289,7 +266,50 @@ fn glass_reconstruct_world(pixel: vec2u, dims: vec2u, rz: f32) -> vec3f {
   return w4.xyz / max(w4.w, 1.0e-7);
 }
 
-${wrfSharedLocalLightingWgsl(1,2)}
+`;
+
+export function unifiedGlassWaterWgsl(lightingTerms=false,withWpo=false):string {
+  return /* wgsl */ `
+${OPTICAL_TRANSPORT_WGSL}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
+${WRF_COMMON_WGSL}
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
+
+${GI_SCENE_RAY_WGSL}
+${giCwbvh8RefractTraceCore8InlineWgsl(64,2,12,true,withWpo)}
+// Group 0: G-Buffer, post-sky HDR (read-only), optics, sky IBL, sparse tile buffers
+@group(0) @binding(0) var<uniform> params: SolidGlassParams;
+@group(0) @binding(1) var glass_gbuf: texture_2d<u32>;
+@group(0) @binding(2) var glass_depth: texture_depth_2d;
+@group(0) @binding(3) var opaque_hdr: texture_2d<f32>;
+@group(0) @binding(4) var opaque_depth: texture_depth_2d;
+@group(0) @binding(6) var sky_spec_ibl: texture_2d<f32>;
+@group(0) @binding(7) var linear_sampler: sampler;
+@group(0) @binding(8) var<uniform> glass_indirect: vec4u;
+@group(0) @binding(9) var<storage, read> active_tiles: array<vec4u>;
+@group(0) @binding(10) var<storage, read_write> tile_color: array<u32>;
+@group(0) @binding(11) var<storage, read_write> tile_vm: array<vec2u>;
+
+// Group 1: Shared WorldRadianceField + Sun CSM (same world truth as GI & Reflections)
+@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
+@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
+struct GlassTerminalTask{known:vec4f,direct:vec4f,taskState:vec4u}
+@group(1) @binding(2) var<storage,read_write> terminal_rays:array<GiSceneRay>;
+@group(1) @binding(3) var<storage,read_write> terminal_hits:array<GiSceneHit>;
+@group(1) @binding(4) var<storage,read_write> terminal_results:array<GlassTerminalTask>;
+@group(1) @binding(5) var<storage,read_write> terminal_args:array<atomic<u32>>;
+fn glass_request_slot()->u32{
+ let slot=atomicAdd(&terminal_args[11],1u);
+ if slot>=min(arrayLength(&terminal_rays),atomicLoad(&terminal_args[12])){return 0xffffffffu;}
+ atomicMax(&terminal_args[0],(slot+64u)/64u);atomicMax(&terminal_args[3],slot+1u);
+ atomicMax(&terminal_args[4],(slot+32u)/32u);atomicMax(&terminal_args[7],slot+1u);atomicStore(&terminal_args[8],1u);
+ return slot;
+}
+
+
+${wrfSurfaceLookupHelpersWgsl("wrf_occ","wrf_occ","wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
+
+${GLASS_SURFACE_READ_WGSL}
 fn glass_fresnel_exact(cos_i_in: f32, eta_i: f32, eta_t: f32) -> f32 {
   let ci = clamp(abs(cos_i_in), 0.0, 1.0);
   let sin2_i = max(0.0, 1.0 - ci * ci);
@@ -314,47 +334,44 @@ fn glass_sample_sky_709(dir:vec3f,rough:f32,pre_exp:f32,includeSun:bool)->vec3f{
   return sky_709*pre_exp;
 }
 
-struct GlassPathResult{rgb:vec3f,terminalPosition:vec3f,valid:bool,escaped:bool}
-fn glass_hit_radiance(pos:vec3f,n:vec3f,ordinal:u32,mat:u32,dir:vec3f,lid:u32)->GlassPathResult{
- if mat>=shi_optics_count(){return GlassPathResult(vec3f(0.0),pos,false,false);}
- let opt=shi_load_optics(mat);
- let r=unpack4x8unorm(opt.surfaceMeta.z).a;
- let dim=params.dims_flags.xy;
- // A projected hit must agree with actual opaque depth, and only broad
- // outgoing surface radiance may be reused across the different view.
- let clip=params.view_proj*vec4f(pos,1.0);
- if clip.w>0.0&&r*r>=0.4{
+struct GlassPathResult{rgb:vec3f,terminalPosition:vec3f,valid:bool,escaped:bool,slot:u32}
+fn glass_finished(rgb:vec3f,pos:vec3f,valid:bool,escaped:bool)->GlassPathResult{return GlassPathResult(rgb,pos,valid,escaped,0u);}
+fn glass_hit_radiance(pos:vec3f,n:vec3f,ordinal:u32,mat:u32,origin:vec3f,dir:vec3f,q:RfrQueryResult,weight:vec3f)->GlassPathResult{
+ if mat>=shi_optics_count(){return glass_finished(vec3f(0.0),pos,false,false);}
+ let opt=shi_load_optics(mat);let rough=unpack4x8unorm(opt.surfaceMeta.z).a;
+ let dim=params.dims_flags.xy;let clip=params.view_proj*vec4f(pos,1.0);
+ // Reuse a real current broad receiver only at matching actual depth.
+ if clip.w>0.0&&rough*rough>=0.6{
    let uv=clip.xy/clip.w*vec2f(0.5,-0.5)+0.5;
    if all(uv>=vec2f(0.0))&&all(uv<vec2f(1.0)){
      let pixel=vec2i(uv*vec2f(dim));let z=textureLoad(opaque_depth,pixel,0);
      if z>0.0{
        let actual=glass_reconstruct_world(vec2u(pixel),dim,z);
        if length(actual-pos)<max(0.005,length(pos-params.camera_pos_exposure.xyz)*0.003){
-         return GlassPathResult(eengine_linear_rec2020_to_rec709(textureLoad(opaque_hdr,pixel,0).rgb),pos,true,false);
+         return glass_finished(eengine_linear_rec2020_to_rec709(textureLoad(opaque_hdr,pixel,0).rgb)*weight,pos,true,false);
        }
      }
    }
  }
- var rgb=wrf_unpack_rgb9e5(opt.surfaceMeta.y);
- var kd=unpack4x8unorm(opt.surfaceMeta.x).rgb;var sp=unpack4x8unorm(opt.surfaceMeta.z);
- var ns=n;var glossy=n;var flags=0u;var complete=false;
- if (params.dims_flags.z&1u)!=0u {
+ var partial=wrf_unpack_rgb9e5(opt.surfaceMeta.y);
+ if (params.dims_flags.z&1u)!=0u{
    let face=wrf_surface_face(pos,n,ordinal);
    if face!=0xffffffffu{
-     let w=WRF_SURFACE_OFF+face*9u;
-     ns=wrf_shading_normal(wrf_occ[w+1u]);glossy=wrf_glossy_normal(wrf_occ[w+1u]);
-     kd=wrf_unpack_rgb9e5(wrf_occ[w+6u]);sp=unpack4x8unorm(wrf_occ[w+7u]);flags=wrf_occ[w+8u];
-     rgb=wrf_unpack_rgb9e5(wrf_occ[w+3u])+max(wrf_load_radiance(face)-wrf_unpack_rgb9e5(wrf_occ[WRF_DIRECT_OFF+face]),vec3f(0.0));
-     complete=wrf_surface_complete(face)&&((opt.surfaceMeta.w>>24u)==255u);
+     partial=wrf_load_radiance(face);
+     if rough*rough>=0.6&&wrf_surface_complete(face)&&((opt.surfaceMeta.w>>24u)==255u){
+       return glass_finished(partial*weight*params.camera_pos_exposure.w,pos,true,false);
+     }
    }
  }
- let receiver=WrfDirectReceiver(ns,n,glossy,-dir,kd,sp,flags);
- var pending=false;rgb+=wrf_grid_direct(pos,receiver,lid,&pending);
- let sun=params.sun_dir_active.xyz;
- if params.sun_dir_active.w>0.5&&dot(n,sun)>0.0{
-   if wrf_shadow(pos,n,sun,1e6,lid,&pending){rgb+=params.sun_irr_sky_scale.rgb*wrf_direct_response(receiver,sun,bitcast<f32>(params.dims_flags.w));}
- }
- return GlassPathResult(rgb*params.camera_pos_exposure.w,pos,complete&&!pending,false);
+ // Direction-sensitive or textured endpoint: preserve the actual Core8
+ // barycentrics. Shared Native replay does not re-trace this geometric hit.
+ let slot=glass_request_slot();
+ if slot==0xffffffffu{return glass_finished(partial*weight*params.camera_pos_exposure.w,pos,false,false);}
+ var hit=rfr_alpha_candidate_hit(q);hit.identity.x=1u;
+ terminal_hits[slot]=hit;
+ terminal_rays[slot]=GiSceneRay(vec4f(origin,0.0001),vec4f(dir,1e6),vec4u(0u,11u,bitcast<u32>(0.001),0u));
+ terminal_results[slot]=GlassTerminalTask(vec4f(weight,0.0),vec4f(0.0),vec4u(1u,0u,0u,0u));
+ return GlassPathResult(vec3f(0.0),pos,true,false,slot+1u);
 }
 fn glass_random(seed:u32)->f32 {return f32(wrf_hash32(seed)>>8u)*(1.0/16777216.0);}
 fn glass_spectral_ior(ior:f32,disp:f32,channel:u32)->f32{
@@ -393,27 +410,26 @@ fn glass_continuation(origin0:vec3f,dir0:vec3f,entryOrdinal:u32,entryIor:f32,ent
  var depth=0u;
  if entryOrdinal!=0xffffffffu{media[0]=entryOrdinal;etas[0]=entryIor;sigmas[0]=entrySigma;depth=1u;}
  for(var bounce=0u;bounce<16u;bounce++){
-   if all(weight==vec3f(0.0)){return GlassPathResult(vec3f(0.0),origin,true,false);}
+   if all(weight==vec3f(0.0)){return glass_finished(vec3f(0.0),origin,true,false);}
    let q=rfr_trace_with_alpha_candidate(origin,dir,0.0001,1.0e6,7u,0xffffffffu,false,false,false,lid,vec3u(0u));
    if q.status==RFR_QUERY_MISS {
-     if depth!=0u{return GlassPathResult(vec3f(0.0),origin,false,false);}
-     return GlassPathResult(weight*glass_sample_sky_709(dir,0.0,params.camera_pos_exposure.w,includeSun||bounce>0u),origin+dir*1000.0,true,true);
+     if depth!=0u{return glass_finished(vec3f(0.0),origin,false,false);}
+     return glass_finished(weight*glass_sample_sky_709(dir,0.0,params.camera_pos_exposure.w,includeSun||bounce>0u),origin+dir*1000.0,true,true);
    }
-   if q.status!=RFR_QUERY_HIT{return GlassPathResult(vec3f(0.0),origin,false,false);}
+   if q.status!=RFR_QUERY_HIT{return glass_finished(vec3f(0.0),origin,false,false);}
    let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1.0e6),dir,q.barycentric,false,true);
-   if !h.hit||h.matSlot>=shi_optics_count(){return GlassPathResult(vec3f(0.0),origin,false,false);}
+   if !h.hit||h.matSlot>=shi_optics_count(){return glass_finished(vec3f(0.0),origin,false,false);}
    if depth>0u{weight*=exp(-sigmas[depth-1u]*h.hitT);}
    let pos=origin+dir*h.hitT;let opt=shi_load_optics(h.matSlot);
    let gn=h.worldGeomNormal;let front=dot(gn,dir)<0.0;
    let ng=select(-gn,gn,front);let ns=select(-h.worldNormal,h.worldNormal,front);
    let tr=bitcast<f32>(opt.optMeta.w);
    if !(tr>0.0){
-      let result=glass_hit_radiance(pos,ng,h.ordinal,h.matSlot,dir,lid);
-      return GlassPathResult(result.rgb*weight,result.terminalPosition,result.valid,result.escaped);
+      return glass_hit_radiance(pos,ng,h.ordinal,h.matSlot,origin,dir,q,weight);
    }
    let isThin=bitcast<f32>(opt.optMeta.x)<=1e-5;
    let exiting=depth>0u&&media[depth-1u]==h.ordinal;
-   if !front&&!exiting&&!isThin{return GlassPathResult(vec3f(0.0),pos,false,false);}
+   if !front&&!exiting&&!isThin{return glass_finished(vec3f(0.0),pos,false,false);}
    let etaI=select(1.0,etas[max(depth,1u)-1u],depth>0u);
    let disp=max(bitcast<f32>(opt.optMeta.z),0.0);
    let bseed=seed^(bounce*0x9e3779b9u);
@@ -427,37 +443,37 @@ fn glass_continuation(origin0:vec3f,dir0:vec3f,entryOrdinal:u32,entryIor:f32,ent
    let rough=rough0*rough0;
    let m=glass_microfacet(ns,rough,bseed);
    let v=-dir;
-   if dot(v,m)<=0.0{return GlassPathResult(vec3f(0.0),pos,true,false);}
+   if dot(v,m)<=0.0{return glass_finished(vec3f(0.0),pos,true,false);}
    let f=glass_fresnel_exact(dot(v,m),etaI,etaT);
    let fr=select(f,2.0*f/max(1.0+f,1e-8),isThin);
    let tWeight=(1.0-fr)*clamp(tr,0.0,1.0);let sum=fr+tWeight;
-   if sum<=0.0{return GlassPathResult(vec3f(0.0),pos,true,false);}
+   if sum<=0.0{return glass_finished(vec3f(0.0),pos,true,false);}
    let reflectEvent=glass_random(bseed^0x56c514d3u)<fr/sum;
    var next=reflect(dir,m);
    if !reflectEvent {
       next=select(refract(dir,m,etaI/etaT),-next,isThin);
-      if dot(next,next)<=1.0e-12{return GlassPathResult(vec3f(0.0),pos,false,false);}
+      if dot(next,next)<=1.0e-12{return glass_finished(vec3f(0.0),pos,false,false);}
       if !isThin{
         weight*=vec3f((etaI/etaT)*(etaI/etaT));
         if exiting{depth-=1u;}
         else{
-          if depth>=8u{return GlassPathResult(vec3f(0.0),pos,false,false);}
+          if depth>=8u{return glass_finished(vec3f(0.0),pos,false,false);}
           media[depth]=h.ordinal;etas[depth]=etaT;sigmas[depth]=max(opt.sigmaAIor.rgb,vec3f(0.0));depth+=1u;
         }
       }
       if !exiting||isThin{weight*=unpack4x8unorm(opt.surfaceMeta.x).rgb;}
    }
-   if (reflectEvent&&dot(next,ng)<=0.0)||(!reflectEvent&&dot(next,ng)>=0.0){return GlassPathResult(vec3f(0.0),pos,true,false);}
+   if (reflectEvent&&dot(next,ng)<=0.0)||(!reflectEvent&&dot(next,ng)>=0.0){return glass_finished(vec3f(0.0),pos,true,false);}
    weight*=sum*glass_micro_weight(ns,m,v,next,rough);
    // Russian roulette is compensated; the finite unresolved tail is not sky.
    if bounce>=4u {
       let survive=clamp(max(weight.x,max(weight.y,weight.z)),0.05,0.95);
-      if glass_random(bseed^0xad99bf11u)>=survive{return GlassPathResult(vec3f(0.0),pos,true,false);}
+      if glass_random(bseed^0xad99bf11u)>=survive{return glass_finished(vec3f(0.0),pos,true,false);}
       weight/=survive;
    }
    dir=normalize(next);origin=pos+ng*select(-0.0005,0.0005,reflectEvent);
  }
- return GlassPathResult(vec3f(0.0),origin,false,false);
+ return glass_finished(vec3f(0.0),origin,false,false);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -466,7 +482,7 @@ fn main(
   @builtin(local_invocation_id) local_id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let job = group_id.y * ${SOLID_GLASS_DISPATCH_X_STRIDE}u + group_id.x;
+  let job=params.batch.x+group_id.x;
   if (job >= glass_indirect.w || job >= arrayLength(&active_tiles)) {
     return;
   }
@@ -524,51 +540,53 @@ fn main(
   let f1=glass_fresnel_exact(vdotm,1.0,eta);
   let r_front=select(f1,2.0*f1/max(1.0+f1,1e-8),is_thin);
   let reflected=reflect(-v_dir,m);
-  var refl_rad=vec3f(0.0);var pathValid=vdotm>0.0&&mat_slot<optics_count;
-  if pathValid&&dot(reflected,ng1)>0.0{
-    let path=glass_continuation(p_entry+ng1*0.0005,reflected,0xffffffffu,1.0,vec3f(0.0),seed^0xa2ec115du,lid,dispWeight*glass_micro_weight(n1,m,v_dir,reflected,rough),rough<=0.002,channel);
-    refl_rad=path.rgb;pathValid=pathValid&&path.valid;
-  }
-  var trans_rad=vec3f(0.0);var refract_target_pos=p_entry;var refractTargetValid=false;
-  if vdotm>0.0&&transmission>0.0&&r_front<1.0 {
-    // Query the actual raster receiver from the real camera ray in the local
-    // depth interval. The old 16-bit raster slot is not a world query ordinal.
-    let viewT=length(p_entry-cam_pos);
-    let eps=max(0.002,viewT*0.0002);
+  var rgb=vec3f(0.0);var pathValid=vdotm>0.0&&mat_slot<optics_count;
+  var slots=vec3u(0u);var refract_target_pos=p_entry;var refractTargetValid=false;
+  var entryOrdinal=0xffffffffu;var entryValid=is_thin;
+  if !is_thin&&transmission>0.0&&r_front<1.0{
+    let viewT=length(p_entry-cam_pos);let eps=max(0.002,viewT*0.0002);
     let entry=rfr_trace_with_alpha_candidate(cam_pos,-v_dir,max(0.0001,viewT-eps),viewT+eps,4u,0xffffffffu,true,false,false,lid,vec3u(0u));
-    let ordinal=select(0xffffffffu,entry.key.y,entry.status==RFR_QUERY_HIT);
-    let entryValid=entry.status==RFR_QUERY_HIT&&shi_inst_mat_slot(ordinal)==mat_slot;
-    var tdir=select(refract(-v_dir,m,1.0/eta),-reflected,is_thin);
-    if (is_thin||entryValid)&&dot(tdir,ng1)<0.0&&dot(tdir,tdir)>1e-12{
-      tdir=normalize(tdir);
-      let etaWeight=select(1.0/(eta*eta),1.0,is_thin);
-      let wt=base_col*dispWeight*((1.0-r_front)*transmission*etaWeight*glass_micro_weight(n1,m,v_dir,tdir,rough));
-      let path=glass_continuation(p_entry-ng1*0.0005,tdir,select(ordinal,0xffffffffu,is_thin),eta,sigma0,seed^0xa9bad1d3u,lid,wt,true,channel);
-      trans_rad=path.rgb;refract_target_pos=path.terminalPosition;refractTargetValid=path.valid&&!path.escaped;
-      pathValid=pathValid&&path.valid;
-    }else if !is_thin&&!entryValid{pathValid=false;}
+    entryOrdinal=select(0xffffffffu,entry.key.y,entry.status==RFR_QUERY_HIT);
+    entryValid=entry.status==RFR_QUERY_HIT&&shi_inst_mat_slot(entryOrdinal)==mat_slot;
   }
-  // Primary local lights and finite disk use the same light domain and
-  // visibility as world receivers; delta reflection remains the exact path.
-  let f0=pow((eta-1.0)/(eta+1.0),2.0);
-  let directFlags=select(0u,0x20000000u,rough<=0.002);
-  let directSp=vec4f(vec3f(select(sqrt(f0),0.0,rough<=0.002)),sqrt(rough));
-  let receiver=WrfDirectReceiver(n1,ng1,n1,v_dir,base_col*(1.0-transmission),directSp,directFlags);
-  var directPending=false;
-  var direct=wrf_grid_direct(p_entry,receiver,lid,&directPending);
-  let sun=params.sun_dir_active.xyz;
-  if params.sun_dir_active.w>0.5&&dot(ng1,sun)>0.0{
-    if wrf_shadow(p_entry,ng1,sun,1e6,lid,&directPending){direct+=params.sun_irr_sky_scale.rgb*wrf_direct_response(receiver,sun,bitcast<f32>(params.dims_flags.w));}
+  // One geometry continuation call site, two physically required interface branches.
+  for(var branch=0u;branch<2u;branch++){
+    let reflection=branch==0u;let etaWeight=select(1.0/(eta*eta),1.0,is_thin);
+    var travel=select(refract(-v_dir,m,1.0/eta),-reflected,is_thin);
+    if reflection{travel=reflected;}
+    let validDir=select(dot(travel,ng1)<0.0&&entryValid,dot(travel,ng1)>0.0,reflection);
+    let scale=select((1.0-r_front)*transmission*etaWeight,r_front,reflection);
+    if !(vdotm>0.0&&scale>0.0&&dot(travel,travel)>1e-12&&validDir){
+      if !reflection&&scale>0.0&&!entryValid{pathValid=false;}continue;
+    }
+    travel=normalize(travel);
+    let wt=select(base_col,vec3f(1.0),reflection)*dispWeight*(scale*glass_micro_weight(n1,m,v_dir,travel,rough));
+    let path=glass_continuation(p_entry+ng1*select(-0.0005,0.0005,reflection),travel,
+      select(entryOrdinal,0xffffffffu,reflection||is_thin),eta,sigma0,seed^(branch*0x9e3779b9u),lid,wt,!reflection||rough<=0.002,channel);
+    rgb+=path.rgb;slots[branch]=path.slot;pathValid=pathValid&&path.valid;
+    if !reflection{refract_target_pos=path.terminalPosition;refractTargetValid=path.valid&&!path.escaped;}
   }
-  pathValid=pathValid&&!directPending;
-  var diff_rad=direct*pre_exp*dispWeight;
+  if rough>0.002||transmission<0.995{
+    let slot=glass_request_slot();
+    if slot!=0xffffffffu{
+      var blank:GiSceneHit;terminal_hits[slot]=blank;
+      terminal_rays[slot]=GiSceneRay(vec4f(0.0),vec4f(0.0),vec4u(0u));
+      terminal_results[slot]=GlassTerminalTask(vec4f(eta,transmission,f32(channel),rough),vec4f(r_front,0.0,0.0,0.0),vec4u(2u,pixel.y*dims.x+pixel.x,0u,0u));
+      slots.z=slot+1u;
+    }else{pathValid=false;}
+  }
+  // Actual finite-source direct visibility and Native terminal shade are
+  // evaluated by the shared sparse product after this geometry pass.
   if transmission<0.995{
-    let irradiance=sample_native_environment_atlas(sky_spec_ibl,linear_sampler,n1,0.95)*params.sun_irr_sky_scale.w;
-    diff_rad+=dispWeight*base_col*irradiance*((1.0-r_front)*(1.0-transmission))*pre_exp;
+    rgb+=dispWeight*base_col*sample_native_environment_atlas(sky_spec_ibl,linear_sampler,n1,0.95)*
+      (params.sun_irr_sky_scale.w*(1.0-r_front)*(1.0-transmission))*pre_exp;
   }
-
-  let final_rgb = eengine_linear_rec709_to_rec2020_fp16_safe(max(refl_rad*r_front+trans_rad+diff_rad,vec3f(0.0)));
-  tile_color[job * 64u + lid] = vec2u(pack2x16float(final_rgb.rg), pack2x16float(vec2f(final_rgb.b, post_bg.a)));
+  let final_rgb = eengine_linear_rec709_to_rec2020_fp16_safe(max(rgb,vec3f(0.0)));
+  let ci=(job*64u+lid)*4u;
+  tile_color[ci]=pack2x16float(final_rgb.rg);tile_color[ci+1u]=pack2x16float(vec2f(final_rgb.b,post_bg.a));
+  // Three full 17-bit slot addresses in two words, plus actual incomplete bit.
+  tile_color[ci+2u]=slots.x|((slots.y&0x7fffu)<<17u);
+  tile_color[ci+3u]=(slots.y>>15u)|(slots.z<<2u)|select(0x80000000u,0u,pathValid);
 
   if (((local_id.x | local_id.y) & 1u) == 0u && (params.dims_flags.z & 8u) != 0u) {
     let dims_f_vm = max(vec2f(dims), vec2f(1.0));
@@ -597,15 +615,112 @@ fn main(
     tile_vm[job * 16u + vm_idx] = vec2u(pack2x16float(opt_mv), pack2x16float(vec2f(opt_dom, opt_react)));
   }
 
-  ${
-    lightingTerms
-      ? `{
-    let delta_709 = eengine_linear_rec2020_to_rec709(final_rgb - post_bg.rgb) / pre_exp;
-    let clamped = clamp(delta_709, vec3f(-65504.0), vec3f(65504.0));
-    trans_terms[pixel.y * dims.x + pixel.x] = vec2u(pack2x16float(clamped.rg), pack2x16float(vec2f(clamped.b,select(0.0,1.0,pathValid))));
-  }`
-      : ""
-  }
+
 }
 `;
 }
+/** Shading of only actual glass terminal/primary direct requests, without
+ * any inlined geometry. Native material replay has evaluated the real hit. */
+export function glassTerminalShadeWgsl():string{return /* wgsl */ `
+${WRF_COMMON_WGSL}
+${GI_SCENE_RAY_WGSL}
+${GI_SCENE_MATERIAL_WGSL}
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
+struct GlassTerminalTask{known:vec4f,direct:vec4f,taskState:vec4u}
+@group(0) @binding(0) var<uniform> params:SolidGlassParams;
+@group(0) @binding(1) var<uniform> count:vec4u;
+@group(0) @binding(2) var<storage,read> hits:array<GiSceneHit>;
+@group(0) @binding(3) var<storage,read> materials:array<GiSceneMaterial>;
+@group(0) @binding(4) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(5) var<storage,read_write> results:array<GlassTerminalTask>;
+@group(0) @binding(6) var gbuffer:texture_2d<u32>;
+@group(0) @binding(7) var glass_depth:texture_depth_2d;
+@group(1) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(1) @binding(1) var<storage,read> wrf_occ:array<u32>;
+${wrfSurfaceLookupHelpersWgsl("wrf_occ","wrf_occ","wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
+${sparseDirectSampleWgsl(1,2)}
+${GLASS_SURFACE_READ_WGSL}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=count.w{return;}
+ let task=results[i];let ray=rays[i];var terminal:GlassTerminalTask;
+ rays[i]=GiSceneRay(vec4f(0.0),vec4f(0.0),vec4u(0u));
+ var r:WrfDirectReceiver;var pos=vec3f(0.0);var throughput=vec3f(1.0);var known=vec3f(0.0);var qualified=false;
+ if task.taskState.x==1u{
+   let hit=hits[i];let mat=materials[i];if hit.identity.x!=1u||mat.diffuse.w<=0.0{results[i]=terminal;return;}
+   pos=ray.originNear.xyz+ray.directionFar.xyz*hit.surface.x;
+   let gn=normalize(hit.attributes.geometric.xyz);let ns=select(gn,normalize(mat.normal.rgb),dot(mat.normal.rgb,gn)>0.0);
+   let flags=bitcast<u32>(mat.emission.w);let sp=unpack4x8unorm(bitcast<u32>(mat.normal.w));
+   let independent=(flags>>24u)&3u;
+   let glossy=select(ns,normalize(mat.emission.rgb),independent!=0u&&(flags&0x08000000u)!=0u&&dot(mat.emission.rgb,gn)>0.0);
+   known=select(max(mat.emission.rgb,vec3f(0.0)),vec3f(0.0),independent!=0u);
+   if (params.dims_flags.z&1u)!=0u{
+     let face=wrf_surface_face(pos,gn,hit.identity.y);
+     if face!=0xffffffffu{
+       known+=max(wrf_load_radiance(face)-wrf_unpack_rgb9e5(wrf_occ[WRF_DIRECT_OFF+face]),vec3f(0.0));
+       qualified=wrf_surface_complete(face);
+     }
+   }
+   throughput=task.known.xyz;r=WrfDirectReceiver(ns,gn,glossy,-ray.directionFar.xyz,mat.diffuse.rgb,sp,flags);
+ }else{
+   let dim=params.dims_flags.xy;let pixel=vec2u(task.taskState.y%dim.x,task.taskState.y/dim.x);
+   let g=textureLoad(gbuffer,vec2i(pixel),0);
+   pos=glass_reconstruct_world(pixel,dim,textureLoad(glass_depth,vec2i(pixel),0));
+   let v=normalize(params.camera_pos_exposure.xyz-pos);
+   let rawN=glass_oct_decode(unpack2x16snorm(g.x));let rawGn=glass_oct_decode(unpack2x16snorm(g.y));
+   let n=select(-rawN,rawN,dot(v,rawN)>=0.0);let gn=select(-rawGn,rawGn,dot(v,rawGn)>=0.0);
+   let br=unpack4x8unorm(g.z);let eta=task.known.x;let tr=task.known.y;let channel=u32(task.known.z);let rough=task.known.w;
+   let f0=pow((eta-1.0)/(eta+1.0),2.0);
+   let sp=vec4f(vec3f(select(sqrt(f0),0.0,rough<=0.002)),sqrt(rough));
+   r=WrfDirectReceiver(n,gn,n,v,br.rgb*br.rgb*(1.0-tr),sp,select(0u,0x20000000u,rough<=0.002));
+   if channel<3u{throughput=vec3f(0.0);throughput[channel]=3.0;}
+   qualified=true;
+ }
+ let light=sparse_direct_sample(pos,r,params.sun_dir_active.xyz,params.sun_irr_sky_scale.rgb,bitcast<f32>(params.dims_flags.w),
+   i^((params.dims_flags.z>>16u)*0x9e3779b9u));
+ let gain=throughput*params.camera_pos_exposure.w;
+ terminal.known=vec4f(known*gain,0.0);terminal.direct=vec4f(light.rgb*gain,0.0);
+ terminal.taskState.x=1u|select(0u,2u,qualified)|select(0u,8u,light.shadow);
+ if light.shadow{rays[i]=GiSceneRay(vec4f(pos+r.gn*0.0005,0.0001),vec4f(light.dir,max(light.distance-0.0005,0.0002)),vec4u(0u,5u,0u,0u));}
+ results[i]=terminal;
+}
+`;}
+export function glassCompositeTerminalWgsl(lightingTerms=false):string{return /* wgsl */ `
+${OPTICAL_TRANSPORT_WGSL}
+${SOLID_GLASS_PARAMS_STRUCT_WGSL}
+${GI_SCENE_RAY_WGSL}
+struct GlassTerminalTask{known:vec4f,direct:vec4f,taskState:vec4u}
+@group(0) @binding(0) var<uniform> params:SolidGlassParams;
+@group(0) @binding(1) var<uniform> tile_count:vec4u;
+@group(0) @binding(2) var<storage,read> tiles:array<vec4u>;
+@group(0) @binding(3) var<storage,read_write> colors:array<u32>;
+@group(0) @binding(4) var<storage,read_write> vm:array<vec2u>;
+@group(0) @binding(5) var<storage,read> results:array<GlassTerminalTask>;
+@group(0) @binding(6) var<storage,read> shadow_hits:array<GiSceneHit>;
+${lightingTerms?"@group(0) @binding(7) var opaque_hdr:texture_2d<f32>; @group(0) @binding(8) var<storage,read_write> trans_terms:array<vec2u>;":""}
+@compute @workgroup_size(8,8)
+fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) lane:u32){
+ let job=params.batch.x+group.x;if job>=tile_count.w||job>=arrayLength(&tiles){return;}
+ let t=tiles[job];let mask=select(t.y,t.z,lane>=32u);
+ let p=vec2u(t.x&0xffffu,t.x>>16u)*8u+local.xy;
+ if (mask&(1u<<(lane&31u)))==0u||any(p>=params.dims_flags.xy){return;}
+ let i=(job*64u+lane)*4u;let rg=unpack2x16float(colors[i]);let ba=unpack2x16float(colors[i+1u]);
+ let slotLo=colors[i+2u];let slotHi=colors[i+3u];
+ let slots=vec3u(slotLo&0x1ffffu,(slotLo>>17u)|((slotHi&3u)<<15u),(slotHi>>2u)&0x1ffffu);
+ var rgb=vec3f(rg,ba.x);var complete=(slotHi&0x80000000u)==0u;
+ for(var branch=0u;branch<3u;branch++){
+   let slot=slots[branch];if slot==0u{continue;}let k=slot-1u;
+   let q=results[k];if (q.taskState.x&1u)==0u{complete=false;continue;}
+   var v=q.known.rgb;complete=complete&&(q.taskState.x&2u)!=0u;
+   if (q.taskState.x&8u)==0u||shadow_hits[k].identity.x==0u{v+=q.direct.rgb;}
+   else if shadow_hits[k].identity.x!=1u{complete=false;}
+   rgb+=eengine_linear_rec709_to_rec2020_fp16_safe(max(v,vec3f(0.0)));
+ }
+ rgb=clamp(rgb,vec3f(0.0),vec3f(65504.0));
+ colors[i]=pack2x16float(rgb.rg);colors[i+1u]=pack2x16float(vec2f(rgb.b,ba.y));
+ if !complete&&((local.x|local.y)&1u)==0u&&(params.dims_flags.z&8u)!=0u{
+   let k=job*16u+(local.y>>1u)*4u+(local.x>>1u);vm[k].y=pack2x16float(vec2f(0.0,1.0));
+ }
+ ${lightingTerms?`let prior=textureLoad(opaque_hdr,vec2i(p),0).rgb;let d=clamp(eengine_linear_rec2020_to_rec709(rgb-prior)/params.camera_pos_exposure.w,vec3f(-65504.0),vec3f(65504.0));trans_terms[p.y*params.dims_flags.x+p.x]=vec2u(pack2x16float(d.rg),pack2x16float(vec2f(d.b,select(0.0,1.0,complete))));`:""}
+}
+`;}

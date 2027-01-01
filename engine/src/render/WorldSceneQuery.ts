@@ -1,3 +1,4 @@
+import { SparseWorldBatch,SPARSE_WORLD_BATCH_CAPACITY } from "./gi/SparseWorldBatch.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import type { GlobalWindField } from "./foliage/GlobalWindField.js";
 import type { FoliageWindSnapshot } from "./foliage/WindState.js";
@@ -258,6 +259,27 @@ export class WorldSceneQuery {
   private lastSceneRevision = -1;
   private encodedSerial = -1;
   private frameSerial = 0;
+  private sparseWorldBatch:SparseWorldBatch|null=null;
+  private sparseWorldPending=false;
+  /** Lazily share exact geometry, alpha and Native replay only while a real
+   * secondary consumer asks for a sparse physical batch. */
+  acquireSparseWorldBatch():SparseWorldBatch|null{
+    if(this.stopped)return null;
+    if(this.sparseWorldBatch?.valid)return this.sparseWorldBatch;
+    if(!this.sparseWorldPending){
+      const governor=this.graphics.vram_governor;
+      const cap=Math.floor(Math.min(SPARSE_WORLD_BATCH_CAPACITY,
+        governor.transportAvailableBytes/(SparseWorldBatch.allocationBytes(1024)/1024))/64)*64;
+      if(cap<1024)return null;
+      this.sparseWorldPending=true;
+      void governor.createTransportOwner(SparseWorldBatch.allocationBytes(cap),()=>
+        SparseWorldBatch.create(this.graphics.device,this.graphics.resource_accounting,cap))
+        .then(b=>{if(this.stopped)void b.retire();else this.sparseWorldBatch=b;})
+        .catch(error=>{this.failure=error;})
+        .finally(()=>{this.sparseWorldPending=false;});
+    }
+    return null;
+  }
   private lastSnapshot: WorldSceneQuerySnapshot | null = null;
   private lastFence: Promise<void> = Promise.resolve();
   private readonly pendingRetire: (() => Promise<void> | void)[] = [];
@@ -930,7 +952,7 @@ export class WorldSceneQuery {
 
     // Shared current secondary transport is a true standalone ray consumer even when GI is intentionally OFF.
     // Retain inline-only capability for actual shadow-only publications.
-    const needStandaloneTrace = (demand.gi || demand.secondaryExact === true) && maxStorage >= 12;
+    const needStandaloneTrace = (demand.gi || demand.reflections || demand.glass || demand.secondaryExact === true) && maxStorage >= 12;
     if (this.lease === null) {
       this.lease = new GiSceneLease(device, this.graphics.gpu_scene, this.graphics.resource_accounting, this.streaming, {
         accountingOwner: "WorldSceneQuery",
@@ -1019,7 +1041,7 @@ export class WorldSceneQuery {
           : GI_LEASE_MAX_BYTES_PERFORMANCE
     });
 
-    const needFullMaterials = demand.gi || demand.reflections || demand.secondaryExact===true;
+    const needFullMaterials = demand.gi || demand.reflections || demand.glass || demand.secondaryExact===true;
     this.syncMaterials(command, input.runtime, needFullMaterials, input.pipelineDependencies,demand.secondaryExact===true,demand.reflections);
 
     const rawGeneration = this.lease.generation;
@@ -1214,6 +1236,7 @@ export class WorldSceneQuery {
     const ommHandle = this.ordinalOmmHandle;
     const materials = this.materialsOwner;
     const inlineAlphaBatch = this.inlineAlphaBatch;
+    const sparseWorldBatch=this.sparseWorldBatch;this.sparseWorldBatch=null;
     const riskProjection=this.riskProjection;this.riskProjection=null;this.riskRead=null;this.dynamicSupport=null;
     this.inlineAlphaDemand = false;
     this.inlineAlphaBatch = null;
@@ -1240,6 +1263,7 @@ export class WorldSceneQuery {
         releaseDemand?.();
         await materials?.retire();
         await inlineAlphaBatch?.retire();
+        await sparseWorldBatch?.retire();
         await riskProjection?.retire();
         materialLease?.release();
         if (ommHandle !== null) {

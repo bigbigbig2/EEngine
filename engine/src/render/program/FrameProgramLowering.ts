@@ -2148,17 +2148,6 @@ function compileSceneGraph(
               fog: frame.fog ?? null,
               wrf:frame.gi?.owner.worldRadianceField?.hasPublishedField?frame.gi.owner.worldRadianceField.readResources:null,
               lightGrid:frame.gi?.owner.currentLocalLightGrid??null,
-              sunCsm:
-                frame.unifiedShadows !== null &&
-                frame.unifiedShadowSun?.active === true &&
-                vsmAtlasDepth !== null &&
-                vsmSamplingConstants !== null
-                  ? {
-                      constants: resources.get(vsmSamplingConstants) as GPUBuffer,
-                      atlasView: resolveTextureView(resources.get(vsmAtlasDepth)),
-                      compareSampler: frame.unifiedShadows.compareSampler
-                    }
-                  : null,
               preExposure: frame.preExposure.multiplier,
               gi:
                 frame.gi && frame.gi.active && giOctFiltered !== undefined && giProbeGeom !== undefined
@@ -2190,6 +2179,8 @@ function compileSceneGraph(
                   shadowQuery: wq.inlineQuery,
                   leaseSerial:wq.epochs.leaseSerial,
                   materials: wq.fullMaterials?.materials ?? null,
+                  activeMaterials:wq.fullMaterials,
+                  sparseBatch:wq.owner.acquireSparseWorldBatch(),
                   acquireVtQueryFeedback: wq.fullMaterials?.acquireVtQueryFeedback,
                   sunDirection: sunDirNorm,
                   sunIrradiance:sunIrr,
@@ -3170,6 +3161,7 @@ function compileSceneGraph(
           command,
           width: request.internalWidth,
           height: request.internalHeight,
+          maximumVisibleTiles:f.glassTileUpperBound?.width===request.internalWidth&&f.glassTileUpperBound.height===request.internalHeight?f.glassTileUpperBound.count:undefined,
           inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
           viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
           prevViewProjection: f.view.gpu_previous_camera_state.viewProjectionMatrix,
@@ -3196,6 +3188,8 @@ function compileSceneGraph(
             f.view.environment.lights.authoredIbl.views.specular ??
             null,
           query:resolveInlineQuery(f),
+          sparseBatch:f.worldQuery?.owner.acquireSparseWorldBatch()??null,
+          activeMaterials:f.worldQuery?.fullMaterials??null,
           wrf:f.gi?.owner.worldRadianceField?.hasPublishedField?f.gi.owner.worldRadianceField.readResources:null,
           lightGrid:f.gi?.owner.currentLocalLightGrid??null,
           transmissionTermsBuffer: owners.environmentResolve.liveTransmissionTermsBuffer,
@@ -3215,7 +3209,7 @@ function compileSceneGraph(
     });
     glassTileColorId = solidGlassNode.create("Transparency/glass tile color", {
       kind: "transient_buffer",
-      size: glassTilesTotal * 64 * 8,
+      size: glassTilesTotal * 64 * 16,
       usage: GPUBufferUsage.STORAGE
     });
     glassTileVmId = solidGlassNode.create("Transparency/glass tile vm", {

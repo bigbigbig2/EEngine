@@ -6672,7 +6672,7 @@ export class Renderer {
         // Cooked asset releases (attachAssetRelease -> GpuRenderWorld) do not populate scene.instances.instances!
         // Project active thin + solid GPU refractive/transparent boundaries from secondaryMediumBounds directly so
         // RefractiveFrontGbuf, SolidGlassRefractionPass, and transmissive sun/local shadows run identically on cooked scenes.
-        if (sceneHasRefractive && visitedRefractiveMeshes === 0) {
+        if (sceneHasRefractive) {
           const bnd = secondaryMediumBounds.boundary;
           const bndBoxes = bnd?.boxes ?? [];
           for (let bi = 0; bi < bndBoxes.length; bi++) {
@@ -7400,6 +7400,7 @@ export class Renderer {
         sharedShadowVolumeOwner: state.sharedShadowVolume,
         solidGlassRefractionOwner: state.solidGlassRefraction,
         hasVisibleRefractiveSurface: viewVisibility.hasVisibleRefractiveSurface,
+        glassTileUpperBound:{count:viewVisibility.maxVisibleRefractiveTilesHint,width,height},
         transparentCasterBounds: viewVisibility.transparentCasterBounds,
         localLightsOverlapTransparentCasters: viewVisibility.localLightsOverlapTransparentCasters,
         maxVisibleReceiverDistM: viewVisibility.maxVisibleReceiverDistM,

@@ -18,10 +18,11 @@ const { openSession } = await imp("tools/diagnostics/browser/session.mjs");
 const { acquireGpuLock } = await imp("tools/ecp/gpu-lock.mjs");
 
 function parseArgs(argv) {
-  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"] };
+  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"], captureColor:false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--out") out.out = argv[++i];
     else if (argv[i] === "--scenes") out.scenes = argv[++i].split(",");
+    else if(argv[i]==="--capture-color")out.captureColor=true;
   }
   if (!out.out) throw new Error("Required: --out <dir>");
   return out;
@@ -157,6 +158,9 @@ try {
       // 1. STATIC SETTLED (settle 48 frames -> capture 16 frames)
       await waitFrames(session.page, 48);
       const staticCap = await session.ecp("perf", "capture", { frames: 16, warmup: 4, profile: "daily", timeoutMs: 90000 });
+      // Actual production canvas, on the same fixed camera after timing.
+      // A visual observation only, not an independent reference or quality gate.
+      if(args.captureColor)await session.page.locator("canvas").first().screenshot({path:join(outDir,"production-static.png")});
 
       // 2. CONTINUOUS CAMERA MOTION (smooth 0.6 deg/frame yaw oscillation, cut=false -> capture 20 frames)
       await session.page.evaluate((pose) => {

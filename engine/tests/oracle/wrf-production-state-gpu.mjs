@@ -1,14 +1,14 @@
+import {sparseDirectSampleWgsl} from "../../.test-dist/shaders/gi/sparse_direct_sample.js";
 import {
   WRF_COMMON_WGSL, WRF_ACTIVE_FACE_WGSL, WRF_TOTAL_VOXELS, WRF_TOTAL_FACES, WRF_MAX_ACTIVE_FACES,
   WRF_OCC_ARENA_WORDS, WRF_SURFACE_WORDS, WRF_FIELD_WORDS, WRF_FIELD_SURFACE_OFFSET, WRF_FIELD_DIRECT_OFFSET, WRF_FIELD_TOTAL_OFFSET, WRF_FIELD_QUALITY_OFFSET, WRF_TOTAL_MASK, WRF_TOTAL_COARSE_WORDS, WRF_ACTIVE_DENSE_FLAG,
-  wrfBuildMipsAndCompactWgsl, wrfClearRegionWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl, wrfPropagateBounceWgsl,wrfVoxelizeWgsl,wrfSurfaceMaterialWgsl,
+  wrfBuildMipsAndCompactWgsl, wrfClearRegionWgsl, wrfDdaHelpersWgsl, wrfInjectDirectWgsl,wrfResolveDirectWgsl,wrfCollectLinksWgsl,wrfResolveLinksWgsl, wrfPropagateBounceWgsl,wrfVoxelizeWgsl,wrfSurfaceMaterialWgsl,
 } from "../../.test-dist/shaders/gi/world_radiance_field.js";
 import {
   GI_LIGHT_GRID_DIM, GI_LIGHT_GRID_K_LIGHT, GI_LIGHT_GRID_GLOBAL_MAX, GI_LIGHT_GRID_COUNTS_OFFSET,
   GI_LIGHT_GRID_INDICES_OFFSET, GI_LIGHT_GRID_TAIL_META_OFFSET, GI_LIGHT_GRID_TAIL_POOL_OFFSET,
 } from "../../.test-dist/gpu/GiLightGridAbi.js";
 import { giBuildLightGridCpu } from "../../.test-dist/render/gi/GiLightGrid.js";
-import { VSM_PROJECTION_CONSTANT_BYTES } from "../../.test-dist/gpu/GpuVsmProjectionAbi.js";
 
 function check(ok, reason) { if (!ok) throw new Error("WRF: " + reason); }
 const ceil64 = (n) => Math.ceil(n / 64);
@@ -189,20 +189,47 @@ ${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
     put(occ,new Uint32Array([rgb9e5EncodeExactInteger(1),0,0,0,0,0]),WRF_FIELD_DIRECT_OFFSET*4);
     put(occ,new Uint32Array([rgb9e5EncodeExactInteger(2),0,0,0,0,0]),WRF_FIELD_TOTAL_OFFSET*4);
     put(active,new Uint32Array([1,0]));pu[24]=0;pu[31]=1;put(params,pu);
-    const csm=make(VSM_PROJECTION_CONSTANT_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-    const tex=device.createTexture({size:[1,1],format:"depth32float",usage:GPUTextureUsage.TEXTURE_BINDING}); textures.push(tex);
-    const dp=await pipeline(device.createShaderModule({code:wrfInjectDirectWgsl()}),"wrf_inject_direct");
-    const g0=device.createBindGroup({layout:dp.getBindGroupLayout(0),entries:[params,occ,active].map((b,i)=>({binding:[0,1,4][i],resource:{buffer:b}}))});
-    const g1=device.createBindGroup({layout:dp.getBindGroupLayout(1),entries:[...entries([lu,lb,grid,csm]),{binding:4,resource:tex.createView()},{binding:5,resource:device.createSampler({compare:"less"})}]});
-    // WRF's receiver normal is +X. Directional Lo = E/pi; punctual Lo includes finite support window.
+    // Enumerate one seed per actual uniform selection interval, not many
+    // random frames. The independent integral is the sum of all 110 real lights.
+    function hash32(seed){const v=(Math.imul(seed,747796405)+2891336453)>>>0;
+      const w=Math.imul((v>>>((v>>>28)+4))^v,277803737)>>>0;return ((w>>>22)^w)>>>0;}
+    const n=lights.length,seeds=new Uint32Array(n),seenSupport=new Uint8Array(n);
+    const threshold=(2**32)%n;
+    for(let seed=0,filled=0;filled<n&&seed<100000;seed++){
+      const h=hash32(seed);if(h<threshold)continue;const k=h%n;
+      if(!seenSupport[k]){seenSupport[k]=1;seeds[k]=seed;filled++;}
+    }
+    check(seenSupport.every(x=>x===1),"complete exact selection support");
+    const seedBuffer=make(n*4),sampleOutput=make(n*16);put(seedBuffer,seeds);
+    const draw=await pipeline(device.createShaderModule({code:`
+${WRF_COMMON_WGSL}
+${sparseDirectSampleWgsl(0,0)}
+@group(0) @binding(3) var<storage,read> seeds:array<u32>;
+@group(0) @binding(4) var<storage,read_write> values:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ if id.x>=arrayLength(&seeds){return;}
+ let n=vec3f(1,0,0);let r=WrfDirectReceiver(n,n,n,n,vec3f(1),vec4f(0),0x20000000u);
+ let s=sparse_direct_sample(vec3f(${receiver.join(",")}),r,n,vec3f(0),0,seeds[id.x]);
+ values[id.x]=vec4f(s.rgb,select(0.0,1.0,s.shadow));
+}`}),"main");
+    await compute(draw,group(draw,[lu,lb,grid,seedBuffer,sampleOutput]),Math.ceil(n/64));
+    const samples=new Float32Array((await words(sampleOutput,n*4)).buffer);
+    const directRgb=[0,0,0];for(let i=0;i<n;i++){for(let c=0;c<3;c++)directRgb[c]+=samples[i*4+c]/n;check(samples[i*4+3]===0,"shadowless light requested a query");}
     const window=(1-(dist/range)**4)**2;
     const expected=(70*0.08+40*0.2*window/(dist*dist))/Math.PI;
-    const dummyStorage=make(256),dummyConfig=make(256,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-    const g2=group(dp,[dummyStorage,dummyStorage,dummyStorage,dummyStorage,dummyConfig],2);
-    await compute(dp,g0,1,[{index:1,group:g1},{index:2,group:g2}]);
-    const d=(await words(occ,1,WRF_FIELD_DIRECT_OFFSET*4))[0], totalWord=(await words(occ,1,WRF_FIELD_TOTAL_OFFSET*4))[0];
-    const directRgb=closeRgb(d,expected,"positive support");
-    const rebased=closeRgb(totalWord,expected+1,"previous indirect retained");
+    for(const v of directRgb)check(Math.abs(v-expected)<=.025,"sample distribution/compensation: "+v+" != "+expected);
+    // Execute actual direct publication with independently fixed true miss.
+    const task=make(48),fakeHit=make(192),countBuf=make(16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+    const rec=new ArrayBuffer(48);new Float32Array(rec).set([0,0,0,0,expected,expected,expected,0]);put(task,new Uint32Array(rec));
+    put(fakeHit,new Uint32Array(48));put(countBuf,new Uint32Array([1,1,1,1]));
+    pf[19]=1;put(params,pu);
+    const resolveDirect=await pipeline(device.createShaderModule({code:wrfResolveDirectWgsl()}),"main");
+    await compute(resolveDirect,group(resolveDirect,[params,occ,task,fakeHit,countBuf]),1);
+    const d=(await words(occ,1,WRF_FIELD_DIRECT_OFFSET*4))[0],totalWord=(await words(occ,1,WRF_FIELD_TOTAL_OFFSET*4))[0];
+    closeRgb(d,expected,"actual sampled direct visibility");const rebased=closeRgb(totalWord,expected+1,"previous indirect retained");
+    await pipeline(device.createShaderModule({code:wrfInjectDirectWgsl()}),"wrf_inject_direct");
+    await pipeline(device.createShaderModule({code:wrfCollectLinksWgsl()}),"main");
+    await pipeline(device.createShaderModule({code:wrfResolveLinksWgsl()}),"main");
     // Compile snapshot propagation's real production shader for both environment variants.
     await Promise.all(["atlas","phys-fallback"].map(mode=>pipeline(device.createShaderModule({code:wrfPropagateBounceWgsl(mode)}),"wrf_propagate_bounce")));
     await Promise.all([

@@ -1,3 +1,5 @@
+import type { SparseWorldBatch } from "../gi/SparseWorldBatch.js";
+import type { ActiveWorldMaterials } from "../WorldSceneQuery.js";
 /**
  * Unified 3-Pass Half-Res Hybrid Reflections Runtime (`HybridReflectionsRuntime`, Wave 3.2).
  *
@@ -17,7 +19,6 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
@@ -31,7 +32,7 @@ import { WRF_PARAMS_BYTES } from "../../shaders/gi/world_radiance_field.js";
 import {
   REFL_LIGHTING_PARAMS_BYTES,
   REFL_MIRROR_QUEUE_BYTES,
-  reflUnifiedMirrorTraceWgsl,
+  reflResidualPrepareWgsl,reflResidualShadeWgsl,reflResidualPublishWgsl,
   reflUnifiedTraceHizWrfWgsl
 } from "../../shaders/reflections/refl_intersect.js";
 import { reflUnifiedTemporalSpatialWgsl } from "../../shaders/reflections/refl_temporal.js";
@@ -114,11 +115,6 @@ export interface HybridReflectionsFrameInput {
   readonly fog?: FogFrame | null;
   readonly wrf?: WrfReadResources | null;
   readonly lightGrid?: GiLightGrid["resources"]|null;
-  readonly sunCsm?: {
-    readonly constants: GPUBuffer;
-    readonly atlasView: GPUTextureView;
-    readonly compareSampler: GPUSampler;
-  } | null;
   readonly preExposure?: number;
   readonly gi?: {
     readonly octFiltered: GPUTexture;
@@ -135,6 +131,8 @@ export interface HybridReflectionsFrameInput {
   readonly worldQuery?: {
     readonly shadowQuery: GiSceneQuery | null;
     readonly materials: GiSceneMaterials | null;
+    readonly activeMaterials?:ActiveWorldMaterials|null;
+    readonly sparseBatch?:SparseWorldBatch|null;
     readonly acquireVtQueryFeedback?: (command: GPUCommandContext) => GPUBuffer | undefined;
     readonly sunDirection: readonly [number, number, number];
     readonly sunIrradiance: readonly [number, number, number];
@@ -195,7 +193,9 @@ interface CompiledPipe {
 interface UnifiedReflPrograms {
   readonly traceHizWrf: CompiledPipe;
   readonly temporalSpatial: CompiledPipe;
-  readonly mirrorTracePlain: CompiledPipe;
+  readonly residualPrepare:Pick<CompiledPipe,"pipeline"|"g0">;
+  readonly residualShade:CompiledPipe;
+  readonly residualPublish:Pick<CompiledPipe,"pipeline"|"g0">;
 }
 
 interface Workset {
@@ -232,7 +232,6 @@ interface PendingFrame {
 
 const ZERO_MIRROR_ARGS = new Uint32Array([0, 1, 1, 0]);
 const sharedProgramsCache = new WeakMap<GPUDevice, Promise<UnifiedReflPrograms>>();
-const mirrorWpoCache = new WeakMap<GPUDevice, Promise<CompiledPipe>>();
 
 function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms> {
   let pending = sharedProgramsCache.get(device);
@@ -256,51 +255,23 @@ function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms>
         ...(hasG2 ? { g2: pipeline.getBindGroupLayout(2) } : {})
       };
     };
+    const compile0=async(label:string,code:string)=>{
+      const pipeline=await queue.run(()=>device.createComputePipelineAsync({label,layout:"auto",
+        compute:{module:device.createShaderModule({label,code}),entryPoint:"main"}}),label,PipelineCompilationPriority.Normal);
+      return {pipeline,g0:pipeline.getBindGroupLayout(0)};
+    };
     const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     pending = Promise.all([
       compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(useSubgroups), "refl_trace_hiz_wrf"),
       compile("UnifiedRefl/TemporalSpatial", reflUnifiedTemporalSpatialWgsl(), "refl_temporal_spatial"),
-      compile("UnifiedRefl/MirrorTrace",reflUnifiedMirrorTraceWgsl(false),"refl_mirror_trace",true)
-    ]).then(([traceHizWrf,temporalSpatial,mirrorTracePlain]) => ({
-      traceHizWrf,
-      temporalSpatial,
-      mirrorTracePlain
+      compile0("Refl/prepare actual residual ray",reflResidualPrepareWgsl()),
+      compile("Refl/actual Native terminal and light sample",reflResidualShadeWgsl(),"main"),
+      compile0("Refl/publish actual residual",reflResidualPublishWgsl())
+    ]).then(([traceHizWrf,temporalSpatial,residualPrepare,residualShade,residualPublish])=>({
+      traceHizWrf,temporalSpatial,residualPrepare,residualShade,residualPublish
     }));
     void pending.catch(() => sharedProgramsCache.delete(device));
     sharedProgramsCache.set(device, pending);
-  }
-  return pending;
-}
-
-function compileMirrorWpoProgram(device: GPUDevice): Promise<CompiledPipe> {
-  let pending = mirrorWpoCache.get(device);
-  if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    pending = queue
-      .run(
-        () =>
-          device.createComputePipelineAsync({
-            label: "UnifiedRefl/MirrorTraceWpo",
-            layout: "auto",
-            compute: {
-              module: device.createShaderModule({
-                label: "UnifiedRefl/MirrorTraceWpo",
-                code: reflUnifiedMirrorTraceWgsl(true)
-              }),
-              entryPoint: "refl_mirror_trace"
-            }
-          }),
-        "UnifiedRefl/MirrorTraceWpo",
-        PipelineCompilationPriority.Normal
-      )
-      .then((pipeline) => ({
-        pipeline,
-        g0: pipeline.getBindGroupLayout(0),
-        g1: pipeline.getBindGroupLayout(1),
-        g2:pipeline.getBindGroupLayout(2)
-      }));
-    void pending.catch(() => mirrorWpoCache.delete(device));
-    mirrorWpoCache.set(device, pending);
   }
   return pending;
 }
@@ -359,13 +330,7 @@ export class HybridReflectionsRuntime {
   private readonly dummyDiagBuf: GPUBuffer;
   private readonly dummyWrfParamsBuf: GPUBuffer;
   private readonly dummyWrfStorageBuf: GPUBuffer;
-  private readonly dummyCsmConstBuf: GPUBuffer;
-  private readonly dummyCsmAtlasTex: GPUTexture;
-  private readonly dummyCsmAtlasView: GPUTextureView;
-  private readonly dummyCsmSampler: GPUSampler;
 
-  private mirrorWpoPipe: CompiledPipe | null = null;
-  private mirrorWpoPending = false;
   private active: Workset | null = null;
   private pending: PendingFrame | null = null;
   private readIndex: 0 | 1 = 0;
@@ -453,32 +418,7 @@ export class HybridReflectionsRuntime {
       "UnifiedRefl/dummyWrfStorage",
       64
     );
-    this.dummyCsmConstBuf = this.trackBuffer(
-      device.createBuffer({
-        label: "UnifiedRefl/dummyCsmConst",
-        size: VSM_PROJECTION_CONSTANT_BYTES,
-        usage: GPUBufferUsage.UNIFORM
-      }),
-      "UnifiedRefl/dummyCsmConst",
-      VSM_PROJECTION_CONSTANT_BYTES
-    );
-    this.dummyCsmAtlasTex = this.trackTexture(
-      device.createTexture({
-        label: "UnifiedRefl/dummyCsmAtlas",
-        size: [1, 1],
-        format: "depth32float",
-        usage: GPUTextureUsage.TEXTURE_BINDING
-      }),
-      "UnifiedRefl/dummyCsmAtlas",
-      4
-    );
-    this.dummyCsmAtlasView = this.dummyCsmAtlasTex.createView({ aspect: "depth-only" });
-    this.dummyCsmSampler = device.createSampler({
-      label: "UnifiedRefl/dummyCsmCompare",
-      minFilter: "linear",
-      magFilter: "linear",
-      compare: "greater-equal"
-    });
+
   }
 
   private trackBuffer(buf: GPUBuffer, label: string, bytes: number): GPUBuffer {
@@ -516,26 +456,8 @@ export class HybridReflectionsRuntime {
     res.destroy();
   }
 
-  prepareOpticalProfile(
-    _profile?: unknown,
-    options?: { readonly withWpo?: boolean }
-  ): Promise<void> {
-    if (this.destroyed) {
-      return Promise.resolve();
-    }
-    if (options?.withWpo === true && this.mirrorWpoPipe === null && !this.mirrorWpoPending) {
-      this.mirrorWpoPending = true;
-      return compileMirrorWpoProgram(this.device)
-        .then((pipe) => {
-          if (!this.destroyed) {
-            this.mirrorWpoPipe = pipe;
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          this.mirrorWpoPending = false;
-        });
-    }
+  prepareOpticalProfile(_profile?:unknown,_options?:{readonly withWpo?:boolean}):Promise<void>{
+    // Current WPO/alpha geometry is owned by the shared world query, not by a mirror-specific PSO.
     return Promise.resolve();
   }
 
@@ -879,7 +801,6 @@ export class HybridReflectionsRuntime {
     ];
     const hasSun = sunIrr[0] > 1e-5 || sunIrr[1] > 1e-5 || sunIrr[2] > 1e-5;
     const hasWrf = input.wrf !== null && input.wrf !== undefined;
-    const hasSunCsm = input.sunCsm !== null && input.sunCsm !== undefined;
     const hasPrevHdr = input.previousHdr !== undefined && input.previousDepth !== undefined;
 
     this.lightingF32[0] = sunDir[0];
@@ -897,22 +818,12 @@ export class HybridReflectionsRuntime {
     this.lightingF32[10] = camPos[2];
     this.lightingF32[11] = hasWrf ? 1.0 : 0.0;
 
-    // Prepare mirror Core8 bind group up front so we only queue mirrors if Group 1 actually succeeds.
-    let mirrorPipe: CompiledPipe | null = null;
-    let mirrorG1: GPUBindGroup | null = null;
-    if (canMirrorCwbvh && shadowQuery !== null && pending.command !== undefined) {
-      shadowQuery.ensureTopLevelBuilt(pending.command);
-      const wantWpo = shadowQuery.hasWindGeometry === true;
-      if (wantWpo && this.mirrorWpoPipe === null && !this.mirrorWpoPending) {
-        void this.prepareOpticalProfile(undefined, { withWpo: true });
-      }
-      mirrorPipe=wantWpo?this.mirrorWpoPipe:this.programs.mirrorTracePlain;
-      if(mirrorPipe!==null)mirrorG1=shadowQuery.encodeInlineCore8ShadowGroup(pending.command,mirrorPipe.g1,{smoothNormals:true});
-    }
-    const mirrorActive = mirrorPipe !== null && mirrorG1 !== null;
+    const batch=input.worldQuery?.sparseBatch??null;
+    const activeMaterials=input.worldQuery?.activeMaterials??null;
+    const mirrorActive=!!(batch&&activeMaterials&&shadowQuery&&pending.command&&batch.readyFor(shadowQuery,activeMaterials,true));
+    const residualCapacity=mirrorActive?Math.min(cap.mirrorQueueCapacity,batch!.capacityFor(activeMaterials!)):0;
 
     let lightFlags = 0;
-    if (hasSunCsm) lightFlags |= 1;
     if (mirrorActive) lightFlags |= 2;
     if (hasPrevHdr) lightFlags |= 4;
     if (input.allowCoat) lightFlags |= 8;
@@ -920,7 +831,7 @@ export class HybridReflectionsRuntime {
 
     this.lightingU32[12] = lightFlags >>> 0;
     this.lightingU32[13] = this.submittedPhase >>> 0;
-    this.lightingU32[14] = cap.mirrorQueueCapacity >>> 0;
+    this.lightingU32[14] = residualCapacity >>> 0;
     this.lightingU32[15] = lastMip >>> 0;
 
     // Dynamic-AABB-guarded 2x1 mirror checkerboard: strictly disabled on F0, reset, whip-pans (>0.25m or >3deg),
@@ -1004,7 +915,6 @@ export class HybridReflectionsRuntime {
         { binding: 6, resource: lobesView },
         { binding: 7, resource: prevHdrView },
         { binding: 8, resource: prevDepthView },
-        { binding: 9, resource: envSpecView },
         { binding: 10, resource: this.linearSampler },
         { binding: 11, resource: { buffer: input.previousExposure } },
         { binding: 12, resource: rawRadView },
@@ -1022,39 +932,49 @@ export class HybridReflectionsRuntime {
         {binding:4,resource:{buffer:useSparseTiles?sparseTileDispatch!.tileArgs:this.dummyWrfParamsBuf}},
       ],
     });
-    let tailG0:GPUBindGroup|null=null,tailG2:GPUBindGroup|null=null;
-    if(mirrorActive&&mirrorPipe&&mirrorG1){
-      tailG0=this.bindGroups.create(this.device,{layout:mirrorPipe.g0,entries:[
-        {binding:0,resource:{buffer:set.uniform}},{binding:1,resource:{buffer:set.lightingUniform}},
-        {binding:2,resource:{buffer:set.mirrorArgs}},{binding:3,resource:{buffer:set.mirrorQueue}},
-        {binding:4,resource:depthView},{binding:5,resource:rt2View},
-        {binding:6,resource:rawRadView},{binding:7,resource:rawAuxView},
-        {binding:8,resource:envSpecView},{binding:9,resource:this.linearSampler},
-        {binding:10,resource:{buffer:set.secondaryBase}},
+    let prepareG0:GPUBindGroup|null=null,shadeG0:GPUBindGroup|null=null,shadeG1:GPUBindGroup|null=null,publishG0:GPUBindGroup|null=null;
+    const b=(binding:number,buffer:GPUBuffer)=>({binding,resource:{buffer}});
+    if(mirrorActive&&batch){
+      prepareG0=this.bindGroups.create(this.device,{layout:this.programs.residualPrepare.g0,entries:[
+        b(0,set.uniform),b(1,set.mirrorArgs),b(2,set.mirrorQueue),
+        {binding:3,resource:depthView},{binding:4,resource:rt2View},b(5,batch.rays),b(6,batch.args),
       ]});
-      tailG2=this.bindGroups.create(this.device,{layout:mirrorPipe.g2!,entries:[
-        {binding:0,resource:{buffer:wrfParamsBuf}},{binding:1,resource:{buffer:wrfArenaBuf}},
-        {binding:2,resource:{buffer:input.lightGrid?.uniform??this.dummyWrfParamsBuf}},
-        {binding:3,resource:{buffer:input.lightGrid?.records??this.dummyWrfStorageBuf}},
-        {binding:4,resource:{buffer:input.lightGrid?.gridData??this.dummyWrfStorageBuf}},
+      shadeG0=this.bindGroups.create(this.device,{layout:this.programs.residualShade.g0,entries:[
+        b(0,set.lightingUniform),b(1,set.mirrorArgs),b(2,batch.hits),b(3,batch.material),b(4,batch.rays),b(5,batch.result),
+        {binding:6,resource:envSpecView},{binding:7,resource:this.linearSampler},
+      ]});
+      shadeG1=this.bindGroups.create(this.device,{layout:this.programs.residualShade.g1,entries:[
+        b(0,wrfParamsBuf),b(1,wrfArenaBuf),
+        b(2,input.lightGrid?.uniform??this.dummyWrfParamsBuf),b(3,input.lightGrid?.records??this.dummyWrfStorageBuf),
+        b(4,input.lightGrid?.gridData??this.dummyWrfStorageBuf),
+      ]});
+      publishG0=this.bindGroups.create(this.device,{layout:this.programs.residualPublish.g0,entries:[
+        b(0,set.uniform),b(1,set.lightingUniform),b(2,set.mirrorArgs),b(3,set.mirrorQueue),
+        b(4,batch.result),b(5,batch.hits),{binding:6,resource:rawRadView},{binding:7,resource:rawAuxView},b(8,set.secondaryBase),
       ]});
     }
-    // Every active 8x8 tile may produce two exact residuals per lane. A
-    // batch has enough queue capacity by construction, including warp padding.
-    const batchTiles=Math.max(1,Math.floor(cap.mirrorQueueCapacity/128));
+    const batchTiles=mirrorActive?Math.max(1,Math.floor(residualCapacity/128)):groupsX*groupsY;
     const tileCount=groupsX*groupsY;
     if(!pending.command)throw new Error("Reflection residual batches require actual command context");
     for(let start=0;start<tileCount;start+=batchTiles){
-      const batch=new Uint32Array([start]);
-      pending.command.writeBuffer(set.uniform,23*4,batch.buffer,0,4);
+      pending.command.writeBuffer(set.uniform,23*4,new Uint32Array([start]).buffer,0,4);
       pending.command.writeBuffer(set.mirrorArgs,0,ZERO_MIRROR_ARGS.buffer,0,16);
       const pass1=beginNativeComputePass(encoder,184,{label:"Refl/trace field and compact exact residuals"});
       pass1.setPipeline(this.programs.traceHizWrf.pipeline);pass1.setBindGroup(0,r1G0);pass1.setBindGroup(1,r1G1);
       pass1.dispatchWorkgroups(Math.min(batchTiles,tileCount-start));pass1.end();
-      if(mirrorActive&&mirrorPipe&&mirrorG1&&tailG0&&tailG2){
-        const tail=beginNativeComputePass(encoder,390,{label:"Refl/exact surface residual"});
-        tail.setPipeline(mirrorPipe.pipeline);tail.setBindGroup(0,tailG0);tail.setBindGroup(1,mirrorG1);tail.setBindGroup(2,tailG2);
-        tail.dispatchWorkgroupsIndirect(set.mirrorArgs,0);tail.end();
+      if(mirrorActive&&batch&&shadowQuery&&activeMaterials&&prepareG0&&shadeG0&&shadeG1&&publishG0){
+        batch.reset(pending.command);
+        const prep=beginNativeComputePass(encoder,390,{label:"Refl/prepare actual residual"});
+        prep.setPipeline(this.programs.residualPrepare.pipeline);prep.setBindGroup(0,prepareG0);
+        prep.dispatchWorkgroupsIndirect(set.mirrorArgs,0);prep.end();
+        batch.trace(pending.command,shadowQuery,activeMaterials,residualCapacity,true);
+        const light=beginNativeComputePass(encoder,390,{label:"Refl/actual Native terminal and direct sample"});
+        light.setPipeline(this.programs.residualShade.pipeline);light.setBindGroup(0,shadeG0);light.setBindGroup(1,shadeG1);
+        light.dispatchWorkgroupsIndirect(batch.args,0);light.end();
+        batch.trace(pending.command,shadowQuery,activeMaterials,residualCapacity,false);
+        const publish=beginNativeComputePass(encoder,390,{label:"Refl/publish physical residual"});
+        publish.setPipeline(this.programs.residualPublish.pipeline);publish.setBindGroup(0,publishG0);
+        publish.dispatchWorkgroupsIndirect(batch.args,0);publish.end();
       }
     }
     pending.command.writeBuffer(set.uniform,23*4,new Uint32Array([0]).buffer,0,4);
@@ -1267,8 +1187,6 @@ export class HybridReflectionsRuntime {
       this.releaseResource(this.dummyDiagBuf);
       this.releaseResource(this.dummyWrfParamsBuf);
       this.releaseResource(this.dummyWrfStorageBuf);
-      this.releaseResource(this.dummyCsmConstBuf);
-      this.releaseResource(this.dummyCsmAtlasTex);
       this.bindGroups.clear();
     };
     void this.lastFence.then(cleanupGlobals, cleanupGlobals);
