@@ -349,22 +349,21 @@ ${incidentReceiverCommonWgsl()}
 @group(0) @binding(6) var<storage, read> received: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> summaries: array<vec4f>;
 @group(0) @binding(8) var<storage, read> proposalPdf: array<f32>;
-@group(0) @binding(9) var<storage, read> header: array<u32, 8>;
+@group(0) @binding(9) var<storage, read_write> header: array<atomic<u32>, 8>;
 
-@compute @workgroup_size(64)
-fn reduce(@builtin(global_invocation_id) id: vec3u) {
+fn reduce_incident_receiver(id:vec3u)->bool {
   let baseSlots = settings.dimensions.w * ((settings.dimensions.y + IR_TILE - 1u) / IR_TILE);
-  let stored = min(arrayLength(&receiverLanes), baseSlots + header[0]);
-  if id.x >= stored || id.x >= arrayLength(&summaries) { return; }
+  let stored = min(arrayLength(&receiverLanes), baseSlots + atomicLoad(&header[0]));
+  if id.x >= stored || id.x >= arrayLength(&summaries) { return false; }
   let laneBase = id.x * IR_DIRECTIONS;
   if id.x >= arrayLength(&receiverLanes) || laneBase + IR_DIRECTIONS > arrayLength(&receiverRays) || laneBase + IR_DIRECTIONS > arrayLength(&received) || laneBase + IR_DIRECTIONS > arrayLength(&proposalPdf) {
     summaries[id.x] = vec4f(0.0, 0.0, 0.0, -1.0);
-    return;
+    return false;
   }
   let rep = receiverLanes[id.x];
   if rep.shadingValid.w != 1.0 {
     summaries[id.x] = vec4f(0.0, 0.0, 0.0, -1.0);
-    return;
+    return false;
   }
   var integral = vec3f(0.0);
   var known = 0u;
@@ -388,9 +387,19 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
   }
   if known != IR_DIRECTIONS || !ir_finite3(integral) {
     summaries[id.x] = vec4f(0.0, 0.0, 0.0, -f32(32u * IR_DIRECTIONS + known + 1u));
-    return;
+    return false;
   }
   summaries[id.x] = vec4f(integral, f32(known));
+  return true;
+}
+var<workgroup> completedReceivers:atomic<u32>;
+@compute @workgroup_size(64)
+fn reduce(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32){
+  if lid==0u {atomicStore(&completedReceivers,0u);}
+  workgroupBarrier();
+  if reduce_incident_receiver(id){atomicAdd(&completedReceivers,1u);}
+  workgroupBarrier();
+  if lid==0u {let n=atomicLoad(&completedReceivers);if n>0u {atomicAdd(&header[7],n);}}
 }
 `;
 }

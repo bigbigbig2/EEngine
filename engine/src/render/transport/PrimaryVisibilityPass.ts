@@ -137,7 +137,7 @@ export class PrimaryVisibilityPass {
       const groups=Math.ceil(domain/PRIMARY_VISIBILITY_WORKGROUP),limit=this.device.limits.maxComputeWorkgroupsPerDimension;
       const x=Math.min(groups,limit),rows=Math.ceil(groups/x),y=Math.min(rows,limit),z=Math.ceil(rows/y);
       if(z>limit)return false;
-      const pass=command.gpu_encoder.beginComputePass({label});
+      const pass=command.beginComputePass({label},411);
       pass.setPipeline(trace.pipeline!);pass.setBindGroup(0,local);pass.setBindGroup(1,world);
       if(actualDispatch){pass.dispatchWorkgroupsIndirect(actualDispatch.buffer,actualDispatch.offset);}else{pass.dispatchWorkgroups(x,y,z);}pass.end();
       return true;
@@ -154,7 +154,7 @@ export class PrimaryVisibilityPass {
       {binding:0,resource:{buffer:result,size:domain*16}},{binding:1,resource:{buffer:batch.requests}},
       {binding:2,resource:{buffer:batch.state}},{binding:3,resource:{buffer:batch.args,size:16}},
       ...(states!==undefined?[{binding:4,resource:{buffer:states,size:domain*32}}]:[])]});
-    const pass=command.gpu_encoder.beginComputePass({label:label+" + Native alpha"});
+    const pass=command.beginComputePass({label:label+" + Native alpha"},411);
     partition.encode(pass);
     for(let chunk=0;chunk<partition.chunks;chunk++){
       const offset=chunk*partition.stride;

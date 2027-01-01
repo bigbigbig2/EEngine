@@ -3721,6 +3721,7 @@ export class Renderer {
         const demand=this.worldStates.get(scene)?.incident?.demandEvidence;
         if(demand?.overflowPixels)pending.push(`current geometric incident capacity: ${demand.overflowPixels} unresolved receiver pixels`);
         if(demand?.nativeContextUnknown)pending.push(`current incident Native context: ${demand.nativeContextUnknown} unresolved pixels`);
+        if(demand?.physicalUnresolvedRepresentatives)pending.push(`current incident physical result: ${demand.physicalUnresolvedRepresentatives} unresolved representatives`);
         const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
         if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");

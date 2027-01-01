@@ -1,6 +1,10 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 322, owner: "WorldSceneQuery", name: "World/actual closest geometry batch", domain: "gpu", role: "production" },
+  { id: 323, owner: "WorldSceneQuery", name: "World/actual MASK continuation", domain: "gpu", role: "production" },
+  { id: 324, owner: "WorldSceneQuery", name: "World/actual Native point coverage", domain: "gpu", role: "production" },
+  { id: 326, owner: "WorldSceneQuery", name: "World/actual source height attributes", domain: "gpu", role: "production" },
   { id: 343, owner: "LocalVsmPass", name: "LocalVSM/raster", domain: "gpu", role: "production" },
   { id: 342, owner: "LocalVsmPass", name: "LocalVSM/allocate", domain: "gpu", role: "production" },
   { id: 341, owner: "LocalVsmPass", name: "LocalVSM/demand", domain: "gpu", role: "production" },
@@ -698,6 +702,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 397, owner: "NativeTemporalSeed", name: "Temporal/mip disocclusion", domain: "gpu", role: "production" },
   { id: 398, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR edge rcas", domain: "gpu", role: "production" },
   { id: 399, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR resurrection snapshot", domain: "gpu", role: "production" },
+  { id: 400, owner: "WorldSceneQuery", name: "Transport/actual closest geometry and MASK", domain: "gpu", role: "production" },
   { id: 401, owner: "MotionBlurPass", name: "Post/MotionBlur", domain: "gpu", role: "production" },
   { id: 402, owner: "UnifiedShadowSystem", name: "Shadow/UnifiedAtlasRaster", domain: "gpu", role: "production" },
   { id: 403, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ClusteredLocalExt", domain: "gpu", role: "production" },
@@ -705,4 +710,10 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 405, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/environment (Ext)", domain: "gpu", role: "production" },
   { id: 406, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/LocalPunctualFast", domain: "gpu", role: "production" },
   { id: 407, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/LocalLightTileCull", domain: "gpu", role: "production" },
+  { id: 408, owner: "IncidentTransport", name: "Incident/actual receiver domain, directions and integral", domain: "gpu", role: "production" },
+  { id: 409, owner: "IncidentTransport", name: "Incident/actual Native terminal closure", domain: "gpu", role: "production" },
+  { id: 410, owner: "IncidentTransport", name: "Incident/actual source BRDF and light selection", domain: "gpu", role: "production" },
+  { id: 411, owner: "PrimaryVisibility", name: "Transport/selected physical light visibility and MASK", domain: "gpu", role: "production" },
+  { id: 412, owner: "IncidentTransport", name: "Optical/actual sparse demand and continuation", domain: "gpu", role: "production" },
+  { id: 413, owner: "IncidentTransport", name: "Optical/actual dielectric image replacement", domain: "gpu", role: "production" },
 ];
