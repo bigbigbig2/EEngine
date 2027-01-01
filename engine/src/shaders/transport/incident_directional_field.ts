@@ -143,7 +143,10 @@ ${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_SPATIAL_WGSL}${WORLD_PROBE_RECORD_WGSL
  }
  records[i]=r;
  let mean=r.field.coeff[3].w;let variance=r.field.coeff[4].w;let age=r.field.coeff[2].w;
- let fresh=age<16.0;
+ // A newly available page may resolve only probes that actually had
+ // missing material/geometry angular observations. Existing valid values
+ // keep their physical history, and missing probability mass stays missing.
+ let fresh=age<16.0||((p.y&8u)!=0u&&r.field.coeff[6].w>0.0);
  // Variance controls extra work only; every valid probe retains its base bucket.
  let noisy=variance>0.01*max(mean*mean,1e-8)*max(1.0,min(age,256.0));
  let cls=select(select(2u,1u,noisy),0u,fresh);
@@ -326,7 +329,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  }
  old.coeff[0].w=min(select(old.coeff[0].w,0.0,age==1.0)+select(0.0,1.0,valid),16777214.0);
  old.coeff[2].w=age;old.coeff[3].w=mean;old.coeff[4].w=variance;old.coeff[5].w=attempts;
- old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
+ old.coeff[6].w=mix(old.coeff[6].w,select(1.0,0.0,valid),alpha);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index].field=old;
  // Stratified directional reuse: four disjoint hemisphere quadrants.

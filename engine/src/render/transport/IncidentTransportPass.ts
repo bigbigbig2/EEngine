@@ -158,7 +158,9 @@ export interface IncidentTransportInput {
   readonly viewProjection:ArrayLike<number>;
   readonly inverseViewProjection:ArrayLike<number>;
   /** Actual current scene facts that change physical incident transport. */
-  readonly physicalEpoch:Readonly<{casterRevision:number;materialIdentity:number;materialRevision:number;textureRevision:number;environmentRevision:number;sunRevision:number;movingBounds:Readonly<{min:readonly number[];max:readonly number[]}>|null;hasMovingInstances:boolean}>;
+  readonly physicalEpoch:Readonly<{casterRevision:number;materialIdentity:number;materialRevision:number;environmentRevision:number;sunRevision:number;movingBounds:Readonly<{min:readonly number[];max:readonly number[]}>|null;hasMovingInstances:boolean}>;
+  /** Streaming address/residency token, never an authored physical identity. */
+  readonly textureMappingGeneration:number;
   readonly frameIndex:number;
   readonly width:number;
   readonly height:number;

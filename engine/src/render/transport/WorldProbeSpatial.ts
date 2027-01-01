@@ -14,7 +14,7 @@ const DYNAMIC=GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.MotionNo
 const UNKNOWN=GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
 type Leaf={dir:number;row:number;count:number};
 type Assets=Map<string,Leaf[]>;
-type Plan={coverage:Uint32Array<ArrayBuffer>;staticTasks:Uint32Array<ArrayBuffer>;dynamicTasks:Uint32Array<ArrayBuffer>;flags:Uint32Array;revision:number};
+type Plan={coverage:Uint32Array<ArrayBuffer>;staticTasks:Uint32Array<ArrayBuffer>;dynamicTasks:Uint32Array<ArrayBuffer>;flags:Uint32Array;geometryKeys:Uint32Array;physicalSlots:Uint32Array;revision:number};
 type Epoch=Readonly<{casterRevision:number;movingBounds?:Readonly<{min:readonly number[];max:readonly number[]}>|null;hasMovingInstances?:boolean}>;
 const key=(slot:number,gen:number,ref:number)=>slot+"/"+gen+"/"+ref;
 const same=(a:Uint32Array,b:Uint32Array)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
@@ -61,7 +61,7 @@ function makePlan(snapshot:WorldSceneQuerySnapshot,assets:Assets,moved:Set<numbe
   const list=dynamic?dy:st;
   for(const leaf of ls){list.push(i,leaf.dir,leaf.row,leaf.count);list[0]!++;}
  }
- return{staticTasks:Uint32Array.from(st),dynamicTasks:Uint32Array.from(dy),coverage,flags,revision:snapshot.epochs.geometryRevision};
+ return{staticTasks:Uint32Array.from(st),dynamicTasks:Uint32Array.from(dy),coverage,flags,geometryKeys:s.geometryKeys.slice(),physicalSlots:s.physicalSlots.slice(),revision:snapshot.epochs.geometryRevision};
 }
 type Programs=Readonly<{bounds:GPUComputePipeline;domain:GPUComputePipeline;unknown:GPUComputePipeline;raster:GPUComputePipeline;sweep:GPUComputePipeline}>;
 const programCache=new WeakMap<GPUDevice,Map<number,Promise<Programs>>>();
@@ -112,6 +112,7 @@ export class WorldProbeSpatial{
  get error(){return this.failure;}
  get pendingWork():Promise<void>|null{return this.pending??this.compiling;}
  get byteLength(){return this.allocation?.byteLength??0;}
+ get layoutGeneration(){return this.layoutEpoch;}
  get spatial(){if(!this.allocation)throw new Error("World probe spatial unavailable");return this.allocation.spatial;}
  get states(){if(!this.allocation)throw new Error("World probe geometry states unavailable");return this.allocation.states;}
  observe(command:GPUCommandContext){this.allocation?.observe(command);}
@@ -124,18 +125,31 @@ export class WorldProbeSpatial{
    return false;
   }
   if(this.prepared?.snapshot.command===snapshot.command)return true;
-  let full=this.sourceSerial!==g.serial||!this.current||!this.assets;
-  if(full){this.sourceSerial=g.serial;this.assets=completeAssets(snapshot);this.moved=new Set<number>();}
+  // A retained geometry directory may be rebased or republished without
+  // changing any authored triangle or transform. Actual complete asset
+  // coverage, physical instance identities and geometry journal determine
+  // occupancy invalidation, not an arbitrary new buffer address/lease.
+  const newLease=this.sourceSerial!==g.serial||!this.assets;
+  let full=!this.current;
+  if(newLease){
+   this.sourceSerial=g.serial;this.assets=completeAssets(snapshot);
+   if(!this.current)this.moved=new Set<number>();
+  }
   const delta=g.source.deltaFor(snapshot.command);
-  if(!full&&delta?.transformOrdinals)for(const i of delta.transformOrdinals)this.moved.add(i);
-  else if(!full&&delta&&delta.transformOrdinals===null)full=true;
+  const geometryChanged=!!this.current&&this.current.revision!==snapshot.epochs.geometryRevision;
+  if(!full&&geometryChanged){
+   if(delta?.transformOrdinals)for(const i of delta.transformOrdinals)this.moved.add(i);
+   else if(delta?.transformOrdinals===null||newLease||!delta)full=true;
+  }
   let plan=this.current;
-  if(full||!plan||plan.revision!==snapshot.epochs.geometryRevision||!same(plan.flags,g.source.instanceFlags)){
+  if(full||newLease||!plan||geometryChanged||!same(plan.flags,g.source.instanceFlags)){
    plan=makePlan(snapshot,this.assets!,this.moved);
-   if(!this.current||!same(plan.staticTasks,this.current.staticTasks)||!same(plan.coverage,this.current.coverage))full=true;
+   if(!this.current||!same(plan.coverage,this.current.coverage)||
+      !same(plan.geometryKeys,this.current.geometryKeys)||!same(plan.physicalSlots,this.current.physicalSlots)||
+      !same(plan.flags,this.current.flags))full=true;
   }
   if(!plan)return false;
-  const dynamic=full||this.current?.revision!==plan.revision||!same(plan.dynamicTasks,this.current.dynamicTasks);
+  const dynamic=full||geometryChanged;
   const required=Math.max(4,plan.staticTasks.length+plan.dynamicTasks.length);
   const a=this.allocation;
   if(!a?.valid||a.taskWords<required||a.ordinals<g.source.count){
@@ -157,7 +171,7 @@ export class WorldProbeSpatial{
   let full=prep.full,dynamic=prep.dynamic;
   // Wind/unknown bounds are already swept conservatively; ordinary static
   // frames need no occupancy work. Changed rigid transforms affect dynamic.
-  if(!full&&!dynamic){this.encoded=command;this.observe(command);return true;}
+  if(!full&&!dynamic){this.current=prep.plan;this.encoded=command;this.observe(command);return true;}
   this.observe(command);snapshot.query!.observe(command);
   const dispatch=(name:string,program:GPUComputePipeline,entries:GPUBindGroupEntry[],groups:number)=>{
    if(groups===0)return;const max=this.device.limits.maxComputeWorkgroupsPerDimension,x=Math.min(groups,max),y=Math.ceil(groups/x);

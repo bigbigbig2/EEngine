@@ -18,7 +18,8 @@ export interface WorldProbeLightingInput{
  readonly physical:boolean;readonly solarEnabled:boolean;readonly sunDirection:readonly number[];
  readonly sunCosHalfAngle:number;readonly sunTanAngularRadius:number;
  readonly viewProjection:ArrayLike<number>;readonly inverseViewProjection:ArrayLike<number>;
- readonly physicalEpoch:Readonly<{casterRevision:number;materialIdentity:number;materialRevision:number;textureRevision:number;environmentRevision:number;sunRevision:number;movingBounds:Readonly<{min:readonly number[];max:readonly number[]}>|null;hasMovingInstances:boolean}>;
+ readonly physicalEpoch:Readonly<{casterRevision:number;materialIdentity:number;materialRevision:number;environmentRevision:number;sunRevision:number;movingBounds:Readonly<{min:readonly number[];max:readonly number[]}>|null;hasMovingInstances:boolean}>;
+ readonly textureMappingGeneration:number;
  readonly frameIndex:number;readonly width:number;readonly height:number;
  readonly depth:GPUTextureView;readonly visibility:GPUTextureView;readonly rt0:GPUTextureView;readonly rt1:GPUTextureView;readonly rt2:GPUTextureView;
  readonly closurePool:GPUBuffer;readonly sunMask?:GPUTextureView;readonly hzb?:GPUTextureView;
@@ -61,12 +62,15 @@ class WorldProbeAllocation extends GiGpuOwner{
   }catch(e){void this.retire();throw e;}
  }
 }
-type Publication=Readonly<{allocation:WorldProbeAllocation;frame:number;physical:string;lighting:string;geometryRevision:number;sequence:number;slots:Uint32Array}>;
+type Publication=Readonly<{allocation:WorldProbeAllocation;frame:number;physical:string;lighting:string;geometryRevision:number;casterRevision:number;mappingGeneration:number;sequence:number;slots:Uint32Array}>;
 type PendingPublication=Publication&{readonly command:GPUCommandContext};
 const sameSlots=(a:Uint32Array|undefined,b:Uint32Array)=>a!==undefined&&a.length===b.length&&a.every((v,i)=>v===b[i]);
-function physicalIdentity(input:WorldProbeLightingInput):string{
+// Authored material/geometry content is immutable across a physical VT slot
+// remap. Actual Native exact routes reject missing required pages; a valid
+// historical observation remains valid when its atlas address is evicted.
+function physicalIdentity(input:WorldProbeLightingInput,layout:number):string{
  const s=input.snapshot,e=input.physicalEpoch,m=s.fullMaterials;
- return [s.epochs.leaseSerial,s.epochs.addressEpoch,e.materialIdentity,e.materialRevision,e.textureRevision,m?.identity??0,m?.revision??0,m?.contentRevision??0].join("/");
+ return [layout,e.materialIdentity,e.materialRevision,m?.identity??0,m?.revision??0,m?.contentRevision??0].join("/");
 }
 function lightingIdentity(input:WorldProbeLightingInput):string{
  const e=input.physicalEpoch;
@@ -102,6 +106,7 @@ export class WorldProbeTransport{
  get physicalIdentity():string{return(this.encoding??this.published)?.physical??"";}
  get lightingIdentity():string{return(this.encoding??this.published)?.lighting??"";}
  get geometryRevision():number{return(this.encoding??this.published)?.geometryRevision??-1;}
+ get mappingGeneration():number{return(this.encoding??this.published)?.mappingGeneration??0;}
  get usageEpoch():number{return((this.encoding??this.published)?.sequence??0)+1;}
  get byteLength():number{return(this.allocation?.byteLength??0)+this.geometry.byteLength;}
  get pendingWork():Promise<void>|null{return this.pending??this.compile??this.transferPending??this.geometry.pendingWork;}
@@ -142,25 +147,27 @@ export class WorldProbeTransport{
   const {command,snapshot}=input;
   if(command.closed||snapshot.command!==command||!this.prepare(snapshot)||!snapshot.generation||!this.psos)return undefined;
   if(this.encoding&&this.encoding.command!==command)return undefined;
-  const a=this.require(),p=this.psos,frame=snapshot.frameSerial,physical=physicalIdentity(input),lighting=lightingIdentity(input),geometryRevision=snapshot.epochs.geometryRevision;
+  const a=this.require(),p=this.psos,frame=snapshot.frameSerial,lighting=lightingIdentity(input),geometryRevision=snapshot.epochs.geometryRevision;
   const slots=snapshot.generation.source.physicalSlots;
   const previous=this.encoding??this.published;
   this.observe(command);
   if(previous?.frame===frame&&previous.allocation===a){
-   if(previous.physical!==physical||previous.lighting!==lighting||previous.geometryRevision!==geometryRevision||!sameSlots(previous.slots,slots))return undefined;
+   if(previous.physical!==physicalIdentity(input,this.geometry.layoutGeneration)||previous.lighting!==lighting||previous.geometryRevision!==geometryRevision||previous.casterRevision!==input.physicalEpoch.casterRevision||previous.mappingGeneration!==input.textureMappingGeneration||!sameSlots(previous.slots,slots))return undefined;
    return{field:a.field};
   }
   if(this.encoding)return undefined;
   if(!this.geometry.encode(command,snapshot,input.physicalEpoch,input.frameIndex))return undefined;
+  const physical=physicalIdentity(input,this.geometry.layoutGeneration);
   const reset=!previous||previous.allocation!==a||previous.physical!==physical;
   const changedLighting=!!previous&&previous.lighting!==lighting;
-  const changedGeometry=!!previous&&previous.geometryRevision!==geometryRevision;
+  const changedGeometry=!!previous&&(previous.geometryRevision!==geometryRevision||previous.casterRevision!==input.physicalEpoch.casterRevision);
+  const streamingChanged=!!previous&&previous.mappingGeneration!==input.textureMappingGeneration;
   if(!sameSlots(previous?.slots,slots)||previous?.allocation!==a){
    const table=new Uint32Array(a.slotCapacity);slots.forEach((slot,ordinal)=>{table[slot]=ordinal+1;});
    command.writeBuffer(a.slotToOrdinal,0,table.buffer,0,table.byteLength);
   }
   const sequence=reset?0:((previous!.sequence+1)>>>0);
-  const flags=Number(reset)|(Number(changedLighting)<<1)|(Number(changedGeometry)<<2);
+  const flags=Number(reset)|(Number(changedLighting)<<1)|(Number(changedGeometry)<<2)|(Number(streamingChanged)<<3);
   const params=command.allocateTransientBufferAndLoad(Uint32Array.of(sequence,flags,0,0).buffer,GPUBufferUsage.UNIFORM);
   const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
   const dispatch=(name:string,pipeline:GPUComputePipeline,entries:GPUBindGroupEntry[],x:number)=>{
@@ -175,7 +182,7 @@ export class WorldProbeTransport{
   // exact geometry, Native, selected visibility and terminal work is done.
   resolve({rays:a.rays,work:a.work,args:a.args,count:RAYS,field:a.field,params});
   dispatch("actual directional radiance publication",p.publish,[b(0,params),b(1,a.ranges),b(2,a.field),b(3,a.work),b(4,a.rays)],Math.ceil(CAP/64));
-  const receipt:PendingPublication={allocation:a,frame,physical,lighting,geometryRevision,sequence,slots:slots.slice(),command};
+  const receipt:PendingPublication={allocation:a,frame,physical,lighting,geometryRevision,casterRevision:input.physicalEpoch.casterRevision,mappingGeneration:input.textureMappingGeneration,sequence,slots:slots.slice(),command};
   this.encoding=receipt;command.observeSubmission({
    submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
    aborted:()=>{if(this.encoding===receipt)this.encoding=null;},

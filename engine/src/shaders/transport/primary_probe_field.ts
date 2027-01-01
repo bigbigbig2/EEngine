@@ -150,7 +150,7 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
  // Exactly one index per real receiver: prefix and suffix cannot overlap.
  let cap=min(p.control.z,arrayLength(&priority));
  if i>=cap{return;}
- if previous==0xffffffffu||p.history.y!=0u||local.field.coeff[0].w<=0.0 {
+ if previous==0xffffffffu||p.history.y!=0u||local.field.coeff[0].w<=0.0||(p.history.w!=0u&&local.field.coeff[6].w>0.0) {
   let at=atomicAdd(&work[2],1u);if at<cap{priority[at]=i;}
  }else{
   let at=atomicAdd(&work[3],1u);if at<cap{priority[cap-1u-at]=i;}

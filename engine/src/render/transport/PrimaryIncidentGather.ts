@@ -70,7 +70,7 @@ class ViewAllocation extends GiGpuOwner{
 }
 
 export type PrimaryIncidentGatherInput=WorldProbeLightingInput & {readonly representativeMap:GPUTextureView;readonly cameraPosition:readonly number[];readonly cameraCut?:boolean};
-type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldProbeTransport;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
+type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldProbeTransport;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly mappingGeneration:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
 type PendingPublication=Publication&{readonly command:GPUCommandContext};
 
 /** One real View owner. Placement is a compact 16x16 coarse representative,
@@ -177,6 +177,7 @@ export class PrimaryIncidentGather{
   const sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
   if(!sky)return undefined;
   const previous=this.published,physical=source.physicalIdentity,lighting=source.lightingIdentity,geometryRevision=source.geometryRevision;
+  const mappingGeneration=source.mappingGeneration;
   const history=!!previous&&previous.allocation===a&&previous.source===source&&previous.physical===physical&&input.cameraCut!==true;
   const provisional=history&&(previous!.lighting!==lighting||previous!.geometryRevision!==geometryRevision);
   const sequence=history?(previous!.sequence+1)>>>0:0;
@@ -201,7 +202,7 @@ export class PrimaryIncidentGather{
   const extent={buffer:a.extent,offset:0};
   const h=new ArrayBuffer(112),hf=new Float32Array(h),hu=new Uint32Array(h);
   if(history)hf.set(previous!.vp,0);
-  hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,0],20);
+  hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,Number(history&&previous!.mappingGeneration!==mappingGeneration)],20);
   hf.set(input.cameraPosition.slice(0,3),24);
   const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
   dispatch("world directional support at actual receiver probes",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field)],0,1,extent);
@@ -225,7 +226,7 @@ export class PrimaryIncidentGather{
   this.observeDemand(command,a,cur.header);
 
 
-  const receipt:PendingPublication={allocation:a,index,source,physical,lighting,geometryRevision,sequence,vp:Float32Array.from(input.viewProjection),frameIndex:input.frameIndex,command};
+  const receipt:PendingPublication={allocation:a,index,source,physical,lighting,geometryRevision,mappingGeneration,sequence,vp:Float32Array.from(input.viewProjection),frameIndex:input.frameIndex,command};
   this.encoding=receipt;
   command.observeSubmission({
    submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
