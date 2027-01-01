@@ -53,7 +53,7 @@ class ViewAllocation extends GiGpuOwner{
    const history=(name:string):HistoryBuffers=>({
     probes:this.allocate(name+" actual compatible surface probes",capacity*PROBE_BYTES,S),
     subcells:this.allocate(name+" adaptive source placement",base*16,S),
-    field:this.allocate(name+" actual incident SH,angular sample and positive irradiance",capacity*VIEW_INCIDENT_FIELD_BYTES,S),
+    field:this.allocate(name+" actual incident SH and angular sample",capacity*VIEW_INCIDENT_FIELD_BYTES,S),
     header:this.allocate(name+" real placement extent and overflow",HEADER_BYTES,S)
    });
    this.histories=[history("A"),history("B")];
@@ -206,7 +206,7 @@ export class PrimaryIncidentGather{
   hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,Number(history&&previous!.mappingGeneration!==mappingGeneration)],20);
   hf.set(input.cameraPosition.slice(0,3),24);
   const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
-  dispatch("world directional support at actual receiver probes",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field),b(17,source.irradiance)],0,1,extent);
+  dispatch("world directional support at actual receiver probes",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field)],0,1,extent);
   dispatch("only unsupported probes own independent local history",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
   dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2),b(13,a.priority)],Math.ceil(a.phaseCapacity/64));
   dispatch("actual compact view angular count",p.dispatch,[b(0,a.work),b(1,a.args)],1);

@@ -108,10 +108,7 @@ fn gather_world(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
  let r=probes[i];var current:ViewIncidentField;
  if r.identity.w!=0u&&r.identity.x!=0u&&abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)<=0.002{
-  // Spatial support uses the true receiver normal; integrate the atlas at
-  // the exact oct8 normal stored in the display and used by pixel correction.
-  let displayNg=deferred_unpack_oct8(deferred_pack_oct8(r.geometric.xyz));
-  current=worldProbeSampleAt(r.positionRadius.xyz,r.geometric.xyz,displayNg,true);
+  current=worldProbeSample(r.positionRadius.xyz,r.geometric.xyz);
   if world_field_available(current.field){current.field.coeff[8].w=-1.0;}
  }
  field[i]=current;

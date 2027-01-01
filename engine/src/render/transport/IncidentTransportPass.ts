@@ -345,7 +345,7 @@ export class IncidentTransportPass {
     // incident product already made by the world owner is reused.
     if(input.representativeMap&&psos.directions){
       const terminal=psos.directions.terminal,params=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,n,0,0).buffer,GPUBufferUsage.UNIFORM);
-      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(5,scratch.localRadiance),b(6,this.source.spatial),b(7,this.source.states),b(8,this.source.field),t(9,sky.views.dfg),t(10,sky.sampler),b(12,this.source.irradiance)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
+      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(5,scratch.localRadiance),b(6,this.source.spatial),b(7,this.source.states),b(8,this.source.field),t(9,sky.views.dfg),t(10,sky.sampler),t(11,this.source.transferView)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
     }
     if(consume)consume(first,n,argsOffset);
     else if(radiance&&scratch.localRadiance!==radiance)command.copyBufferToBuffer(scratch.localRadiance,0,radiance,(radianceBase+first)*OPTICAL_RESULT_BYTES,n*OPTICAL_RESULT_BYTES);

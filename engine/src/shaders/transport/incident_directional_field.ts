@@ -1,7 +1,7 @@
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { WORLD_PROBE_SPATIAL_WGSL, worldProbeSpatialBindingsWgsl, WORLD_PROBE_LIMIT } from "./world_probe_spatial.js";
 export const WORLD_INCIDENT_FIELD_BYTES=144;
-export const VIEW_INCIDENT_FIELD_BYTES=288;
+export const VIEW_INCIDENT_FIELD_BYTES=272;
 
 export const WORLD_PROBE_SETTINGS_BYTES=48;
 
@@ -15,7 +15,7 @@ struct WorldIncidentField{coeff:array<vec4f,9>}
 // and publishes its selected draw with w=1. Raw field is SH; display's RGB
 // positions own representative integral/kernel response only.
 struct IncidentAngularSample{directionState:vec4f,weightedLi:vec4f}
-struct ViewIncidentField{field:WorldIncidentField,samples:array<IncidentAngularSample,4>,irradiance:vec4f}
+struct ViewIncidentField{field:WorldIncidentField,samples:array<IncidentAngularSample,4>}
 fn incident_sample_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn incident_sample_rand(x:u32)->f32{return(f32(incident_sample_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 
@@ -33,7 +33,7 @@ fn world_field_irradiance_signed(f:WorldIncidentField,n:vec3f)->vec3f{
  return e;
 }
 fn world_field_irradiance(f:WorldIncidentField,n:vec3f)->vec3f{
- // Only the independent local spatial similarity metric uses this low-order estimate.
+ // Source recursion consumes only the represented low-bandwidth term.
  return max(world_field_irradiance_signed(f,n),vec3f(0.0));
 }
 fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
@@ -50,33 +50,6 @@ fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
 // product owns geometry support separately from directional radiance.
 export const WORLD_PROBE_RAY_CAPACITY=8192;
 export const WORLD_PROBE_RECORD_BYTES=416;
-export const WORLD_PROBE_IRRADIANCE_BYTES=64*16;
-// Positive projected irradiance, not a second lighting solve. Wicked
-// Engine MIT DDGI octahedral receiver directions (67d62580), and the
-// Godot MIT oct fold convention. Both estimators consume identical actual
-// ray radiance and the same history weights.
-const WORLD_PROBE_IRRADIANCE_WGSL=`
-fn incident_irradiance_decode(t:vec2f)->vec3f{
- var n=vec3f(t,1.0-abs(t.x)-abs(t.y));
- if n.z<0.0{n=vec3f((vec2f(1.0)-abs(n.yx))*select(vec2f(-1.0),vec2f(1.0),n.xy>=vec2f(0.0)),n.z);}
- return normalize(n);
-}
-fn incident_irradiance_encode(n:vec3f)->vec2f{
- let p=n/max(1e-20,abs(n.x)+abs(n.y)+abs(n.z));
- return select((vec2f(1.0)-abs(p.yx))*select(vec2f(-1.0),vec2f(1.0),p.xy>=vec2f(0.0)),p.xy,p.z>=0.0);
-}
-fn incident_irradiance_texel(n:vec2i)->u32{
- var p=n;
- // Each oct edge represents the same hemisphere seam with the other
- // axis reversed. Reflect corners twice; do not clamp to unrelated
- // directions or allocate duplicate border texels.
- if p.x<0{p.x=-p.x-1;p.y=7-p.y;}
- else if p.x>7{p.x=15-p.x;p.y=7-p.y;}
- if p.y<0{p.y=-p.y-1;p.x=7-p.x;}
- else if p.y>7{p.y=15-p.y;p.x=7-p.x;}
- return u32(p.x+8*p.y);
-}
-`;
 export const WORLD_PROBE_RECORD_WGSL=`
 struct WorldProbeRecord{
  field:WorldIncidentField,
@@ -85,27 +58,37 @@ struct WorldProbeRecord{
 }
 `;
 
-export function worldProbeBindingsWgsl(group:number,binding:number,irradianceBinding=binding+3):string{return /* wgsl */`
+export function worldProbeBindingsWgsl(group:number,binding:number):string{return /* wgsl */`
 ${WORLD_PROBE_SPATIAL_WGSL}${worldProbeSpatialBindingsWgsl(group,binding)}
-${WORLD_PROBE_RECORD_WGSL}${WORLD_PROBE_IRRADIANCE_WGSL}
+${WORLD_PROBE_RECORD_WGSL}
 @group(${group}) @binding(${binding+2}) var<storage,read> worldProbeRecords:array<WorldProbeRecord>;
-@group(${group}) @binding(${irradianceBinding}) var<storage,read> worldProbeIrradiance:array<vec4f>;
 fn worldProbeValid(i:u32)->bool{
  if i>=arrayLength(&probeStates)||i>=arrayLength(&worldProbeRecords){return false;}
- let s=probeStates[i];let epochs=worldProbeRecords[i].epochs;
- return s.position.w>0.0&&s.status.y!=0u&&epochs.x==s.status.y&&epochs.y==s.status.x&&
- worldProbeRecords[i].field.coeff[0].w>0.0;
+ let s=probeStates[i];let r=worldProbeRecords[i];
+ return s.position.w>0.0&&s.status.y!=0u&&r.epochs.x==s.status.y&&r.epochs.y==s.status.x&&
+ world_field_available(r.field);
 }
-fn worldProbeIrradianceSample(i:u32,n:vec3f)->vec3f{
- let xy=(incident_irradiance_encode(n)*0.5+0.5)*8.0-0.5;
- let lo=vec2i(floor(xy));let f=fract(xy);let base=i*64u;
- let a=worldProbeIrradiance[base+incident_irradiance_texel(lo)].rgb;
- let b=worldProbeIrradiance[base+incident_irradiance_texel(lo+vec2i(1,0))].rgb;
- let c=worldProbeIrradiance[base+incident_irradiance_texel(lo+vec2i(0,1))].rgb;
- let d=worldProbeIrradiance[base+incident_irradiance_texel(lo+vec2i(1,1))].rgb;
- return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+fn worldProbeMoments(point:vec3f,normal:vec3f)->WorldIncidentField{
+ var f:WorldIncidentField;let near=worldProbeInfluence(point,normal);
+ var total=0.0;var unsupported=0.0;var known=true;
+ for(var j=0u;j<8u;j++){
+  let w=near.weight[j];let i=near.index[j];
+  if !(w>0.0){continue;}
+  if !worldProbeValid(i){unsupported+=w;continue;}
+  let v=worldProbeRecords[i].field;total+=w;
+  for(var k=0u;k<9u;k++){f.coeff[k]+=w*v.coeff[k];}
+  known=known&&world_field_known(v);
+ }
+ if total<=0.0{return f;}
+ for(var k=0u;k<9u;k++){f.coeff[k]/=total;}
+ f.coeff[1].w=select(2.0,1.0,known&&unsupported==0.0);
+ f.coeff[7].w=max(clamp(f.coeff[7].w,0.0,1.0),unsupported/(total+unsupported));
+ // Full-sphere SH. Native transfer uses the spherical kernel projection;
+ // never use a hemisphere-fitted coefficient basis for these moments.
+ f.coeff[8].w=-1.0;
+ return f;
 }
-fn worldProbeSampleAt(point:vec3f,normal:vec3f,irradianceNormal:vec3f,withMoments:bool)->ViewIncidentField{
+fn worldProbeSample(point:vec3f,normal:vec3f)->ViewIncidentField{
  var f:ViewIncidentField;let near=worldProbeInfluence(point,normal);
  var total=0.0;var unsupported=0.0;var known=true;var mass:array<f32,4>;
  let seed=incident_sample_hash(bitcast<u32>(point.x)^incident_sample_hash(bitcast<u32>(point.y))^incident_sample_hash(bitcast<u32>(point.z)));
@@ -113,40 +96,25 @@ fn worldProbeSampleAt(point:vec3f,normal:vec3f,irradianceNormal:vec3f,withMoment
   let w=near.weight[j];let i=near.index[j];
   if !(w>0.0){continue;}
   if !worldProbeValid(i){unsupported+=w;continue;}
-  total+=w;
-  f.irradiance=vec4f(f.irradiance.rgb+w*worldProbeIrradianceSample(i,irradianceNormal),0.0);
-  if withMoments{
-   for(var k=0u;k<9u;k++){f.field.coeff[k]+=w*worldProbeRecords[i].field.coeff[k];}
-  }else{
-   // Terminal needs actual angular draws and completion metadata, not
-   // another nine RGB moment interpolation.
-   f.field.coeff[0].w+=w*worldProbeRecords[i].field.coeff[0].w;
-   f.field.coeff[6].w+=w*worldProbeRecords[i].field.coeff[6].w;
-   f.field.coeff[7].w+=w*worldProbeRecords[i].field.coeff[7].w;
-  }
-  known=known&&worldProbeRecords[i].field.coeff[1].w==1.0;
-  let sequence=worldProbeRecords[i].epochs.z;
+  let r=worldProbeRecords[i];total+=w;
+  for(var k=0u;k<9u;k++){f.field.coeff[k]+=w*r.field.coeff[k];}
+  known=known&&world_field_known(r.field);
   // Stratified mixture of the exact same full-sphere estimator. Adjacent
   // antipodal octants are grouped into four display reservoirs; below-Ng
   // directions keep their probability mass and have zero receiver kernel.
   for(var k=0u;k<8u;k++){
-   let q=k%4u;let a=worldProbeRecords[i].samples[k];let wm=w*clamp(a.weightedLi.w,0.0,1.0);
+   let q=k%4u;let a=r.samples[k];let wm=w*clamp(a.weightedLi.w,0.0,1.0);
    let m=mass[q]+wm;
-   if wm>0.0&&incident_sample_rand(seed^incident_sample_hash(sequence)^incident_sample_hash(i*8u+k))*m<wm{f.samples[q]=a;}
+   if wm>0.0&&incident_sample_rand(seed^incident_sample_hash(r.epochs.z)^incident_sample_hash(i*8u+k))*m<wm{f.samples[q]=a;}
    mass[q]=m;
   }
  }
  if total<=0.0{return f;}
- if withMoments{for(var k=0u;k<9u;k++){f.field.coeff[k]/=total;}}
- else{f.field.coeff[0].w/=total;f.field.coeff[6].w/=total;f.field.coeff[7].w/=total;}
- f.irradiance=vec4f(f.irradiance.rgb/total,1.0);
+ for(var k=0u;k<9u;k++){f.field.coeff[k]/=total;}
  for(var k=0u;k<4u;k++){f.samples[k].weightedLi.w=mass[k]/total;}
  f.field.coeff[1].w=select(2.0,1.0,known&&unsupported==0.0);
  f.field.coeff[7].w=max(clamp(f.field.coeff[7].w,0.0,1.0),unsupported/(total+unsupported));
  f.field.coeff[8].w=-1.0;return f;
-}
-fn worldProbeSample(point:vec3f,normal:vec3f,withMoments:bool)->ViewIncidentField{
- return worldProbeSampleAt(point,normal,normal,withMoments);
 }
 `;}
 
@@ -199,7 +167,7 @@ const CAP:u32=${WORLD_PROBE_RAY_CAPACITY}u;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
  let rank=id.x;let fresh=work[2];let noisy=work[3];let n=fresh+noisy+work[4];
  let buckets=CAP/4u;let picked=min(n,buckets);let extra=min(min(picked,buckets-picked),fresh+noisy);
- if rank==0u{work[0]=4u*(picked+extra);work[1]=n-picked;work[5]=picked;}
+ if rank==0u{work[0]=4u*(picked+extra);work[1]=n-picked;}
  if rank>=picked||n==0u{return;}
  // All valid probes get real positive update support. When the grid exceeds
  // budget rotate a compact population (no fixed spatial prefix). Otherwise
@@ -234,17 +202,6 @@ export const WORLD_PROBE_DISPATCH_WGSL=`
 @compute @workgroup_size(1)fn main(){
  let cap=(arrayLength(&work)-8u)/7u;let n=min(cap,work[0]);
  args[0]=vec4u((n+63u)/64u,1u,1u,n);args[1]=vec4u(0u,1u,1u,0u);
-}
-`;
-
-// The primary/local dispatch retains its previous ABI. The world-only
-// variant publishes actual selected probe workgroups in record 1.
-export const WORLD_PROBE_WORLD_DISPATCH_WGSL=`
-@group(0) @binding(0) var<storage,read> work:array<u32>;
-@group(0) @binding(1) var<storage,read_write> args:array<vec4u>;
-@compute @workgroup_size(1)fn main(){
- let cap=(arrayLength(&work)-8u)/7u;let n=min(cap,work[0]);let probes=min(work[5],n/4u);
- args[0]=vec4u((n+63u)/64u,1u,1u,n);args[1]=vec4u(probes,1u,1u,probes);
 }
 `;
 
@@ -287,56 +244,19 @@ ${GI_SCENE_RAY_WGSL}
 `;
 
 export const WORLD_PROBE_PUBLISH_WGSL=/* wgsl */`
-${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_RECORD_WGSL}${WORLD_PROBE_IRRADIANCE_WGSL}
+${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_RECORD_WGSL}
 @group(0) @binding(0) var<uniform> p:vec4u;
 @group(0) @binding(1) var<storage,read> ranges:array<vec4u>;
 @group(0) @binding(2) var<storage,read_write> records:array<WorldProbeRecord>;
 @group(0) @binding(3) var<storage,read> work:array<u32>;
 @group(0) @binding(4) var<storage,read> rays:array<GiSceneRay>;
-@group(0) @binding(5) var<storage,read_write> irradianceAtlas:array<vec4f>;
-var<workgroup> batchCount:u32;
-var<workgroup> selectedProbe:u32;
-var<workgroup> initialAge:f32;
-var<workgroup> batchLi:array<vec4f,8>;
-var<workgroup> batchDirection:array<vec3f,8>;
-@compute @workgroup_size(64)fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
- // Selected ranks are exactly the actual request's contiguous ray batches.
- // Their identity is already in the compact work list; no full probe scan.
- if lane==0u{
-  let rank=group.x;let picked=work[5];
-  let extra=min(min(picked,${WORLD_PROBE_RAY_CAPACITY}u/4u-picked),work[2]+work[3]);
-  let first=4u*(rank+min(rank,extra));
-  let probeIndex=work[8u+first];selectedProbe=probeIndex;batchCount=ranges[probeIndex].y;initialAge=records[probeIndex].field.coeff[2].w;
- }
- let n=workgroupUniformLoad(&batchCount);let i=workgroupUniformLoad(&selectedProbe);
- let range=ranges[i];
- if lane<n{
-  let ray=range.x+lane;let at=8u+3u*${WORLD_PROBE_RAY_CAPACITY}u+ray*4u;
-  batchLi[lane]=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));
-  batchDirection[lane]=rays[ray].directionFar.xyz;
- }
- workgroupBarrier();
- // Each lane owns one true octahedral directional irradiance texel, with
- // the exact same accepted/unknown observation and temporal weights as SH.
- let normal=incident_irradiance_decode((vec2f(f32(lane%8u),f32(lane/8u))+0.5)*0.25-1.0);
- var ageE=workgroupUniformLoad(&initialAge);
- let atlasIndex=i*64u+lane;
- var e=select(vec3f(0.0),irradianceAtlas[atlasIndex].rgb,ageE>0.0);
- for(var j=0u;j<n;j++){
-  let v=batchLi[j];let valid=v.w==1.0||v.w==2.0;
-  ageE=min(ageE+1.0,16777214.0);
-  let alpha=1.0/min(ageE,select(256.0,32.0,(p.y&6u)!=0u));
-  let projected=select(vec3f(0.0),v.rgb*12.566370614359172*max(0.0,dot(normal,batchDirection[j])),valid);
-  e=mix(e,projected,alpha);
- }
- irradianceAtlas[atlasIndex]=vec4f(e,1.0);
- // All directional writes belong to this exact selected probe. The
- // original physical age was fetched once before any lane advances it.
- workgroupBarrier();
- if lane!=0u{return;}
- var r=records[i];
- for(var j=0u;j<n;j++){
-  let wi=batchDirection[j];let sampleValue=batchLi[j];
+@compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=arrayLength(&records){return;}
+ let range=ranges[i];if range.y==0u{return;}var r=records[i];
+ for(var j=0u;j<range.y;j++){
+  let lane=range.x+j;let wi=rays[lane].directionFar.xyz;
+  let at=8u+3u*${WORLD_PROBE_RAY_CAPACITY}u+lane*4u;
+  let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));
   let valid=sampleValue.w==1.0||sampleValue.w==2.0;let unresolved=sampleValue.w!=1.0;
   let age=min(r.field.coeff[2].w+1.0,16777214.0);
   let alpha=1.0/min(age,select(256.0,32.0,(p.y&6u)!=0u));
@@ -413,7 +333,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  old.coeff[2].w=age;old.coeff[3].w=mean;old.coeff[4].w=variance;old.coeff[5].w=attempts;
  old.coeff[6].w=mix(old.coeff[6].w,select(1.0,0.0,valid),alpha);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
- old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index].field=old;field[index].irradiance=vec4f(0.0);
+ old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index].field=old;
  // Stratified directional reuse: four disjoint hemisphere quadrants.
  // Every actual observation belongs to one stratum. Maintain its exact
  // EMA probability mass and a conditional weighted reservoir; the sum is
