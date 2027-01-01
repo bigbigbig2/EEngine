@@ -1430,21 +1430,23 @@ export class GiSceneQuery extends GiGpuOwner {
           }
         }
         const mapLen = Math.max(4, Math.ceil(maxPhys / 4) * 4);
-        const mapWords = new Uint32Array(mapLen);
+        // Both directions use one immutable, generation-owned address map.
+        // The existing physical address range remains exactly mapLen.
+        const mapWords = new Uint32Array(mapLen + Math.max(1, source.count));
         mapWords.fill(0xffffffff);
         if (ps !== undefined) {
           for (let ord = 0; ord < ps.length; ord++) {
             const s = ps[ord]!;
-            if (s < mapLen) mapWords[s] = ord >>> 0;
+            if (s < mapLen && ord < source.count) { mapWords[s] = ord >>> 0; mapWords[mapLen + ord] = s >>> 0; }
           }
         } else {
           for (let ord = 0; ord < source.count && ord < mapLen; ord++) {
-            mapWords[ord] = ord >>> 0;
+            mapWords[ord] = ord >>> 0; mapWords[mapLen + ord] = ord >>> 0;
           }
         }
         this.physToOrdinalCount = mapLen;
         this.physToOrdinal = this.allocate(
-          "physical-slot to ordinal map",
+          "physical-slot and ordinal identity map",
           mapWords.byteLength,
           storage | GPUBufferUsage.COPY_SRC
         );

@@ -1702,10 +1702,7 @@ function compileSceneGraph(
           gbufRt0:usesDeferred?owners.surface.preparedDeferredMrt?.rt0:undefined,gbufRt1:usesDeferred?owners.surface.preparedDeferredMrt?.rt1:undefined,
           gbufRt2: usesDeferred ? owners.surface.preparedDeferredRt2 : undefined,closurePool:usesDeferred?owners.surface.preparedDeferredMrt?.closurePoolBuffer:undefined,
           gbufFrameIndex: frame.frameIndex,
-          previousReceiverIdentity:previousIdentity!==undefined&&frame.temporalSeed.frame.previousValid?{
-            texture:texture(previousIdentity),revisions:resources.get(instanceRevs) as GPUBuffer,
-            currBase:frame.temporalSeed.frame.currRevBase,prevBase:frame.temporalSeed.frame.prevRevBase
-          }:undefined,
+          receiverRevisions:{buffer:resources.get(instanceRevs) as GPUBuffer,base:frame.temporalSeed.frame.currRevBase,capacity:frame.temporalSeed.frame.revCapacity},
           sunCsm:
             frame.unifiedShadows !== null && frame.unifiedShadowSun?.active === true && vsmAtlasDepth !== null && vsmSamplingConstants !== null
               ? {
@@ -1746,10 +1743,7 @@ function compileSceneGraph(
       })
     );
     gi.read(primaryGeometryIdentity);if(currentDirectToken!==undefined)gi.read(currentDirectToken);
-    if (previousIdentity !== undefined) {
-      gi.read(previousIdentity);
-      gi.read(instanceRevs);
-    }
+    gi.read(instanceRevs);
     gi.read(windField);
     gi.read(gpuPreviousExposure);
     gi.read(gpuPriorExposure);
@@ -3229,8 +3223,12 @@ function compileSceneGraph(
           query:resolveInlineQuery(f),solarRadius:Math.atan(sceneSunTanAngularRadius(f)),
           wrf: f.gi?.owner.worldRadianceField?.readResources ?? null,
           primarySource:f.gi&&f.gi.owner.currentPrimaryIncident(f.gi)&&owners.surface.preparedDeferredMrt&&owners.surface.preparedDeferredMrt.closurePoolPlan.maxWaves<=1?{
-            incident:f.gi.owner.currentPrimaryIncident(f.gi)!,rt0:owners.surface.preparedDeferredMrt.rt0,rt2:owners.surface.preparedDeferredMrt.rt2,
+            incident:f.gi.owner.currentPrimaryIncident(f.gi)!,rt0:owners.surface.preparedDeferredMrt.rt0,rt1:owners.surface.preparedDeferredMrt.rt1,rt2:owners.surface.preparedDeferredMrt.rt2,
             identity:texture(primaryGeometryIdentity),closurePool:owners.surface.preparedDeferredMrt.closurePoolBuffer,frameIndex:f.frameIndex}:null,
+          temporal:f.worldQuery&&f.temporalSeed.frame.previousValid?{view:f.view,epoch:[
+            f.worldQuery.epochs.leaseSerial,f.worldQuery.epochs.addressEpoch,f.worldQuery.epochs.opticsIdentity,
+            f.worldQuery.epochs.opticsRevision,f.worldQuery.epochs.opticsEpoch,f.worldQuery.epochs.ommSerial,
+            f.lightingLightRevision,f.lightingSunRevision,f.lightingEnvironmentRevision]}:null,
           sunCsm:
             f.unifiedShadows !== null &&
             f.unifiedShadowSun?.active === true &&
