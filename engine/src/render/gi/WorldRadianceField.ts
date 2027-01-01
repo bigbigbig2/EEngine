@@ -294,6 +294,7 @@ export class WorldRadianceField {
   private readonly emissiveBuf: GPUBuffer;
   private readonly directBuf: GPUBuffer;
   private readonly totalBuf: GPUBuffer;
+  private readonly previousTotalBuf: GPUBuffer;
   private readonly activeVoxelsBuf: GPUBuffer;
   private readonly activeArgsBuf: GPUBuffer;
   private readonly linearSampler: GPUSampler;
@@ -346,6 +347,7 @@ export class WorldRadianceField {
     this.emissiveBuf = alloc("WRF/emissive", WRF_TOTAL_VOXELS * 4, rw);
     this.directBuf = alloc("WRF/direct", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
     this.totalBuf = alloc("WRF/total", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.previousTotalBuf = alloc("WRF/previous sweep / shift scratch", this.totalBuf.size, rw);
     this.activeVoxelsBuf = alloc("WRF/activeFaces", (WRF_MAX_ACTIVE_FACES + 1) * 4, rw);
     this.activeArgsBuf = alloc(
       "WRF/activeArgs",
@@ -461,7 +463,7 @@ export class WorldRadianceField {
     return (
       WRF_PARAMS_BYTES +
       WRF_OCC_ARENA_WORDS * 4 +
-      WRF_TOTAL_VOXELS * WRF_FACES * 4 * 3 +
+      WRF_TOTAL_VOXELS * WRF_FACES * 4 * 4 +
       WRF_TOTAL_VOXELS * 4 +
       (WRF_MAX_ACTIVE_FACES + 1) * 4 +
       32
@@ -591,6 +593,15 @@ export class WorldRadianceField {
       return false;
     }
 
+    const invalidate = () => {
+      if (this.stopped) return;
+      this.voxelizedOnce = false;
+      this.bootstrapped = false;
+      this.hadSunCsm = false;
+      this.dirtySweeps = 32;
+    };
+    command.observeSubmission({ submitted: fence => { void fence.catch(invalidate); }, aborted: invalidate, failed: invalidate });
+
     // 1. Determine which cascades need voxelization.
     // Cascade 0 (0.25 m, +-8 m) stays camera-centered (0 revoxelize on any 360 deg rotation).
     // Cascade 1 (0.75 m, 48x24x48 m) shifts forward +12 m along horizontal view direction on a coarse
@@ -639,7 +650,7 @@ export class WorldRadianceField {
         const dy = hasPrev ? ny - prev[1] : 0;
         const dz = hasPrev ? nz - prev[2] : 0;
         this.cascadeOriginVoxel[c] = [nx, ny, nz];
-        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap, dx, dy, dz });
+        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !(c === 0 && input.revoxelizeNearOnly), dx, dy, dz });
       }
     }
 
@@ -652,7 +663,7 @@ export class WorldRadianceField {
     const needRevoxelize = dirtyCascades.length > 0;
     const coldBootstrap = !this.bootstrapped || input.forceBootstrap || (!this.voxelizedOnce && needRevoxelize);
     const doBootstrap = coldBootstrap || sunCsmBecameReady;
-    const fullDirectBounce = doBootstrap || needRevoxelize;
+    const fullDirectBounce = doBootstrap || needRevoxelize || input.hasSceneChange === true;
 
     // 2. Voxelize dirty cascade(s) using coherent 6-axis Core8 triangle rays.
     if (needRevoxelize) {
@@ -677,6 +688,7 @@ export class WorldRadianceField {
       const voxG1Layout = useWpo ? this.voxelizeWpo!.g1 : this.shared.voxelizeG1;
       const voxG1 = query.encodeInlineCore8ShadowGroup(command, voxG1Layout, { smoothNormals: false });
       if (voxG1 === null) {
+        invalidate();
         return false;
       }
       const voxG0 = this.bindGroups.create(this.device, {
@@ -689,22 +701,17 @@ export class WorldRadianceField {
         ],
       });
       const cFaceBytes = WRF_CASCADE_VOXELS * WRF_FACES * 4;
-      const shiftTotalG0 = this.bindGroups.create(this.device, {
-        layout: this.shared.shiftCascadeG0,
+      // One scratch is shared by clipmap shifts and immutable bounce snapshots.
+      // Direct light is physical data, not disposable scratch.
+      const shiftGroup = (buffer: GPUBuffer) => this.bindGroups.create(this.device, {
+        layout: this.shared!.shiftCascadeG0,
         entries: [
           { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: this.totalBuf } },
-          { binding: 2, resource: { buffer: this.directBuf } },
+          { binding: 1, resource: { buffer } },
+          { binding: 2, resource: { buffer: this.previousTotalBuf } },
         ],
       });
-      const shiftAlbG0 = this.bindGroups.create(this.device, {
-        layout: this.shared.shiftCascadeG0,
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: this.albedoBuf } },
-          { binding: 2, resource: { buffer: this.directBuf } },
-        ],
-      });
+      const shiftBuffers = [this.totalBuf, this.directBuf, this.albedoBuf];
       for (const dirty of dirtyCascades) {
         const { c, canShift, dx, dy, dz } = dirty;
         const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
@@ -712,25 +719,18 @@ export class WorldRadianceField {
         const emBytes = occBytes;
         const cFaceOff = c * cFaceBytes;
         if (canShift && (dx !== 0 || dy !== 0 || dz !== 0)) {
-          // Shift overlapping world voxels in both totalRadiance & textured albedo using directBuf scratch!
+          // Preserve all three fields at the same world-space addresses.
           this.writeParams(command, input, 1.0, 0, c, true, [c, dx, dy, dz]);
-          const shiftPass1 = beginNativeComputePass(command, 316, { label: `WRF/shift total c${c}` });
-          shiftPass1.setPipeline(this.shared.shiftCascade);
-          shiftPass1.setBindGroup(0, shiftTotalG0);
-          shiftPass1.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
-          shiftPass1.end();
-          command.copyBufferToBuffer(this.directBuf, cFaceOff, this.totalBuf, cFaceOff, cFaceBytes);
-
-          const shiftPass2 = beginNativeComputePass(command, 316, { label: `WRF/shift albedo c${c}` });
-          shiftPass2.setPipeline(this.shared.shiftCascade);
-          shiftPass2.setBindGroup(0, shiftAlbG0);
-          shiftPass2.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
-          shiftPass2.end();
-          command.copyBufferToBuffer(this.directBuf, cFaceOff, this.albedoBuf, cFaceOff, cFaceBytes);
-          command.clearBuffer(this.directBuf, cFaceOff, cFaceBytes);
+          for (const buffer of shiftBuffers) {
+            const shift = beginNativeComputePass(command, 316, { label: `WRF/shift ${buffer.label} c${c}` });
+            shift.setPipeline(this.shared.shiftCascade);
+            shift.setBindGroup(0, shiftGroup(buffer));
+            shift.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
+            shift.end();
+            command.copyBufferToBuffer(this.previousTotalBuf, cFaceOff, buffer, cFaceOff, cFaceBytes);
+          }
         } else if (!canShift) {
-          command.clearBuffer(this.albedoBuf, cFaceOff, cFaceBytes);
-          command.clearBuffer(this.totalBuf, cFaceOff, cFaceBytes);
+          for (const buffer of shiftBuffers) command.clearBuffer(buffer, cFaceOff, cFaceBytes);
         }
         command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
         command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
@@ -878,6 +878,7 @@ export class WorldRadianceField {
         { binding: 3, resource: { buffer: this.emissiveBuf } },
         { binding: 4, resource: { buffer: this.activeVoxelsBuf } },
         { binding: 5, resource: { buffer: this.directBuf } },
+        { binding: 6, resource: { buffer: this.totalBuf } },
       ],
     });
     const dirG1 = this.bindGroups.create(this.device, {
@@ -904,7 +905,7 @@ export class WorldRadianceField {
       command.copyBufferToBuffer(this.directBuf, 0, this.totalBuf, 0, this.directBuf.size);
     }
 
-    // 5. Single-Buffer In-Place Gauss-Seidel Multi-Bounce propagation (quarter-slice steady -> -75% WGs!).
+    // 5. Each sweep samples only the completed previous field.
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
     const envEntries: GPUBindGroupEntry[] =
       envMode === "atlas"
@@ -938,15 +939,16 @@ export class WorldRadianceField {
         { binding: 3, resource: { buffer: this.activeVoxelsBuf } },
         { binding: 4, resource: { buffer: this.directBuf } },
         { binding: 5, resource: { buffer: this.totalBuf } },
+        { binding: 6, resource: { buffer: this.previousTotalBuf } },
       ],
     });
 
-    // 12 Gauss-Seidel sweeps on one-time cold bootstrap converge enclosed high-albedo multi-chamber
-    // interiors (e.g. Atrium light-well + hall) to >98% infinite-bounce equilibrium on Frame 0!
+    // Fixed bootstrap budget is not a guarantee of convergence.
     const sweeps = coldBootstrap ? 12 : doBootstrap ? 8 : needRevoxelize ? 2 : 1;
     for (let sweep = 0; sweep < sweeps; sweep++) {
       const alpha = doBootstrap ? 1.0 : 0.30;
       this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
+      command.copyBufferToBuffer(this.totalBuf, 0, this.previousTotalBuf, 0, this.totalBuf.size);
       const pass = beginNativeComputePass(command, 318, { label: `WRF/propagate bounce ${sweep}` });
       pass.setPipeline(propEntry.pipeline);
       pass.setBindGroup(0, propG0);
@@ -971,6 +973,7 @@ export class WorldRadianceField {
     this.emissiveBuf.destroy();
     this.directBuf.destroy();
     this.totalBuf.destroy();
+    this.previousTotalBuf.destroy();
     this.activeVoxelsBuf.destroy();
     this.activeArgsBuf.destroy();
     this.dummyEnvTex.destroy();

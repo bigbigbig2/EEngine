@@ -1,6 +1,14 @@
 // Registry of real-GPU oracles.
 const entries = [
   Object.freeze({
+    name: "wrf-production-state",
+    file: "engine/tests/oracle/wrf-production-state-gpu.mjs",
+    entry: "runWrfProductionStateGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
+    timeoutMs: 120000,
+    description: "Current WRF producer/consumer full capacity and sliced coverage, finite long traversal, complete light-grid tails and direct-change history rebase (not image acceptance)."
+  }),
+  Object.freeze({
     "name": "breakthrough-sah",
     "file": "engine/tests/oracle/breakthrough-sah-gpu.mjs",
     "entry": "runBreakthroughSahGpu",

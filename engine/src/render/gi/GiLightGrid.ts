@@ -6,7 +6,19 @@ import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { PointLight } from "../../light/PointLight.js";
 import type { RectAreaLight } from "../../light/RectAreaLight.js";
 import type { SpotLight } from "../../light/SpotLight.js";
-import { GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_SLOTS } from "../../shaders/gi/gi_world_sdf.js";
+import {
+  GI_LIGHT_GRID_DIM, GI_LIGHT_GRID_SLOTS, GI_LIGHT_GRID_COARSE_SPAN, GI_LIGHT_GRID_K_LIGHT,
+  GI_LIGHT_GRID_GLOBAL_MAX, GI_LIGHT_GRID_INITIAL_TAIL_WORDS, GI_LIGHT_GRID_RECORD_WORDS,
+  GI_LIGHT_GRID_RECORD_BYTES, GI_LIGHT_GRID_GLOBAL_OFFSET, GI_LIGHT_GRID_COUNTS_OFFSET,
+  GI_LIGHT_GRID_INDICES_OFFSET, GI_LIGHT_GRID_TAIL_META_OFFSET, GI_LIGHT_GRID_TAIL_POOL_OFFSET,
+  GI_LIGHT_GRID_DATA_WORDS,
+} from "../../gpu/GiLightGridAbi.js";
+export {
+  GI_LIGHT_GRID_COARSE_SPAN, GI_LIGHT_GRID_K_LIGHT, GI_LIGHT_GRID_GLOBAL_MAX,
+  GI_LIGHT_GRID_INITIAL_TAIL_WORDS, GI_LIGHT_GRID_RECORD_WORDS, GI_LIGHT_GRID_RECORD_BYTES,
+  GI_LIGHT_GRID_GLOBAL_OFFSET, GI_LIGHT_GRID_COUNTS_OFFSET, GI_LIGHT_GRID_INDICES_OFFSET,
+  GI_LIGHT_GRID_TAIL_META_OFFSET, GI_LIGHT_GRID_TAIL_POOL_OFFSET, GI_LIGHT_GRID_DATA_WORDS,
+} from "../../gpu/GiLightGridAbi.js";
 import {
   GI_CACHE_INFLUENCE_RADIUS_M,
   GI_DIRTY_BOX_KIND_LOCAL_LIGHT,
@@ -24,7 +36,7 @@ function giWorldSdfPageCoord(
   worldPosition: readonly [number, number, number],
   _level: number
 ): GiWorldSdfPageCoord {
-  const span = Math.fround(0.5 * 7);
+  const span = GI_LIGHT_GRID_COARSE_SPAN;
   return [
     Math.floor(worldPosition[0] / span),
     Math.floor(worldPosition[1] / span),
@@ -37,23 +49,13 @@ function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): number {
   return (wrap(coord[2]) * dim + wrap(coord[1])) * dim + wrap(coord[0]);
 }
 
-/** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.5 m = 3.5 m). */
-export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.5 * 7);
-/** Top-K acceleration tier capacity per coarse page (design §6.4.2, Card B B3). */
-export const GI_LIGHT_GRID_K_LIGHT = 32;
-/** Top-K acceleration tier capacity for infinite-range + non-sun directional lights in the global list. */
-export const GI_LIGHT_GRID_GLOBAL_MAX = 64;
-/** Initial resident light-record capacity (grows dynamically without truncation when active lights > 1024). */
+/** Initial resident light-record capacity (grows without truncating active lights). */
 export const GI_LIGHT_GRID_MAX_LIGHTS = 1024;
-/** Initial overflow tail-pool word capacity appended to `gi_light_grid_data` (grows dynamically when exceeded). */
-export const GI_LIGHT_GRID_INITIAL_TAIL_WORDS = 4096;
 /** RIS candidate draws per updated cell (design §6.4.2). */
 export const GI_LIGHT_GRID_RIS_CANDIDATES = 4;
 
 // Keep the existing 64-byte record; nonzero profiles alone occupy a compact
 // sparse suffix of the same owner gridData, addressed by the exact type tag.
-export const GI_LIGHT_GRID_RECORD_WORDS = 16;
-export const GI_LIGHT_GRID_RECORD_BYTES = GI_LIGHT_GRID_RECORD_WORDS * 4;
 export const GI_LIGHT_TYPE_POINT = 0;
 export const GI_LIGHT_TYPE_SPOT = 1;
 export const GI_LIGHT_TYPE_DIRECTIONAL = 2;
@@ -182,13 +184,13 @@ function giLightCellDirectionalSupport(l:GiLightCpuRecord,x:number,y:number,z:nu
 
 /**
  * Pure CPU coarse-page light binning with lossless overflow tail pool (Card B B3, no GPU, unit-testable).
- * Aligns 1:1 with GiWorldSdf's 23^3 toroidal coarse page table (`GI_WORLD_SDF_TABLE_DIM`).
+ * Aligns 1:1 with GiWorldSdf's 23^3 toroidal coarse page table (`GI_LIGHT_GRID_DIM`).
  * Every active light (>32 per page, >64 global, >1024 total) remains reachable with strictly positive probability.
  */
 export function giBuildLightGridCpu(
   lights: readonly GiLightCpuRecord[],
   coarseOrigin: GiWorldSdfPageCoord,
-  dim = GI_WORLD_SDF_TABLE_DIM,
+  dim = GI_LIGHT_GRID_DIM,
   kLight = GI_LIGHT_GRID_K_LIGHT,
   globalMax = GI_LIGHT_GRID_GLOBAL_MAX,
   materials:readonly GiAuthoredMaterialSource[]=EMPTY_AUTHORED_SOURCES
@@ -647,13 +649,6 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
   return out;
 }
 
-export const GI_LIGHT_GRID_GLOBAL_OFFSET = 0;
-export const GI_LIGHT_GRID_COUNTS_OFFSET = GI_LIGHT_GRID_GLOBAL_MAX;
-export const GI_LIGHT_GRID_INDICES_OFFSET = GI_LIGHT_GRID_GLOBAL_MAX + GI_WORLD_SDF_TABLE_SLOTS;
-export const GI_LIGHT_GRID_TAIL_META_OFFSET =
-  GI_LIGHT_GRID_INDICES_OFFSET + GI_WORLD_SDF_TABLE_SLOTS * GI_LIGHT_GRID_K_LIGHT;
-export const GI_LIGHT_GRID_TAIL_POOL_OFFSET = GI_LIGHT_GRID_TAIL_META_OFFSET + GI_WORLD_SDF_TABLE_SLOTS * 2;
-export const GI_LIGHT_GRID_DATA_WORDS = GI_LIGHT_GRID_TAIL_POOL_OFFSET + GI_LIGHT_GRID_INITIAL_TAIL_WORDS;
 
 export interface GiLightGridResources {
   /** Exact revision actually synchronized into these GPU source records. */
@@ -722,7 +717,7 @@ export class GiLightGrid {
     device.queue.writeBuffer(
       this.uniform,
       0,
-      new Uint32Array([0, 0, 0, 0, 0, 0, GI_LIGHT_GRID_K_LIGHT, GI_WORLD_SDF_TABLE_DIM])
+      new Uint32Array([0, 0, 0, 0, 0, 0, GI_LIGHT_GRID_K_LIGHT, GI_LIGHT_GRID_DIM])
     );
   }
 
@@ -832,7 +827,7 @@ export class GiLightGrid {
 
     const prevLightCount = this.lightCount;
     const prevTailWords = this.tailPoolWords;
-    const built = giBuildLightGridCpu(nextSnapshot,origin,GI_WORLD_SDF_TABLE_DIM,GI_LIGHT_GRID_K_LIGHT,GI_LIGHT_GRID_GLOBAL_MAX,materialSources);
+    const built = giBuildLightGridCpu(nextSnapshot,origin,GI_LIGHT_GRID_DIM,GI_LIGHT_GRID_K_LIGHT,GI_LIGHT_GRID_GLOBAL_MAX,materialSources);
     this.lightCount = built.lightCount;
     this.globalCount = built.globalCount;
     this.globalTailCount = built.globalTailCount;
@@ -877,7 +872,7 @@ export class GiLightGrid {
     u32[4] = built.lightCount;
     u32[5] = built.globalCount;
     u32[6] = GI_LIGHT_GRID_K_LIGHT;
-    u32[7] = GI_WORLD_SDF_TABLE_DIM;
+    u32[7] = GI_LIGHT_GRID_DIM;
 
     this.device.queue.writeBuffer(this.uniform, 0, uBuf);
     if (built.lightCount > 0) {

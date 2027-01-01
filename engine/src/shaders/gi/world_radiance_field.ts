@@ -1,4 +1,8 @@
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import {
+  GI_LIGHT_GRID_COARSE_SPAN, GI_LIGHT_GRID_COUNTS_OFFSET,
+  GI_LIGHT_GRID_INDICES_OFFSET, GI_LIGHT_GRID_TAIL_META_OFFSET, GI_LIGHT_GRID_TAIL_POOL_OFFSET,
+} from "../../gpu/GiLightGridAbi.js";
 import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
@@ -11,14 +15,14 @@ import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_
  *
  * Replaces the deadlocking SHaRC hash cache and multi-cascade software CWBVH-8 GI tracing
  * with a single world-space 3-cascade toroidal clipmap of 6-directional surface voxels:
- *   - Cascade 0: 64 x 32 x 64 @ 0.20 m/voxel (12.8 x 6.4 x 12.8 m near field)
- *   - Cascade 1: 64 x 32 x 64 @ 0.60 m/voxel (38.4 x 19.2 x 38.4 m mid field)
- *   - Cascade 2: 64 x 32 x 64 @ 1.80 m/voxel (115.2 x 57.6 x 115.2 m far field)
+ *   - Cascade 0: 64 x 32 x 64 @ 0.25 m/voxel (16 x 8 x 16 m near field)
+ *   - Cascade 1: 64 x 32 x 64 @ 0.75 m/voxel (48 x 24 x 48 m mid field)
+ *   - Cascade 2: 64 x 32 x 64 @ 2.25 m/voxel (144 x 72 x 144 m far field)
  *
- * Each occupied voxel stores 6 directional faces (+X, -X, +Y, -Y, +Z, -Z) so thin walls
- * never bleed exterior sunlight to interior rooms. Direct sun + local lighting is injected
+ * Each occupied voxel stores 6 directional faces (+X, -X, +Y, -Y, +Z, -Z) to distinguish facing sides.
+ * Voxel discretization and unresolved directional support still require validation. Direct sun + local lighting is injected
  * immediately on Frame 0 (zero PENDING deadlock), followed by 2-level occupancy-mip DDA
- * multi-bounce propagation (3 sweeps on F0 -> instant 3-bounce GI).
+ * iterative multi-bounce propagation; convergence needs separate evidence.
  */
 
 export const WRF_CASCADES = 3;
@@ -46,7 +50,12 @@ export const WRF_OCC_COARSE_OFFSET = WRF_TOTAL_VOXELS + WRF_TOTAL_MASK;
 export const WRF_OCC_ARENA_WORDS = WRF_OCC_COARSE_OFFSET + WRF_TOTAL_COARSE_WORDS; // 405,552 words = 1.62 MB (49.3 KiB DDA working set!)
 
 export const WRF_FACES = 6;
+/** Fast compact-list capacity, not a limit on represented faces. */
 export const WRF_MAX_ACTIVE_FACES = 262144;
+export const WRF_TOTAL_FACES = WRF_TOTAL_VOXELS * WRF_FACES;
+export const WRF_ACTIVE_DENSE_FLAG = 0x80000000;
+/** A monotonic ray crosses at most dimX+dimY+dimZ planes per cascade, plus cascade transitions. */
+export const WRF_DDA_MAX_STEPS = WRF_CASCADES * (WRF_DIM_X + WRF_DIM_Y + WRF_DIM_Z + 2);
 export const WRF_VOXEL_SIZES: readonly [number, number, number] = [0.25, 0.75, 2.25];
 export const WRF_PARAMS_BYTES = 160; // 10 x vec4
 
@@ -171,8 +180,7 @@ fn wrf_cosine_dir(n: vec3f, xi: vec2f) -> vec3f {
  * Minimal surface radiance lookup helpers (no DDA loop) for shaders that only perform point
  * queries into `WorldRadianceField` (e.g. `Refl/TraceCwbvh8` exact mirror shading).
  */
-export function wrfSurfaceLookupHelpersWgsl(occBuf: string, radBuf: string): string {
-  return /* wgsl */ `
+const WRF_CASCADE_INFO_WGSL = /* wgsl */ `
 fn wrf_cascade_info(c: u32) -> vec4f {
   if (c == 0u) {
     return wrf_params.cascade0;
@@ -183,68 +191,18 @@ fn wrf_cascade_info(c: u32) -> vec4f {
   return wrf_params.cascade2;
 }
 
-fn wrf_is_solid_fast(c: u32, vx: u32, vy: u32, vz: u32) -> bool {
-  let mw = ${occBuf}[wrf_mask_word(c, vx >> 2u, vy >> 1u, vz >> 2u)];
-  return (mw & (1u << wrf_mask_bit(vx, vy, vz))) != 0u;
-}
-
-fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
-  let fx = select(1u, 0u, outDir.x >= 0.0);
-  let fy = select(3u, 2u, outDir.y >= 0.0);
-  let fz = select(5u, 4u, outDir.z >= 0.0);
-  let wRaw = outDir * outDir;
-  let base = vIdx * 6u;
-  var sum = vec3f(0.0);
-  var wSum = 0.0;
-  if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fx]) * wRaw.x;
-    wSum += wRaw.x;
-  }
-  if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fy]) * wRaw.y;
-    wSum += wRaw.y;
-  }
-  if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${radBuf}[base + fz]) * wRaw.z;
-    wSum += wRaw.z;
-  }
-  if (wSum > 1.0e-5) {
-    return sum / wSum;
-  }
-  var anySum = vec3f(0.0);
-  var anyCount = 0.0;
-  for (var f = 0u; f < 6u; f++) {
-    if ((occ & (1u << f)) != 0u) {
-      anySum += wrf_unpack_rgb9e5(${radBuf}[base + f]);
-      anyCount += 1.0;
-    }
-  }
-  return select(vec3f(0.0), anySum / max(anyCount, 1.0), anyCount > 0.0);
-}
 `;
-}
 
-/**
- * Generates read-only hierarchical 3-cascade DDA functions bound to `occBuf` and optional `radBuf`.
- * Keeps the shader modular so `wrfInjectDirect` (shadow-only), `wrfPropagateBounce`, and `ScreenProbeGi`
- * share the exact same watertight traversal math.
- */
-export function wrfDdaHelpersWgsl(
-  occBuf: string,
-  radBuf: string | null,
-  radIsAtomic = false
-): string {
+function wrfFaceSampleHelpersWgsl(occBuf: string, radBuf: string, radIsAtomic = false): string {
   const loadRad = (idxExpr: string): string =>
     radIsAtomic ? `atomicLoad(&${radBuf}[${idxExpr}])` : `${radBuf}[${idxExpr}]`;
-  const sampleFaceFn = radBuf !== null
-    ? /* wgsl */ `
+  return /* wgsl */ `
 fn wrf_is_solid_fast(c: u32, vx: u32, vy: u32, vz: u32) -> bool {
   let mw = ${occBuf}[wrf_mask_word(c, vx >> 2u, vy >> 1u, vz >> 2u)];
   return (mw & (1u << wrf_mask_bit(vx, vy, vz))) != 0u;
 }
 
 fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
-  // Sample the 3 cardinal faces aligned with outDir (opposing incoming rayDir).
   let fx = select(1u, 0u, outDir.x >= 0.0);
   let fy = select(3u, 2u, outDir.y >= 0.0);
   let fz = select(5u, 4u, outDir.z >= 0.0);
@@ -267,7 +225,6 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   if (wSum > 1.0e-5) {
     return sum / wSum;
   }
-  // Grazing corner fallback: average any present face on this voxel rather than returning black.
   var anySum = vec3f(0.0);
   var anyCount = 0.0;
   for (var f = 0u; f < 6u; f++) {
@@ -278,7 +235,25 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   }
   return select(vec3f(0.0), anySum / max(anyCount, 1.0), anyCount > 0.0);
 }
+`;
+}
 
+export function wrfSurfaceLookupHelpersWgsl(occBuf: string, radBuf: string): string {
+  return WRF_CASCADE_INFO_WGSL + wrfFaceSampleHelpersWgsl(occBuf, radBuf);
+}
+
+/**
+ * Generates read-only hierarchical 3-cascade DDA functions bound to `occBuf` and optional `radBuf`.
+ * Keeps the shader modular so `wrfInjectDirect` (shadow-only), `wrfPropagateBounce`, and `ScreenProbeGi`
+ * share the exact same watertight traversal math.
+ */
+export function wrfDdaHelpersWgsl(
+  occBuf: string,
+  radBuf: string | null,
+  radIsAtomic = false
+): string {
+  const sampleFaceFn = radBuf !== null
+    ? wrfFaceSampleHelpersWgsl(occBuf, radBuf, radIsAtomic) + /* wgsl */ `
 fn wrf_voxel_size_at(worldPos: vec3f) -> f32 {
   let dimF = vec3f(f32(WRF_DIM_X), f32(WRF_DIM_Y), f32(WRF_DIM_Z));
   for (var c = 0u; c < WRF_CASCADES; c++) {
@@ -363,15 +338,7 @@ fn wrf_lookup_surface_radiance(worldPos: vec3f, normal: vec3f) -> vec4f {
     : "";
 
   return /* wgsl */ `
-fn wrf_cascade_info(c: u32) -> vec4f {
-  if (c == 0u) {
-    return wrf_params.cascade0;
-  }
-  if (c == 1u) {
-    return wrf_params.cascade1;
-  }
-  return wrf_params.cascade2;
-}
+${WRF_CASCADE_INFO_WGSL}
 ${sampleFaceFn}
 
 struct WrfDdaHit {
@@ -414,14 +381,13 @@ fn wrf_trace_dda(
   var t = max(tMin, 0.0);
   var c = startCascade;
   var skippedSelf = !skipStartVoxel;
-  // Hoist cascade transform (origin, s, invS, baseLocal, dirLocal) out of the 24-step inner loop:
-  // eliminates 24x uniform switch + 24x FP32 div + 24x origin subtract per ray across GI/WRF/Refl!
+  // Hoist cascade transform out of the bounded, monotonic grid traversal.
   var curC = 0xffffffffu;
   var s = 0.25;
   var baseLocal = vec3f(0.0);
   var dirLocal = vec3f(0.0);
   // L1/L2-resident 2-level bitmask DDA (192 B coarse 8x4x8 + 49.15 KiB exact 4x2x4 1-bit mask -> 0 mip0 loads on empty/shadow!).
-  for (var iter = 0u; iter < 24u; iter++) {
+  for (var iter = 0u; iter < ${WRF_DDA_MAX_STEPS}u; iter++) {
     if (t >= tMax || c >= WRF_CASCADES) {
       break;
     }
@@ -498,15 +464,7 @@ ${giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 16, false, withWpo, false, false, 1
 @group(0) @binding(2) var<storage, read_write> wrf_albedo: array<u32>;
 @group(0) @binding(3) var<storage, read_write> wrf_emissive: array<u32>;
 
-fn wrf_cascade_info(c: u32) -> vec4f {
-  if (c == 0u) {
-    return wrf_params.cascade0;
-  }
-  if (c == 1u) {
-    return wrf_params.cascade1;
-  }
-  return wrf_params.cascade2;
-}
+${WRF_CASCADE_INFO_WGSL}
 
 fn wrf_stamp_hit(c: u32, pHit: vec3f, nOut: vec3f, albedo: vec3f, roughness: f32, emissive: vec3f) {
   let info = wrf_cascade_info(c);
@@ -833,15 +791,16 @@ fn wrf_compact_active(@builtin(global_invocation_id) gid: vec3u) {
 @compute @workgroup_size(1)
 fn wrf_finalize_active_args() {
   let rawCount = atomicLoad(&wrf_active_args[3u]);
-  let clamped = min(rawCount, ${WRF_MAX_ACTIVE_FACES}u);
-  atomicStore(&wrf_active_args[3u], clamped);
-  wrf_active[0u] = clamped;
-  // Offset 0: full active-face dispatch (bootstrap / revoxelize).
-  atomicStore(&wrf_active_args[0u], (clamped + 63u) >> 6u);
+  let dense = rawCount > ${WRF_MAX_ACTIVE_FACES}u;
+  let count = select(rawCount, ${WRF_TOTAL_FACES}u, dense);
+  // Preserve demand in args[3]. Capacity only selects a traversal representation.
+  wrf_active[0u] = count | select(0u, ${WRF_ACTIVE_DENSE_FLAG}u, dense);
+  // Overflow walks every represented face, culling empty slots before heavy work.
+  atomicStore(&wrf_active_args[0u], (count + 63u) >> 6u);
   atomicStore(&wrf_active_args[1u], 1u);
   atomicStore(&wrf_active_args[2u], 1u);
   // Offset 16 B (words 4..6): 100%-SIMD quarter-slice active-face dispatch for steady frames!
-  let qCount = (clamped + 3u) >> 2u;
+  let qCount = (count + 3u) >> 2u;
   atomicStore(&wrf_active_args[4u], (qCount + 63u) >> 6u);
   atomicStore(&wrf_active_args[5u], 1u);
   atomicStore(&wrf_active_args[6u], 1u);
@@ -849,6 +808,24 @@ fn wrf_finalize_active_args() {
 }
 `;
 }
+
+export const WRF_ACTIVE_FACE_WGSL = /* wgsl */ `
+fn wrf_active_face(work: u32) -> u32 {
+  let header = wrf_active[0u];
+  let count = header & 0x7fffffffu;
+  let idx = select((work << 2u) | (wrf_params.ctrl.x & 3u), work, wrf_params.extra.w != 0u);
+  if (idx >= count) {
+    return 0xffffffffu;
+  }
+  if ((header & ${WRF_ACTIVE_DENSE_FLAG}u) != 0u) {
+    let voxel = idx / 6u;
+    let face = idx % 6u;
+    let need = WRF_SOLID_BIT | (1u << face);
+    return select(0xffffffffu, (voxel << 3u) | face, (wrf_occ[voxel] & need) == need);
+  }
+  return wrf_active[idx + 1u];
+}
+`;
 
 /**
  * Pass W2 (Optional lightweight live G-Buffer albedo refinement, <= 0.06 ms):
@@ -870,15 +847,7 @@ ${PACKED_CAMERA_TYPE.wgsl_declaration}
 @group(0) @binding(5) var<storage, read> wrf_occ: array<u32>;
 @group(0) @binding(6) var<storage, read_write> wrf_albedo: array<u32>;
 
-fn wrf_cascade_info(c: u32) -> vec4f {
-  if (c == 0u) {
-    return wrf_params.cascade0;
-  }
-  if (c == 1u) {
-    return wrf_params.cascade1;
-  }
-  return wrf_params.cascade2;
-}
+${WRF_CASCADE_INFO_WGSL}
 
 @compute @workgroup_size(8, 8)
 fn wrf_inject_gbuf(@builtin(global_invocation_id) gid: vec3u) {
@@ -963,6 +932,7 @@ struct WrfLightRecord {
 @group(0) @binding(3) var<storage, read> wrf_emissive: array<u32>;
 @group(0) @binding(4) var<storage, read> wrf_active: array<u32>;
 @group(0) @binding(5) var<storage, read_write> wrf_direct: array<u32>;
+@group(0) @binding(6) var<storage, read_write> wrf_total: array<u32>;
 
 @group(1) @binding(0) var<uniform> wrf_light_uniform: WrfLightGridUniform;
 @group(1) @binding(1) var<storage, read> wrf_lights: array<WrfLightRecord>;
@@ -972,6 +942,7 @@ struct WrfLightRecord {
 @group(1) @binding(5) var wrf_sun_compare_sampler: sampler_comparison;
 
 ${wrfDdaHelpersWgsl("wrf_occ", null)}
+${WRF_ACTIVE_FACE_WGSL}
 
 fn wrf_csm_texel_world(c: u32) -> f32 {
   let v = wrf_sun_csm.cascade_texel_world;
@@ -1155,19 +1126,10 @@ fn wrf_eval_local_light_irr(
 
 @compute @workgroup_size(64)
 fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
-  let activeCount = wrf_active[0u];
-  // 1 thread = 1 active (vIdx, face) pair: eliminates 6x intra-warp face-count divergence!
-  // Steady state (extra.w == 0): 100%-SIMD balanced stride-4 quarter-slice across all cascades.
-  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, wrf_params.extra.w != 0u);
-  if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
-    return;
-  }
-  let packedFace = wrf_active[idx + 1u];
+  let packedFace = wrf_active_face(gid.x);
+  if (packedFace == 0xffffffffu) { return; }
   let vIdx = packedFace >> 3u;
   let f = packedFace & 7u;
-  if (f >= 6u) {
-    return;
-  }
 
   let c = vIdx / WRF_CASCADE_VOXELS;
   let rem = vIdx - c * WRF_CASCADE_VOXELS;
@@ -1182,34 +1144,39 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
   let hasSun = wrf_params.sunDirection.w > 0.5;
   let sunDir = wrf_params.sunDirection.xyz;
   let sunIrr = wrf_params.sunIrradiance.xyz;
-  let totalLights = min(wrf_light_uniform.counts.x, min(arrayLength(&wrf_lights), 32u));
+  let totalLights = min(wrf_light_uniform.counts.x, arrayLength(&wrf_lights));
+  let faceIdx = vIdx * 6u + f;
+  let fnrm = wrf_face_normal(f);
+  let fpos = center + fnrm * (0.52 * s);
 
-  // Query page + global lights from GiLightGrid if > 16 lights; otherwise iterate all directly.
+  // The grid's primary and overflow lists are disjoint. Query at the actual
+  // face receiver, and use the full light list outside the spatial grid.
   let dim = wrf_light_uniform.counts.w;
-  let slots = dim * dim * dim;
   let kLight = wrf_light_uniform.counts.z;
   let globalCount = wrf_light_uniform.counts.y;
+  let globalTailCount = light_grid_global_tail_count(wrf_light_uniform.origin.w);
   var useGrid = totalLights > 16u && dim > 0u;
   var pageCount = 0u;
   var pageSlot = 0u;
+  var pageTailOffset = 0u;
+  var pageTailCount = 0u;
   if (useGrid) {
     let halfDim = i32(dim / 2u);
-    let cCoord = vec3i(floor(center / 3.5));
+    let cCoord = vec3i(floor(fpos / ${GI_LIGHT_GRID_COARSE_SPAN}));
     let deltaC = cCoord - wrf_light_uniform.origin.xyz;
     if (all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim))) {
       let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
       let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
       let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
       pageSlot = (wz * dim + wy) * dim + wx;
-      pageCount = min(wrf_light_grid_data[64u + pageSlot], kLight);
+      pageCount = wrf_light_grid_data[${GI_LIGHT_GRID_COUNTS_OFFSET}u + pageSlot];
+      pageTailOffset = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_META_OFFSET}u + pageSlot * 2u];
+      pageTailCount = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_META_OFFSET}u + pageSlot * 2u + 1u];
     } else {
       useGrid = false;
     }
   }
 
-  let faceIdx = vIdx * 6u + f;
-  let fnrm = wrf_face_normal(f);
-  let fpos = center + fnrm * (0.52 * s);
   let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
   var irr = vec3f(0.0);
 
@@ -1234,32 +1201,38 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
         irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
       }
     } else {
-      let count = min(pageCount + globalCount, 24u);
-      for (var m = 0u; m < count; m++) {
-        var lIdx = 0u;
-        if (m < pageCount) {
-          lIdx = wrf_light_grid_data[64u + slots + pageSlot * kLight + m];
-        } else {
-          lIdx = wrf_light_grid_data[m - pageCount];
-        }
-        if (lIdx < arrayLength(&wrf_lights)) {
-          irr += wrf_eval_local_light_irr(wrf_lights[lIdx], fpos, fnrm, s, c);
-        }
+      for (var m = 0u; m < pageCount; m++) {
+        let li = wrf_light_grid_data[${GI_LIGHT_GRID_INDICES_OFFSET}u + pageSlot * kLight + m];
+        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
+      }
+      for (var m = 0u; m < globalCount; m++) {
+        let li = wrf_light_grid_data[m];
+        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
+      }
+      for (var m = 0u; m < pageTailCount; m++) {
+        let li = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_POOL_OFFSET}u + pageTailOffset + m];
+        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
+      }
+      for (var m = 0u; m < globalTailCount; m++) {
+        let li = wrf_light_grid_data[${GI_LIGHT_GRID_TAIL_POOL_OFFSET}u + m];
+        irr += wrf_eval_local_light_irr(wrf_lights[li], fpos, fnrm, s, c);
       }
     }
   }
 
   let loDirect = max(emissive + (albedo * WRF_INV_PI) * irr, vec3f(0.0));
+  // Rebase against the OLD direct field before replacing it.
+  let previousIndirect = max(wrf_unpack_rgb9e5(wrf_total[faceIdx]) - wrf_unpack_rgb9e5(wrf_direct[faceIdx]), vec3f(0.0));
   wrf_direct[faceIdx] = wrf_pack_rgb9e5(loDirect);
+  wrf_total[faceIdx] = wrf_pack_rgb9e5(loDirect + previousIndirect);
 }
 `;
 }
 
 /**
- * Pass W4: Single-Buffer In-Place Gauss-Seidel Multi-Bounce Radiance Propagation.
- * Saves 9.44 MB VRAM (single `wrf_total`), dispatches ONLY the 1/4 active-face slice on steady
- * frames (-75% workgroups, 0 wasted copy workgroups), traces 4 stratified cosine-hemisphere
- * bitmask DDA rays steady (8 on bootstrap/revoxelize), and samples the baked sky atlas in 1 HW tap!
+ * Pass W4: immutable previous-sweep snapshot, one writer per destination face.
+ * Cross-workgroup in-place sampling has no defined global Gauss-Seidel order.
+ * Quarter-slice updates preserve destination faces not selected for this sweep.
  */
 export function wrfPropagateBounceWgsl(mode: "atlas" | "phys-fallback" | boolean): string {
   const envWgsl =
@@ -1276,24 +1249,17 @@ ${envWgsl}
 @group(0) @binding(3) var<storage, read> wrf_active: array<u32>;
 @group(0) @binding(4) var<storage, read> wrf_direct: array<u32>;
 @group(0) @binding(5) var<storage, read_write> wrf_total: array<u32>;
+@group(0) @binding(6) var<storage, read> wrf_previous_total: array<u32>;
 
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total", false)}
+${wrfDdaHelpersWgsl("wrf_occ", "wrf_previous_total")}
+${WRF_ACTIVE_FACE_WGSL}
 
 @compute @workgroup_size(64)
 fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
-  let activeCount = wrf_active[0u];
-  let fullQuality = wrf_params.extra.w != 0u;
-  // Quarter-slice dispatch on steady frames (offset 16 in activeArgsBuf -> -75% workgroups, 100% SIMD!).
-  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, fullQuality);
-  if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
-    return;
-  }
-  let packedFace = wrf_active[idx + 1u];
+  let packedFace = wrf_active_face(gid.x);
+  if (packedFace == 0xffffffffu) { return; }
   let vIdx = packedFace >> 3u;
   let f = packedFace & 7u;
-  if (f >= 6u) {
-    return;
-  }
   let faceIdx = vIdx * 6u + f;
 
   let c = vIdx / WRF_CASCADE_VOXELS;
@@ -1312,7 +1278,7 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let fpos = center + fnrm * (0.55 * s);
   let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
   let loDirect = wrf_unpack_rgb9e5(wrf_direct[faceIdx]);
-  let rawPrevTotal = wrf_total[faceIdx];
+  let rawPrevTotal = wrf_previous_total[faceIdx];
   let prevTotal = wrf_unpack_rgb9e5(rawPrevTotal);
   let prevInd = max(prevTotal - loDirect, vec3f(0.0));
   let effAlpha = select(alpha, 1.0, rawPrevTotal == 0u);
