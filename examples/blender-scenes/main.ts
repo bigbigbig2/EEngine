@@ -1,3 +1,4 @@
+import { registerAuthoredSolarDisc } from "../../engine/src/render/environment/InternalAuthoredSolarDisc.ts";
 import { registerAuthoredEmitterPlacements } from "../../engine/src/light/InternalAuthoredEmitterBinding.ts";
 import {
   FirstPersonControls,
@@ -186,10 +187,15 @@ function orientNodePlusZ(node: Node3D, forward: Vec3, rightHint?: Vec3): void {
 
 /** Reproject a Blender equirectangular HDR (PANO +X forward, +Z up) into EEngine's
  * exact `environment_ibl.ts` octahedral mapping (`oct_decode` in Y-up world space). */
-async function loadBlenderWorldHdr(url: URL, strength: number, signal: AbortSignal): Promise<Texture> {
+async function loadBlenderWorldHdr(url: URL, strength: number, signal: AbortSignal, sha256?: string): Promise<Texture> {
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`World HDR load failed: HTTP ${res.status} (${url.pathname})`);
-  const decoded = decodeRgbe(await res.arrayBuffer());
+  const bytes = await res.arrayBuffer();
+  if (sha256) {
+    const actual = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b=>b.toString(16).padStart(2,"0")).join("");
+    if (actual!==sha256) throw new Error("Stale authored angular sky source");
+  }
+  const decoded = decodeRgbe(bytes);
   const sw = decoded.width;
   const sh = decoded.height;
   const src = decoded.data;
@@ -254,10 +260,11 @@ async function loadBlenderWorldHdr(url: URL, strength: number, signal: AbortSign
 }
 
 async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL): Promise<void> {
-  const { background, envFile, envStrength, direction, direct, sunAngularDiameter, skySunScale } = sourceLighting(info);
+  const { background, envFile, envStrength, envSha256, disk, direction, direct, sunAngularDiameter } = sourceLighting(info);
   const environment = scene.physical_environment;
   if (envFile) {
-    scene.lights.environment = await loadBlenderWorldHdr(new URL(`cooked/${envFile}`, assetBase), envStrength, abort.signal);
+    scene.lights.environment = await loadBlenderWorldHdr(new URL(`cooked/${envFile}`, assetBase), envStrength, abort.signal, envSha256);
+    if (disk) registerAuthoredSolarDisc(scene.lights.environment, disk);
     environment.setSource("authored");
   } else if (background) {
     const sampler = Sampler2D.uint16(4, 16, 16);
@@ -268,8 +275,7 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
     scene.lights.environment = Texture.from(image);
     environment.setSource("authored");
   }
-  const spectrum = environment.sunIrradiance;
-  const irradiance: Vec3 = direct ?? [spectrum[0] * skySunScale, spectrum[1] * skySunScale, spectrum[2] * skySunScale];
+  const irradiance: Vec3 = direct ?? [0, 0, 0];
   environment.setSun(direction ?? environment.sunDirectionWorld, irradiance);
   environment.setSolarEnabled(irradiance.some(channel => channel > 0));
   if (renderer && sunAngularDiameter !== undefined && sunAngularDiameter > 0) {

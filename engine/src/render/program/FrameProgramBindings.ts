@@ -59,12 +59,7 @@ export type SceneFrameBindings = Readonly<{
   aoSampleIndex: number;
   radiometry: GpuRadiometryPass;
   /** Visible authored HDR background controls; independent from material IBL. */
-  authoredBackground: Readonly<{
-    source: import("../environment/PhysicalEnvironmentState.js").EnvironmentSource;
-    exposure: number;
-    blur: number;
-    timeSeconds?: number;
-  }>;
+  authoredBackground: Readonly<import("../environment/InternalAuthoredSolarDisc.js").EnvironmentResolveControls>;
   displayToneMapping?: import("../post/PostProcessSettings.js").ToneMappingMode;
   postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
   postProcessFrameIndex?: number;

@@ -75,7 +75,6 @@ test("source lighting keeps a black world dark and preserves perpendicular irrad
   const black = sourceLighting({ world });
   assert.deepEqual(black.background, [0, 0, 0]);
   assert.equal(black.direct, null);
-  assert.equal(black.skySunScale, 0);
   assert.throws(() => sourceLighting({}), /world/);
   const sun = { directionToSun: [0, 1, 0], energy: 15, color: [1, 0.8976, 0.806] };
   const { direct } = sourceLighting({ sun, world });
@@ -83,26 +82,25 @@ test("source lighting keeps a black world dark and preserves perpendicular irrad
     assert.ok(Math.abs(direct[channel] * 0.18 / Math.PI - expected * 0.18 / Math.PI) < 1e-12);
   }
   assert.deepEqual(sourceLighting({ world: { ...world, strength: 2 } }).background, [2, 2, 2]);
-  assert.ok(sourceLighting({ world: { kind: "physical-sky", skyType: "PREETHAM", directionToSun: [0, 1, 0] } })
-    .differences.includes("sky-proxy:PREETHAM"));
-  // Blender SINGLE_SCATTERING (elev=53°, rot=150°): sun at Blender (+sin(150)cos(53), +cos(150)cos(53), sin(53))
-  // => EEngine Y-up (+0.300908, +0.798636, +0.521187), converted from EV100-normalized Hillaire to Cycles W/m² (1 / (683 * ATMOSPHERE_LUMINANCE_SCALE)).
-  const { BLENDER_PHYSICAL_SKY_UNIT_SCALE } = await import("../blender-scenes/source-input.ts");
-  const loneMonkSky = sourceLighting({
-    world: {
-      kind: "physical-sky",
-      skyType: "SINGLE_SCATTERING",
-      sunElevationDeg: 53,
-      sunRotationDeg: 150,
-      directionToSun: [0.300908, 0.798636, -0.521187],
-      sunIntensity: 1,
-      bgStrength: 1
-    }
-  });
-  assert.ok(Math.abs(loneMonkSky.direction[0] - 0.300908) < 1e-4);
-  assert.ok(Math.abs(loneMonkSky.direction[1] - 0.798636) < 1e-4);
-  assert.ok(Math.abs(loneMonkSky.direction[2] - 0.521187) < 1e-4, `expected +Z sun behind camera, got ${loneMonkSky.direction}`);
-  assert.ok(Math.abs(loneMonkSky.skySunScale - BLENDER_PHYSICAL_SKY_UNIT_SCALE) < 1e-9);
+  // Old Hillaire proxy was not independent source-model equivalence.
+  assert.throws(()=>sourceLighting({world:{kind:"physical-sky",skyType:"SINGLE_SCATTERING",bgStrength:1}}),/republished/);
+  // Actual measured authored finite solar source, no second atmospheric spectrum or scale.
+  const solarDisc={direction:[0.30090753339,0.79863551358,0.52118708042],angularDiameter:Math.PI/180,irradiance:[148.69218685,122.5937534,96.32572261]};
+  const skyWorld={kind:"environment-map",file:"world-sky.hdr",fileSha256:"a".repeat(64),strength:1,
+    authoredSky:{protocol:"eengine-authored-world-sky-v1",parameters:{sky_type:"SINGLE_SCATTERING"},backgroundStrength:1},solarDisc};
+  const exact=sourceLighting({world:skyWorld});
+  assert.deepEqual(exact.direct,solarDisc.irradiance);
+  assert.deepEqual(exact.direction,solarDisc.direction);
+  assert.equal(exact.sunAngularDiameter,solarDisc.angularDiameter);
+  assert.equal(exact.disk,solarDisc);
+  assert.throws(()=>sourceLighting({world:{...skyWorld,fileSha256:"bad"}}),/identity/);
+  const {authoredSolarDiscRadiance,packEnvironmentResolveControls} = await import("../../engine/src/render/environment/InternalAuthoredSolarDisc.ts");
+  const le=authoredSolarDiscRadiance(solarDisc);
+  assert.ok(le[0]>65504,"sun disk remains analytical, not a clipped half-float texel");
+  for(let c=0;c<3;c++) assert.ok(Math.abs(le[c]*Math.PI*Math.sin(solarDisc.angularDiameter*.5)**2-solarDisc.irradiance[c])<1e-9);
+  const packed=packEnvironmentResolveControls({source:"authored",exposure:1,blur:0,solarDisc});
+  assert.equal(packed.length,12);
+  assert.ok(packed[8]>65504);
   const envLight = sourceLighting({ world: { kind: "environment-map", file: "world-env.hdr", strength: 1.5 } });
   assert.equal(envLight.envFile, "world-env.hdr");
   assert.equal(envLight.envStrength, 1.5);

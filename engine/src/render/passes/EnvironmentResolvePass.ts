@@ -16,7 +16,7 @@ import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../../shaders/
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
-import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
+import { AUTHORED_ENVIRONMENT_RESOLVE_WGSL, packEnvironmentResolveControls, type EnvironmentResolveControls } from "../environment/InternalAuthoredSolarDisc.js";
 import { NATIVE_LAYERED_OIT_WGSL, NATIVE_OIT_ARENA_WGSL, NATIVE_OIT_EXACT_RESOLVE_WGSL } from "../../shaders/native/native_transparency.js";
 
 /** One output writer; existing atmosphere, W2 unified three-segment fog
@@ -37,13 +37,14 @@ export function environmentResolveWgsl(
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${AUTHORED_ENVIRONMENT_RESOLVE_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 ${useRgbFog?FOG_RGB_CAMERA_WGSL:""}
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> camera: CommandEncoder;
-@group(0) @binding(3) var<uniform> settings: vec4f; // source, authored P, blur, reserved
+@group(0) @binding(3) var<uniform> settings: EnvironmentResolveControls; // source, authored P, blur, reserved
 @group(0) @binding(4) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(5) var source_environment: texture_2d<f32>;
 ${
@@ -279,19 +280,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         : `let near_point = camera.view_projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
     let direction = normalize(near_point.xyz / near_point.w - origin);`
     }
-    if (settings.x == 2.0) {
-      let roughness = clamp(settings.z, 0.0, 1.0);
+    if (settings.control.x == 2.0) {
+      let roughness = clamp(settings.control.z, 0.0, 1.0);
       let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
         f32(native_environment_max_mip(source_environment));
       let low = u32(floor(lod));
       let high = min(low + 1u, native_environment_max_mip(source_environment));
       let radiance = mix(sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, low),
         sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high), fract(lod));
-      result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
+      var authored = radiance;
+      if (settings.diskDirectionChord.w > 0.0) {
+        authored += authored_environment_disk(settings, direction,
+          resolve_direction(vec2f(id.xy) + vec2f(1.0, 0.0), vec2f(size)),
+          resolve_direction(vec2f(id.xy) + vec2f(0.0, 1.0), vec2f(size)));
+      }
+      result = eengine_linear_rec709_to_rec2020(authored * settings.control.y * exposure);
     }
     ${
       physical
-        ? `else if (settings.x == 1.0 &&
+        ? `else if (settings.control.x == 1.0 &&
       (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
       var sky_radiance = vec3f(0.0);
       ${
@@ -349,7 +356,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           environment.mie_scattering.x
         );
       }
-      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.w);
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.control.w);
       sky_radiance = cloud_rgb * environment.sky_luminance_scale +
         cloud_trans * (sky.luminance * environment.sky_luminance_scale + solar_aureole) +
         celestial_vis * far_celestial +
@@ -408,7 +415,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           environment.mie_scattering.x
         );
       }
-      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.control.w);
       sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
         (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
         stars;
@@ -768,12 +775,13 @@ export function environmentSkyOnlyWgsl(physical: boolean, fog = false, rgbExtinc
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${AUTHORED_ENVIRONMENT_RESOLVE_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 ${useRgbFog ? FOG_RGB_CAMERA_WGSL : ""}
 
 @group(0) @binding(0) var<uniform> camera: CommandEncoder;
-@group(0) @binding(1) var<uniform> settings: vec4f; // source, authored P, blur, timeSeconds
+@group(0) @binding(1) var<uniform> settings: EnvironmentResolveControls; // source, authored P, blur, timeSeconds
 @group(0) @binding(2) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(3) var source_environment: texture_2d<f32>;
 @group(0) @binding(4) var lut_sampler: sampler;
@@ -819,8 +827,8 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
   let exposure = max(pre_exposure[0], 1e-6);
   var result = vec3f(0.0);
 
-  if (settings.x == 2.0) {
-    let roughness = clamp(settings.z, 0.0, 1.0);
+  if (settings.control.x == 2.0) {
+    let roughness = clamp(settings.control.z, 0.0, 1.0);
     let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
       f32(native_environment_max_mip(source_environment));
     let low = u32(floor(lod));
@@ -830,11 +838,15 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
       sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high),
       fract(lod)
     );
-    result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
+    var authored = radiance;
+    if (settings.diskDirectionChord.w > 0.0) {
+      authored += authored_environment_disk(settings, direction, normalize(direction + dir_dx), normalize(direction + dir_dy));
+    }
+    result = eengine_linear_rec709_to_rec2020(authored * settings.control.y * exposure);
   }
   ${
     physical
-      ? `else if (settings.x == 1.0 &&
+      ? `else if (settings.control.x == 1.0 &&
     (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
     let safe_origin = vec3f(origin.x, max(origin.y, 0.0), origin.z);
     let position = atmosphere_world_to_planet_radius(safe_origin, environment.world_to_unit, environment.bottom_radius);
@@ -881,7 +893,7 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
         environment.mie_scattering.x
       );
     }
-    let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
+    let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.control.w);
     var sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
       (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
       stars;
@@ -2525,7 +2537,7 @@ export class EnvironmentResolvePass {
       temporal?: { opaque: ResourceId; output?: ResourceId; transparency?: ResourceId };
       width: number;
       height: number;
-      settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
+      settings: EnvironmentResolveControls;
       /** When enabled and Froxel is off within <= 500 m, run the lean analytic-only opaque aerial PSO. */
       analyticFastFog?: { readonly enabled: boolean };
       /** V2-W2 (W2-C): When true and no opaque post-composite work is active, run Sky-Only Early-Z in-place on `scene`. */
@@ -2554,12 +2566,7 @@ export class EnvironmentResolvePass {
       const node = graph.add("Environment/In-Place Aerial & Sky", input, (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
         const settings = data.settings;
-        const values = new Float32Array([
-          settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
-          settings.exposure,
-          settings.blur,
-          settings.timeSeconds ?? 0
-        ]);
+        const values = packEnvironmentResolveControls(settings);
         const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
         const skipAerial = data.skipOpaqueAerial?.() === true;
         let aerialGpu: GPURenderPipeline | null = null;
@@ -2724,12 +2731,7 @@ export class EnvironmentResolvePass {
       const node = graph.add("Environment/Sky-Only Early-Z", input, (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
         const settings = data.settings;
-        const values = new Float32Array([
-          settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
-          settings.exposure,
-          settings.blur,
-          settings.timeSeconds ?? 0
-        ]);
+        const values = packEnvironmentResolveControls(settings);
         const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
         const entries: GPUBindGroupEntry[] = [
           { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
@@ -2807,12 +2809,7 @@ export class EnvironmentResolvePass {
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       const settings = data.settings;
-      const values = new Float32Array([
-        settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
-        settings.exposure,
-        settings.blur,
-        settings.timeSeconds ?? 0
-      ]);
+      const values = packEnvironmentResolveControls(settings);
       const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
       const entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: resolveTextureView(resources.get(data.scene)) },

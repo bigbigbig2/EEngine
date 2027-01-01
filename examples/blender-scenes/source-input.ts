@@ -1,16 +1,6 @@
-import { ATMOSPHERE_LUMINANCE_SCALE } from "../../engine/src/render/environment/PhysicalEnvironmentState.ts";
 import type { QuadraticSmoothProfile } from "../../engine/src/light/InternalLightRadiometry.ts";
-
+import type { AuthoredSolarDisc } from "../../engine/src/render/environment/InternalAuthoredSolarDisc.ts";
 export type Vec3 = readonly [number, number, number];
-
-/**
- * First-principles SI radiometric unit conversion from EEngine's EV100-normalized Hillaire
- * physical atmosphere (`1 unit = 1 / ATMOSPHERE_LUMINANCE_SCALE ≈ 75,717.3 cd/m² or lux`)
- * to Blender Cycles `ShaderNodeTexSky` (`SINGLE_SCATTERING`/`NISHITA`/`MULTIPLE_SCATTERING`),
- * which outputs radiometric W/(sr·m²) / W/m² (`1 unit = 683 cd/m² or lux`, matching all other
- * Blender lights & HDR environment maps imported 1:1 into EEngine).
- */
-export const BLENDER_PHYSICAL_SKY_UNIT_SCALE = 1 / (683 * ATMOSPHERE_LUMINANCE_SCALE);
 
 interface BlenderCameraMeta {
   readonly id: string;
@@ -73,6 +63,9 @@ export interface BlenderSceneMeta {
   readonly world?: {
     readonly kind: string;
     readonly file?: string;
+    readonly fileSha256?: string;
+    readonly solarDisc?: AuthoredSolarDisc;
+    readonly authoredSky?: { readonly protocol: string; readonly parameters: Readonly<Record<string, unknown>>; readonly backgroundStrength: number };
     readonly color?: Vec3;
     readonly strength?: number;
     readonly skyType?: string;
@@ -147,48 +140,37 @@ export function sourceLighting(info: BlenderSceneMeta) {
   const world = info.world;
   const envFile = world?.kind === "environment-map" && world.file ? world.file : null;
   const envStrength = world?.kind === "environment-map" ? (world.strength ?? 1) : 1;
-  const sky = world?.kind === "physical-sky" && (world.bgStrength ?? 1) > 0;
   let background: Vec3 | null = null;
-  if (!sky && !envFile) {
+  if (!envFile) {
     if (world?.kind === "background" && world.color && world.strength !== undefined) {
       background = radiance(world.color, world.strength);
     } else if (world?.kind === "physical-sky" && world.bgStrength === 0) {
       background = [0, 0, 0];
+    } else if (world?.kind === "physical-sky") {
+      throw new Error("Authored World sky must be republished as source angular radiance and finite disk");
     } else throw new Error("Unsupported or missing world; export the source environment first");
     if (background.some(value => value > 65504)) throw new RangeError("World exceeds RGBA16F");
-  } else if (sky) {
-    differences.push("sky-proxy:" + world.skyType, "coupled-atmospheric-sun");
+  }
+  if(world?.authoredSky && (!envFile || world.authoredSky.protocol!=="eengine-authored-world-sky-v1" ||
+      !world.fileSha256 || !/^[0-9a-f]{64}$/.test(world.fileSha256))) throw new Error("Invalid authored sky source identity");
+  const disk = world?.solarDisc;
+  if (disk) {
+    if (!world?.authoredSky ||
+        !(Math.abs(Math.hypot(...disk.direction)-1)<1e-5) ||
+        !(disk.angularDiameter>0 && disk.angularDiameter<Math.PI) ||
+        !disk.irradiance.every(value => Number.isFinite(value) && value>=0)) {
+      throw new Error("Invalid authored angular sky source identity");
+    }
+    if (info.sun) throw new Error("Authored sky disk and independent directional Sun require distinct true light owners");
+    differences.push("authored-solar-disc-energy-equivalent-profile");
   }
   if (info.sun) differences.push("sun-disc-profile");
-  const isBlenderPhysicalSky =
-    sky && (world.skyType === "SINGLE_SCATTERING" || world.skyType === "NISHITA" || world.skyType === "MULTIPLE_SCATTERING");
-  let skyDirection = sky ? world.directionToSun : undefined;
-  if (
-    isBlenderPhysicalSky &&
-    Number.isFinite(world.sunElevationDeg) &&
-    Number.isFinite(world.sunRotationDeg)
-  ) {
-    // Blender Cycles Nishita/Single-Scattering azimuth: 0° = +Y (North), 90° = +X (East), 180° = -Y (South).
-    // Converted to EEngine Y-up via b2e_vec(x, y, z) = (x, z, -y).
-    const elev = (world.sunElevationDeg! * Math.PI) / 180;
-    const rot = (world.sunRotationDeg! * Math.PI) / 180;
-    const cosE = Math.cos(elev);
-    const sx = Math.sin(rot) * cosE;
-    const sy = Math.sin(elev);
-    const sz = -Math.cos(rot) * cosE;
-    const inv = 1 / (Math.hypot(sx, sy, sz) || 1);
-    skyDirection = [sx * inv, sy * inv, sz * inv];
-  }
-  const direction = info.sun?.directionToSun ?? skyDirection;
-  if (sky && !direction) throw new Error("Missing sky direction");
-  const direct = info.sun ? radiance(info.sun.color, info.sun.energy) : null;
-  const skyUnitScale = isBlenderPhysicalSky ? BLENDER_PHYSICAL_SKY_UNIT_SCALE : 1;
-  const skySunScale = sky ? (world.sunIntensity ?? 1) * (world.bgStrength ?? 1) * skyUnitScale : 0;
-  if (!Number.isFinite(skySunScale) || skySunScale < 0) throw new RangeError("Invalid sky intensity");
+  const direction = disk?.direction ?? info.sun?.directionToSun;
+  const direct = disk?.irradiance ?? (info.sun ? radiance(info.sun.color, info.sun.energy) : null);
   if (!Number.isFinite(envStrength) || envStrength < 0) throw new RangeError("Invalid environment strength");
-  const sunAngularDiameter =
-    info.sun && Number.isFinite(info.sun.angularDiameter) && info.sun.angularDiameter! > 0
-      ? info.sun.angularDiameter!
-      : undefined;
-  return { background, envFile, envStrength, direction, direct, sunAngularDiameter, skySunScale, differences, sourceDisplay: "offline-only", viewSettings: info.viewSettings };
+  const sunAngularDiameter = disk?.angularDiameter ??
+    (info.sun && Number.isFinite(info.sun.angularDiameter) && info.sun.angularDiameter! > 0
+      ? info.sun.angularDiameter : undefined);
+  return { background, envFile, envStrength, envSha256: world?.fileSha256, disk, direction, direct, sunAngularDiameter,
+    differences, sourceDisplay: "offline-only", viewSettings: info.viewSettings };
 }

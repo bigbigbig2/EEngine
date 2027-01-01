@@ -194,6 +194,8 @@ async function prepareOne(spec, blenderExe, skipBuild) {
     if (!existsSync(srcEnv)) {
       throw new Error(`Exported environment map missing: ${srcEnv}`);
     }
+    if(meta.world.fileSha256 && createHash("sha256").update(await readFile(srcEnv)).digest("hex")!==meta.world.fileSha256)
+      throw new Error("Authored World source identity mismatch");
     await copyFile(srcEnv, resolve(paths.root, meta.world.file));
   }
   const release = JSON.parse(await readFile(resolve(paths.root, "release.json"), "utf8"));

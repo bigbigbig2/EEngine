@@ -10,7 +10,7 @@ Headless CPU-only Blender 5.3+ exporter for EEngine offline cooking:
 4. Materializes depsgraph instances (linked collections + particle systems) into a clean
    deduplicated scene with shared Mesh data blocks, then exports binary `.glb` (+Y up).
 
-Zero Cycles render passes are executed.
+No scene render or mesh recook is used for the authored angular World bake.
 """
 import argparse
 import hashlib
@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sys
+import runpy
 
 import bpy
 import numpy as np
@@ -502,31 +503,13 @@ def extract_scene_meta(scene, scene_id, out_meta_path=None):
                 world_meta["skyType"] = str(getattr(sky_node, "sky_type", "NISHITA"))
                 world_meta["sunElevationDeg"] = round(math.degrees(elev), 2)
                 world_meta["directionToSun"] = [round(x, 6) for x in b2e_vec(sb)]
-        elif sky_branch is not None:
+        elif sky_branch is not None and out_meta_path and len(bg_branches)==1:
             bg_node, sky_node, branch_w = sky_branch
-            elev = float(getattr(sky_node, "sun_elevation", math.radians(45.0)))
-            rot = float(getattr(sky_node, "sun_rotation", 0.0))
-            cos_e = math.cos(elev)
-            # Blender Nishita/Single-Scattering azimuth: 0° = +Y (North), 90° = +X (East), 180° = -Y (South).
-            sb = Vector((math.sin(rot) * cos_e, math.cos(rot) * cos_e, math.sin(elev))).normalized()
-            if sky_node.sky_type in ("PREETHAM", "HOSEK_WILKIE"):
-                sb = Vector(sky_node.sun_direction).normalized()
-                elev = math.asin(max(-1.0, min(1.0, float(sb.z))))
-                rot = math.atan2(float(sb.x), float(sb.y))
-            dir_e = b2e_vec(sb)
-            eff_strength = float(bg_node.inputs["Strength"].default_value) * branch_w
-            if img_branch is not None:
-                _, img_node, img_w = img_branch
-                issues.append(f"world-mix-image-sky:{safe_name(img_node.image, 'image')}@{round(img_w, 3)}")
-            world_meta = {
-                "kind": "physical-sky",
-                "skyType": str(getattr(sky_node, "sky_type", "NISHITA")),
-                "sunElevationDeg": round(math.degrees(elev), 2),
-                "sunRotationDeg": round(math.degrees(rot), 2),
-                "directionToSun": [round(x, 6) for x in dir_e],
-                "sunIntensity": round(float(getattr(sky_node, "sun_intensity", 1.0)), 4),
-                "bgStrength": round(eff_strength, 6),
-            }
+            strength = float(bg_node.inputs["Strength"].default_value)*branch_w
+            baker = runpy.run_path(os.path.join(os.path.dirname(__file__), "authored-sky-product.py"))["authored_sky_product"]
+            world_meta = baker(scene, sky_node, strength, os.path.dirname(os.path.abspath(out_meta_path)))
+        elif sky_branch is not None:
+            issues.append("unresolved-complex-authored-world-sky")
         elif solid_branch is not None and len(bg_branches) == 1:
             bg_node, branch_w = solid_branch
             c = bg_node.inputs["Color"].default_value

@@ -1,3 +1,4 @@
+import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
@@ -7352,7 +7353,8 @@ export class Renderer {
           source: environmentSource,
           exposure: this._authoredBackgroundExposure,
           blur: this._authoredBackgroundBlur,
-          timeSeconds: scene.physical_environment.timeSeconds
+          timeSeconds: scene.physical_environment.timeSeconds,
+          solarDisc: authoredSolarDisc(scene.lights.environment, scene.physical_environment)
         }),
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
