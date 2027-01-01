@@ -19,7 +19,7 @@ import {
   integrateVolumeRay
 } from "../diagnostics/oracles/t0-analytic-volume.mjs";
 import { buildBvh } from "../diagnostics/lib/bvh.mjs";
-import { evaluateCameraTrajectory, parseVideoArgs, resolveDynamicsPatch } from "../diagnostics/video-parity.mjs";
+import { evaluateCameraTrajectory } from "../diagnostics/lib/temporal-replay.mjs";
 
 test("resamplePlane: FSR3 internal->display upsampling preserves linear gradients and scales pixel velocity", () => {
   const srcW = 64, srcH = 36, dstW = 96, dstH = 54; // 0.667x FSR3 Balanced ratio
@@ -264,11 +264,7 @@ test("T0 participating-media oracle: phase normalization, closed-form slab ident
   assert.equal(wetChrome.baseColor[0], dryChrome.baseColor[0], "conductors do not darken via pore absorption");
 });
 
-test("video-parity: C1 camera trajectory spline & CLI args", () => {
-  const parsed = parseVideoArgs(["--frames", "48", "--fps", "60", "--render-scale", "0.67", "--dynamics", "box"]);
-  assert.equal(parsed.frames, 48);
-  assert.equal(parsed.renderScale, 0.67);
-  assert.deepEqual(resolveDynamicsPatch(parsed.dynamics), { shutterAuto: false, movingBox: true, alcoveLightOrbit: false });
+test("Camera trajectory: C1 spline exact endpoints", () => {
 
   const kf = [
     { position: [0, 2, 0], target: [0, 2, -5] },

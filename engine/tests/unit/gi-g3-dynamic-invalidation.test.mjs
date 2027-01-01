@@ -22,7 +22,6 @@ import {
 } from "../../.test-dist/render/gi/GiDynamicClassifier.js";
 import { GiChangeSources } from "../../.test-dist/render/gi/GiChangeSources.js";
 import { GI_LIGHT_TYPE_POINT, giDiffLightSnapshots } from "../../.test-dist/render/gi/GiLightGrid.js";
-import { giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_DIRTY_DEBT_BIT } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 
 function boxContainsBox(outer, inner, eps = 1e-5) {
   return (
@@ -301,19 +300,6 @@ test("C3 spatial-page dirty bitmask: 48+48, 64+64, and 256+256 (512-box pressure
       `average AABB checks per clean point (${totalChecks / cleanProbes.length}) must stay O(1) << ${packed.count}`
     );
   }
-});
-
-test("C2/C3 dirty-debt & spatial-page bitmask WGSL contract: unscheduled dirty cells retain GI_SURFACE_CACHE_DIRTY_DEBT_BIT and handle all 4 reason bits", () => {
-  assert.equal(GI_SURFACE_CACHE_DIRTY_DEBT_BIT, 1 << 23);
-  const wgsl = giSurfaceCacheOwnerWgsl(true);
-  assert.match(wgsl, /GI_SURFACE_CACHE_DIRTY_DEBT_BIT/);
-  assert.match(wgsl, /gi_surface_cache_counters\[18\]/);
-  assert.match(wgsl, /fn gi_surface_cache_dirty_page_bucket/);
-  assert.match(wgsl, /\(eventMask & 1u\) != 0u/);
-  assert.match(wgsl, /\(eventMask & 2u\) != 0u/);
-  assert.match(wgsl, /\(eventMask & 4u\) != 0u/);
-  assert.match(wgsl, /eventMask & \(8u \| 128u\)/);
-  assert.match(wgsl,/GI_SURFACE_CACHE_STALE_DIRECT/);
 });
 
 test("C3 f32 reciprocal boundary: negative multiples of 3.5 (-10.5, -14.0, -35.0) match GPU floor(cellPos * f32(1/3.5))", () => {

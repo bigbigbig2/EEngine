@@ -2,7 +2,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { temporalWitness, detectMotionShimmer, applySyntheticUnsharpHalo, attributeTemporalRegion, convergenceCurve, detectFlicker, detectSharpness, detectTemporalError, disocclusionBand, measureSlantedEdgeIso12233 } from "../diagnostics/detectors/temporal.mjs";
-import { parseVideoArgs } from "../diagnostics/video-parity.mjs";
 
 const W = 160, H = 120, N = W * H;
 
@@ -206,18 +205,6 @@ test("ISO 12233 slanted-edge MTF50 & Overshoot: separates true sharpness from un
   assert.ok(ringed.mtf50CyclesPerPx > clean.mtf50CyclesPerPx);
   assert.equal(ringed.ringingPass, false);
   assert.ok(ringed.ringingRatio > 0.03);
-});
-
-test("V1/V3 video-parity parseVideoArgs defaults domain to post-translucency, integer Halton t2Samples & settle", () => {
-  const def = parseVideoArgs([]);
-  assert.equal(def.t2Samples, 16);
-  assert.equal(def.t2PerFrameSettle, 16);
-  assert.equal(def.domain, "post-translucency");
-  const taaDom = parseVideoArgs(["--render-scale", "0.67", "--domain", "taa-output", "--t2-samples", "32"]);
-  assert.equal(taaDom.renderScale, 0.67);
-  assert.equal(taaDom.domain, "taa-output");
-  assert.equal(taaDom.t2Samples, 32);
-  assert.throws(() => parseVideoArgs(["--domain", "invalid"]), /unknown --domain/);
 });
 
 test("V2 physical disocclusionBand: keeps moving foreground in steady-motion and catches full 15 px wake", () => {

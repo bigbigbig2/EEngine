@@ -39,8 +39,7 @@ lifetime, dispatch, or a hot path.
   `framegraph`, Surface Work, Appearance, Lighting, Temporal, VSM, FSR3,
   GPU Scene, and residency paths.
 - Read the relevant owner, ABI, and nearby producer/consumer before editing.
-  Preserve the existing single renderer path, FrameGraph ownership, resource
-  lifetime, and GPU data flow.
+  Use the one actual production chain and current approved design. Preserve meaningful physical semantics and resource lifetime; internal ownership may be replaced.
 - Apply a touched-code policy: format and refactor new code, changed code, and
   code directly required by the current change. Do not format the repository or
   unrelated legacy files unless the user explicitly requests it.

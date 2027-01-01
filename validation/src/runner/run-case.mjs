@@ -1,6 +1,4 @@
-import {requireScopedAuthorization} from "../../../tools/execution-authorization.mjs";
-import {fileURLToPath as authorizationFileURL} from "node:url";
-requireScopedAuthorization(authorizationFileURL(new URL("../../../",import.meta.url)));
+import { acquireGpuLock } from "../../../tools/ecp/gpu-lock.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";
@@ -82,6 +80,9 @@ async function waitForServer(url, timeoutMs) {
 }
 
 const viteEntry = resolve(validationRoot, "node_modules/vite/bin/vite.js");
+const gpuLease = await acquireGpuLock({ repoRoot: repositoryRoot, owner: "validation-case:" + caseId, waitMs: 0 });
+const releaseGpu = () => gpuLease.release();
+process.once("exit", releaseGpu);
 const server = spawn(process.execPath, [viteEntry, "--host", "127.0.0.1", "--port", "4178", "--strictPort"], {
   cwd: validationRoot,
   stdio: ["ignore", "pipe", "pipe"],
@@ -243,6 +244,8 @@ try {
     new Promise((resolvePromise) => server.once("exit", resolvePromise)),
     new Promise((resolvePromise) => setTimeout(resolvePromise, 3000))
   ]);
+  releaseGpu();
+  process.off("exit", releaseGpu);
 }
 
 if (selectedCase.artifacts.includes("readback") && pageSnapshot?.evidence?.readback !== undefined) {

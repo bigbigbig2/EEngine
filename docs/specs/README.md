@@ -14,7 +14,7 @@
   - [Demand Compaction V1](./web-geometry-demand-compaction-v1.md) · [Residency Profile V1](./web-geometry-residency-profile-v1.md)
   - [Current-HZB Late Recheck V1](./web-geometry-current-hzb-late-recheck-v1.md) · [Dynamic Page Scheduler V1](./web-geometry-dynamic-page-scheduler-v1.md)
   - [Spatial Shard V1](./web-geometry-spatial-shard-v1.md) · [Visible-First Scheduler V1](./web-geometry-visible-first-product-scheduler-v1.md)
-  - [Work Budget V1](./web-geometry-product-work-budget-v1.md) · [Task Trace V1](./web-geometry-product-task-trace-v1.md) · [Authored Large Gate V1](./web-geometry-authored-large-gate-v1.md)
+  - [Work Budget V1](./web-geometry-product-work-budget-v1.md) · [Task Trace V1](./web-geometry-product-task-trace-v1.md)
 
 ## 运行与验证协议
 

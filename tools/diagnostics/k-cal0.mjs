@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // M0 K-CAL0 Hardware Roofline empirical calibration runner.
 // Runs `k-cal0-stream` GPU oracle under serial GPU lock + nvidia-smi clock bracket, validates unquantized
-// timestamps and stable clocks, and freezes `.local/validation/k-cal0-<gpu-id>.json` for roofline-ledger.mjs.
+// timestamps and stable clocks, and freezes `.local/validation/k-cal0-<gpu-id>.json` for optional actual hardware calibration.
 //   node tools/diagnostics/k-cal0.mjs [--out file.json]
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -30,6 +30,7 @@ async function main() {
     oracleReport = await new Promise((resolvePromise, rejectPromise) => {
       const child = spawn(process.execPath, [resolve(REPO_ROOT, "tools/gpu-oracle.mjs"), "k-cal0-stream", "--json", "--timeout", "60000"], {
         cwd: REPO_ROOT,
+        env: { ...process.env, EENGINE_PARENT_GPU_LOCK_TOKEN: lock.token },
         stdio: ["ignore", "pipe", "pipe"]
       });
       let stdout = "";

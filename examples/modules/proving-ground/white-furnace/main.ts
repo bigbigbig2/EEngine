@@ -192,7 +192,7 @@ async function start(): Promise<void> {
     onTogglePause: (next) => { isPaused = next; },
     onStepFrame: () => frames(1),
     extraCommands: [
-      { label: "运行 T3 白炉能量守恒自动化审计", command: "node tools/diagnostics/run.mjs --case pg-t3-white-furnace" }
+      { label: "运行 T3 白炉能量守恒自动化审计", command: "node tools/diagnostics/run.mjs pg-t3-white-furnace" }
     ]
   });
   if (!paused) {

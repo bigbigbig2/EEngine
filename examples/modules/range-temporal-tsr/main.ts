@@ -27,11 +27,7 @@ runRangeApp<M6ViewId, M6DynamicState>({
     { id: "zero-tax-off", label: "无玻璃无透明 Zero-Tax 基准" }
   ],
   extraCommands: [
-    { label: "L1 T0 解析信号场门禁", command: "npm run gpu-oracle -- m6-temporal-l1-signal-field" },
-    {
-      label: "L2 0.67x 四分区视频对标",
-      command: "node tools/diagnostics/video-parity.mjs --case pg-range-temporal-tsr --render-scale 0.67"
-    }
+    { label: "按需检查时域解析信号", command: "npm run gpu-oracle -- m6-temporal-l1-signal-field" }
   ],
   createDynamics: () => ({
     shutterAuto: false,

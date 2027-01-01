@@ -20,7 +20,7 @@ import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
 import { T1_JUDGE, combineT1SeedEnsemble, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
-import { evaluateCameraTrajectory } from "./video-parity.mjs";
+import { evaluateCameraTrajectory } from "./lib/temporal-replay.mjs";
 import { combine, exitCodeFor } from "./verdict.mjs";
 
 const log = (stage, o = {}) => console.log(JSON.stringify({ stage, ...o }));

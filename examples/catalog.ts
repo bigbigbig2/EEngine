@@ -281,14 +281,12 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     title: "M0 · 真值标尺与并发动态校准靶场",
     description:
       "纯原生 Blender Cycles（点/聚/面光）校准、G-6 玻璃全像素自检、HDR 信标与 60 FPS 并发运镜 + 刚体 + 动灯动态真值标定。",
-    tags: ["M0 DONE", "Cycles T1", "60 FPS 动态标尺"],
+    tags: ["Cycles T1", "60 FPS 动态标尺"],
     presetChips: [
       { label: "hero", href: "/modules/range-m0-calibration/index.html?view=hero" },
       { label: "area-lights", href: "/modules/range-m0-calibration/index.html?view=area-lights" },
       { label: "glass-beacon", href: "/modules/range-m0-calibration/index.html?view=glass-beacon" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-m0-calibration",
-    commandLabel: "pg-m0-calibration"
   },
   {
     id: "range-surface-vt",
@@ -301,14 +299,12 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     title: "M1 · 表面着色、SW-OMM 与虚拟纹理靶场",
     description:
       "OpenPBR 1.1 全闭包材质球阵、高光 AA、sRGB Mip、MicroNTC 转码、Uber-VT 页表与 SW-OMM 镂空格栅压测。",
-    tags: ["M1 DONE", "OpenPBR 1.1", "Uber-VT", "SW-OMM"],
+    tags: ["OpenPBR 1.1", "Uber-VT", "SW-OMM"],
     presetChips: [
       { label: "openpbr-grid", href: "/modules/range-surface-vt/index.html?view=openpbr-grid" },
       { label: "micro-mips", href: "/modules/range-surface-vt/index.html?view=micro-mips" },
       { label: "vt-uber", href: "/modules/range-surface-vt/index.html?view=vt-uber" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-surface-vt",
-    commandLabel: "pg-range-surface-vt"
   },
   {
     id: "range-direct-shadows",
@@ -321,7 +317,7 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     title: "M2 · 直接光照、VSM 与 MegaLightsV2 靶场",
     description:
       "太阳 VSM + CWBVH-8、纯白平面大半径软影/动态斜边照妖镜、Local VSM 接缝校验与 64 盏动态局光 MegaLightsV2 压测。",
-    tags: ["M2 DONE", "Sun VSM + CWBVH-8", "Local VSM", "MegaLightsV2"],
+    tags: ["Sun VSM + CWBVH-8", "Local VSM", "MegaLightsV2"],
     presetChips: [
       { label: "sun-contact", href: "/modules/range-direct-shadows/index.html?view=sun-contact" },
       { label: "white-local-soft", href: "/modules/range-direct-shadows/index.html?view=white-local-soft" },
@@ -329,8 +325,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "area-lights", href: "/modules/range-direct-shadows/index.html?view=area-lights" },
       { label: "stress-64", href: "/modules/range-direct-shadows/index.html?view=stress-64" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-direct-shadows",
-    commandLabel: "pg-range-direct-shadows"
   },
   {
     id: "range-gi-ao",
@@ -351,8 +345,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "closed-furnace", href: "/modules/range-gi-ao/index.html?view=closed-furnace" },
       { label: "dynamic-gi", href: "/modules/range-gi-ao/index.html?view=dynamic-gi" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-gi-ao",
-    commandLabel: "pg-range-gi-ao"
   },
   {
     id: "range-reflections",
@@ -373,8 +365,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "overflow-hall", href: "/modules/range-reflections/index.html?view=overflow-hall" },
       { label: "dynamic-cross", href: "/modules/range-reflections/index.html?view=dynamic-mirror-cross" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-reflections",
-    commandLabel: "pg-range-reflections"
   },
   {
     id: "range-m1-m4-showcase",
@@ -394,8 +384,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "openpbr-closeup", href: "/modules/range-m1-m4-showcase/index.html?view=openpbr-kinetic-closeup" },
       { label: "gallery-corridor", href: "/modules/range-m1-m4-showcase/index.html?view=gallery-corridor" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-m1-m4-showcase",
-    commandLabel: "pg-range-m1-m4-showcase"
   },
   {
     id: "range-weather-glass",
@@ -416,8 +404,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "fog-indoor", href: "/modules/range-weather-glass/index.html?view=fog-crepuscular-indoor" },
       { label: "24h-storm", href: "/modules/range-weather-glass/index.html?view=weather-eave-puddle&preset=storm-cycle-start&exposure=auto" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-range-weather-glass",
-    commandLabel: "pg-range-weather-glass"
   },
   {
     id: "range-temporal-tsr",
@@ -430,7 +416,7 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     title: "M6 · 统一时域超分、光学视差与 R5 独立透明靶场",
     description:
       "Z1 5°/15°/30° 斜边卡/西门子星/1px 细线/HDR 阵列、Z2 0.25 px/f 慢推与 15 px/f 去遮挡复活、Z3 折射/湿地面清漆视差走廊、Z4 R5 双层异速半透重叠与 Z5 零 MV 动态光照突变。",
-    tags: ["M6 DONE", "统一 Native TSR v2", "History Resurrection", "光学虚拟 MV", "R5 独立透明"],
+    tags: ["统一 Native TSR v2", "History Resurrection", "光学虚拟 MV", "R5 独立透明"],
     presetChips: [
       { label: "m6-sweep", href: "/modules/range-temporal-tsr/index.html?view=m6-sweep-start" },
       { label: "z1-static-fine", href: "/modules/range-temporal-tsr/index.html?view=z1-static-fine" },
@@ -439,8 +425,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "z4-r5", href: "/modules/range-temporal-tsr/index.html?view=z4-r5-translucency" },
       { label: "z5-lighting", href: "/modules/range-temporal-tsr/index.html?view=z5-dynamic-lighting" }
     ],
-    command: "node tools/diagnostics/video-parity.mjs --case pg-range-temporal-tsr --render-scale 0.67",
-    commandLabel: "pg-range-temporal-tsr"
   },
   {
     id: "lighting-parity",
@@ -462,8 +446,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "atrium", href: "/modules/lighting-parity/index.html?view=atrium" },
       { label: "glass", href: "/modules/lighting-parity/index.html?view=glass" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-lighting-parity",
-    commandLabel: "pg-lighting-parity"
   },
   {
     id: "white-furnace",
@@ -477,8 +459,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
     description:
       "13 颗白色材质球（电介质、金属、清漆）置于 L=1.000 均匀白炉中，严格验证全粗糙度下 OpenPBR 多重散射能量守恒不变量（0 增益）。",
     tags: ["T3 White Furnace", "能量守恒", "OpenPBR BRDF"],
-    command: "node tools/diagnostics/parity.mjs --lab pg-t3-white-furnace",
-    commandLabel: "pg-t3-white-furnace"
   },
   {
     id: "sun-shadow",
@@ -498,8 +478,6 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "slant", href: "/modules/proving-ground/sun-shadow/index.html?view=slant" },
       { label: "grazing", href: "/modules/proving-ground/sun-shadow/index.html?view=grazing" }
     ],
-    command: "node tools/diagnostics/parity.mjs --lab pg-l3-sun-shadow-edge",
-    commandLabel: "pg-l3-sun-shadow-edge"
   },
   {
     id: "gi-lab",
@@ -520,7 +498,5 @@ export const EXAMPLE_CATALOG: readonly CatalogItem[] = [
       { label: "thinwall", href: "/modules/gi-lab/index.html?view=thinwall" },
       { label: "shutter", href: "/modules/gi-lab/index.html?view=shutter" }
     ],
-    command: "node tools/diagnostics/run.mjs --case pg-seed-gi-lab",
-    commandLabel: "pg-seed-gi-lab"
   }
 ];

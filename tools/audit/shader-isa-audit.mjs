@@ -5,7 +5,7 @@
  * M0 REVOCATION NOTICE (2026-12-15): AMD RGA (gfx1100 RDNA3) is formally REVOKED as a proof or hard gate for
  * NVIDIA Turing register spill (0 B lmem spill). Output is strictly ADVISORY ONLY (`advisoryOnly: true`).
  * True NVIDIA occupancy, VGPR pressure, and memory spill MUST be verified via real GPU timestamps,
- * calibrated Roofline (`roofline-ledger.mjs` + `K-CAL0`), and `tools/audit/nsight-bridge.mjs`.
+ * actual device measurements, and `tools/audit/nsight-bridge.mjs`.
  */
 import "../../engine/tests/webgpu-test-globals.mjs";
 import fs from "node:fs";

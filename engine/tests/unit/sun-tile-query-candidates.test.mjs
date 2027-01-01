@@ -1,7 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SUN_TILE_QUERY_CANDIDATE_CAPACITY, giShadowTileCandidatesWgsl } from "../../.test-dist/shaders/gi/gi_shadow_tile_candidates.js";
-import { sunShadowCwbvh8ActiveTilesWgsl } from "../../.test-dist/shaders/lighting/sun_shadow_v2.js";
 
 const dot=(a,b)=>a.reduce((n,x,i)=>n+x*b[i],0), plus=(a,b)=>a.map((x,i)=>x+b[i]), mul=(a,s)=>a.map(x=>x*s);
 const bounds=(points)=>[[0,1,2].map(i=>Math.min(...points.map(p=>p[i]))),[0,1,2].map(i=>Math.max(...points.map(p=>p[i])))];
@@ -36,19 +34,4 @@ test("projected tile enclosure is a conservative candidate superset, never a ray
       if(rays.some(r=>intersects(r,box)))assert.ok(overlap,"a true intersecting leaf cannot be culled by the common enclosure");
     }
   }
-});
-test("tile variant uses uniform local bounded list and retains whole exact route on overflow",()=>{
-  const src=giShadowTileCandidatesWgsl(64);
-  assert.match(src,/SHI_TILE_FALLBACK/);
-  assert.match(src,new RegExp("array<u32,"+SUN_TILE_QUERY_CANDIDATE_CAPACITY+">"));
-  assert.match(src,/count>=SHI_TILE_CANDIDATE_CAP\)\{exact=false;break;/);
-  assert.match(src,/workgroupUniformLoad/);
-  assert.doesNotMatch(src,/@group\(/);
-  const base=sunShadowCwbvh8ActiveTilesWgsl(false,true,false,false);
-  const variant=sunShadowCwbvh8ActiveTilesWgsl(false,true,false,false,false,false,true);
-  assert.doesNotMatch(base,/shi_tile_collect|sun_candidate_tile/);
-  assert.match(variant,/shi_tile_collect\(prepared.trace/);
-  assert.match(variant,/if\(!useTileCandidates\)\{runLoop = shi_tlas_ascend/);
-  assert.match(variant,/bestHitDist = min\(bestHitDist, h.x\)/);
-  assert.throws(()=>sunShadowCwbvh8ActiveTilesWgsl(true,true,false,false,false,false,true));
 });

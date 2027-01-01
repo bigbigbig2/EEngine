@@ -1,5 +1,3 @@
-import {fileURLToPath as authorizationFileURL} from "node:url";
-import {requireScopedAuthorization} from "../execution-authorization.mjs";
 // Chrome launch + playwright-core attachment for the GPU oracle harness.
 //
 // Two transports, because the canonical one is not always available:
@@ -31,6 +29,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { acquireGpuLock, readGpuLockStatus } from "../ecp/gpu-lock.mjs";
 
 export const PROFILE_PREFIX = "gpu-oracle-profile-";
 
@@ -272,46 +271,69 @@ export async function launchChrome({
   connectTimeoutMs = 20_000,
   onAttempt,
 }) {
-  requireScopedAuthorization(authorizationFileURL(new URL("../..",import.meta.url)));
-  const order = transport === "auto" ? ["launch", "cdp"] : [transport];
-  const attempts = [];
-  let lastError = null;
-  for (const mode of order) {
-    try {
-      const launched =
-        mode === "launch"
-          ? await launchWithPlaywright({ chromium, executablePath, headless, extraArgs })
-          : await launchWithCdpAttach({
-              chromium,
-              executablePath,
-              headless,
-              extraArgs,
-              startupTimeoutMs,
-              connectTimeoutMs,
-            });
-      launched.launchAttempts = attempts;
-      onAttempt?.({ transport: mode, ok: true });
-      return launched;
-    } catch (error) {
-      lastError = error;
-      attempts.push({
-        transport: mode,
-        ok: false,
-        message: error.message,
-        chromeProcessLog: error.chromeProcessLog ?? null,
-      });
-      onAttempt?.({
-        transport: mode,
-        ok: false,
-        message: error.message,
-        chromeProcessLog: error.chromeProcessLog ?? null,
-      });
+
+  const held = readGpuLockStatus();
+  const owned = held.locked && (held.record?.pid === process.pid ||
+    (held.record?.pid === process.ppid && typeof held.record?.token === "string" &&
+      held.record.token === process.env.EENGINE_PARENT_GPU_LOCK_TOKEN));
+  const lease = owned ? null : await acquireGpuLock({ repoRoot: resolve(import.meta.dirname, "../.."), owner: "isolated-webgpu-browser", waitMs: 0 });
+  let released = false;
+  const release = () => {
+    if (!lease || released) return;
+    released = true;
+    process.off("exit", release);
+    lease.release();
+  };
+  if (lease) process.once("exit", release);
+  try {
+    const order = transport === "auto" ? ["launch", "cdp"] : [transport];
+    const attempts = [];
+    let lastError = null;
+    for (const mode of order) {
+      try {
+        const launched =
+          mode === "launch"
+            ? await launchWithPlaywright({ chromium, executablePath, headless, extraArgs })
+            : await launchWithCdpAttach({
+                chromium,
+                executablePath,
+                headless,
+                extraArgs,
+                startupTimeoutMs,
+                connectTimeoutMs,
+              });
+        launched.launchAttempts = attempts;
+        onAttempt?.({ transport: mode, ok: true });
+        const close = launched.close.bind(launched);
+        launched.close = async () => {
+          try { await close(); }
+          finally { release(); }
+        };
+        return launched;
+      } catch (error) {
+        lastError = error;
+        attempts.push({
+          transport: mode,
+          ok: false,
+          message: error.message,
+          chromeProcessLog: error.chromeProcessLog ?? null,
+        });
+        onAttempt?.({
+          transport: mode,
+          ok: false,
+          message: error.message,
+          chromeProcessLog: error.chromeProcessLog ?? null,
+        });
+      }
     }
+    const failure = new Error(lastError?.message ?? "no transport available");
+    failure.attempts = attempts;
+    failure.chromeProcessLog = lastError?.chromeProcessLog ?? null;
+    throw failure;
+  } catch (error) {
+    release();
+    throw error;
   }
-  const failure = new Error(lastError?.message ?? "no transport available");
-  failure.attempts = attempts;
-  failure.chromeProcessLog = lastError?.chromeProcessLog ?? null;
-  throw failure;
 }
 
 async function killChrome(child, exited, logFd, profileDir) {

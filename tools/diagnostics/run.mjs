@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Render diagnostics v3 runner (D1).
+// Named scene lighting diagnostic runner.
 //   node tools/diagnostics/run.mjs <case-id> [<case-id> ...] [--smoke] [--poses a,b] [--headed] [--settle N] [--resume <run-dir>]
 // --smoke runs each case's `smoke` pose subset (gate set; budget 300 s at 1080p for the whole invocation, one browser).
 // Every finished pose is written to <run-dir>/ledger.partial.json; --resume <run-dir> continues an interrupted
@@ -47,7 +47,6 @@ function parseArgs(argv) {
     else if (a === "--settle") out.settle = Number(argv[++i]);
     else if (a === "--render-scale") out.renderScale = Number(argv[++i]);
     else if (a === "--resume") out.resume = argv[++i];
-    else if (a === "--gate-result") out.gateResult = argv[++i];
     else if (!a.startsWith("--")) out.caseIds.push(a);
     else throw new Error(`unknown option ${a}`);
   }
@@ -642,7 +641,6 @@ async function main() {
   const { raw, decision } = dualVerdict(results.map(({ caseId, verdict, decision }) => ({ id: caseId, status: verdict, decision })));
   const budget = args.smoke ? { budgetMs: SMOKE_BUDGET_MS, withinBudget: wallMs <= SMOKE_BUDGET_MS } : {};
   const report = { verdict: raw.status, raw, decision, wallMs, ...budget, cases: results };
-  if (args.gateResult) writeFileSync(args.gateResult, JSON.stringify(report), { flag: "wx" });
   log("done", report);
   process.exitCode = raw.exitCode;
 }

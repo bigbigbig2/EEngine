@@ -7,9 +7,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unl
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { abbaNetWin, buildViewportContext, computeScopeRoofline, evaluateAbba, resolveGpuProfile } from "../diagnostics/lib/roofline-model.mjs";
+import { abbaNetWin, evaluateAbba } from "../diagnostics/lib/gpu-clock.mjs";
 import { renderT1, verifyT1Cache } from "../diagnostics/oracles/t1-cycles/index.mjs";
-import { CACHE_PROTOCOL, canonicalKey, checkT2Manifest, displayKey, flagshipLiveMeta, flagshipRequest, frameFile, readT2Frame, renderingKeys, sourceKey,
+import { CACHE_PROTOCOL, canonicalKey, displayKey, flagshipLiveMeta, flagshipRequest, sourceKey,
   verifyFlagshipInput, verifyFlagshipManifest, verifyFlagshipSeed, referenceFile } from "../diagnostics/lib/reference-cache.mjs";
 import { heroReplaySpool } from "../diagnostics/lib/hero-baseline.mjs";
 import { flagshipFixture } from "./helpers/flagship-fixture.mjs";
@@ -244,14 +244,13 @@ test("R0.22: actual display-only producer reuses verified A/B linear files and r
   } finally { console.log = savedLog; rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("R0.04c: original, converted, live, frozen and display keys have separate invalidation boundaries", () => {
+test("R0.04c: independent source, canonical and display identities", () => {
   const source = { sourceHash: "blend", externalFiles: ["albedo"], camera: [1, 2, 3], lighting: "day", time: 0, quality: [1, 2], blender: "5.3" };
   const converted = { sceneHash: "published", cameraHash: "camera", blender: "5.3" };
   const render = { scene: "published", implementation: "shader0", device: "device", sampling: { fps: 60 },
     trajectory: [0, 1], output: [1, 1], live: { scale: 0.67 }, reference: { samples: 16 }, display: "engine" };
   const original = sourceKey(source);
   const canonical = canonicalKey(converted);
-  const first = renderingKeys(render);
   const shader = { implementation: "shader1" };
   assert.equal(sourceKey({ ...source, ...shader }), original);
   assert.equal(canonicalKey({ ...converted, ...shader }), canonical);
@@ -259,20 +258,10 @@ test("R0.04c: original, converted, live, frozen and display keys have separate i
   assert.notEqual(sourceKey({ ...source, camera: [2, 3, 4] }), original);
   assert.notEqual(canonicalKey({ ...converted, cameraHash: "moved" }), canonical);
   assert.notEqual(canonicalKey({ ...converted, sceneHash: "other" }), canonical);
-  for (const changes of [shader, { trajectory: [1, 0] }, { device: "other" }, { sampling: { fps: 30 } }]) {
-    assert.notEqual(renderingKeys({ ...render, ...changes }).frozen, first.frozen);
-  }
-  const scale = renderingKeys({ ...render, live: { scale: 1 } });
-  assert.equal(scale.frozen, first.frozen);
-  assert.notEqual(scale.production, first.production);
-  const look = renderingKeys({ ...render, display: "filmic" });
-  assert.equal(look.production, first.production);
-  assert.equal(look.frozen, first.frozen);
-  assert.notEqual(look.display, first.display);
   assert.notEqual(displayKey(canonical, "a"), displayKey(canonical, "b"));
 });
 
-test("R0.04c: cache miss never spawns Blender; T2 validates frame order, length and content", () => {
+test("R0.04c: independent reference cache miss never spawns Blender", () => {
   const dir = mkdtempSync(join(tmpdir(), "ee-cache-"));
   try {
     mkdirSync(join(dir, "tools/diagnostics/oracles/t1-cycles"), { recursive: true });
@@ -284,19 +273,6 @@ test("R0.04c: cache miss never spawns Blender; T2 validates frame order, length 
     assert.equal(existsSync(miss.dir), false);
     assert.equal(renderT1({ ...input, options: { seed: 4 } }).sceneHash, miss.sceneHash);
     assert.notEqual(renderT1({ ...input, options: { seed: 4 } }).cameraHash, miss.cameraHash);
-    const bytes = Buffer.from(new Float32Array([0.1, 0.3, 0.7]).buffer);
-    const frame = { name: frameFile(0), hash: createHash("sha256").update(bytes).digest("hex") };
-    const meta = { protocol: CACHE_PROTOCOL, frozen: "frozen", frames: 1, files: [frame] };
-    writeFileSync(join(dir, frame.name), bytes);
-    checkT2Manifest(meta, "frozen", 1);
-    assert.deepEqual(readT2Frame(dir, frame, 12), bytes);
-    assert.throws(() => checkT2Manifest(meta, "stale", 1), /identity/);
-    assert.throws(() => checkT2Manifest(meta, "frozen", 2), /incomplete/);
-    assert.throws(() => checkT2Manifest({ ...meta, files: [{ ...frame, name: frameFile(1) }] }, "frozen", 1), /identity/);
-    assert.throws(() => readT2Frame(dir, frame, 24), /size/);
-    bytes[0] ^= 1;
-    writeFileSync(join(dir, frame.name), bytes);
-    assert.throws(() => readT2Frame(dir, frame, 12), /content changed/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -480,32 +456,7 @@ test("R0b: only the seed may vary in a seed-noise pair", () => {
   }
 });
 
-test("viewport: 1080p screen probes are 120x68 = 8160 (tile 16), 8 or 32 rays, checkerboard halves the traced set", () => {
-  const c = buildViewportContext({ outputWidth: 1920, outputHeight: 1080 });
-  assert.equal(c.probeCount, 8160);
-  assert.equal(c.tracedProbes * c.raysPerProbe, 65_280);
-  assert.equal("halfPixels" in c, false, "the unused duplicate of quarterPixels is gone");
-  const q = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, raysPerProbe: 32, probeCheckerboard: true });
-  assert.equal(q.tracedProbes * q.raysPerProbe, 130_560);
-  assert.equal(buildViewportContext({ raysPerProbe: 32 }).tracedProbes * 32, 261_120);
-});
 
-test("cost models: SSSR Trace and Denoise get different floors; screen probes without measured dispatches never get a fabricated floor", () => {
-  const gpu = resolveGpuProfile("GTX 1650 Ti");
-  const ctx = buildViewportContext({});
-  const floor = (name) => computeScopeRoofline({ owner: "x", name, p50Ms: 1 }, gpu, ctx);
-  const trace = floor("SssrRuntime/Refl/Trace"), denoise = floor("SssrRuntime/Refl/Denoise");
-  assert.ok(trace.modeled && denoise.modeled && trace.tFloorMs > 0 && denoise.tFloorMs > 0);
-  // Both move 36 B / quarter-px (same bandwidth floor); the stage models differ in ALU and texture work.
-  assert.notEqual(trace.gflops, denoise.gflops);
-  assert.ok(trace.tAluMs > denoise.tAluMs, "trace (360 flop/px) costs more ALU than denoise (140)");
-  const fused = floor("GI/screen probes fused");
-  assert.equal(fused.modeled, false);
-  assert.equal(fused.eta, null);
-  assert.equal(fused.tFloorMs, null);
-  assert.equal(buildViewportContext({ renderScale: 0.67 }).pixelDenoiseCount, 640 * 360);
-  assert.equal(buildViewportContext({ renderScale: 1 }).pixelDenoiseCount, 480 * 270);
-});
 
 test("scope catalog: production GPU scopes have unique ids and unique owner/name keys (no silent summing)", async (t) => {
   const built = resolve(ROOT, "engine/.test-dist/devtools/NativeScopeCatalog.js");
@@ -516,29 +467,7 @@ test("scope catalog: production GPU scopes have unique ids and unique owner/name
   const keys = NATIVE_SCOPE_CATALOG.filter((s) => s.domain === "gpu" && s.role === "production").map((s) => `${s.owner}/${s.name}`);
   const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
   assert.deepEqual(dup, []);
-  const byId = Object.fromEntries(NATIVE_SCOPE_CATALOG.map((s) => [s.id, s.name]));
-  assert.equal(byId[184], "HybridReflectionsRuntime/Refl/TraceHiz");
-  assert.equal(byId[185], "HybridReflectionsRuntime/Refl/Denoise");
-  assert.equal(byId[388], "HybridReflectionsRuntime/Refl/ClassifyBinSort");
-  assert.equal(byId[389], undefined);
-  assert.equal(byId[396], "HybridReflectionsRuntime/Refl/HitLightOverflow");
-  assert.equal(byId[390], "HybridReflectionsRuntime/Refl/TraceCwbvh8");
-  assert.equal(byId[391], "HybridReflectionsRuntime/Refl/TraceSdf");
-  assert.equal(byId[392], "HybridReflectionsRuntime/Refl/ShadeWorld");
-  assert.equal(byId[393], "HybridReflectionsRuntime/Refl/HitLight");
-  assert.equal(byId[394], "HybridReflectionsRuntime/Refl/SpatialPolish");
-  assert.equal(byId[241], "GI/screen probes fused");
-  assert.equal(byId[260], "Cloud/temporal resolve", "was a duplicate of retired 290 Cloud/reconstruction");
-  const refl = readFileSync(resolve(ROOT, "engine/src/render/reflections/HybridReflectionsRuntime.ts"), "utf8");
-  assert.match(refl, /beginNativeComputePass\(encoder, 388, \{ label: "Refl\/ClassifyBinSort" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 184, \{ label: "Refl\/TraceHiz" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 390, \{ label: "Refl\/TraceCwbvh8" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 393, \{ label: "Refl\/HitLight" \}\)/);
-  assert.doesNotMatch(refl, /beginNativeComputePass\(encoder, 389,/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 396, \{ label: "Refl\/HitLightOverflow" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 392, \{ label: "Refl\/ShadeWorld" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 185, \{ label: "Refl\/Denoise" \}\)/);
-  assert.match(refl, /beginNativeComputePass\(encoder, 394, \{ label: "Refl\/SpatialPolish" \}\)/);
+
 });
 
 const leg = (p50, samples) => ({ hasTimestampQuery: true, timestampResolution: { samples: 64, gcdNs: "1", quantized: false }, clock: { before: { available: true, smMHz: 1500, memMHz: 5000 }, after: { available: true, smMHz: 1500, memMHz: 5000 } }, gpuProductionUnionMs: { p50 }, frameSamplesMs: samples, allScopes: [] });

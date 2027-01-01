@@ -9,13 +9,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gate, parseParityArgs } from "../diagnostics/parity.mjs";
 import { EVENTS, parseDynamicT1Args } from "../diagnostics/dynamic-t1.mjs";
-import { auditMultiDomainTerms } from "../diagnostics/terms-check.mjs";
+import { auditMultiDomainTerms } from "../diagnostics/lib/term-attribution.mjs";
 import { compareLivenessFrames, parseLivenessArgs } from "../diagnostics/liveness-check.mjs";
-import {
-  buildViewportContext,
-  computeScopeRoofline,
-  resolveGpuProfile
-} from "../diagnostics/lib/roofline-model.mjs";
 import { ADAPTERS } from "../diagnostics/browser/adapters.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -145,46 +140,7 @@ test("R0.03: reject stale, unbound or overwritten K-CAL0 outputs independently",
     { chromeVersion: "other" }, { device: { features: [] } }, { quantized: true }, { oracleSha256: null }]) {
     assert.equal(validCalibration({ ...calibration, ...override }, key), false);
   }
-  assert.equal(resolveGpuProfile(null, { kCal0: calibration }).calibrated, undefined);
-  assert.equal(resolveGpuProfile("unrecognized-2060-device").bandwidthGBps, null);
-  assert.equal(resolveGpuProfile({ bandwidthGBps: 100 }).texGtexelsPs, null);
-  assert.equal(resolveGpuProfile({ bandwidthGBps: 100 }).vramMiB, null);
   assert.equal(deviceKey({ adapter: calibration.adapter, chromeVersion: "test-v1", timestampQuery: false }), null);
-});
-
-test("M0-5: Roofline K-CAL0 empirical calibration + Scope 394 Refl/SpatialPolish + calibrated SHaRC update", () => {
-  const raw = resolveGpuProfile("rtx-2060-super");
-  assert.equal(raw.bandwidthGBps, 448.0, "default theoretical peak preserved");
-
-  const kCal0 = fixtureCalibration();
-  const cal = resolveGpuProfile("rtx-2060-super", { kCal0, deviceKey: kCal0.deviceKey });
-  assert.equal(cal.calibrated, true);
-  assert.equal(cal.theoreticalBandwidthGBps, 448.0);
-  assert.equal(cal.effectiveBandwidthGBps, 360.0);
-  assert.equal(cal.bandwidthGBps, 448.0);
-
-  const ctx = buildViewportContext({
-    width: 1920,
-    height: 1080,
-    renderScale: 1.0,
-    activeCacheCells: 32768,
-    raysPerProbe: 32
-  });
-  const polish = computeScopeRoofline(
-    { id: 394, owner: "HybridReflectionsRuntime", name: "HybridReflectionsRuntime/Refl/SpatialPolish", p50Ms: 0.25 },
-    cal,
-    ctx
-  );
-  assert.equal(polish.modeled, true, "Scope 394 Refl/SpatialPolish must be modeled");
-  assert.ok(polish.dramMiB > 0 && polish.tFloorMs > 0);
-
-  const cacheUpdate = computeScopeRoofline(
-    { id: 245, owner: "GiSurfaceCache", name: "GI/world cache update", p50Ms: 0.8 },
-    cal,
-    ctx
-  );
-  assert.equal(cacheUpdate.modeled, true);
-  assert.ok(cacheUpdate.dramMiB > 15, `expected multi-bounce SHaRC DRAM > 15 MiB for 32k active cells, got ${cacheUpdate.dramMiB}`);
 });
 
 test("M0-6: liveness-check catches dead pass (INVALID exit 2), passes live toggle (PASS exit 0), and guards non-finite", () => {

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { pairedSignals, signalIdentity, validateTermBatch } from "../diagnostics/lib/signal-identity.mjs";
-import { validateCapturedTermChannels } from "../diagnostics/terms-check.mjs";
+import { validateCapturedTermChannels } from "../diagnostics/lib/term-attribution.mjs";
 
 test("R0.06: separate translucency is physical, precipitation is late, a missing present tap is not linear_hdr", () => {
   const meta = { frameCount: 16, viewFrame: 10, taaFrame: 7, preExposure: 2, displayExposure: 1,

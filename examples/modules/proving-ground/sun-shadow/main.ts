@@ -218,7 +218,7 @@ async function start(): Promise<void> {
     onTogglePause: (next) => { isPaused = next; },
     onStepFrame: () => frames(1),
     extraCommands: [
-      { label: "运行 T0 解析阳光可见性对账", command: "node tools/diagnostics/run.mjs --case pg-l3-sun-shadow-edge" }
+      { label: "运行 T0 解析阳光可见性对账", command: "node tools/diagnostics/run.mjs pg-l3-sun-shadow-edge" }
     ]
   });
   if (!paused) {

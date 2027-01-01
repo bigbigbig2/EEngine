@@ -107,3 +107,39 @@ export function saveTemporalReplay(directory, report, frames, reference, exposur
     'const slides=[];for(let frame=' + start + ';frame<=' + end + ';frame++){const div=document.createElement("div");for(const zoom of [1,4]){const image=new Image();image.src=frame+"-"+zoom+".png";image.style.display="block";div.append(image)}slides.push(div)}' +
     'const origin=performance.now();function draw(now){document.getElementById("clip").replaceChildren(slides[Math.floor(Math.max(0,now-origin)*' + fps + '/1000)%slides.length]);requestAnimationFrame(draw)}requestAnimationFrame(draw)</script>');
 }
+
+/** Smooth C1 Catmull-Rom / cubic Hermite camera spline across >= 1 keyframe poses `{ position, target }`. */
+export function evaluateCameraTrajectory(keyframes, frameIndex, totalFrames) {
+  if (!keyframes.length) throw new Error("camera trajectory needs >= 1 keyframe");
+  if (keyframes.length === 1 || totalFrames <= 1) {
+    return { position: [...keyframes[0].position], target: [...keyframes[0].target] };
+  }
+  const u = Math.max(0, Math.min(1, frameIndex / (totalFrames - 1)));
+  if (keyframes.length === 2) {
+    const s = u * u * (3 - 2 * u);
+    const lerp = (a, b) => a.map((v, k) => v + (b[k] - v) * s);
+    return { position: lerp(keyframes[0].position, keyframes[1].position), target: lerp(keyframes[0].target, keyframes[1].target) };
+  }
+  const segs = keyframes.length - 1;
+  const f = u * segs;
+  const idx = Math.min(segs - 1, Math.floor(f));
+  const t = f - idx;
+  const p0 = keyframes[Math.max(0, idx - 1)];
+  const p1 = keyframes[idx];
+  const p2 = keyframes[Math.min(segs, idx + 1)];
+  const p3 = keyframes[Math.min(segs, idx + 2)];
+  const cr = (a, b, c, d) =>
+    a.map((_, k) => {
+      const t2 = t * t, t3 = t2 * t;
+      return 0.5 * (
+        2 * b[k] +
+        (-a[k] + c[k]) * t +
+        (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t2 +
+        (-a[k] + 3 * b[k] - 3 * c[k] + d[k]) * t3
+      );
+    });
+  return {
+    position: cr(p0.position, p1.position, p2.position, p3.position),
+    target: cr(p0.target, p1.target, p2.target, p3.target)
+  };
+}

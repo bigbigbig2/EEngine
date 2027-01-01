@@ -595,29 +595,17 @@ export function mountRangeHud(options: RangeHudOptions): RangeHudHandle {
   runSec.append(runHead, runGrid);
   body.append(runSec);
 
-  // 5. Associated Automated Diagnostic CLI Commands
+  // 5. Optional Diagnostic CLI Commands
   const commands: RangeHudCommandItem[] = [];
   if (options.caseId) {
     if (options.getCurrentView) {
       commands.push({
-        label: "复制「当前机位」Cycles 真值对账命令",
+        label: "复制「当前机位」独立 Cycles 对照命令",
         command: () =>
           `node tools/diagnostics/compare-renderers.mjs --case ${options.caseId} --poses ${options.getCurrentView!()}`
       });
     }
-    commands.push(
-      {
-        label: `运行全量静态真值门禁 (${options.caseId})`,
-        command: `node tools/diagnostics/parity.mjs --lab ${options.caseId}`
-      },
-      {
-        label: `采集 GPU Pass 硬件耗时账本 (Roofline)`,
-        command: () =>
-          `node tools/diagnostics/roofline-ledger.mjs --case ${options.caseId}${
-            options.getCurrentView ? ` --pose ${options.getCurrentView()}` : ""
-          }`
-      }
-    );
+
   }
   if (options.extraCommands) {
     commands.push(...options.extraCommands);

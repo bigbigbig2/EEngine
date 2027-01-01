@@ -13,13 +13,6 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  GPU_PROFILES,
-  buildViewportContext,
-  computeScopeRoofline,
-  evaluateSteadyRoofline,
-  evaluateZeroWhenOff
-} from "../diagnostics/lib/roofline-model.mjs";
 import { combineT1SeedEnsemble, t1Quality } from "../diagnostics/oracles/t1-cycles/index.mjs";
 import { parseComparisonArgs } from "../diagnostics/compare-renderers.mjs";
 import { gate, parseParityArgs } from "../diagnostics/parity.mjs";
@@ -44,103 +37,6 @@ import {
 } from "../diagnostics/detectors/surface-closure-pso.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-
-test("Ruler-v2 Roofline: ContactAO defaults to half-res quarterPixels (0.054 ms) and GI/screen probes fused requires evidence", () => {
-  const gpu = GPU_PROFILES["gtx-1650-ti"];
-  const ctxHalf = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0 });
-  const ctxFull = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0, contactAoHalfRes: false });
-
-  const aoHalf = computeScopeRoofline({ owner: "ContactAoPass", name: "ContactAO/horizon & LDS bilateral", p50Ms: 0.48 }, gpu, ctxHalf);
-  const aoFull = computeScopeRoofline({ owner: "ContactAoPass", name: "ContactAO/horizon & LDS bilateral", p50Ms: 0.48 }, gpu, ctxFull);
-  assert.equal(aoHalf.unit, "quarter-px");
-  assert.equal(aoFull.unit, "internal-px");
-  assert.ok(Math.abs(aoFull.tFloorMs / aoHalf.tFloorMs - 4.0) < 0.01, "full-res AO floor is 4x half-res floor");
-  assert.ok(aoHalf.tFloorMs < 0.06, `1080p half-res ContactAO floor (${aoHalf.tFloorMs} ms) is ~0.054 ms, not 0.216 ms`);
-
-  const fused = computeScopeRoofline({ owner: "GI", name: "GI/screen probes fused", p50Ms: 3.48 }, gpu, ctxHalf);
-  assert.equal(fused.modeled, false);
-  assert.equal(fused.eta, null);
-  assert.equal(fused.status, "UNCOVERED");
-});
-
-test("Ruler-v2 Roofline: ReSTIR DI, Cloud/CloudIBL, FogView, VSM, GI/rough specular, GI/LBVH and minModeledTimeCoverage are modeled", () => {
-  const gpu = GPU_PROFILES["gtx-1650-ti"];
-  const ctx = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 0.67 });
-  const mustModel = [
-    ["SunShadowPass", "SunShadow/classify & pre-march"],
-    ["SunShadowPass", "SunShadow/CWBVH-8 active tiles"],
-    ["SunShadowPass", "SunShadow/SIGMA-Pyramid"],
-    ["OpaqueDeferredLightingPass", "MegaLights/VNDF split-lobe"],
-    ["OpaqueDeferredLightingPass", "MegaLights/ReBLUR-lite"],
-    ["SharedShadowVolumePass", "SharedShadowVolume/froxel"],
-    ["GI", "GI/rough specular"],
-    ["GI", "GI/LBVH build & refit"],
-    ["Cloud", "Cloud/solar BSM"],
-    ["Cloud", "Cloud/view integration"],
-    ["Cloud", "Cloud/temporal resolve"],
-    ["CloudIBL", "CloudIBL/capture"],
-    ["CloudIBL", "CloudIBL/GGX"],
-    ["FogView", "FogView/inject & scatter"],
-    ["FogView", "FogView/integrate"],
-    ["Fog", "Camera joint transmission prefix"],
-    ["WorldWeatherClipmap", "WorldWeatherClipmap/update"],
-    ["VsmAtlasRasterPass", "VsmAtlasRasterPass/addToGraph/render-1"],
-    ["VsmReceiverDemandPass", "VsmReceiverDemandPass/addToGraph/compute-1"],
-    ["LocalVsmPass", "LocalVSM/raster"],
-    ["HybridReflectionsRuntime", "HybridReflectionsRuntime/Refl/ClassifyBinSort"],
-    ["HybridReflectionsRuntime", "HybridReflectionsRuntime/Refl/TraceGeometry"],
-    ["HybridReflectionsRuntime", "HybridReflectionsRuntime/Refl/ShadeHits"],
-    ["HybridReflectionsRuntime", "HybridReflectionsRuntime/Refl/Trace"],
-    ["HybridReflectionsRuntime", "HybridReflectionsRuntime/Refl/Denoise"]
-  ];
-  for (const [owner, name] of mustModel) {
-    const res = computeScopeRoofline({ owner, name, p50Ms: 0.3 }, gpu, ctx);
-    assert.equal(res.modeled, true, `${owner}/${name} must be modeled`);
-    assert.ok(res.tFloorMs > 0, `${owner}/${name} floor > 0`);
-  }
-
-  const envClear = computeScopeRoofline({ owner: "Cloud", name: "Environment/empty input clear", p50Ms: 0.2 }, gpu, ctx);
-  const envResolve = computeScopeRoofline({ owner: "EnvironmentResolvePass", name: "EnvironmentResolvePass/addToGraph/compute-1", p50Ms: 0.2 }, gpu, ctx);
-  assert.equal(envClear.readMiB, 0, "Scope 264 loadOp:clear pass performs zero reads and must not inherit EnvironmentResolvePass floor");
-  assert.ok(envClear.tFloorMs < envResolve.tFloorMs * 0.5, "empty input clear floor is < 50% of full EnvironmentResolvePass floor");
-  const sunStage1 = computeScopeRoofline({ owner: "SunShadowPass", name: "SunShadow/classify & pre-march", p50Ms: 0.12 }, gpu, ctx);
-  assert.equal(sunStage1.modeled, true);
-  const megaV2 = computeScopeRoofline({ owner: "OpaqueDeferredLightingPass", name: "MegaLights/VNDF split-lobe", p50Ms: 0.25 }, gpu, ctx);
-  assert.equal(megaV2.modeled, true);
-  const shv = computeScopeRoofline({ owner: "SharedShadowVolumePass", name: "SharedShadowVolume/froxel", p50Ms: 0.05 }, gpu, ctx);
-  assert.equal(shv.modeled, true);
-
-  // Anti-exemption check: an unmodeled 5.0 ms hotspot fails when minModeledTimeCoverage = 0.85 is enforced.
-  const capture = {
-    hasTimestampQuery: true,
-    timestampResolution: { samples: 64, gcdNs: "32", quantized: false },
-    clock: { before: { available: true, smMHz: 1860, memMHz: 6000 }, after: { available: true, smMHz: 1860, memMHz: 6000 } },
-    gpuCommandMs: { p50: 5.5, p95: 5.7, p99: 5.8, max: 6.0 },
-    gpuProductionUnionMs: { p50: 5.4 },
-    gpuUnattributedMs: { p50: 0.1 },
-    allScopes: [
-      { owner: "SurfacePresentPass", name: "SurfacePresentPass/addToGraph/render-1", p50Ms: 0.35 },
-      { owner: "CustomPass", name: "CustomPass/unmodeled-heavy-work", p50Ms: 5.05 }
-    ]
-  };
-  const gated = evaluateSteadyRoofline({
-    capture,
-    gpuProfile: "gtx-1650-ti",
-    thresholds: { minModeledTimeCoverage: 0.85 }
-  });
-  assert.equal(gated.status, "FAIL");
-  assert.equal(gated.checks.modeledCoverageMet, false);
-  assert.ok(gated.frame.modeledTimeCoverage < 0.10);
-
-  // HybridReflectionsRuntime alias is caught by P4 zero-when-off under both `sssr` and `reflections`.
-  const leakyFg = {
-    available: true,
-    passes: [{ name: "HybridReflectionsRuntime/Refl/Trace", owner: "HybridReflectionsRuntime", culled: false }]
-  };
-  const leakyMem = { topOwners: [{ owner: "HybridReflectionsRuntime", bytes: 8388608 }] };
-  assert.equal(evaluateZeroWhenOff({ feature: "sssr", frameGraph: leakyFg, memoryAudit: leakyMem }).status, "FAIL");
-  assert.equal(evaluateZeroWhenOff({ feature: "reflections", frameGraph: leakyFg, memoryAudit: leakyMem }).status, "FAIL");
-});
 
 test("Ruler-v2 T1 multi-seed ensemble: unbiased linear average scales variance by 1/K and rejects duplicate seeds or mismatched identity", () => {
   const root = mkdtempSync(join(tmpdir(), "ee-t1-ens-"));
@@ -228,7 +124,7 @@ test("Ruler-v2 T1 multi-seed ensemble: unbiased linear average scales variance b
 });
 
 test("Ruler-v2 parity gate: enforces flipMedian, --require-judge (8-seed ensemble + blocks 128 spp + OIDN), worstRoiMeanMax and hdrFlipMeanMax", async () => {
-  const { validateCapturedTermChannels } = await import("../diagnostics/terms-check.mjs");
+  const { validateCapturedTermChannels } = await import("../diagnostics/lib/term-attribution.mjs");
   const fullCard = () => Object.fromEntries(PHENOMENA_KEYS.map((k) => [k, { s: "到位" }]));
   const cards = { hall: fullCard() };
   const baseParity = { jodMin: 9.5, flipMeanMax: 0.05, flipMedianMax: 0.05, flipBelow01Min: 0.9, scorecardAllPass: true };
@@ -580,36 +476,6 @@ test("Ruler-v2 component-ledger.py self-test: un-eroded contactRim band, p95AbsL
   assert.ok(parsed.contactRimLeakRatio > 2.0);
   assert.ok(parsed.cohorts.includes("clearcoat_rough_base"));
   assert.ok(parsed.cohorts.includes("clearcoat_glossy_base"));
-});
-
-test("Ruler-v2 #9 Roofline: HW 1/8 VT Feedback uses 1/64 screen eighthPixels (fixes 116x inflation) and NativeSurface 4.51 ms !usesVt spill is flagged as debt", () => {
-  const gpu = GPU_PROFILES["gtx-1650-ti"];
-  const ctx = buildViewportContext({ outputWidth: 1920, outputHeight: 1080, renderScale: 1.0 });
-
-  const vtFb = computeScopeRoofline({ owner: "ViewGeometryExecution", name: "Geometry/HW 1/8 VT Feedback", p50Ms: 0.08 }, gpu, ctx);
-  assert.equal(vtFb.unit, "eighth-px");
-  assert.equal(vtFb.activeElements, 240 * 135);
-  assert.ok(vtFb.tFloorMs < 0.005, `1/8x1/8 VT feedback floor (${vtFb.tFloorMs} ms) must be < 0.005 ms, not 0.302 ms full-screen`);
-
-  const uberHw = computeScopeRoofline({ owner: "ViewGeometryExecution", name: "Geometry/2B-Uber Fast HW MRT", p50Ms: 1.1 }, gpu, ctx);
-  const microAttr = computeScopeRoofline({ owner: "NativeSurface", name: "NativeSurface/MicroVisAttrInterpolate", p50Ms: 0.25 }, gpu, ctx);
-  const tileClosure = computeScopeRoofline({ owner: "NativeSurface", name: "NativeSurface/TileClosureShade", p50Ms: 0.35 }, gpu, ctx);
-  assert.equal(uberHw.modeled, true);
-  assert.equal(microAttr.modeled, true);
-  assert.equal(tileClosure.modeled, true);
-
-  // When !usesVt + 24-class cliff spills large triangles into NativeSurface compute (4.51 ms vs 14% micro-triangle floor ~0.048 ms),
-  // eta falls well below 15% and is caught as roofline-debt instead of hiding behind a 100% full-screen floor.
-  const spilledCompute = computeScopeRoofline({ owner: "NativeSurface", name: "NativeSurface/computePass1", p50Ms: 4.51 }, gpu, ctx);
-  assert.equal(spilledCompute.status, "roofline-debt");
-
-  // WorldWeatherClipmap P4 zero-when-off check
-  const leakyWeatherFg = {
-    available: true,
-    passes: [{ name: "WorldWeatherClipmap/update", owner: "WorldWeatherClipmap", culled: false }]
-  };
-  const leakyWeatherMem = { topOwners: [{ owner: "WorldWeatherClipmap", bytes: 1572864 }] };
-  assert.equal(evaluateZeroWhenOff({ feature: "weather", frameGraph: leakyWeatherFg, memoryAudit: leakyWeatherMem }).status, "FAIL");
 });
 
 test("Ruler-v2 #9 G + D/M8 detectors: coplanar winner guard, dual-mip VT seam & index spill, 8-bit meshopt provoking meshlet, 8x8 POPC closure pool & PSO/VSM/streaming gates", () => {

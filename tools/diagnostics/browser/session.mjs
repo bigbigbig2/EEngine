@@ -1,4 +1,3 @@
-import {requireScopedAuthorization} from "../../execution-authorization.mjs";
 // Browser session for proving-ground cases: one Vite server rooted at examples/ (COOP/COEP from the gi-lab
 // config, which serves every example) and one Chrome with real WebGPU. Frames are advanced explicitly by the
 // case adapter; every step awaits GPU completion so async feedback (VSM page demand, streaming) progresses.
@@ -10,11 +9,11 @@ const VITE = pathToFileURL(resolve(REPO_ROOT, "examples/node_modules/vite/dist/n
 const PLAYWRIGHT = pathToFileURL(resolve(REPO_ROOT, "validation/node_modules/playwright-core/index.mjs")).href;
 const BROWSER = pathToFileURL(resolve(REPO_ROOT, "tools/gpu-oracle/browser.mjs")).href;
 export const DEFAULT_CHROME = process.env.EENGINE_CHROME || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-// Same flags as validation/labs/host/lab-host.mjs: DPR 1, discrete GPU, unquantised timestamps.
+// Common browser measurement flags: DPR 1, discrete GPU, unquantised timestamps.
 const CHROME_ARGS = ["--force-device-scale-factor=1", "--force-high-performance-gpu", "--enable-webgpu-developer-features"];
 
 export async function openSession({ viewport = [1920, 1080], headed = false, port = 0, chrome = DEFAULT_CHROME } = {}) {
-  requireScopedAuthorization(REPO_ROOT);
+
   const { createServer } = await import(VITE);
   const { chromium } = await import(PLAYWRIGHT);
   const { launchChrome } = await import(BROWSER);

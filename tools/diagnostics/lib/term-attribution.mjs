@@ -1,3 +1,4 @@
+import { validateTermBatch } from "./signal-identity.mjs";
 // Mutually exclusive contribution table and engine-side closure judge (refactoring plan V2 §2.2 step 4, A2 / Q7; Card B RGB local sub-terms).
 //
 // Engine terms come from the env-gi lighting-term buffer (EcpAuditReadback term_*: f16 storage, linear Rec.709,
@@ -214,4 +215,98 @@ export function judgeClosure(planes, n, { relTol = PIXEL_REL_TOL, absTol = PIXEL
 /** Rows of the table without an engine writer: reported as PENDING evidence with their owner. */
 export function missingEvidence() {
   return CONTRIBUTION_TABLE.filter((r) => r.form !== "rgb").map((r) => ({ path: r.path, status: "PENDING", owner: r.owner, gap: r.gap }));
+}
+
+export function validateCapturedTermChannels(ch, channels = [...CLOSURE_TERMS, "term_total", ...LOCAL_SUB_TERMS, ...USGRF_SUB_TERMS, ...MULTI_DOMAIN_TERMS]) {
+  const unavailable = channels.filter((k) => !ch[k]?.available);
+  if (unavailable.length) {
+    return {
+      ok: false,
+      verdict: {
+        status: "UNCOVERED",
+        reasons: unavailable.map(
+          (k) => `${k}: ${ch[k]?.reason ?? "not captured (stopped after earlier unavailable channel)"}`
+        )
+      }
+    };
+  }
+  const sizes = new Set(channels.map((k) => `${ch[k].width}x${ch[k].height}`));
+  if (sizes.size !== 1) {
+    return {
+      ok: false,
+      verdict: { status: "INVALID", reasons: [`term grids differ: ${[...sizes].join(" ")}`] }
+    };
+  }
+  const frameCounts = channels.map((k) => ch[k].meta?.frameCount);
+  const missingFrameMeta = channels.filter((_, idx) => !Number.isSafeInteger(frameCounts[idx]) || frameCounts[idx] < 0);
+  if (missingFrameMeta.length) {
+    return {
+      ok: false,
+      verdict: {
+        status: "INVALID",
+        reasons: [`term capture missing valid integer meta.frameCount on: ${missingFrameMeta.join(", ")}`]
+      }
+    };
+  }
+  const frames = new Set(frameCounts);
+  if (frames.size !== 1) {
+    return {
+      ok: false,
+      verdict: {
+        status: "INVALID",
+        reasons: [`term capture frames differ across batches: ${[...frames].join(" ")}`]
+      }
+    };
+  }
+  try {
+    return { ok: true, verdict: null, identity: validateTermBatch(ch, channels) };
+  } catch (error) {
+    return { ok: false, verdict: { status: "INVALID", reasons: [error.message] } };
+  }
+}
+
+/**
+ * M0 multi-domain finiteness & cross-domain conservation audit (term_media & term_transmission).
+ * Returns `{ status, nonFiniteValues, mediaMaxAbs, transmissionMaxAbs, reasons }`.
+ */
+export function auditMultiDomainTerms(planes, pixelCount) {
+  let nonFiniteValues = 0;
+  let mediaMaxAbs = 0;
+  let transmissionMaxAbs = 0;
+  let negativeValues = 0;
+  for (const mk of MULTI_DOMAIN_TERMS) {
+    const arr = planes[mk];
+    if (!arr || arr.length < pixelCount * 4) {
+      return {
+        status: "UNCOVERED",
+        nonFiniteValues: 0,
+        negativeValues: 0,
+        mediaMaxAbs: 0,
+        transmissionMaxAbs: 0,
+        reasons: [`multi-domain channel ${mk} missing or truncated`]
+      };
+    }
+    for (let p = 0; p < pixelCount; p++) {
+      const base = p * 4;
+      for (let c = 0; c < 3; c++) {
+        const v = arr[base + c];
+        if (!Number.isFinite(v)) {
+          nonFiniteValues++;
+        } else {
+          if (v < -1e-4) negativeValues++;
+          const av = Math.abs(v);
+          if (mk === "term_media" && av > mediaMaxAbs) mediaMaxAbs = av;
+          if (mk === "term_transmission" && av > transmissionMaxAbs) transmissionMaxAbs = av;
+        }
+      }
+      if (!Number.isFinite(arr[base + 3])) {
+        nonFiniteValues++;
+      }
+    }
+  }
+  const reasons = [];
+  if (nonFiniteValues > 0) reasons.push(`multi-domain terms had ${nonFiniteValues} non-finite values`);
+  if (negativeValues > 0) reasons.push(`multi-domain terms had ${negativeValues} negative RGB values (< -1e-4)`);
+  const status = nonFiniteValues > 0 || negativeValues > 0 ? "INVALID" : "PASS";
+  return { status, nonFiniteValues, negativeValues, mediaMaxAbs: +mediaMaxAbs.toFixed(6), transmissionMaxAbs: +transmissionMaxAbs.toFixed(6), reasons };
 }

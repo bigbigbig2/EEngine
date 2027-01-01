@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Continuous dynamic video & FSR3/TAA spatio-temporal perceptual scorer (tools/diagnostics/video-parity.mjs).
+Continuous dynamic video & FSR3/TAA spatio-temporal perceptual scorer (offline actual captures).
 
 Evaluates:
 1. ColorVideoVDP TRUE VIDEO MODE (`dim_order="FHWC"`, `frames_per_second=fps`, `standard_fhd` display on CUDA/CPU):

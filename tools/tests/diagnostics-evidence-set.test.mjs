@@ -10,8 +10,6 @@ import { combine, evaluateMetrics, exitCodeFor, statusForExitCode } from "../dia
 import { buildReceipt, evidenceReference, expectedResultIds, readEvidence, receiptMismatch, selectPoses, summarize } from "../diagnostics/lib/evidence-set.mjs";
 import { gate, judgeScorecard } from "../diagnostics/parity.mjs";
 import { PHENOMENA_KEYS } from "../diagnostics/lib/phenomena.mjs";
-import { ACCEPTS, CHECKS, effective, parse, termsArgs } from "../diagnostics/quick/run.mjs";
-import { parseArgs as ledgerArgs } from "../diagnostics/component-ledger.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
@@ -258,24 +256,4 @@ test("compare-metrics.py keeps failed poses as invalid and shares the 14 PHENOME
   assert.deepEqual(out.invalid.map((x) => x.id), ["floor", "glass"]);
   assert.match(out.invalid[0].reason, /boom/);
   assert.deepEqual(out.keys, [...PHENOMENA_KEYS]);
-});
-
-test("quick checks: declared options reach the check, unused ones are errors, effective values are echoed", () => {
-  assert.deepEqual(Object.keys(ACCEPTS).sort(), Object.keys(CHECKS).sort());
-  const t3 = parse(["terms", "--frames", "3", "--query", "gi=0"]);
-  const argv = termsArgs(t3);
-  assert.equal(argv[argv.indexOf("--frames") + 1], "3", "--frames forwarded to component-ledger");
-  assert.equal(argv[argv.indexOf("--query") + 1], "gi=0", "--query forwarded");
-  const ledger = ledgerArgs(argv.slice(1));
-  assert.equal(ledger.frames, 3);
-  assert.equal(ledger.query, "gi=0");
-  assert.deepEqual(effective(t3).options, { poses: null, pose: "hall", settle: 2400, frames: 3, override: [], query: "gi=0", out: null });
-  assert.equal(termsArgs(parse(["terms"]))[termsArgs(parse(["terms"])).indexOf("--frames") + 1], "1", "terms default stays one frame");
-  assert.equal(parse(["noise"]).frames, 64, "noise keeps its effective 64-frame default");
-  assert.equal(parse(["converge"]).frames, 2400);
-  assert.throws(() => parse(["cells", "--frames", "3"]), /cells does not use --frames/);
-  assert.throws(() => parse(["timing", "--query"]), /--query needs a value/);
-  assert.throws(() => parse(["noise", "--settle", "abc"]), /positive number/);
-  assert.throws(() => parse(["terms", "--bogus"]), /unknown option --bogus/);
-  assert.throws(() => parse(["nope"]), /usage/);
 });

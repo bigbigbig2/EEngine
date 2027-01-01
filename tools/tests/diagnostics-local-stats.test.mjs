@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { unsupportedDisplayEffects } from "../diagnostics/lib/display-guard.mjs";
 import { clockInvalidReason } from "../diagnostics/lib/gpu-clock.mjs";
 import { T1_JUDGE, t1Quality } from "../diagnostics/oracles/t1-cycles/index.mjs";
-import { timingInvalidReason } from "../diagnostics/lib/roofline-model.mjs";
+import { timingInvalidReason } from "../diagnostics/lib/gpu-clock.mjs";
 import { gate } from "../diagnostics/parity.mjs";
 import { evaluateDynamicGates } from "../diagnostics/dynamic-t1.mjs";
 

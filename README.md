@@ -85,5 +85,5 @@ scene.dispose();
 - 需要测试构建时：npm --prefix engine run build:test；随后 node tools/test-node.mjs <具体测试文件>。
 - 真实 GPU 点测：npm run gpu-oracle -- --list 查看可用入口，按必要范围执行具体名称。
 - 普通帧性能：npm run bench -- --out .local/validation/new-run --scenes atrium。
-- Truth Lab 独立参考和实际场景采集见 tools/truth-lab/；实时调试见 npm run ecp -- --help。
+- 独立参考、实际场景采集与专业调试见 [按需诊断](tools/diagnostics/README.md)；实时调试见 npm run ecp -- --help。
 - 默认不自动运行全仓测试或 GPU；完整生产候选集中整帧对照。原始资产和数据 .local/validation 不作为可清理缓存。
