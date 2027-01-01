@@ -12,7 +12,6 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly clouds?: boolean;
   readonly localLights: boolean;
   readonly localShadows: boolean;
-  readonly localContactShadows: boolean;
   /** M2 Roofline specialization: when false (punctual-only scenes), strips LTC LUT + rect shader path. */
   readonly hasRectAreaLights?: boolean;
   readonly ambientOcclusion: "off" | "scalar" | "directional";
@@ -26,7 +25,6 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasIndependentSourceClosures?: boolean;
   /** Routing only: actual local authored radiometry requires sampled light evaluation. */
   readonly hasAuthoredSourceRadiometry?: boolean;
-  readonly ambientFill?: boolean;
   /** Wave 4.8H-3: Fuses opaque aerial perspective directly into environment resolve (skips full-screen ROP blend in EnvironmentResolvePass). */
   readonly inlineAerial?: boolean;
   /** Wave 4.8H-6B: Fuses precomputed analytic height fog alongside inline aerial directly into environment resolve. */

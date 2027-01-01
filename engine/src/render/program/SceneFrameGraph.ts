@@ -8,7 +8,6 @@ import {
   NATIVE_SHARED_SHADOW_PARAMS_BINDING,
   NATIVE_SHARED_SHADOW_VOLUME_BINDING
 } from "../../shaders/lighting/shared_shadow_volume.js";
-import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
 import { VIEW_GEOMETRY_DISPATCH_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import { microVisAttrChunkCapacityForExtent } from "../../shaders/native/micro_vis_attr.js";
 import {
@@ -142,7 +141,7 @@ export function compileSceneFrameGraph(
         { kind: "imported", label: "Physical Environment Sun" },
         bind("physical-environment-sun", (bindings) => bindings.transport.environment!.parameters)
       );
-  let deferredGbufToken: ResourceId | undefined = usesDeferred
+  let deferredSurfaceProduct: ResourceId | undefined = usesDeferred
     ? graph.import_resource(
         "NativeSurface/deferred G-Buffer",
         { kind: "imported", domain: "internal-full" },
@@ -306,7 +305,7 @@ export function compileSceneFrameGraph(
               frame.frameIndex,
               hasSlab2,
               needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
-              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,reflectionF90:false,hasConstExtMrt:material.publication.hasConstExtMrt,needsMrtStorage:!skipVis,needsReflectionLobesClear:material.hasDeferredIndependent }
+              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,hasConstExtMrt:material.publication.hasConstExtMrt,needsMrtStorage:!skipVis,needsReflectionLobesClear:material.hasDeferredIndependent }
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -358,13 +357,13 @@ export function compileSceneFrameGraph(
     },
     {
       makeScheme2BContext,
-      deferredGbuf: deferredGbufToken,
+      deferredGbuf: deferredSurfaceProduct,
       vtFeedback,
       addPrecipitationOcclusion
     }
   );
   if (result.deferredGbuf !== undefined) {
-    deferredGbufToken = result.deferredGbuf;
+    deferredSurfaceProduct = result.deferredGbuf;
   }
   if (result.vtFeedback !== undefined) {
     vtFeedback = result.vtFeedback;
@@ -493,7 +492,7 @@ export function compileSceneFrameGraph(
     { kind: "imported", label: "published instance records" },
     bind("scene-instances", (bindings) => bindings.job.scene.instances)
   );
-  let frameInstancesAfterShadow = result.frame.frameInstances;
+  const frameInstancesAfterShadow = result.frame.frameInstances;
   const transparentGeometryResources = request.hasTransparency
     ? [
         "completion",
@@ -536,8 +535,7 @@ export function compileSceneFrameGraph(
         );
   let vsmAtlasDepth: ResourceId | null = null;
   let vsmSamplingConstants: ResourceId | null = null;
-  const vsmContentVersion: ResourceId | null = null;
-  const needsDirectLight = plan.directLighting;
+    const needsDirectLight = plan.directLighting;
   const vertexPayload = graph.import_resource(
     "vertex-payload",
     { kind: "imported", label: "geometry vertex payload" },
@@ -673,7 +671,7 @@ export function compileSceneFrameGraph(
     ? graph.import_resource(
         "light-records",
         { kind: "imported", label: "scene light records" },
-        bind("light-records", (bindings) => bindings.transport.lights.buffer_data)
+        bind("light-records", (bindings) => bindings.transport.world.lights.buffer_data)
       )
     : undefined;
   const atmosphereEnvironment = !request.physicalEnvironment
@@ -738,10 +736,10 @@ export function compileSceneFrameGraph(
               database: lightRecords,
               lookup: finalLighting,
               media:
-                request.fog && fogParamsResource !== undefined && fogVolumesResource !== undefined
+                request.localMediaLightWork && fogParamsResource !== undefined && fogVolumesResource !== undefined
                   ? { parameters: fogParamsResource, volumes: fogVolumesResource }
                   : undefined,
-              transparent: request.hasTransparency
+              transparent: request.localTransparentLightWork
                 ? {
                     work: transparentGeometryResourcesAfterShadow[0]!,
                     instances: transparentGeometryResourcesAfterShadow[1]!,
@@ -767,39 +765,23 @@ export function compileSceneFrameGraph(
   }
   // R2.01: Every scene-query consumer reads ONE frozen same-frame WorldSceneQuerySnapshot
   // published before FrameGraph passes (single ownership, identical geometry/optics/addresses epochs).
-  const resolveInlineQuery = (f: SceneFrameBindings) => f.transport.query?.inlineQuery ?? null;
-  const resolveCoverageMaterials = (f: SceneFrameBindings) => f.transport.query?.coverageMaterials ?? null;
+  const resolveInlineQuery = (f: SceneFrameBindings) => f.transport.world.query?.inlineQuery ?? null;
+  const resolveCoverageMaterials = (f: SceneFrameBindings) => f.transport.world.query?.coverageMaterials ?? null;
 
-  // Card H2 Pillar 4 / M2: Shared 64x36x32 Froxel / Forward-Transparency Shadow Volume (1.125 MiB).
-  // Decoupled from fog switch: active whenever shadowed Froxel Fog OR forward OIT/SeparateTranslucency needs it;
-  const hasForwardTransp = request.hasOit || request.hasSeparateTranslucency;
-  const wantSharedShadowVolume =
-    request.physicalEnvironment &&
-    ((request.fog && fogParamsResource !== undefined) || hasForwardTransp);
-  let sharedShadowVolumeToken: ResourceId | undefined;
-  if (wantSharedShadowVolume) {
+  // One real camera sun-visibility volume consumed by the participating
+  // medium. Its actual current texture is only read after successful encode.
+  let sharedShadowVolumePass:import("../../framegraph/FrameGraph.js").PassBuilder|undefined;
+  if(request.sharedShadowVolume) {
     const shvNode = graph.add(
       "SharedShadowVolume/froxel",
       bind("shared-shadow-volume-frame", (bindings) => ({ bindings })),
       (data, resources, context) => {
         const f = data.bindings;
         const shvOwner = f.sharedShadowVolumeOwner;
-        if (!shvOwner || !f.transport.environment) {
-          return;
-        }
+        if (!shvOwner || !f.transport.environment) throw new Error("Requested volume shadow has no producer");
         const pe = f.view.environment.scene.physical_environment;
-        const fogActive = Boolean(f.fog?.enabled && f.fog.froxelEnabled && f.fog.snapshot.height.shadows);
-        const shadowQuery = resolveInlineQuery(f);
-        const transpActive =
-          !captureAmortizationOff("revert.m2-shv-decouple-fog") &&
-          hasForwardTransp &&
-          pe.solarEnabled &&
-          pe.sunDirectionWorld[1]! > -0.15 &&
-          (vsmAtlasDepth !== null || shadowQuery !== null);
-        if (!fogActive && !transpActive) {
-          shvOwner.releaseResources();
-          return;
-        }
+        const shadowQuery=resolveInlineQuery(f);
+        if(!shadowQuery)throw new Error("Requested volume shadow has no current geometry query");
         const command = context.encoder as GPUCommandContext;
         const sunDir = pe.sunDirectionWorld;
         const camWorld: readonly [number, number, number] = [
@@ -809,7 +791,7 @@ export function compileSceneFrameGraph(
         ];
         const nearDist = f.fog?.froxelNear ?? Math.max(0.25, f.camera.near);
         const farDist = f.fog?.froxelMaxDistance ?? Math.min(300.0, f.camera.far);
-        shvOwner.encode({
+        if(!shvOwner.encode({
           command,
           inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
           currViewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
@@ -840,7 +822,8 @@ export function compileSceneFrameGraph(
               }
             : null,
           shadowQuery
-        });
+        }))throw new Error("Current volume shadow producer is pending");
+        if(!shvOwner.currentResult(command))throw new Error("Current volume shadow result missing");
       }
     );
     shvNode.read(cameraBuffer);
@@ -848,47 +831,14 @@ export function compileSceneFrameGraph(
     if (vsmAtlasDepth !== null) shvNode.read(vsmAtlasDepth);
     if (vsmSamplingConstants !== null) shvNode.read(vsmSamplingConstants);
     if (cloudProducts?.parameters !== undefined) shvNode.read(cloudProducts.parameters);
-    sharedShadowVolumeToken = shvNode.create("SharedShadowVolume/ready token", {
-      kind: "transient_buffer",
-      size: 4,
-      usage: GPUBufferUsage.STORAGE
-    });
+    sharedShadowVolumePass=shvNode;
   }
 
   if (request.clouds) {
-    const owner = initial.clouds!;
-    // M6 §2.3: allocate cloud grid at internal resolution (not max(internal, output)) so 0.67x saves 2.25x cloud pixels.
-    const cloudTargetW = request.internalWidth;
-    const cloudTargetH = request.internalHeight;
-    const products = owner.allocate(
-      cloudTargetW,
-      cloudTargetH,
-      initial.transport.environment!.clouds!.viewDivisor,
-      initial.transport.environment!.clouds!.viewPhaseStride
-    );
-    const imported = (
-      name: string,
-      select: (p: typeof products, owner: typeof initial.clouds) => GPUBuffer | GPUTexture
-    ): ResourceId =>
-      graph.import_resource(
-        name,
-        { kind: "imported" },
-        bind(name, (bindings) =>
-          select(
-            bindings.clouds!.allocate(
-              cloudTargetW,
-              cloudTargetH,
-              bindings.transport.environment!.clouds!.viewDivisor,
-              bindings.transport.environment!.clouds!.viewPhaseStride
-            ),
-            bindings.clouds
-          )
-        )
-      );
-    cloudProducts = {
-      luminance: imported("Cloud/current L", (_p, owner) => owner!.output[0]),
-      transmission: imported("Cloud/current T", (_p, owner) => owner!.output[1]),
-      parameters: imported("Cloud/view parameters", (p) => p.parameters)
+    cloudProducts={
+      luminance:graph.import_resource("Cloud/current L",{kind:"imported"},bind("cloud-current-l",b=>b.clouds!.output[0])),
+      transmission:graph.import_resource("Cloud/current T",{kind:"imported"},bind("cloud-current-t",b=>b.clouds!.output[1])),
+      parameters:graph.import_resource("Cloud/view parameters",{kind:"imported"},bind("cloud-view-params",b=>b.cloudResources!.parameters))
     };
     const node = graph.add(
       "Cloud/current sky integration",
@@ -942,7 +892,7 @@ export function compileSceneFrameGraph(
     );
   const gpuPreviousExposure = owners.radiometry.importPreviousExposure(graph, bindRadiometry);
   const gpuPriorExposure = owners.radiometry.importPriorExposure(graph, bindRadiometry);
-  const surfaceEnvironment = !request.hasLit || request.bootstrapShading
+  const surfaceEnvironment = !request.hasLit
     ? undefined
     : request.environmentSource === "authored"
       ? {
@@ -951,7 +901,7 @@ export function compileSceneFrameGraph(
             { kind: "imported" },
             bind(
               "lighting-authored-diffuse",
-              (bindings) => bindings.transport.lights.authoredIbl.views.diffuse
+              (bindings) => bindings.transport.world.lights.authoredIbl.views.diffuse
             )
           ),
           specular: graph.import_resource(
@@ -959,7 +909,7 @@ export function compileSceneFrameGraph(
             { kind: "imported" },
             bind(
               "lighting-authored-specular",
-              (bindings) => bindings.transport.lights.authoredIbl.views.specular
+              (bindings) => bindings.transport.world.lights.authoredIbl.views.specular
             )
           ),
           dfg: graph.import_resource(
@@ -967,7 +917,7 @@ export function compileSceneFrameGraph(
             { kind: "imported" },
             bind(
               "lighting-authored-dfg",
-              (bindings) => bindings.transport.lights.authoredIbl.views.dfg
+              (bindings) => bindings.transport.world.lights.authoredIbl.views.dfg
             )
           )
         }
@@ -990,7 +940,7 @@ export function compileSceneFrameGraph(
               bind("lighting-dfg", (bindings) => bindings.transport.environment!.ibl!.views.dfg)
             )
           };
-  if (request.hasLit && !request.bootstrapShading && (lightRecords === undefined || clusters === undefined)) {
+  if (request.hasLit && (lightRecords === undefined || clusters === undefined)) {
     throw new Error("Native Surface requires LocalLightWork providers");
   }
   let nativeHdr = -1;
@@ -1003,10 +953,6 @@ export function compileSceneFrameGraph(
     options?: { readonly includeAo?: boolean }
   ): GPUBindGroupEntry[] => {
     const entries: GPUBindGroupEntry[] = [];
-    if (request.bootstrapShading) {
-      if (!frame.transport.environment) throw new Error("Bootstrap Surface requires physical sun parameters");
-      return nativeSurfacePhysicalSunEntries({ parameters: frame.transport.environment.parameters });
-    }
     if (request.hasLit) {
       entries.push(
         { binding: 0, resource: { buffer: resources.get(lightRecords!) as GPUBuffer } },
@@ -1031,7 +977,7 @@ export function compileSceneFrameGraph(
                 binding: 15,
                 resource:
                   request.environmentSource === "authored"
-                    ? frame.transport.lights.authoredIbl.sampler
+                    ? frame.transport.world.lights.authoredIbl.sampler
                     : frame.transport.environment!.ibl!.sampler
               }
             ]),
@@ -1085,13 +1031,6 @@ export function compileSceneFrameGraph(
         entries.push(owners.surface.neutralCanopyVolumeEntry);
       }
     }
-    entries.push(owners.surface.neutralLocalContactShadowEntry);
-    if (frame.ambientFillUniform !== undefined) {
-      entries.push({
-        binding: NATIVE_AMBIENT_FILL_BINDING,
-        resource: { buffer: frame.ambientFillUniform }
-      });
-    }
   };
   const prepareNative = (
     data: { bindings: SceneFrameBindings },
@@ -1104,7 +1043,9 @@ export function compileSceneFrameGraph(
       const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
       return resource.gpu_texture ?? resource;
     };
-    const entries = nativeLightingEntries(frame, resources, { includeAo: includeLateLighting });
+    const entries = includeLateLighting
+      ? nativeLightingEntries(frame,resources,{includeAo:true})
+      : frame.transport.environment ? nativeSurfacePhysicalSunEntries({parameters:frame.transport.environment.parameters}) : [];
     if (includeLateLighting) {
       appendLateResolveLightingEntries(frame, resources, entries);
     } else {
@@ -1182,22 +1123,20 @@ export function compileSceneFrameGraph(
       lightingEntries: entries,
       wind: frame.view.globalWind.bindings,
       hasActiveLocalLightWork:
-        frame.transport.lights.activeLocalLightIds.length > 0 ||
-        frame.transport.lights.directionalLights.count > 0,
+        frame.transport.world.lights.activeLocalLightIds.length > 0 ||
+        frame.transport.world.lights.hasDirectionalLights,
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-      hasActiveLocalContactShadows: false,
       hasDeferredExtended: material.hasDeferredExtended,
       hasDeferredEon: material.hasDeferredEon,
       hasDeferredSlab1: material.hasDeferredSlab1,
       hasDeferredF90Tail:material.hasDeferredF90Tail,
-      reflectionF90:false,
+
       publishReflectionLobes: needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
       hasDeferredSlab2: material.hasDeferredSlab2,
       hasDeferredThinFilm: material.hasDeferredThinFilm,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
       hasDeferredIndependent: material.hasDeferredIndependent,
-      hasAmbientFill: frame.transport.lights.hasAmbientFill,
       microDispatch: scheme2bEnabledFor(frame)
         ? {
             buffer: frame.job.prepared.execution.microDispatchArgs,
@@ -1297,20 +1236,7 @@ export function compileSceneFrameGraph(
       result.frame.frameGeometry,
       vertexPayload,
       gpuPreviousExposure,
-      lightRecords,
-      clusters?.parameters,
-      clusters?.lookup,
-      clusters?.data,
-      finalLighting,
-      lightingRanges,
-      surfaceEnvironment?.diffuse,
-      surfaceEnvironment?.specular,
-      surfaceEnvironment?.dfg,
-      vsmSamplingConstants,
-      vsmAtlasDepth,
-      vsmContentVersion,
       physicalEnvironmentSun,
-      atmosphereEnvironment,
       windField,
       surfaceWeatherUniform,
       precipitationOcclusionPacked,
@@ -1336,11 +1262,11 @@ export function compileSceneFrameGraph(
     });
     gbufferNode.read(executionTilesReady);
     gbufferNode.read(reactive);
-    if (deferredGbufToken !== undefined) {
-      gbufferNode.read(deferredGbufToken);
+    if (deferredSurfaceProduct !== undefined) {
+      gbufferNode.read(deferredSurfaceProduct);
     }
     reactive = gbufferNode.write(reactive);
-    deferredGbufToken = gbufferNode.write(deferredGbufToken!);
+    deferredSurfaceProduct = gbufferNode.write(deferredSurfaceProduct!);
   }
 
   // Half-res 32-bit Visibility Bitmask AO + Bitmask-GGX consumes builtHzb and upsamples inside Pass 2B.
@@ -1362,8 +1288,9 @@ export function compileSceneFrameGraph(
           builtHzb !== undefined
             ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
             : null;
-        const shvView = f.sharedShadowVolumeOwner?.currentView ?? null;
-        const shvParams = f.sharedShadowVolumeOwner?.paramsBuffer ?? null;
+        const currentShadow=request.sharedShadowVolume?f.sharedShadowVolumeOwner?.currentResult(context.encoder as GPUCommandContext)??null:null;
+        const shvView=currentShadow?.view??null;
+        const shvParams=currentShadow?.params??null;
         let encodeShadowCwbvhGroup: ((layout: GPUBindGroupLayout) => GPUBindGroup | null) | undefined;
         let fogAlphaResolve:
           | {
@@ -1376,7 +1303,7 @@ export function compileSceneFrameGraph(
         {
           const shadowQuery = resolveInlineQuery(f);
           if (shadowQuery !== null) {
-            const optics = f.transport.query?.shadowOpticsBuffer ?? undefined;
+            const optics = f.transport.world.query?.shadowOpticsBuffer ?? undefined;
             encodeShadowCwbvhGroup = (layout: GPUBindGroupLayout) =>
               shadowQuery.encodeInlineCore8ShadowGroup(command, layout, { optics });
             fogAlphaResolve = {
@@ -1416,9 +1343,7 @@ export function compileSceneFrameGraph(
     if (vtFeedback !== undefined) {
       vtFeedback = fogNode.write(vtFeedback);
     }
-    if (sharedShadowVolumeToken !== undefined) {
-      fogNode.read(sharedShadowVolumeToken);
-    }
+    if(sharedShadowVolumePass)fogNode.dependsOn(sharedShadowVolumePass);
     if (builtHzb !== undefined) {
       fogNode.read(builtHzb);
     }
@@ -1583,14 +1508,13 @@ export function compileSceneFrameGraph(
           frameIndex: frame.aoSampleIndex,
           contactEnabled,
           contactThicknessM,
-          transparentCasterBounds: frame.transparentCasterBounds ?? null,
           shadowQuery: resolveInlineQuery(frame)
         });
       })
     );
     for (const id of [
       sunInputDepth,
-      deferredGbufToken,
+      deferredSurfaceProduct,
       cameraBuffer,
       vsmSamplingConstants,
       vsmAtlasDepth,
@@ -1640,10 +1564,10 @@ export function compileSceneFrameGraph(
     request.aerialPerspective !== false &&
     envInlineNoDebugView;
   const deferredLightingReads=()=>[
-    deferredGbufToken,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
+    deferredSurfaceProduct,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
     surfaceEnvironment?.diffuse,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,
-    sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,vsmContentVersion,finalLighting,lightingRanges,
+    sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,finalLighting,lightingRanges,
     physicalEnvironmentSun,atmosphereEnvironment,
     (envInlineAerialCandidate || envInlineAnalyticFogCandidate) ? ensureOpticalAerial() : undefined,
     envInlineAnalyticFogCandidate ? fogParamsResource : undefined,
@@ -1666,40 +1590,10 @@ export function compileSceneFrameGraph(
     };
     const entries=nativeLightingEntries(frame,resources,{includeAo:true});
     appendLateResolveLightingEntries(frame,resources,entries,false);
-    // Physically bounded atmospheric aerial perspective gate: when diagnostic is "all" and
-    // worst-case aerial optical depth beyond aerialStartKm is < 0.002 (< 0.2% transmittance &
-    // inscattering, or identically 0 when maxDistKm <= aerialStartKm as on Atrium's 48 m fog
-    // range!), omit the 25-VGPR 3D/2D aerial LUT + 8-step exp() loop from EnvFast/EnvExt while
-    // keeping analytic height fog (inlineFog) 100% independent and bit-exact!
-    const peState = frame.view.environment.scene.physical_environment;
-    const peOpt = peState.optical;
-    const maxExtKm = Math.max(
-      peOpt.rayleighScattering[0] + peOpt.mieExtinction[0] + peOpt.ozoneAbsorption[0],
-      peOpt.rayleighScattering[1] + peOpt.mieExtinction[1] + peOpt.ozoneAbsorption[1],
-      peOpt.rayleighScattering[2] + peOpt.mieExtinction[2] + peOpt.ozoneAbsorption[2]
-    );
-    const maxDistKm =
-      frame.maxVisibleReceiverDistM !== undefined && Number.isFinite(frame.maxVisibleReceiverDistM)
-        ? frame.maxVisibleReceiverDistM * peState.worldToUnit
-        : Infinity;
-    const analyticFogEligible =
-      Boolean(frame.fog?.enabled) &&
-      !frame.fog!.froxelEnabled &&
-      frame.fog!.integratedTransmittanceView == null &&
-      frame.fog!.snapshot.height.maxDistance > 0 &&
-      frame.fog!.snapshot.height.maxDistance <= 500;
-    const aerialStartKm = frame.fog?.enabled
-      ? frame.fog.froxelEnabled
-        ? frame.fog.snapshot.height.froxelMaxDistance * 0.001
-        : analyticFogEligible
-          ? frame.fog.snapshot.height.maxDistance * 0.001
-          : peOpt.aerialStartDistanceKm
-      : peOpt.aerialStartDistanceKm;
-    const aerialPathKm = Math.max(0, maxDistKm - aerialStartKm);
-    const aerialNegligible =
-      peState.lightingDiagnostic === "all" &&
-      (!peState.aerialPerspectiveEnabled || aerialPathKm <= 0 || aerialPathKm * maxExtKm < 0.002);
-    frameAerialNegligible = !frame.fog?.enabled && aerialNegligible;
+    const aerialNegligible=!frame.view.environment.scene.physical_environment.aerialPerspectiveEnabled;
+    const analyticFogEligible=Boolean(frame.fog?.enabled)&&!frame.fog!.froxelEnabled&&
+      frame.fog!.integratedTransmittanceView==null&&frame.fog!.snapshot.height.maxDistance>0&&frame.fog!.snapshot.height.maxDistance<=500;
+    frameAerialNegligible=!frame.fog?.enabled&&aerialNegligible;
     let inlineAerial: NativeSurfaceDeferredResolveInput["inlineAerial"];
     let inlineFog: NativeSurfaceDeferredResolveInput["inlineFog"];
     if (frame.transport.environment?.atmosphereView != null) {
@@ -1751,30 +1645,28 @@ export function compileSceneFrameGraph(
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
           hasActiveSunShadows: sunShadowMask !== undefined,
           hasActiveLocalLightWork:
-            frame.transport.lights.activeLocalLightIds.length > 0 ||
-            frame.transport.lights.directionalLights.count > 0,
+            frame.transport.world.lights.activeLocalLightIds.length > 0 ||
+            frame.transport.world.lights.hasDirectionalLights,
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-          hasActiveLocalContactShadows: false,
-          hasIndependentSourceClosures: frame.runtime.nativeMaterials?.hasDeferredIndependent === true,
+              hasIndependentSourceClosures: frame.runtime.nativeMaterials?.hasDeferredIndependent === true,
           hasDeferredFractionalF90: frame.runtime.nativeMaterials?.hasDeferredFractionalF90 === true,
           independentSourceShadowsRequired: frame.independentSourceShadowsRequired,
-          hasAuthoredSourceRadiometry: frame.transport.lights.hasAuthoredSourceRadiometry,
+          hasAuthoredSourceRadiometry: frame.transport.world.lights.hasAuthoredSourceRadiometry,
           authoredSourceShadowsRequired: frame.authoredSourceShadowsRequired,
-          hasShadowedRectAreaLights: frame.transport.lights.hasShadowedRectAreaLights,
-          hasShadowedSpotCoverageRisk: frame.transport.lights.hasArmedShadowedSpotSources,
-          hasShadowedLocalSources: frame.transport.lights.hasShadowedLocalSources,
-          hasUnshadowedRectAreaLights: frame.transport.lights.hasUnshadowedRectAreaLights,
-          hasPunctualLocalLights: frame.transport.lights.hasPunctualLocalLights,
-          activeShadowedRectAreaLightCount: frame.transport.lights.activeShadowedRectAreaLightCount,
-          hasDirectionalLights: frame.transport.lights.directionalLights.count > 0,
-          admittedLocalLightCount: frame.transport.lights.activeLocalLightIds.length,
-          localLightsOverlapTransparentCasters: frame.localLightsOverlapTransparentCasters ?? false,
+          hasShadowedRectAreaLights: frame.transport.world.lights.hasShadowedRectAreaLights,
+          hasShadowedSpotCoverageRisk: frame.transport.world.lights.hasArmedShadowedSpotSources,
+          hasShadowedLocalSources: frame.transport.world.lights.hasShadowedLocalSources,
+          hasUnshadowedRectAreaLights: frame.transport.world.lights.hasUnshadowedRectAreaLights,
+          hasPunctualLocalLights: frame.transport.world.lights.hasPunctualLocalLights,
+          activeShadowedRectAreaLightCount: frame.transport.world.lights.activeShadowedRectAreaLightCount,
+          hasDirectionalLights: frame.transport.world.lights.hasDirectionalLights,
+          admittedLocalLightCount: frame.transport.world.lights.activeLocalLightIds.length,
           hasMovingInstances: frame.hasMovingInstances === true,
           autoExposureEnabled: frame.autoExposureEnabled === true,
           preExposure: frame.autoExposureEnabled === true ? undefined : frame.preExposure.multiplier,
           cameraUnjitteredViewProj: frame.unjitteredViewProj ?? frame.view.gpu_camera_state.viewProjectionMatrix,
-          lightRevision: frame.transport.lights.publicationRevision,
-          lightTopologyRevision: frame.transport.lights.publicationTopologyRevision,
+          lightRevision: frame.transport.world.lights.publicationRevision,
+          lightTopologyRevision: frame.transport.world.lights.publicationTopologyRevision,
           restirReset: frame.restirReset,
           frameIndex: frame.aoSampleIndex,
           temporalSeedView: resources.get(seedView) as GPUBuffer,
@@ -1889,7 +1781,6 @@ export function compileSceneFrameGraph(
       sunShadowMask,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
       clusters?.lookup,
       finalLighting,
       lightingRanges,
@@ -2009,7 +1900,6 @@ export function compileSceneFrameGraph(
       surfaceEnvironment?.dfg,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
       lightingRanges,
       physicalEnvironmentSun,
       atmosphereEnvironment,
@@ -2116,7 +2006,6 @@ export function compileSceneFrameGraph(
       surfaceEnvironment?.dfg,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
       lightingRanges,
       physicalEnvironmentSun,
       atmosphereEnvironment,
@@ -2184,12 +2073,6 @@ export function compileSceneFrameGraph(
     if (request.hasLit) {
       entries.push(...owners.surface.ltcGgxLutHardwareEntries);
     }
-    if (frame.ambientFillUniform !== undefined) {
-      entries.push({
-        binding: NATIVE_AMBIENT_FILL_BINDING,
-        resource: { buffer: frame.ambientFillUniform }
-      });
-    }
     // Forward receiver bindings are published by the actual NativeTransparency
     // owner after its same-command raster/query; never borrow opaque probe depth.
     if (frame.transport.environment) {
@@ -2208,14 +2091,6 @@ export function compileSceneFrameGraph(
           { binding: 24, resource: frame.fog?.integratedView ?? frame.fogOwner.integratedView },
           { binding: 25, resource: frame.transport.environment.luts.views.irradiance },
           ...(request.fogRgbExtinction&&fogRgbIntegrated!==undefined?[{binding:26,resource:resolveTextureView(resources.get(fogRgbIntegrated))}]:[])
-        );
-      }
-      const shvView = frame.sharedShadowVolumeOwner?.currentView ?? null;
-      const shvParams = frame.sharedShadowVolumeOwner?.paramsBuffer ?? null;
-      if (shvView !== null && shvParams !== null) {
-        entries.push(
-          { binding: NATIVE_SHARED_SHADOW_VOLUME_BINDING, resource: shvView },
-          { binding: NATIVE_SHARED_SHADOW_PARAMS_BINDING, resource: { buffer: shvParams } }
         );
       }
     }
@@ -2320,7 +2195,6 @@ export function compileSceneFrameGraph(
       surfaceEnvironment?.dfg,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
       ensureOpticalAerial(),
@@ -2332,7 +2206,7 @@ export function compileSceneFrameGraph(
       ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
       ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource]),
       ...(fogRgbIntegrated===undefined?[]:[fogRgbIntegrated]),
-      ...(sharedShadowVolumeToken === undefined ? [] : [sharedShadowVolumeToken])
+
     ]) {
       if (id !== undefined && id !== null) {
         transparent.read(id);
@@ -2387,7 +2261,7 @@ export function compileSceneFrameGraph(
                 { kind: "imported" },
                 bind(
                   "authored-background-radiance-mips",
-                  (bindings) => bindings.transport.lights.authoredIbl.backgroundTexture
+                  (bindings) => bindings.transport.world.lights.authoredIbl.backgroundTexture
                 )
               )
             : undefined;
@@ -2676,7 +2550,6 @@ export function compileSceneFrameGraph(
       surfaceEnvironment?.dfg,
       vsmSamplingConstants,
       vsmAtlasDepth,
-      vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
       ensureOpticalAerial(),
@@ -2688,7 +2561,7 @@ export function compileSceneFrameGraph(
       ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
       ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource]),
       ...(fogRgbIntegrated===undefined?[]:[fogRgbIntegrated]),
-      ...(sharedShadowVolumeToken === undefined ? [] : [sharedShadowVolumeToken])
+
     ]) {
       if (id !== undefined && id !== null) {
         separateNode.read(id);
@@ -2784,7 +2657,7 @@ export function compileSceneFrameGraph(
     finish.write(vtFeedback);
     finish.make_side_effect();
   }
-  if (request.capturePhysicalComposite && request.debugView === RenderDebugViewValue.None && !request.bootstrapShading) {
+  if (request.capturePhysicalComposite && request.debugView === RenderDebugViewValue.None) {
     const composite = reconstructedRadiance;
     const capture = graph.add("Capture/physical.composite", nativeFrame, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
@@ -3125,30 +2998,8 @@ function lowerVisibility(
     { kind: "imported", label: "Foliage dual-frame wind field" },
     bind("foliage-wind-field", (bindings) => bindings.view.globalWind.bindings.texture)
   );
-  const hasGroundCover = plan.request.hasGroundCover === true;
-  const windPass = graph.withStage("visibility", "GlobalWindField", () =>
-    graph.add(
-      "Foliage/global wind field update",
-      bind("foliage-wind-job", (bindings) => ({
-        view: bindings.view,
-        hasConsumers:
-          hasGroundCover ||
-          bindings.unifiedShadowSun?.windTicked === true ||
-          bindings.runtime.nativeMaterials?.hasWindAnimated === true
-      })),
-      (data, _resources, context) => {
-        if (!data.hasConsumers) {
-          return;
-        }
-        data.view.globalWind.encode(
-          context.encoder as GPUCommandContext,
-          data.view.environment.scene.wind.snapshot()
-        );
-      }
-    )
-  );
-  const windField = windPass.write(windImported);
-  windPass.make_side_effect();
+  const windField=windImported; // scene-scoped real wind publication already encoded before graph
+
   const counters = graph.import_resource(
     "visibility-counters",
     { kind: "imported", label: "counter sink" },

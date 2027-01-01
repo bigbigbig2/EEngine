@@ -28,7 +28,7 @@ export class RectAreaLight extends Light {
   #twoSided=false;
   get twoSided():boolean{return this.#twoSided;}
   set twoSided(v:boolean){if(v!==this.#twoSided){this.#twoSided=v;this.notifyChanged();}}
-  /** Compatibility authoring hint. R3 uses one physical Rect light path
+  /** Compatibility authoring metadata only. One physical Rect light path
    * regardless of role; no first-four fold or rank-dependent illumination. */
   areaRole: RectAreaLightRole = "auto";
 

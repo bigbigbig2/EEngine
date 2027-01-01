@@ -318,7 +318,7 @@ const LOCAL_VSM_WORK_UNIFIED: u32 = ${LOCAL_VSM_WORK_UNIFIED}u;
 const LOCAL_VSM_WORK_COST_UNIFIED: u32 = ${LOCAL_VSM_WORK_COST_UNIFIED}u;
 
 struct LocalVsmLightHeader {
-  info: vec4u,   // first_face, face_count, filter_mode, flags_and_contact
+  info: vec4u,   // first_face, face_count, filter_mode, type_and_flags (bits 0..7 reserved, type bits 8..15)
   params: vec4f, // near_plane, far_plane, light_radius, normal_bias
 }
 

@@ -120,7 +120,7 @@ export interface WorldSceneQuerySnapshot {
   readonly hasAlphaOmmCasters: boolean;
   /** Same-generation Native coverage materials for Core8 alpha continuation (`null` when absent or out-of-epoch). */
   readonly coverageMaterials: ActiveCoverageMaterials | null;
-  /** Same-generation full Native hit materials for GI / Reflections (`null` when not built or out-of-epoch). */
+  /** Same-generation full Native hit materials for closest-surface consumers (`null` when not built or out-of-epoch). */
   readonly fullMaterials: ActiveWorldMaterials | null;
   /** Query execution available, NOT proof that every requested ray resolved. */
   readonly ready: boolean;
@@ -138,6 +138,31 @@ export interface WorldSceneQuerySnapshot {
 
 export function hasActiveWorldSceneQueryConsumer(demand: WorldSceneQueryDemand): boolean {
   return demand.visibility || demand.surface || demand.standalone;
+}
+
+/** Combine the actual observers of one scene before any query work is encoded.
+ * The maximum resource envelope is shared, never summed per view. An omitted
+ * envelope uses the normal scene budget only for an active observer.
+ */
+export function mergeWorldSceneQueryDemands(
+  demands: readonly WorldSceneQueryDemand[]
+): WorldSceneQueryDemand {
+  let visibility = false, surface = false, standalone = false, sourceOptics = false;
+  let materials: WorldSceneQueryDemand["materials"] = "none";
+  let maxQueryBytes = 0;
+  for (const demand of demands) {
+    if (!hasActiveWorldSceneQueryConsumer(demand)) continue;
+    visibility ||= demand.visibility;
+    surface ||= demand.surface;
+    standalone ||= demand.standalone;
+    sourceOptics ||= demand.sourceOptics === true;
+    if (demand.materials === "full" || (materials === "none" && demand.materials === "coverage")) {
+      materials = demand.materials;
+    }
+    maxQueryBytes = Math.max(maxQueryBytes, demand.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES);
+  }
+  if (sourceOptics) materials = "full";
+  return Object.freeze({ visibility, surface, standalone, materials, sourceOptics, maxQueryBytes });
 }
 
 /**
@@ -199,7 +224,7 @@ export class WorldSceneQuery {
     return this.stopped ? null : (this.lease?.generation ?? null);
   }
 
-  /** Latest frozen same-frame snapshot published by `encodeFrame` (or `null` before first frame). */
+  /** Latest frozen same-frame snapshot published by `prepare` (or `null` before first frame). */
   get currentSnapshot(): WorldSceneQuerySnapshot | null {
     return this.stopped ? null : this.lastSnapshot;
   }
@@ -319,7 +344,7 @@ export class WorldSceneQuery {
       : null;
   }
 
-  resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
+  private resolveActiveCoverageMaterials(command: GPUCommandContext): ActiveCoverageMaterials | null {
     const publication = this.materialPublication, requested = this.requestedMaterials;
     if (this.stopped || publication === null || requested === null ||
         !sameMaterialSource(publication, requested) || !publication.owner.hasCoverage ||
@@ -338,7 +363,7 @@ export class WorldSceneQuery {
     };
   }
 
-  resolveActiveFullMaterials(command: GPUCommandContext): ActiveWorldMaterials | null {
+  private resolveActiveFullMaterials(command: GPUCommandContext): ActiveWorldMaterials | null {
     const publication = this.materialPublication, requested = this.requestedMaterials;
     if (this.stopped || publication === null || requested?.mode !== "full" ||
         !sameMaterialRoute(publication, requested) ||
@@ -427,7 +452,7 @@ export class WorldSceneQuery {
     runtime: GpuRenderWorldRuntime,
     requestedMode: WorldSceneQueryDemand["materials"],
     pipelineDependencies?: readonly number[],
-    needSecondaryExact=false
+    needSourceOptics=false
   ): void {
     const native = runtime.nativeMaterials;
     const revision = native?.queryMaterialRevision ?? 0;
@@ -437,10 +462,10 @@ export class WorldSceneQuery {
       : {
           identity: native.identity,
           revision,
-          contentRevision: native.giContentRevision ?? revision,
+          contentRevision: native.contentRevision ?? revision,
           mode: requestedMode,
-          sourceOptics: requestedMode === "full" && needSecondaryExact,
-          opticsRevision: requestedMode === "full" && needSecondaryExact ? native.opticsRevision : -1
+          sourceOptics: requestedMode === "full" && needSourceOptics,
+          opticsRevision: requestedMode === "full" && needSourceOptics ? native.opticsRevision : -1
         } satisfies QueryMaterialRequest;
     this.requestedMaterials = desired;
     let publication = this.materialPublication;
@@ -518,8 +543,8 @@ export class WorldSceneQuery {
    * space (`0..source.count - 1`) and validates `(productTableSlot, productGeneration, geometryIndex)`
    * against `generation.source.geometryKeys` so cross-generation OMMs are strictly rejected.
    */
-  syncShadowResources(options: {
-    // Supplied only after the actual current-generation and support gates in encodeFrame.
+  private syncShadowResources(options: {
+    // Supplied only after the actual current-generation and support gates in prepare.
     readonly qualifiedCurrentCommand?: GPUCommandContext;
     readonly swOmmBySlot?: ReadonlyMap<number, SparseOpacityMicromapN3> | null;
     readonly optics?: GPUBuffer | null;
@@ -673,12 +698,14 @@ export class WorldSceneQuery {
    * command before all real consumers encode. A query-ready snapshot is not
    * a claim of complete ray or material coverage.
    */
-  encodeFrame(
+  prepare(
     command: GPUCommandContext,
     input: {
       readonly runtime: GpuRenderWorldRuntime;
       readonly products: readonly VirtualGeometryResidency[];
-      readonly cameraPosition: readonly [number, number, number];
+      readonly priorityCenter: readonly [number, number, number];
+      /** Extent of the union of active observer priority regions, not a ray domain. */
+      readonly priorityHalfExtent?: number;
       readonly trailingTransactions: boolean;
       readonly demand: WorldSceneQueryDemand;
       readonly pipelineDependencies?: readonly number[];
@@ -691,33 +718,27 @@ export class WorldSceneQuery {
       this.failure = undefined;
       throw error;
     }
-    const demand = Object.freeze({ ...input.demand });
-    if (this.stopped) {
-      return this.buildUnreadySnapshot(command, 0, demand, "retired");
+    const demand = mergeWorldSceneQueryDemands([input.demand]);
+    if (this.stopped) throw new Error("Cannot prepare a retired world query");
+    if (!hasActiveWorldSceneQueryConsumer(demand)) {
+      throw new Error("Inactive scene must not prepare world query resources");
+    }
+    // All observations must be merged by the scene scheduler before this call.
+    // No view can reopen or mutate the scene's immutable command publication.
+    if (command.closed) throw new Error("Cannot prepare world query for a closed command");
+    if (this.lastSnapshot !== null && !this.lastSnapshot.command.closed && this.lastSnapshot.command !== command) {
+      throw new Error("Previous scene query command must submit or abort before preparing another");
+    }
+    if (this.lastSnapshot?.command === command) {
+      throw new Error("WorldSceneQuery.prepare called twice for one scene command");
     }
     const device = this.graphics.device;
     const maxStorage = device.limits?.maxStorageBuffersPerShaderStage ?? 0;
+    const serial = ++this.frameSerial;
     if (maxStorage < 8 || input.products.length === 0) {
-      return this.buildUnreadySnapshot(command, this.frameSerial, demand, "uninitialized");
-    }
-
-    // The first publication must contain every actual same-world consumer.
-    // A later view can request a subset but cannot mutate a frozen command
-    // snapshot, or silently inherit missing material/query capability.
-    if (this.lastSnapshot !== null && this.lastSnapshot.command === command) {
-      const prior = this.lastSnapshot.demand;
-      if ((demand.visibility && !prior.visibility) || (demand.surface && !prior.surface) ||
-          (demand.standalone && !prior.standalone) ||
-          (demand.materials === "full" && prior.materials !== "full") ||
-          (demand.materials === "coverage" && prior.materials === "none") ||
-          (demand.sourceOptics === true && prior.sourceOptics !== true) ||
-          (demand.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES) > (prior.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES)) {
-        throw new Error("World query demand must include all same-command consumers before publication");
-      }
-      if (this.lastSnapshot.generation !== null && !this.lease?.qualifiesGeneration(command,input.products)) {
-        return this.buildUnreadySnapshot(command,this.lastSnapshot.frameSerial,demand,"stale-epoch",-1,0,"product-generation-mismatch");
-      }
-      return this.lastSnapshot;
+      const snapshot = this.buildUnreadySnapshot(command, serial, demand, "uninitialized");
+      this.lastSnapshot = snapshot;
+      return snapshot;
     }
 
     const needStandaloneTrace = demand.standalone && maxStorage >= 12;
@@ -730,7 +751,6 @@ export class WorldSceneQuery {
       this.lease.setNeedStandaloneTrace(needStandaloneTrace);
     }
 
-    const serial = ++this.frameSerial;
     command.observeSubmission({
       submitted: (fence) => {
         this.lastFence = fence;
@@ -760,7 +780,7 @@ export class WorldSceneQuery {
     this.lease.frame(command, serial, {
       world: input.runtime.instanceHandle,
       products: input.products,
-      window: { center: input.cameraPosition, half: WORLD_SCENE_QUERY_HALF_EXTENT },
+      window: { center: input.priorityCenter, half: input.priorityHalfExtent ?? WORLD_SCENE_QUERY_HALF_EXTENT },
       trailingTransactions: input.trailingTransactions,
       maxQueryBytes: demand.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES
     });

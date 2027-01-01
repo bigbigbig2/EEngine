@@ -1,15 +1,11 @@
 import { VSM_FILTER_DATA_BYTES } from "./GpuVsmFilterAbi.js";
 import {
   LOCAL_VSM_FACE_PROJ_BYTES,
-  LOCAL_VSM_FACE_STRIDE,
   LOCAL_VSM_LIGHT_HEADER_BYTES
 } from "./GpuLocalVsmAbi.js";
 /** Internal V5 ABI used by the production Final Pixel frame program. */
 export const FINAL_PIXEL_DIRECTORY_WORDS = 8;
-export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 80;
-export const FINAL_PIXEL_CONTACT_SHADOW_UNUSED = 0xffffffff;
-export const NATIVE_LOCAL_CONTACT_SHADOW_BINDING = 26;
-export const NATIVE_AMBIENT_FILL_BINDING = 27;
+export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 48;
 export const FINAL_PIXEL_DIRECTORY_WGSL = /* wgsl */ `
 struct NativeMaterialDirectoryEntry {
   constant_base: u32,
@@ -375,11 +371,6 @@ fn temporal_reproject_pixel(pixel: vec2u, depth: f32, id: u32) -> TemporalReproj
 export interface LocalVsmDirectorySegment {
   readonly lightCount: number;
   readonly faceCount: number;
-  readonly atlasDimension: number;
-  readonly slotStride: number;
-  readonly border: number;
-  readonly temporalPhase: number;
-  readonly flags?: number;
 }
 
 export interface FinalPixelLightingDirectoryPlan {
@@ -397,11 +388,6 @@ export interface FinalPixelLightingDirectoryPlan {
   readonly localShadowHeaderBytes: number;
   readonly localShadowFaceOffset: number;
   readonly localShadowFaceBytes: number;
-  readonly localShadowDescriptorOffset: number;
-  readonly localShadowDescriptorBytes: number;
-  /** Private same-frame camera pixel angular size and current unqualified request count, immediately after descriptors. */
-  readonly localShadowFootprintOffset: number;
-  readonly localShadowFootprintBytes: number;
   readonly bytes: number;
   readonly words: Uint32Array<ArrayBuffer>;
 }
@@ -418,8 +404,7 @@ export function planFinalPixelLightingDirectory(
   lookupCount: number,
   descriptorCount: number,
   filterNoiseBytes = 0,
-  localShadow?: LocalVsmDirectorySegment,
-  localContactTuples?: readonly [number, number, number, number]
+  localShadow?: LocalVsmDirectorySegment
 ): FinalPixelLightingDirectoryPlan {
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
@@ -446,12 +431,7 @@ export function planFinalPixelLightingDirectory(
   const localShadowHeaderBytes = localShadowLightCount * LOCAL_VSM_LIGHT_HEADER_BYTES;
   const localShadowFaceOffset = localShadowHeaderOffset + localShadowHeaderBytes;
   const localShadowFaceBytes = localShadowFaceCount * LOCAL_VSM_FACE_PROJ_BYTES;
-  const localShadowDescriptorOffset = localShadowFaceOffset + localShadowFaceBytes;
-  const localShadowDescriptorCount = 0;
-  const localShadowDescriptorBytes = 0;
-  const localShadowFootprintOffset = localShadowDescriptorOffset;
-  const localShadowFootprintBytes = 0;
-  const bytes = localShadowFootprintOffset;
+  const bytes = localShadowFaceOffset + localShadowFaceBytes;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||
@@ -459,17 +439,6 @@ export function planFinalPixelLightingDirectory(
   ) {
     throw new RangeError("Final Pixel lighting directory exceeds negotiated capacity");
   }
-  const packedAtlas =
-    localShadow && localShadowFaceCount > 0
-      ? ((localShadow.atlasDimension & 0xffff) | ((localShadow.slotStride & 0xffff) << 16)) >>> 0
-      : 0;
-  const packedFilter =
-    localShadow && localShadowFaceCount > 0
-      ? ((localShadow.border & 0xff) |
-          ((localShadow.temporalPhase & 0xff) << 8) |
-          (((localShadow.flags ?? 0) & 0xffff) << 16)) >>>
-        0
-      : 0;
   return Object.freeze({
     lookupCount,
     descriptorCount,
@@ -485,10 +454,6 @@ export function planFinalPixelLightingDirectory(
     localShadowHeaderBytes,
     localShadowFaceOffset,
     localShadowFaceBytes,
-    localShadowDescriptorOffset,
-    localShadowDescriptorBytes,
-    localShadowFootprintOffset,
-    localShadowFootprintBytes,
     bytes,
     words: new Uint32Array([
       lookupOffset / 4,
@@ -502,15 +467,7 @@ export function planFinalPixelLightingDirectory(
       localShadowHeaderOffset / 4,
       localShadowLightCount,
       localShadowFaceOffset / 4,
-      localShadowFaceCount,
-      localShadowDescriptorOffset / 4,
-      localShadowDescriptorCount,
-      packedAtlas,
-      packedFilter,
-      (localContactTuples?.[0] ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED) >>> 0,
-      (localContactTuples?.[1] ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED) >>> 0,
-      (localContactTuples?.[2] ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED) >>> 0,
-      (localContactTuples?.[3] ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED) >>> 0
+      localShadowFaceCount
     ])
   });
 }
@@ -521,8 +478,6 @@ struct FinalPixelLightingRanges {
   local_vsm: vec4u,
   segments: vec4u, // reserved, noise word offset, reserved, reserved
   local_shadow_meta: vec4u, // headerWordOffset, headerCount, faceWordOffset, faceCount
-  local_shadow_desc: vec4u, // descWordOffset, descCount, atlasDim|(slotStride<<16), border|(phase<<8)
-  local_contact_tuples: vec4u, // Hero local light tuples (isSpot<<24|slot) mapped to local contact shadow layers 0..3; 0xffffffff = unused
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;
 `;

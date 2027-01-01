@@ -49,8 +49,7 @@ export class FinalPixelLightingPublication {
     descriptorCount: number,
     command: GPUCommandContext,
     filterData?: Uint8Array<ArrayBuffer>,
-    localShadow?: LocalVsmDirectorySegment,
-    localContactTuples?: readonly [number, number, number, number]
+    localShadow?: LocalVsmDirectorySegment
   ): FinalPixelLightingFrame {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Final lighting publication requires a live frame command on its device");
@@ -60,8 +59,7 @@ export class FinalPixelLightingPublication {
       lookupCount,
       descriptorCount,
       filterData?.byteLength ?? 0,
-      localShadow,
-      localContactTuples
+      localShadow
     );
     let allocation = this.allocations.find(
       (value) =>
@@ -126,20 +124,6 @@ export class FinalPixelLightingPublication {
       }
       allocation = { plan, buffer, ranges, handles, filterData, state: "free" };
       this.allocations.push(allocation);
-    } else if (
-      allocation.plan.words[14] !== plan.words[14] ||
-      allocation.plan.words[15] !== plan.words[15] ||
-      allocation.plan.words[16] !== plan.words[16] ||
-      allocation.plan.words[17] !== plan.words[17] ||
-      allocation.plan.words[18] !== plan.words[18] ||
-      allocation.plan.words[19] !== plan.words[19]
-    ) {
-      this.device.queue.writeBuffer(allocation.ranges, 0, plan.words);
-      allocation = { ...allocation, plan };
-      const idx = this.allocations.findIndex((item) => item.buffer === allocation!.buffer);
-      if (idx >= 0) {
-        this.allocations[idx] = allocation;
-      }
     }
     const current = allocation;
     current.state = "prepared";

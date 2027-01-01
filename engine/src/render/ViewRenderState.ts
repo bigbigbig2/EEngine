@@ -51,7 +51,6 @@ export class ViewRenderState {
   readonly localLights: LocalLightWorkGenerator;
   readonly sharedShadowVolume: SharedShadowVolumePass;
   reflectionInitialization = 0;
-  bootstrapShading = false;
   lastLightningFlashActive = false;
   lightningEpoch = 0;
   aoKey: string | null = null;

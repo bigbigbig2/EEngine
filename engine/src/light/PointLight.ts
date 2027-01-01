@@ -20,7 +20,7 @@ export class PointLight extends Light {
   }
 
   override get type(): string {
-    return "AtlasPacker";
+    return "PointLight";
   }
 
   get intensity_lumens(): number {

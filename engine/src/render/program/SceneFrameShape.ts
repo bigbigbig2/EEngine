@@ -22,11 +22,11 @@ export type SceneFrameRequest = Readonly<{
   virtualTextureBanks?: number;
   previousHzb: boolean;
   currentHzbLateRecheck: boolean;
-  activeSets: readonly number[];
-  /** Union of the texture banks referenced by the active resident sets. */
-  textureBankMask?: number;
+  hasResidentSurface:boolean;
   hasLit: boolean;
-  bootstrapShading?: boolean;
+  localLightMode:0|1|2;
+  localMediaLightWork?:boolean;
+  localTransparentLightWork?:boolean;
   hasOpaqueLit?: boolean;
   hasTransparency?: boolean;
   /** True when at least one BLEND instance uses on-demand Layered OIT (`transparency_order === "oit"`). */
@@ -49,6 +49,7 @@ export type SceneFrameRequest = Readonly<{
   aerialPerspective?: boolean;
   clouds?: boolean;
   fog?: boolean;
+  sharedShadowVolume?:boolean;
   /** Current authored non-neutral froxel extinction side product, internal profile. */
   fogRgbExtinction?:boolean;
   precipitationOcclusion?: boolean;
@@ -103,17 +104,15 @@ export function frameTemporalPolicy(request: {
 /** True when scene uses G-Buffer-First split (`NativeSurface/GBuffer` -> AO/GI -> `DeferredResolve`). */
 export function frameUsesDeferredGBuffer(request: {
   hasLit: boolean;
-  bootstrapShading?: boolean;
   hasOpaqueLit?: boolean;
-  activeSets: readonly number[];
+  hasResidentSurface:boolean;
   debugView?: RenderDebugView;
 }): boolean {
   const debugMode = nativeSurfaceDebugMode(request.debugView);
   return (
     request.hasLit &&
-    !request.bootstrapShading &&
     (request.hasOpaqueLit ?? request.hasLit) &&
-    request.activeSets.length > 0 &&
+    request.hasResidentSurface &&
     (debugMode === 0 || isNativeSurfaceRgbDebugMode(debugMode))
   );
 }
@@ -161,8 +160,6 @@ export function sceneFrameShape(input: SceneFrameRequest): SceneFrameShape {
   for (const extent of [input.internalWidth, input.internalHeight, input.outputWidth, input.outputHeight]) {
     if (!Number.isSafeInteger(extent) || extent < 1) throw new RangeError("Frame extent must be positive");
   }
-  const activeSets = Array.from(new Set(input.activeSets)).sort((a,b)=>a-b);
-  if (activeSets.some(id=>!Number.isInteger(id)||id<0||id>0xffffffff)) throw new RangeError("Invalid resident set");
   if (!Number.isInteger(input.virtualBankCount) || input.virtualBankCount<0 || (!input.virtualGeometry && input.virtualBankCount!==0)) {
     throw new RangeError("Virtual geometry banks do not match active layout");
   }
@@ -171,7 +168,7 @@ export function sceneFrameShape(input: SceneFrameRequest): SceneFrameShape {
   }
   if(input.environmentSource==="physical"&&!input.physicalEnvironment) throw new Error("Physical sky requires the atmosphere owner");
   const aoProfile=input.aoProfile??"off";
-  if(aoProfile!=="off"&&(!Object.hasOwn(AO_PROFILES,aoProfile)||!input.hasLit||activeSets.length===0)) throw new Error("AO requires a supported lit surface consumer");
+  if(aoProfile!=="off"&&(!Object.hasOwn(AO_PROFILES,aoProfile)||!input.hasLit||!input.hasResidentSurface)) throw new Error("AO requires a supported lit surface consumer");
   const shadowProfile=input.shadowProfile??"off";
   const shadowDemand=shadowProfile==="vsm-directional-high"||shadowProfile==="vsm-directional-bounded";
   if(shadowDemand&&!input.physicalEnvironment)throw new Error("Directional shadow requires physical sun");
@@ -180,10 +177,9 @@ export function sceneFrameShape(input: SceneFrameRequest): SceneFrameShape {
   const hasOit=frameHasOit(input),hasSeparateTranslucency=frameHasSeparateTranslucency(input);
   const request=Object.freeze({
     ...input,
-    activeSets:Object.freeze(activeSets),
     hasTransparency:hasOit||hasSeparateTranslucency,
     hasOit,hasSeparateTranslucency,
-    textureBankMask:input.textureBankMask??0xffff,aoProfile,shadowProfile,debugView,
+    aoProfile,shadowProfile,debugView,
     fsr3Enabled:input.fsr3Enabled!==false,bloomEnabled:input.bloomEnabled!==false,
     lensFlareEnabled:input.lensFlareEnabled===true,localExposureEnabled:input.localExposureEnabled===true,
     depthOfFieldEnabled:input.depthOfFieldEnabled===true,motionBlurEnabled:input.motionBlurEnabled===true,
@@ -191,7 +187,7 @@ export function sceneFrameShape(input: SceneFrameRequest): SceneFrameShape {
   });
   return Object.freeze({
     request, key:JSON.stringify(request),
-    directLighting:(request.hasLit&&!request.bootstrapShading)||Boolean(request.fog),
+    directLighting:request.hasLit||Boolean(request.fog),
     buildHzb:request.previousHzb||request.currentHzbLateRecheck||aoProfile!=="off",
     shadowDemand,
     environmentResolve:hasOit||request.physicalEnvironment||request.environmentSource!=="none",

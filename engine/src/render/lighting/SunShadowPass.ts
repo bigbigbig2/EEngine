@@ -105,18 +105,6 @@ export class SunShadowPass {
   private dummyRt2View: GPUTextureView | null = null;
   private destroyed = false;
 
-  // Kept as minimal read-only properties for legacy devtools probe compatibility.
-  public certAuditForceTrace = false;
-  public disableTileEvidence = false;
-  public disableHardHistoryForAudit = false;
-  public traceAuditEnabled = false;
-  public tileCandidateTraversalEnabled = false;
-  public leanOpaqueTraversalEnabled = false;
-  public certPixelAuditEnabled = false;
-  public splitSigmaPassForTiming = false;
-  public dispatchLimitForTesting: number | null = null;
-  public alphaBatchLanesForTesting: number | null = null;
-
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting
@@ -124,52 +112,6 @@ export class SunShadowPass {
 
   get allocatedBytes(): number {
     return this.paramsBuffer !== null ? SUN_SHADOW_RESOLVE_PARAMS_BYTES : 0;
-  }
-
-  get lastUsedPrimarySmrt(): boolean {
-    return false;
-  }
-
-  get lastUsedLeanOpaquePipeline(): boolean {
-    return false;
-  }
-
-  get lastUsedTileCandidatePipeline(): boolean {
-    return false;
-  }
-
-  get tileEvidenceAudit(): Readonly<{
-    width: number;
-    height: number;
-    tilesX: number;
-    tilesY: number;
-    tileCount: number;
-    tileEvidenceBuffer: GPUBuffer | null;
-    rawVisDistBuffer: GPUBuffer | null;
-    activeTilesBuffer: GPUBuffer | null;
-    tileIndirectBuffer: GPUBuffer | null;
-    sigmaIndirectBuffer: GPUBuffer | null;
-    tileFlagsBuffer: GPUBuffer | null;
-    traceAuditBuffer: GPUBuffer | null;
-    certPixelAuditWords: number;
-    alphaChunkArgs: GPUBuffer | null;
-  }> {
-    return {
-      width: 0,
-      height: 0,
-      tilesX: 0,
-      tilesY: 0,
-      tileCount: 0,
-      tileEvidenceBuffer: null,
-      rawVisDistBuffer: null,
-      activeTilesBuffer: null,
-      tileIndirectBuffer: null,
-      sigmaIndirectBuffer: null,
-      tileFlagsBuffer: null,
-      traceAuditBuffer: null,
-      certPixelAuditWords: 0,
-      alphaChunkArgs: null
-    };
   }
 
   private ensureParamsBuffer(): GPUBuffer {
@@ -325,14 +267,6 @@ export class SunShadowPass {
     pass.setBindGroup(0, g0);
     pass.dispatchWorkgroups(Math.ceil(inputs.width / 8), Math.ceil(inputs.height / 8), 1);
     pass.end();
-  }
-
-  releaseResources(): void {
-    // No persistent history buffers to release.
-  }
-
-  releaseHistory(): void {
-    // No persistent history buffers to release.
   }
 
   destroy(): void {

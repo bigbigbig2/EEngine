@@ -257,7 +257,6 @@ fn re_direct_base_eon_precomp_rgb(
 export function nativeLocalLighting(
   finalPixel = false,
   localShadows = false,
-  localContactShadows = false,
   ltcTexture = false,
   deferredPacked = false,
   includeRectLights = true,
@@ -316,30 +315,6 @@ fn native_sample_half_local_shadow_mask(pixel_u: vec2u, dims: vec2u, rz: f32) ->
       shadow = min(shadow, qv.visibility);
     }`
       : "";
-  const localContactEval =
-    finalPixel && localContactShadows
-      ? `if (${deferredPacked ? `(rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u && ` : ""}shadow > 0.0) {
-      let cs_channel = select(
-        select(
-          select(
-            select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w),
-            2,
-            tuple == lighting_ranges.local_contact_tuples.z
-          ),
-          1,
-          tuple == lighting_ranges.local_contact_tuples.y
-        ),
-        0,
-        tuple == lighting_ranges.local_contact_tuples.x
-      );
-      if (cs_channel >= 0 && cs_channel < i32(textureNumLayers(local_contact_shadow_mask))) {
-        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-        let cs_coord = clamp(${deferredPacked ? "vec2i(pixel_u)" : "vec2i(pixel)"} >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_channel, 0).r);
-      }
-    }`
-      : "";
-
   const ltcDecl = includeRectLights ? ltcGgxWgsl(ltcTexture) : "";
   const ltcParam = includeRectLights ? "\n  ltc_ctx: ptr<function, LtcPixelContext>," : "";
   const ltcArg = includeRectLights ? ", &ltc_ctx" : "";
@@ -401,7 +376,7 @@ fn native_local_accumulate_rect(
     if (source.distance > 0.0 && source.distance < 1.0e18 && dist2 >= source.distance * source.distance) {
       return;
     }
-    ${localContactEval}
+
     if (shadow <= 0.0) { return; }
     native_ensure_fast_surface(pixel_u, mapped_normal, view_dir, fast_surf);
     if (closure_slab1_independent_kind(local_s1) != 0u) {
@@ -607,7 +582,7 @@ fn re_direct_standard_fast(incident: GpuPrimitiveTypeTable,n: vec3f,v: vec3f,sur
     let to_closest_vec = closest-world_pos;
     let dist2 = dot(to_closest_vec,to_closest_vec);
     if (source.distance>0.0 && source.distance<1.0e18 && dist2>=source.distance*source.distance) { return; }
-    ${localContactEval}
+
     if (shadow<=0.0) { return; }
     native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
     if (!ltc_ctx_ready(*ltc_ctx)) {
@@ -681,7 +656,7 @@ ${baseRect}
   }
   if (!any(inc_punctual.color!=vec3f(0.0)) || dot(mapped_normal,inc_punctual.direction)<=0.0) { return; }
   var shadow=1.0;
-  ${localContactEval}
+
   ${localShadowEval}
   if shadow<=0.0 { return; }
   native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
@@ -787,7 +762,7 @@ fn native_local_accumulate(
   }
 
   var shadow = 1.0;
-  ${localContactEval}
+
   ${localShadowEval}
   if (shadow <= 0.0) {
     return;
@@ -971,7 +946,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   }
 
   var shadow = 1.0;
-  ${localContactEval}
+
   ${localShadowEval}
   if (shadow <= 0.0) {
     return;

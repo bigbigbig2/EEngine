@@ -129,6 +129,14 @@ type FrameGraphBindingSlot = {
 const FRAME_GRAPH_BINDING_SLOTS = new WeakMap<object, FrameGraphBindingSlot>();
 const NO_ACTIVE_FRAME_GRAPH_BINDINGS = Symbol("no-active-frame-graph-bindings");
 let ACTIVE_FRAME_GRAPH_BINDINGS: unknown = NO_ACTIVE_FRAME_GRAPH_BINDINGS;
+const ACTIVE_PASS_VALUES=new Map<FrameGraphBindingSlot,unknown>();
+let PASS_BINDINGS_ACTIVE=false;
+function resolvePassBinding(slot:FrameGraphBindingSlot,bindings:unknown):unknown{
+  const values=ACTIVE_PASS_VALUES;
+  if(!PASS_BINDINGS_ACTIVE)return slot.resolve(bindings);
+  if(values.has(slot))return values.get(slot);
+  const value=slot.resolve(bindings);values.set(slot,value);return value;
+}
 
 /** Defines named late-bound values while a graph recipe is built. */
 export class FrameGraphBindingLayout<TBindings> {
@@ -170,7 +178,7 @@ export class FrameGraphBindingLayout<TBindings> {
       if (currentBindings === NO_ACTIVE_FRAME_GRAPH_BINDINGS) {
         throw new Error(`FrameGraph binding slot '${name}' is only available while building or executing`);
       }
-      return binding.resolve(currentBindings) as object;
+      return resolvePassBinding(binding,currentBindings) as object;
     };
     const proxy = new Proxy({} as TValue, {
       get(_target, property): unknown {
@@ -1404,12 +1412,14 @@ export class FrameGraph {
         const resources = pass.resources!;
         const cpuScope = ctx.diagnostics?.beginPass(pass.id) ?? null;
         try {
-          const data = pass.data_binding === null ? pass.data : pass.data_binding.resolve(bindings);
+          ACTIVE_PASS_VALUES.clear();PASS_BINDINGS_ACTIVE=true;
+          const data = pass.data_binding === null ? pass.data : resolvePassBinding(pass.data_binding,bindings);
           pass.execute(data, resources, ctx);
         } catch (cause) {
           const detail = cause instanceof Error ? cause.name + ": " + cause.message : String(cause);
           throw new Error("RenderPass '" + pass.name + "' failed to execute: " + detail, { cause });
         } finally {
+          ACTIVE_PASS_VALUES.clear();PASS_BINDINGS_ACTIVE=false;
           ctx.diagnostics?.endPass(cpuScope);
         }
 
@@ -1426,6 +1436,7 @@ export class FrameGraph {
       for (const { entry } of this.liveImports) {
         entry.resource = null;
       }
+      ACTIVE_PASS_VALUES.clear();PASS_BINDINGS_ACTIVE=false;
       ACTIVE_FRAME_GRAPH_BINDINGS = NO_ACTIVE_FRAME_GRAPH_BINDINGS;
       let cleanupFailure: unknown;
       for (const entry of this.acquired) {

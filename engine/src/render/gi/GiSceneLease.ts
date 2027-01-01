@@ -204,7 +204,7 @@ export function selectExactLeaseCut(
 
 export interface GiSceneLeaseOptions {
   readonly accountingOwner?: string;
-  /** True when standalone `GiSceneQuery.encode()` trace pipelines are required (e.g. GI / GiExactTrace). */
+  /** True when standalone `GiSceneQuery.encode()` trace pipelines are required (e.g. independent exact batches). */
   readonly needStandaloneTrace?: boolean;
 }
 
@@ -327,7 +327,7 @@ export class GiSceneLease {
       this.refreshProvenSource(command, this.current.source, input)
     ) {
       // Refresh the live generation's transforms & TLAS in place even when `outside` is true:
-      // `this.current` still serves shadow/GI rays until a centered replacement promotes, so
+      // `this.current` still serves world query rays until a centered replacement promotes, so
       // blocking in-place refresh while `outside` freezes moving casters at the stale snapshot.
       this.current.transforms.refresh(command);
       this.current.query.refreshInstanceSource(this.current.source.deltaFor(command),command);
@@ -533,7 +533,7 @@ export class GiSceneLease {
     const extent = half * 1.5;
     const priorityWindow = { center, half: extent };
     const retryIndex = this.retryIndex;
-    // The frame's own field patch may hold GpuScene's pending mutation (encoded before GI);
+    // The frame's own field patch may hold GpuScene's pending mutation (encoded before world query);
     // the snapshot then captures that candidate inside this same command.
     const mutation = this.scene.queryBindingsReadable() ? undefined : command;
     const source = new GeometryQueryInstanceSnapshot(this.device, this.scene, input.world, this.accounting, mutation);

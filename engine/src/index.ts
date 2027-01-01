@@ -316,13 +316,10 @@ export {
 export {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   type ScreenSpaceReflectionsSettings,
-  type ScreenSpaceReflectionResolution,
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
-export type { SssrMemorySettings } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export {
   GLOBAL_ILLUMINATION_DEFAULTS,
   globalIlluminationSettings,
-  type GlobalIlluminationProfile,
   type GlobalIlluminationSettings,
 } from "./render/gi/GlobalIlluminationSettings.js";
 export {

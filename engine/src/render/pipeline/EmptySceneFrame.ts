@@ -55,14 +55,15 @@ export function renderEmptySceneFrame(
   if (source === "authored" && !scene.lights.environment) {
     throw new Error("Authored environment source requires Scene.lights.environment");
   }
-  const first = !batch.worlds.has(scene);
-  batch.worlds.add(scene);
-  const snapshot = batch.environmentSnapshots.get(scene)!;
+  const group=batch.scenes.get(scene)!;
+  const first=!group.rendered;
+  group.rendered=true;
+  const snapshot=group.environment;
   if (first) {
     const generation = world.physical?.record(command.gpu_encoder, snapshot, (buffer, data) =>
       command.writeBuffer(buffer, 0, data, 0, data.byteLength)
     );
-    batch.worldEnvironment.set(scene, generation);
+    group.environmentGeneration=generation;
     batch.aborts.push(() => {
       world.physical?.abortViews();
       if (generation != null) {
@@ -175,7 +176,7 @@ export function renderEmptySceneFrame(
     scene,
     state.camera,
     zeroLocal,
-    batch.mediaSnapshots.get(scene)!,
+    group.media,
     {
       viewProjection: camera.viewProjectionMatrix,
       inverseViewProjection: camera.view_projection_matrix_inverse,
@@ -250,7 +251,6 @@ export function renderEmptySceneFrame(
     state.resetPending = false;
     state.temporalPolicy = policy;
     state.aoKey = null;
-    state.bootstrapShading = false;
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
     if (!cloudsEnabled) {

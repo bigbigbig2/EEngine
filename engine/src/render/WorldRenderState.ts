@@ -1,7 +1,8 @@
-import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { WorldSceneQuery } from "./WorldSceneQuery.js";
 import type { PhysicalEnvironmentRuntime } from "./environment/PhysicalEnvironmentRuntime.js";
 import type { UnifiedShadowSystem } from "./shadows/UnifiedShadowSystem.js";
+
+import { LocalVsmDirector } from "./vsm/LocalVsmDirector.js";
 
 let nextWorldState = 1;
 
@@ -10,12 +11,16 @@ export class WorldRenderState {
   readonly identity = nextWorldState++;
   /** World-owned geometry/material query; actual requested visibility or surface support only. */
   worldQuery: WorldSceneQuery | null = null;
+  /** Shadow IDs/plan belong to this scene, never whichever scene rendered last. */
+  readonly localVsmDirector = new LocalVsmDirector();
   casterRevision = 0;
   motionRevision = 0;
-  sceneEpoch = 0;
+  /** Work published by preparation-only submissions, retained until a real view consumes it. */
+  pendingMotion=false;
+  pendingCoverageChange=false;
+  pendingMovingBounds:{min:readonly [number,number,number];max:readonly [number,number,number]}|null=null;
   lastShadowWindRevision = -1;
   lastViewCoverageCamera: Float64Array | null = null;
-  runtime: GpuRenderWorldRuntime | null = null;
   lastFence: Promise<void> = Promise.resolve();
 
   constructor(

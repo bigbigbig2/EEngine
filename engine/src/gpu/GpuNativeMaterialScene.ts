@@ -1,4 +1,3 @@
-import {classifySecondaryOpticalSource} from "../render/gi/SecondaryMediumBounds.js";
 import {captureAmortizationOff} from "../devtools/CaptureOverrides.js";
 import { giSecondaryOpticsWords } from "../shaders/gi/gi_secondary_dielectric.js";
 import { RAY_MATERIAL_INPUT_NAMES } from "../shaders/native/native_ray_material_context.js";
@@ -703,7 +702,6 @@ function nativeMaterialLightingRecord(
 }
 
 interface Snapshot {
-  readonly bootstrap: boolean;
   readonly surfaceDiagnostic: boolean;
   readonly clouds: boolean;
   readonly fog: boolean;
@@ -719,7 +717,7 @@ interface Snapshot {
   readonly opticalPatches?:readonly Readonly<{slot:number;row:Uint32Array}>[];
   /** Independently exact content identity of the Native hit/coverage evaluator. */
   readonly queryMaterialRevision:number;
-  readonly giContentRevision: number;
+  readonly contentRevision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
   readonly bindings: readonly NativeMaterialBindings[];
@@ -832,7 +830,6 @@ export class GpuNativeMaterialScene {
   }
   private active: Snapshot | null = null;
   private candidate: Snapshot | null = null;
-  private upgrade: Snapshot | null = null;
   private prepared: Snapshot | null = null;
   private preparedCommand: GPUCommandContext | null = null;
   private error: unknown;
@@ -873,7 +870,7 @@ export class GpuNativeMaterialScene {
   }
   private nextRevision = 1;
   private nextOpticsRevision=1;
-  private giContentVersion = 1;
+  private contentVersion = 1;
   private dirty = true;
   // Only actual transparent lighting rows forbid old-value optical fallback.
   // Ordinary material/PSO refresh retains its existing async contract.
@@ -889,11 +886,6 @@ export class GpuNativeMaterialScene {
   private queryPoisoned = false;
   private retirementComplete = false;
   private destroyed = false;
-  private upgrading = false;
-  private upgradeTask: Promise<void> | undefined;
-  private candidateTask: Promise<void> | undefined;
-  private upgradeError: unknown;
-  private readonly budgetedPreparation: boolean;
   private readonly geometryBankCount: number;
   private refresh: Promise<void> | undefined;
   private refreshingSnapshot: Snapshot | undefined;
@@ -911,11 +903,9 @@ export class GpuNativeMaterialScene {
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
     initialClouds = false,
     previous?: GpuNativeMaterialScene,
-    bootstrapFirstFrame = false,
     initialFog = false,
     geometryBankCount?: number
   ) {
-    this.budgetedPreparation = bootstrapFirstFrame || previous?.budgetedPreparation === true;
     this.geometryBankCount = geometryBankCount ?? activeGeometryBankCount(graphics.device);
     if (command.closed || command.device !== graphics.device) {
       throw new Error("Native scene publication requires its open upload transaction");
@@ -962,17 +952,17 @@ export class GpuNativeMaterialScene {
     }
     try {
       const changed = () => {
-        this.giContentVersion++;
+        this.contentVersion++;
         this.markFullDirty();
       };
       for(let index=0;index<materialSources.length;index++){
         const source=materialSources[index]!;
         this.detachMutations.push(observeNativeMaterial(source.material,(opticalValueOnly)=>{
-          if(opticalValueOnly&&this.materialProfiles[index]!.transparent&&this.active?.ready&&!this.active.bootstrap&&
-            this.refresh===undefined&&this.candidateTask===undefined&&!this.upgrading){
+          if(opticalValueOnly&&this.materialProfiles[index]!.transparent&&this.active?.ready&&
+            this.refresh===undefined){
             const exactPending=this.dirty?this.onlyFastOpticalChanges:
               (this.candidate===null||this.hasCurrentLightingOnlySwitch());
-            this.giContentVersion++;this.dirty=true;this.onlyFastOpticalChanges=exactPending;
+            this.contentVersion++;this.dirty=true;this.onlyFastOpticalChanges=exactPending;
           }else changed();
           if(this.materialProfiles[index]!.transparent){
             this.observedTransparentLighting.add(index);
@@ -1000,11 +990,11 @@ export class GpuNativeMaterialScene {
       this.dirty = false;
       this.ready = (async () => {
         const initScope: CompilationScope = {
-          caller: bootstrapFirstFrame ? "GpuNativeMaterialScene.bootstrap" : "GpuNativeMaterialScene.initial",
-          phase: bootstrapFirstFrame ? "scene-prepare" : "material-upgrade",
+          caller: "GpuNativeMaterialScene.initial",
+          phase: "scene-prepare",
           dependencies: PipelineCompilationQueue.forDevice(this.graphics.device!).captureScope()?.dependencies
         };
-        initial = await this.buildSnapshot(bootstrapFirstFrame, undefined, initScope);
+        initial = await this.buildSnapshot(undefined, initScope);
         if (this.stopped) {
           initial.publication.abort();
           throw new Error("Native scene publication stopped during preparation");
@@ -1595,7 +1585,8 @@ export class GpuNativeMaterialScene {
 
   /** Lighting demand follows the same candidate/commit owner as native code. */
   get hasTransparency(): boolean {
-    return ((this.prepared ?? this.candidate ?? this.active)?.publication.transparentRoutes.length ?? 0) > 0;
+    const publication=(this.prepared ?? this.candidate ?? this.active)?.publication;
+    return publication !== undefined && (publication.transparentRoutes.length>0 || publication.hasRefractiveTransmission);
   }
 
   get hasOit(): boolean {
@@ -1637,126 +1628,10 @@ export class GpuNativeMaterialScene {
   }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
   get hasDeferredFractionalF90():boolean {return this.deferredClosureSources.some(s=>s.raster?.fractionalF90===true);}
-  get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined||s.surfaceSummary?.directionalTransport!==undefined);}
   get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
   get hasDeferredSlab1():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab1===true);}
   get hasDeferredSlab2():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedSlab2===true);}
-  private readonly secondaryOpticalBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>>();
-  /** Actual immutable source optics: exactly the same f32 thickness and authenticated delta discriminator as secondary Native evaluation. */
-  get secondaryOpticalSlots():ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>|null{
-    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap)return null;
-    let cached=this.secondaryOpticalBySources.get(s.sources);if(cached)return cached;
-    const result=new Map<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryOpticalKind>();
-    for(const src of s.sources)result.set(src.materialSlot,classifySecondaryOpticalSource(src.shadowOptics,src.surfaceSummary?.authoredDeltaGlass===true));
-    this.secondaryOpticalBySources.set(s.sources,result);return result;
-  }
-  /** Uniform actual Native bulk medium, not a surface roughness proxy.
-   * All required source field equalities use the frozen publication values. */
-  private readonly uniformMediumBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,readonly[number,number,number,number]>>();
-  get secondaryUniformMediumSlots():ReadonlyMap<number,readonly[number,number,number,number]>|null{
-    const s=this.prepared??this.candidate??this.active;if(!s||s.bootstrap)return null;
-    const prior=this.uniformMediumBySources.get(s.sources);if(prior)return prior;
-    const result=new Map<number,readonly[number,number,number,number]>();
-    for(const src of s.sources){
-      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot),opt=src.shadowOptics;
-      if(!source||!opt||classifySecondaryOpticalSource(opt,src.surfaceSummary?.authoredDeltaGlass===true)!=="solid"||
-         src.coverage||src.raster?.alphaMask||src.raster?.alphaHash||src.surfaceSummary?.authoredDeltaGlass||
-         src.program.textureQueries.length>0||src.program.productQueries.length>0||
-         !Number.isFinite(opt.ior)||opt.ior<1||opt.ior>=100||!opt.sigmaA.every(v=>Number.isFinite(v)&&v>=0)||
-         Math.fround(opt.dispersion??0)!==0)continue;
-      const eq=(name:string,expected:readonly number[],neutral:readonly number[]=expected)=>source.graph.outputs[name]===undefined
-        ?expected.every((v,j)=>Math.fround(v)===Math.fround(neutral[j]!))
-        :appearanceFieldEquals(source.graph,name,expected,(key,channel)=>src.parameters?.[key]?.[channel]);
-      if(!eq("ior",[opt.ior],[1.5])||!eq("alpha",[1])||!eq("metallic",[0])||!eq("coatWeight",[0])||
-        !eq("anisotropyStrength",[0])||!eq("f82Tint",[1,1,1])||!eq("diffuseRoughness",[0])||
-        !eq("specularWeight",[1])||!eq("specularColor",[1,1,1])||
-        !eq("thinFilmWeight",[0])||!eq("fuzzWeight",[0])||!eq("translucencyWeight",[0]))continue;
-      result.set(src.materialSlot,Object.freeze([Math.fround(opt.sigmaA[0]),Math.fround(opt.sigmaA[1]),Math.fround(opt.sigmaA[2]),Math.fround(opt.ior)]));
-    }
-    this.uniformMediumBySources.set(s.sources,result);return result;
-  }
-  private readonly uniformInterfaceBySources=new WeakMap<readonly NativeMaterialPublicationSource[],ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>>();
-  /** Stronger than a uniform bulk medium: actual frozen Native graph has a
-   * neutral normal map, no emission/AO or extra positive closures, and its
-   * true RGB and roughness are constant at a white vertex. The local exact
-   * interface still decodes the real current normals and (where used) color;
-   * non-white or unqualified material is never substituted. */
-  get secondaryUniformInterfaceSlots():ReadonlyMap<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>|null{
-    const s=this.prepared??this.candidate??this.active;
-    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
-    const old=this.uniformInterfaceBySources.get(s.sources);if(old)return old;
-    const bulk=this.secondaryUniformMediumSlots,result=new Map<number,import("../render/gi/SecondaryMediumBounds.js").SecondaryUniformInterface>();
-    if(bulk)for(const src of s.sources){
-      if(!bulk.has(src.materialSlot)||!src.rasterOpticalSource||src.rasterOpticalSource[7]!==6)continue;
-      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot),summary=src.surfaceSummary,opt=src.rasterOpticalSource;
-      if(!source||!summary||summary.causticSolidRoughness===undefined||!(opt[4]!>0&&opt[4]!<=1&&opt[5]!>0)||opt[6]!==0)continue;
-      const graph=source.graph;
-      if(graph.samples.length>0||graph.instructions.some(op=>op.kind==="input"&&op.input!=="vertexColor")||Object.keys(graph.outputs).some(k=>k.startsWith("_ee")))continue;
-      const requiresWhite=graph.instructions.some(op=>op.kind==="input"&&op.input==="vertexColor");
-      const white={...graph,instructions:graph.instructions.map(op=>op.kind==="input"&&op.input==="vertexColor"?{...op,kind:"constant" as const,value:1,args:[]}:op)};
-      const eq=(name:string,expected:readonly number[],neutral:readonly number[]=expected)=>graph.outputs[name]===undefined?expected.every((v,j)=>Math.fround(v)===Math.fround(neutral[j]!)):appearanceFieldEquals(white,name,expected,(key,channel)=>{const v=src.parameters?.[key]?.[channel];return v===undefined?undefined:Math.fround(v);});
-      const color=summary.albedo.map(Math.fround),rough=Math.fround(summary.causticSolidRoughness);
-      if(!(rough>=.002&&rough<=1)||!color.every(v=>Number.isFinite(v)&&v>=0&&v<=1)||!eq("baseColor",color,[1,1,1])||!eq("roughness",[rough],[.05])||
-          !eq("normalTS",[0,0,1])||!eq("normalTSValidity",[1])||!eq("emissive",[0,0,0])||!eq("occlusion",[1])||!eq("transmission",[0]))continue;
-      // Actual lowered Standard baseColor has one component-wise vertex
-      // multiply per RGB channel, not a generic arbitrary graph. Prove that
-      // exact structure and that all other live closure factors are independent
-      // of the vertex. Preserve even f32 interpolation rounding and nonwhite
-      // authored colors rather than incorrectly demanding an approximate white.
-      const rootColor=graph.outputs.baseColor;
-      const vertexMultiply=rootColor?.length===3&&rootColor.every((id,c)=>{
-        const op=graph.instructions[id];if(op?.kind!=="operation"||op.op!=="multiply"||op.args.length!==2)return false;
-        const nodes=op.args.map(j=>graph.instructions[j]!);const vertex=nodes.findIndex(v=>v.kind==="input"&&v.input==="vertexColor"&&v.channel===c);
-        return vertex>=0&&["parameter","constant"].includes(nodes[1-vertex]!.kind);
-      });
-      const readsVertex=(id:number):boolean=>{const n=graph.instructions[id];return !!n&&(n.kind==="input"&&n.input==="vertexColor"||n.args.some(readsVertex));};
-      const scalarFields=["alpha","metallic","ior","coatWeight","anisotropyStrength","f82Tint","diffuseRoughness","specularWeight","specularColor","thinFilmWeight","fuzzWeight","translucencyWeight","normalTS","normalTSValidity","emissive","occlusion","transmission","roughness"];
-      const mode=requiresWhite?(vertexMultiply&&scalarFields.every(f=>!graph.outputs[f]?.some(readsVertex))?2:1):0;
-      result.set(src.materialSlot,Object.freeze([color[0]!,color[1]!,color[2]!,rough,opt[4]!,opt[5]!,mode]));
-    }
-    this.uniformInterfaceBySources.set(s.sources,result);return result;
-  }
-  private readonly secondaryCoatByPublication = new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,boolean>>();
-  /** Actual Native prepared closure source, not live mutable StandardMaterial. */
-  get secondaryCoatSlots():ReadonlyMap<number,boolean>|null{
-    const s=this.prepared??this.candidate??this.active;
-    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
-    let slots=this.secondaryCoatByPublication.get(s.publication);
-    if(!slots){
-      const values=new Map<number,boolean>();
-      for(const src of s.sources){if(!src.raster)return null;values.set(src.materialSlot,((src.raster.extendedTileFlags??0)&2)!==0);}
-      slots=values;this.secondaryCoatByPublication.set(s.publication,slots);
-    }
-    return slots;
-  }
-  /** Conservative lower bound of the actual native deferred RT1 roughness.
-   * Frozen scalar roots only; independent/material/weather variants cannot
-   * establish a base-only proof. Native normal AA and coat broadening increase
-   * roughness, but the source code and quantization proof below own exclusion. */
-  private readonly reflectionRoughnessByPublication=new WeakMap<GpuNativeMaterialPublication,ReadonlyMap<number,number>>();
-  get primaryReflectionRoughnessLowerSlots():ReadonlyMap<number,number>|null {
-    const s=this.prepared??this.candidate??this.active;
-    if(!s||s.bootstrap||s.surfaceWeather||s.hasImpostors)return null;
-    const old=this.reflectionRoughnessByPublication.get(s.publication);if(old)return old;
-    const result=new Map<number,number>();
-    for(const src of s.sources){
-      if(!src.raster)return null;
-      const source=this.materialSources.find(x=>x.materialSlot===src.materialSlot);
-      let lower=0;
-      if(source&&source.graph.outputs._eeClosureDistribution===undefined&&((src.raster.extendedTileFlags??0)&2)===0){
-        const root=source.graph.outputs.roughness;
-        if(root===undefined)lower=1;
-        else if(root.length===1){
-          const x=source.graph.instructions[root[0]!]!;
-          const v=x.kind==="constant"?x.value:x.kind==="parameter"?(src.parameters?.[x.parameter!]?.[x.channel??0]??x.value):undefined;
-          if(v!==undefined&&Number.isFinite(v))lower=Math.max(0.002,Math.min(1,Math.fround(v)));
-        }
-      }
-      result.set(src.materialSlot,lower);
-    }
-    this.reflectionRoughnessByPublication.set(s.publication,result);return result;
-  }
   get hasDeferredCoat():boolean {return Boolean((this.prepared??this.candidate??this.active)?.surfaceWeather)||this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&2)!==0);}
   get hasDeferredTranslucency():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&4)!==0);}
   get hasDeferredThinFilm():boolean {return this.deferredClosureSources.some(s=>((s.raster?.extendedTileFlags??0)&16)!==0);}
@@ -1792,29 +1667,8 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** This frame's Final Pixel programs consume FrameProgram `indirect-diffuse`
-   * (every non-bootstrap program, W6 S7; without a GI producer the frame binds a
-   * neutral 1x1 D, on which Native keeps diffuse IBL exactly). */
-  get giConsumed(): boolean {
-    const snapshot = this.prepared ?? this.candidate ?? this.active;
-    return snapshot !== null && !snapshot.bootstrap;
-  }
-
-  /** Revision that advances only on authored material content changes or bootstrap->full
-   * upgrade, ignoring consumer-only toggles (debug view, AO, VSM, SSSR, clouds). */
-  get giContentRevision(): number {
-    return (this.prepared??this.active)?.giContentRevision??0;
-  }
-  /** A previously committed publication can still be drawn while a newer
-   * authored material snapshot is compiling. Optical history must never treat
-   * that frame's old publication revision as a proof of unchanged source. */
-  get currentAuthoredOpticalContent(): boolean {
-    const snapshot=this.prepared??this.active;
-    return snapshot!==null&&!snapshot.bootstrap&&snapshot.giContentRevision===this.giContentVersion*2+1;
-  }
-
-  get bootstrapShading(): boolean {
-    return (this.prepared ?? this.candidate ?? this.active)?.bootstrap ?? false;
+  get contentRevision(): number {
+    return (this.prepared ?? this.active)?.contentRevision ?? 0;
   }
 
   private reconcileTransparentLighting(index:number,snapshot:Snapshot|null):void {
@@ -1833,61 +1687,9 @@ export class GpuNativeMaterialScene {
     if(this.staleTransparentLighting.size>0)this.dirty=true;
   }
 
-  get committedBootstrapShading(): boolean {
-    return this.active?.bootstrap ?? false;
-  }
-
-  /** True when a non-bootstrap active publication is ready to keep rendering while a hot-toggle candidate compiles. */
-  get activeSnapshotReady(): boolean {
-    return (
-      this.active !== null &&
-      this.active.ready &&
-      !this.active.bootstrap &&
-      this.staleTransparentLighting.size===0&&
-      this.error === undefined &&
-      !this.stopped
-    );
-  }
-
-  get committedPublication(): GpuNativeMaterialPublication | undefined {
-    return this.active?.publication;
-  }
-
-  get committedRevision(): number {
-    return this.active?.revision ?? 0;
-  }
-
-  get committedClouds(): boolean {
-    return this.active?.clouds ?? false;
-  }
-
-  get committedFog(): boolean {
-    return this.active?.fog ?? false;
-  }
-
-  get committedAmbientOcclusion(): AmbientOcclusionConsumer {
-    return this.active?.ambientOcclusion ?? "off";
-  }
-
-  get committedVsmFilter(): VsmFilterMode {
-    return this.active?.vsmFilter ?? "stable-pcf";
-  }
-
-  get committedSurfaceWeather(): boolean {
-    return this.active?.surfaceWeather ?? false;
-  }
-
-  get committedSurfaceDiagnostic(): boolean {
-    return this.active?.surfaceDiagnostic ?? false;
-  }
-
   /** Pending asynchronous compilation promise for a hot-toggle or refresh candidate, if any. */
   get pendingCandidateTask(): Promise<void> | undefined {
-    return this.candidateTask ?? this.refresh;
-  }
-
-  get fullUpgradeError(): unknown {
-    return this.upgradeError;
+    return this.refresh;
   }
 
   private discardCandidate():void{
@@ -1902,8 +1704,8 @@ export class GpuNativeMaterialScene {
    * ordering, and an aborted command drops the staged copies. */
   private tryPrepareImmediateLightingValues():boolean {
     const active=this.active;
-    if(!this.onlyFastOpticalChanges||active===null||active.bootstrap||!active.ready||
-      this.refresh!==undefined||this.candidateTask!==undefined||
+    if(!this.onlyFastOpticalChanges||active===null||!active.ready||
+      this.refresh!==undefined||
       (this.candidate!==null&&!this.hasCurrentLightingOnlySwitch()))return false;
     const sources=active.sources.slice(),lightingRecords=active.lightingRecords.slice();
     const patches:{slot:number;row:Uint32Array}[]=[];
@@ -1917,7 +1719,7 @@ export class GpuNativeMaterialScene {
       // word change is a failed narrow proof and must use the full publisher.
       if(!row.subarray(3).every((word,i)=>word===old[i+3]))return false;
       // Main/coverage material data and its value revision are unchanged.
-      sources[index]={...captured,...lighting,...(captured.rasterOpticalSource?{rasterOpticalSource:Float32Array.of(...lighting.shadowOptics!.sigmaA,...captured.rasterOpticalSource.subarray(3))}:{})};
+      sources[index]={...captured,...lighting};
       lightingRecords[index]=row;patches.push({slot:captured.materialSlot,row});
     }
     if(patches.length===0){
@@ -1928,90 +1730,28 @@ export class GpuNativeMaterialScene {
     // Do not invalidate the VSM/GraphKey by inventing a new immutable
     // appearance directory for an absorption-only change.
     const next:Snapshot={...active,opticsRevision:this.nextOpticsRevision++,opticalPatches:patches,
-      giContentRevision:this.giContentVersion*2+1,lightingOnlyBaseRevision:active.revision,
+      contentRevision:this.contentVersion,lightingOnlyBaseRevision:active.revision,
       sources,lightingRecords,ready:true};
     this.discardCandidate();this.candidate=next;this.dirty=false;this.onlyFastOpticalChanges=false;
     return true;
   }
 
-  /** No GPU work/control readback. A not-yet-ready candidate defers the entire tick. */
-  canPrepareFrame(allowFullUpgrade = true): boolean {
-    if (this.error !== undefined) {
-      throw this.error;
-    }
+  /** A frame starts only with a ready current material generation. */
+  canPrepareFrame(): boolean {
+    if (this.error !== undefined) throw this.error;
     if (!this.resident || this.stopped || this.prepared !== null) {
       throw new Error("Native scene is unavailable or already prepared");
     }
-    if (this.active!.bootstrap) {
-      if (this.dirty && this.candidate !== null) {
-        this.discardCandidate();
-        this.candidate = null;
-      }
-      if (this.upgrade?.ready) {
-        if (this.dirty) {
-          this.upgrade.publication.abort();
-          this.upgrade = null;
-        } else if (allowFullUpgrade) {
-          this.candidate = this.upgrade;
-          this.upgrade = null;
-        }
-      }
-      if (this.candidate !== null) return true;
-      if (this.surfaceDiagnostic) {
-        if (this.upgradeError !== undefined) throw this.upgradeError;
-        return false;
-      }
-      return true;
-    }
-    if(this.dirty&&this.tryPrepareImmediateLightingValues())return true;
-    const current = this.candidate ?? this.active!;
-    const aoMismatch = current.ambientOcclusion !== this.ambientOcclusion;
-    const diagnosticMismatch = current.surfaceDiagnostic !== this.surfaceDiagnostic;
-    const weatherMismatch = current.surfaceWeather !== this.surfaceWeather;
-    const structuralMismatch = aoMismatch || diagnosticMismatch || weatherMismatch;
-    const staleLighting=this.staleTransparentLighting.size>0;
-    if(this.refresh)return !structuralMismatch&&!staleLighting;
-    if(!this.dirty&&staleLighting&&current===this.active)this.dirty=true;
-    if(!this.dirty)return current.ready&&!structuralMismatch&&(!staleLighting||current!==this.active);
-    if (this.budgetedPreparation) {
-      if (!this.refresh) {
-        this.refresh = this.refreshSnapshot().finally(() => {
-          this.refresh = undefined;
-        });
-      }
-      return !structuralMismatch&&!staleLighting;
-    }
-    const next = this.snapshot(this.candidate ?? this.active!);
-    this.dirty = false;this.onlyFastOpticalChanges=false;
-    if (next !== this.candidate && next !== this.active) {
+    if (this.dirty && this.tryPrepareImmediateLightingValues()) return true;
+    if (!this.dirty && this.staleTransparentLighting.size > 0 && this.candidate === null) this.dirty = true;
+    if (this.refresh) return false;
+    if (this.dirty) {
       this.discardCandidate();
-      this.candidate = next;
-      const task = Promise.all([next.publication.ready, this.prepareRasterPrograms(next)]).then(
-        () => {
-          next.ready = true;
-        },
-        (error: unknown) => {
-          if (this.candidate === next && !this.stopped) {
-            this.error = error;
-          }
-        }
-      );
-      const candTask: Promise<void> = task.finally(() => {
-        if (this.candidateTask === candTask) {
-          this.candidateTask = undefined;
-        }
-      });
-      this.candidateTask = candTask;
+      this.candidate = null;
+      this.refresh = this.refreshSnapshot().finally(() => { this.refresh = undefined; });
+      return false;
     }
-    return (this.candidate ?? this.active!).ready;
-  }
-
-  get fullUpgradePublication(): GpuNativeMaterialPublication | undefined {
-    return this.upgrade?.ready ? this.upgrade.publication : undefined;
-  }
-
-  get fullUpgradeRevision(): number | undefined {
-    return this.upgrade?.ready ? this.upgrade.revision : undefined;
+    return (this.candidate ?? this.active)?.ready === true;
   }
 
   /**
@@ -2023,14 +1763,13 @@ export class GpuNativeMaterialScene {
   async hotSwapShaderBuilders(overrides: {
     readonly surfaceDescriptors?: typeof nativeSurfacePublicationDescriptors;
     readonly transparencyDescriptor?: typeof nativeTransparencyDescriptor;
-  }): Promise<{ readonly recompiledBins: number; readonly revision: number; readonly bootstrap: boolean }> {
+  }): Promise<{ readonly recompiledBins: number; readonly revision: number }> {
     if (this.stopped || !this.resident || !this.active) {
       throw new Error("Native material scene is not resident");
     }
     const prevSurface = this.surfaceDescriptorBuilder;
     const prevTransparency = this.transparencyDescriptorBuilder;
     const prevDescriptors = this.descriptors;
-    const bootstrap = this.active.bootstrap;
     const previous = this.candidate ?? this.active;
     const nextSurface = overrides.surfaceDescriptors ?? prevSurface;
     const nextTransparency = overrides.transparencyDescriptor ?? prevTransparency;
@@ -2059,6 +1798,7 @@ export class GpuNativeMaterialScene {
           continue;
         }
         if (profileMeta.transparent) {
+          if ((src.shadowOptics?.transmission ?? 0) > 0) continue;
           const td = nextTransparency(src.program, binding.layoutEntries, {
             indirectFirstInstance: preflightDevice.features.has("indirect-first-instance" as GPUFeatureName),
             unlit: profileMeta.unlit,
@@ -2074,22 +1814,17 @@ export class GpuNativeMaterialScene {
         }
         const materialTextureCount = binding.layoutEntries.filter((entry) => entry.texture !== undefined).length;
         const deferredLighting =
-          !bootstrap &&
           !this.surfaceDiagnostic &&
           !profileMeta.unlit &&
           (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
           !this.graphics.diagnosticExperiment.nativeVtProbe;
         const diagnosticTrim = this.surfaceDiagnostic;
         const localShadows =
-          !bootstrap &&
           this.localLights &&
           !profileMeta.unlit &&
           (deferredLighting ||
             (diagnosticTrim ? 6 : 10) + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
-        const localContactShadows =
-          localShadows &&
-          !diagnosticTrim &&
-          (deferredLighting || 11 + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
+
         const mat = this.materialSources[index]?.material;
         const foliageOptics =
           !diagnosticTrim &&
@@ -2102,7 +1837,7 @@ export class GpuNativeMaterialScene {
               )));
         const baseShaderProfile: NativeSurfaceShaderProfile = {
           diagnostic: this.surfaceDiagnostic,
-          bootstrap,
+
           compact: true,
           clouds: this.clouds && !diagnosticTrim,
           unlit: profileMeta.unlit,
@@ -2113,9 +1848,9 @@ export class GpuNativeMaterialScene {
           foliageOptics,
           localLights: this.localLights,
           localShadows,
-          localContactShadows,
+
           vsmFilter: this.vsmFilter,
-          ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
+          ambientOcclusion: diagnosticTrim ? "off" : this.ambientOcclusion,
           physicalSun: this.physicalSun && !profileMeta.unlit,
           wind: profileMeta.wind,
           bankCount: this.geometryBankCount,
@@ -2186,7 +1921,7 @@ export class GpuNativeMaterialScene {
         caller: "GpuNativeMaterialScene.hotSwap",
         phase: "runtime-demand"
       };
-      const builtSnapshot = await this.buildSnapshot(bootstrap, previous, hotSwapScope);
+      const builtSnapshot = await this.buildSnapshot(previous, hotSwapScope);
       if (!builtSnapshot) {
         throw new Error("Native material scene cancelled during hot-swap");
       }
@@ -2199,18 +1934,13 @@ export class GpuNativeMaterialScene {
       this.discardCandidate();
       builtSnapshot.ready = true;
       this.candidate = builtSnapshot;
-      if (bootstrap && this.upgrade) {
-        this.upgrade.publication.abort();
-        this.upgrade = null;
-      }
       this.dirty = false;
       for (const listener of this.listeners) {
         listener();
       }
       return {
         recompiledBins: builtSnapshot.publication.bins.length,
-        revision: builtSnapshot.revision,
-        bootstrap
+        revision: builtSnapshot.revision
       };
     } catch (error) {
       this.surfaceDescriptorBuilder = prevSurface;
@@ -2237,7 +1967,7 @@ export class GpuNativeMaterialScene {
         return;
       }
       const previous = this.candidate ?? this.active!;
-      snapshot = await this.buildSnapshot(false, previous, refreshScope);
+      snapshot = await this.buildSnapshot(previous, refreshScope);
       if (!snapshot || snapshot === previous) {
         return;
       }
@@ -2266,71 +1996,16 @@ export class GpuNativeMaterialScene {
     }
   }
 
-  /** Admit the complete native surface after the bootstrap frame has committed.
-   * Lowering yields by CPU time; PSO preparation is asynchronous. Frames keep
-   * drawing the committed bootstrap publication until the replacement is
-   * completely ready. */
-  beginFullUpgrade(): Promise<void> | undefined {
-    if (
-      !this.active?.bootstrap ||
-      this.candidate ||
-      this.upgrade ||
-      this.upgrading ||
-      this.stopped ||
-      this.upgradeError !== undefined
-    ) {
-      return;
-    }
-    this.upgrading = true;
-    this.dirty = false;this.onlyFastOpticalChanges=false;
-    const upgradeScope: CompilationScope = {
-      caller: "GpuNativeMaterialScene.fullUpgrade",
-      phase: "material-upgrade",
-      dependencies: PipelineCompilationQueue.forDevice(this.graphics.device!).captureScope()?.dependencies
-    };
-    const task = this.prepareFullSnapshot(this.active, upgradeScope).finally(() => {
-      this.upgrading = false;
-      if (this.upgradeTask === task) {
-        this.upgradeTask = undefined;
-      }
-    });
-    this.upgradeTask = task;
-    return task;
-  }
-
-  private async prepareFullSnapshot(previous: Snapshot, scope?: CompilationScope): Promise<void> {
-    let snapshot: Snapshot | undefined;
-    try {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (this.stopped || this.dirty) return;
-      snapshot = await this.buildSnapshot(false, previous, scope);
-      if (!snapshot || this.stopped || this.dirty) return;
-      this.upgrade = snapshot;
-      await Promise.all([snapshot.publication.ready, this.prepareRasterPrograms(snapshot, scope)]);
-      if (this.stopped || this.dirty) return;
-      snapshot.ready = true;
-    } catch (error) {
-      if (!this.stopped && !this.dirty) {
-        this.upgradeError = error ?? new Error("Native Surface upgrade failed");
-      }
-    } finally {
-      if (snapshot && !snapshot.ready) {
-        if (this.upgrade === snapshot) this.upgrade = null;
-        snapshot.publication.abort();
-      }
-    }
-  }
-
-  private buildSnapshot(bootstrap: boolean, previous?: undefined, scope?: CompilationScope): Promise<Snapshot>;
-  private buildSnapshot(bootstrap: boolean, previous: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined>;
-  private async buildSnapshot(bootstrap: boolean, previous?: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined> {
+  private buildSnapshot(previous?: undefined, scope?: CompilationScope): Promise<Snapshot>;
+  private buildSnapshot(previous: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined>;
+  private async buildSnapshot(previous?: Snapshot, scope?: CompilationScope): Promise<Snapshot | undefined> {
     const queue = PipelineCompilationQueue.forDevice(this.graphics.device!);
     const effectiveScope: CompilationScope = scope ?? {
-      caller: bootstrap ? "GpuNativeMaterialScene.bootstrap" : "GpuNativeMaterialScene.buildSnapshot",
-      phase: bootstrap ? "scene-prepare" : "material-upgrade",
+      caller: "GpuNativeMaterialScene.buildSnapshot",
+      phase: "material-upgrade",
       dependencies: queue.captureScope()?.dependencies
     };
-    const iterator = this.snapshotSteps(previous, bootstrap);
+    const iterator = this.snapshotSteps(previous);
     let sliceAt = performance.now();
     for (;;) {
       if (this.stopped) {
@@ -2348,7 +2023,7 @@ export class GpuNativeMaterialScene {
 
   private hasCurrentLightingOnlySwitch():boolean {
     const next=this.candidate,active=this.active;
-    return next!==null&&next.ready&&active!==null&&active.ready&&!active.bootstrap&&
+    return next!==null&&next.ready&&active!==null&&active.ready&&
       next.lightingOnlyBaseRevision===active.revision&&
       next.publication.hasSameReadyPipelines(active.publication);
   }
@@ -2358,38 +2033,21 @@ export class GpuNativeMaterialScene {
       this.candidate !== null &&
       this.candidate.ready &&
       this.active !== null &&
-      !this.active.bootstrap &&
       this.candidate !== this.active&&!this.hasCurrentLightingOnlySwitch()
     );
   }
 
-  /** Awaits any in-flight asynchronous snapshot refresh or full upgrade compilation. */
   async waitForPendingRefresh(): Promise<void> {
-    for (let guard = 0; guard < 16 && (this.refresh || this.upgradeTask || this.candidateTask); guard++) {
-      const r = this.refresh;
-      const u = this.upgradeTask;
-      const c = this.candidateTask;
-      await Promise.all([r, u, c]);
-      if (this.refresh === r && this.upgradeTask === u && this.candidateTask === c) {
-        break;
-      }
-    }
+    await this.refresh;
   }
 
   /** Returns alpha invalidation conservatively; the VSM owner owns its history. */
-  prepareFrame(command: GPUCommandContext, allowCandidateSwitch = true): boolean {
-    const deferSwitch =
-      !allowCandidateSwitch &&
-      !this.hasCurrentLightingOnlySwitch()&&
-      this.candidate !== null &&
-      this.active !== null &&
-      this.active.ready &&
-      !this.active.bootstrap;
-    const selected = deferSwitch ? this.active : (this.candidate ?? this.active);
-    if (selected === null || !selected.ready || this.prepared !== null || command.closed) {
+  prepareFrame(command: GPUCommandContext): boolean {
+    const selected = this.candidate ?? this.active;
+    if (selected === null || !selected.ready || this.dirty || this.refresh || this.prepared !== null || command.closed) {
       throw new Error("Native scene frame requires a completely ready publication");
     }
-    if(selected===this.active&&!selected.bootstrap&&this.staleTransparentLighting.size>0){
+    if(selected===this.active&&this.staleTransparentLighting.size>0){
       throw new Error("Native frame cannot consume a stale transparent lighting record");
     }
     const opticalUpdate=selected!==this.active&&selected.publication===this.active?.publication;
@@ -2397,11 +2055,6 @@ export class GpuNativeMaterialScene {
       const destination=selected.publication.shadowOpticsBuffer;
       if(!destination||!selected.opticalPatches)throw new Error("Optical transaction has no exact update row");
       command.uploadRegions(selected.opticalPatches.map(({slot,row})=>({destination,destinationOffset:slot*48,bytes:new Uint8Array(row.buffer,row.byteOffset,row.byteLength)})));
-      const rasterDestination=selected.publication.rasterOpticalSourceBuffer;
-      if(rasterDestination){
-        const rows=selected.opticalPatches.flatMap(({slot})=>{const row=selected.sources.find(s=>s.materialSlot===slot)?.rasterOpticalSource;return row?[{destination:rasterDestination,destinationOffset:slot*32,bytes:new Uint8Array(row.buffer,row.byteOffset,row.byteLength)}]:[];});
-        if(rows.length)command.uploadRegions(rows);
-      }
     }
     this.prepared = selected;
     this.preparedCommand = command;
@@ -2441,15 +2094,7 @@ export class GpuNativeMaterialScene {
     );
   }
 
-  private snapshot(previous?: Snapshot): Snapshot {
-    const iterator = this.snapshotSteps(previous);
-    for (;;) {
-      const step = iterator.next();
-      if (step.done) return step.value;
-    }
-  }
-
-  private *snapshotSteps(previous?: Snapshot, bootstrap = false): Generator<void, Snapshot> {
+  private *snapshotSteps(previous?: Snapshot): Generator<void, Snapshot> {
     const bindings: NativeMaterialBindings[] = [];
     const unlit: boolean[] = [];
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
@@ -2569,7 +2214,6 @@ export class GpuNativeMaterialScene {
         this.materialProfiles[sourceIndex]!.transparent
       );
       const deferredLighting =
-        !bootstrap &&
         !this.surfaceDiagnostic &&
         !this.materialProfiles[sourceIndex]!.unlit &&
         !this.materialProfiles[sourceIndex]!.transparent &&
@@ -2582,13 +2226,13 @@ export class GpuNativeMaterialScene {
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
-        foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(sourceIndex),
-        ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
+        surfaceWeather: this.surfaceWeather && !diagnosticTrim,
+        foliageOptics: !diagnosticTrim && foliageOpticsFor(sourceIndex),
+        ambientOcclusion: diagnosticTrim ? "off" : this.ambientOcclusion,
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
-        forward: !bootstrap && this.materialProfiles[sourceIndex]!.transparent,
-        clouds: !bootstrap && this.clouds && !diagnosticTrim,
+        forward: this.materialProfiles[sourceIndex]!.transparent,
+        clouds: this.clouds && !diagnosticTrim,
         wind: this.materialProfiles[sourceIndex]!.wind,
         bankCount: this.geometryBankCount
       });
@@ -2800,7 +2444,6 @@ export class GpuNativeMaterialScene {
       const mat = source.material;
       const foliageOptics = foliageOpticsFor(sourceIndex);
       const isDeferredMrtCandidate =
-        !bootstrap &&
         !this.surfaceDiagnostic &&
         !mp.unlit &&
         !mp.transparent &&
@@ -2929,7 +2572,6 @@ export class GpuNativeMaterialScene {
     );
     const sameNonLighting=
       previous !== undefined &&
-      previous.bootstrap === bootstrap &&
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.fog === this.fog &&
@@ -3006,58 +2648,12 @@ export class GpuNativeMaterialScene {
       if(this.materialProfiles[index]!.transparent){
         const shadowOptics=source.shadowOptics!;
         const isRefractive=(shadowOptics.transmission??0)>0;
-        if (bootstrap) {
-          complete.push({
-            ...source,
-            shadowOptics,
-            surfaceSummary,
-            skipBootstrapTransparent: true
-          });
-          continue;
-        }
         const indirectFirstInstance = this.graphics.device.features.has(
           "indirect-first-instance" as GPUFeatureName
         );
         const order = this.materialProfiles[index]!.transparencyOrder;
         if (isRefractive) {
-          // Match the actual authored bulk values used by secondary Native.
-          // Surface-dependent color and roughness are evaluated per raster winner,
-          // including textures/vertex attributes: never certify them as uniform.
-          const graph=this.materialSources[index]!.graph;
-          const delta=surfaceSummary.authoredDeltaGlass===true;
-          const validIor=graph.outputs.ior===undefined?Math.fround(shadowOptics.ior)===1.5:
-            appearanceFieldEquals(graph,"ior",[shadowOptics.ior],(key,channel)=>source.parameters?.[key]?.[channel]);
-          const validOptics=validIor&&Number.isFinite(shadowOptics.ior)&&shadowOptics.ior>=1&&shadowOptics.ior<100&&
-            shadowOptics.sigmaA.every(v=>Number.isFinite(v)&&v>=0)&&Number.isFinite(shadowOptics.minSlabThicknessM)&&shadowOptics.minSlabThicknessM>=0&&
-            Number.isFinite(shadowOptics.transmission)&&shadowOptics.transmission!>0&&shadowOptics.transmission!<=1&&Math.fround(shadowOptics.dispersion??0)===0&&
-            (!delta||shadowOptics.transmission===1)&&!source.coverage&&!source.raster?.alphaMask&&!source.raster?.alphaHash&&!source.raster?.wind&&
-            !this.surfaceWeather&&this.graphics.device.limits.maxColorAttachments>=2&&this.graphics.device.limits.maxColorAttachmentBytesPerSample>=32;
-          const rasterOpticalSource=validOptics?giSecondaryOpticsWords(shadowOptics):undefined;
-          if(rasterOpticalSource)rasterOpticalSource[7]=delta?7:6;
-          const rasterClosureCapable=false;
-          complete.push({
-            ...source,
-            shadowOptics,
-            surfaceSummary,
-            ...(rasterOpticalSource?{rasterOpticalSource}:{}),
-            forward: {
-              order: "separate",
-              refractive: true,
-              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-                indirectFirstInstance,
-                unlit: true,
-                physical: false,
-                vsmFilter: this.vsmFilter,
-                layers: "refractive",
-                bankCount: this.geometryBankCount
-              }),
-              ...(rasterClosureCapable?{refractiveClosure:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
-                indirectFirstInstance,unlit:true,physical:false,vsmFilter:this.vsmFilter,layers:"refractive",refractiveClosure:true,bankCount:this.geometryBankCount
-              })}:{}),
-              materialEntries: bindings[index]!.entries,
-              unlit: true
-            }
-          });
+          complete.push({...source, shadowOptics, surfaceSummary, transmissionOnly: true});
         } else if (order === "oit") {
           complete.push({
             ...source,
@@ -3127,40 +2723,34 @@ export class GpuNativeMaterialScene {
         (entry) => entry.texture !== undefined
       ).length;
       const deferredLighting =
-        !bootstrap &&
         !this.surfaceDiagnostic &&
         !this.materialProfiles[index]!.unlit &&
         (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
         !this.graphics.diagnosticExperiment.nativeVtProbe;
       const diagnosticTrim = this.surfaceDiagnostic;
       const localShadows =
-        !bootstrap &&
         this.localLights &&
         !this.materialProfiles[index]!.unlit &&
         (deferredLighting ||
           (diagnosticTrim ? 6 : 10) + materialTextureCount <=
             this.graphics.device.limits.maxSampledTexturesPerShaderStage);
-      const localContactShadows =
-        localShadows &&
-        !diagnosticTrim &&
-        (deferredLighting ||
-          11 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+
       const baseProfile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
-        bootstrap,
+
         compact: true,
-        clouds: !bootstrap && this.clouds && !diagnosticTrim,
+        clouds: this.clouds && !diagnosticTrim,
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
         deferredLighting,
-        surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
-        foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(index),
-        localLights: !bootstrap && this.localLights,
+        surfaceWeather: this.surfaceWeather && !diagnosticTrim,
+        foliageOptics: !diagnosticTrim && foliageOpticsFor(index),
+        localLights: this.localLights,
         localShadows,
-        localContactShadows,
+
         vsmFilter: this.vsmFilter,
-        ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
+        ambientOcclusion: diagnosticTrim ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
         wind: this.materialProfiles[index]!.wind,
         bankCount: this.geometryBankCount,
@@ -3228,11 +2818,11 @@ export class GpuNativeMaterialScene {
     });
     const revision=this.nextRevision++;
     return {
-      bootstrap,
+
       revision,
       opticsRevision:this.nextOpticsRevision++,
       queryMaterialRevision:sameQueryEvaluator?previous!.queryMaterialRevision:revision,
-      giContentRevision: this.giContentVersion * 2 + (bootstrap ? 0 : 1),
+      contentRevision: this.contentVersion,
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       fog: this.fog,
@@ -3241,7 +2831,7 @@ export class GpuNativeMaterialScene {
       hasImpostors: this.hasImpostors,
       localLights: this.localLights,
       vsmFilter: this.vsmFilter,
-      ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
+      ambientOcclusion: this.ambientOcclusion,
       publication,
       sources: complete,
       bindings,
@@ -3468,15 +3058,12 @@ export class GpuNativeMaterialScene {
     const queue = PipelineCompilationQueue.forDevice(this.graphics.device!);
     const effectiveScope: CompilationScope = scope ?? {
       caller: "GpuNativeMaterialScene.raster",
-      phase: snapshot.bootstrap ? "scene-prepare" : "material-upgrade",
+      phase: "material-upgrade",
       dependencies: queue.captureScope()?.dependencies
     };
     await queue.withScope(effectiveScope, () => this.prepareRasterProfile(snapshot));
   }
 
-  async prepareShadowPipelines(): Promise<void> {
-    // UnifiedShadowSystem owns its own depth-only & masked shadow pipelines.
-  }
 
   /** Explicit retry after reporting a candidate error; the committed publication
    * was never replaced. Rebuild failed leases through their normal owners. */
@@ -3484,7 +3071,6 @@ export class GpuNativeMaterialScene {
     if (this.prepared || this.stopped) {
       throw new Error("Native retry requires a live frame boundary");
     }
-    this.upgradeError = undefined;
     if (this.error === undefined) {
       return;
     }
@@ -3530,7 +3116,7 @@ export class GpuNativeMaterialScene {
       if(!pub||seen.has(pub))return 0;seen.add(pub);return pub.allocatedBytes;
     };
     const residentBytes=account(this.active)+(this.products?.physicalBytes??0);
-    const stagingBytes=account(this.candidate)+account(this.upgrade)+account(this.refreshingSnapshot);
+    const stagingBytes=account(this.candidate)+account(this.refreshingSnapshot);
     let retiringBytes=0;
     for(const snapshot of this.retiring)retiringBytes+=account(snapshot);
     // A logical optical transaction may share the same physical publication.
@@ -3558,8 +3144,6 @@ export class GpuNativeMaterialScene {
     this.stopped = true;
     this.refreshingSnapshot?.publication.abort();
     this.refreshingSnapshot = undefined;
-    this.upgrade?.publication.abort();
-    this.upgrade = null;
     this.active?.publication.destroy();
     this.candidate?.publication.destroy();
     this.retiring.forEach((snapshot) => snapshot.publication.destroy());

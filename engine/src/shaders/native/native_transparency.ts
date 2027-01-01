@@ -5,8 +5,6 @@ import {
   SHARED_SHADOW_VOLUME_CONSUMER_WGSL
 } from "../lighting/shared_shadow_volume.js";
 import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
-import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE } from "../../material/InternalAuthoredHeightMaterial.js";
-import { AUTHORED_HEIGHT_BUMP_WGSL,AUTHORED_SPECULAR_NORMAL_WGSL } from "../authored_height_bump.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -923,11 +921,7 @@ export function nativeTransparencyDescriptor(
     unlit: boolean;
     physical: boolean;
     vsmFilter: VsmFilterMode;
-    layers: "insert" | "shade" | "temporal" | "separate" | "refractive";
-    /** Actual GI receiver capture/compose specialization, only lit nonrefractive routes. */
-
-    /** Private depth-winning optical color/roughness publication. */
-    refractiveClosure?:boolean;
+    layers: "insert" | "shade" | "temporal" | "separate";
     clouds?: boolean;
     fog?: boolean;
     fogRgbExtinction?: boolean;
@@ -937,22 +931,11 @@ export function nativeTransparencyDescriptor(
   }
 ): AppearanceRenderDescriptor {
   const isSeparate = profile.layers === "separate";
-  const isRefractive = profile.layers === "refractive";
-  const refractiveClosure=isRefractive&&profile.refractiveClosure===true;
-
-  const hasAuthoredDeltaGlass = isRefractive && program.outputs[AUTHORED_DELTA_GLASS_OUTPUT] !== undefined;
-  const hasAuthoredHeight = isRefractive && program.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined;
   const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
-  // Project insert/temporal to alpha; actual refractive front preserves true raster normals and the full geometry identity. Material closure is evaluated by the shared current world source.
   const projectedProgram = isAlphaOnlyPhase
     ? projectNativeMaterial(program, program.outputs.alpha ? ["alpha"] : [])
-    : isRefractive
-      ? projectNativeMaterial(
-          program,
-          ["baseColor", "roughness", "alpha", ...(hasAuthoredDeltaGlass?[AUTHORED_DELTA_GLASS_OUTPUT]:[]), ...(hasAuthoredHeight ? AUTHORED_HEIGHT_OUTPUTS : ["normalTS"]), ...(refractiveClosure?["metallic","ior","specularWeight","specularColor","coatWeight","thinFilmWeight","fuzzWeight","translucencyWeight","transmission","anisotropyStrength","f82Tint","diffuseRoughness","emissive","occlusion"]:[])].filter((k) => program.outputs[k] !== undefined)
-        )
-      : program;
+    : program;
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
   const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
   const phaseUsesSamples = (
@@ -983,7 +966,6 @@ export function nativeTransparencyDescriptor(
 
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
-    reflections: "off" as const,
     costSlice: "G" as const
   };
   const hasMappedNormal = Boolean(
@@ -1084,10 +1066,8 @@ export function nativeTransparencyDescriptor(
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",
     needsWorldPosition: profile.layers !== "insert",
-    needsPrimitive: isRefractive || profile.layers === "shade" || (isSeparate && !profile.unlit),
-    needsNormal: isRefractive,
-    sourceBoundary:hasAuthoredDeltaGlass,
-    needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal) || (isRefractive && Boolean(effectiveProgram.outputs.normalTS)),
+    needsPrimitive: profile.layers === "shade" || (isSeparate && !profile.unlit),
+    needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal),
     lightingLayout: [
       ...layout,
       ...physicalBindings,
@@ -1102,9 +1082,7 @@ export function nativeTransparencyDescriptor(
             { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
           ]
-        : isRefractive
-          ? []
-          : [
+        : [
               {
                 binding: 15,
                 visibility: 2,
@@ -1154,30 +1132,15 @@ ${
     : ""
 }
 ${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
-${hasAuthoredHeight ? AUTHORED_HEIGHT_BUMP_WGSL : ""}
-${hasAuthoredDeltaGlass ? AUTHORED_SPECULAR_NORMAL_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${""}
 ${
-  profile.layers === "temporal" || isSeparate || isRefractive
+  profile.layers === "temporal" || isSeparate
     ? ""
     : NATIVE_LAYERED_OIT_WGSL + NATIVE_OIT_ARENA_WGSL +
       "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;" +
       (profile.layers === "shade" ? NATIVE_OIT_APPEND_WGSL : "")
-}
-${
-  isRefractive
-    ? `fn refr_oct_encode(n_in: vec3f) -> vec2f {
-  let l1 = abs(n_in.x) + abs(n_in.y) + abs(n_in.z);
-  var p = n_in.xy / max(l1, 1.0e-20);
-  if (n_in.z < 0.0) {
-    let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
-    p = (vec2f(1.0) - abs(p.yx)) * s;
-  }
-  return clamp(p, vec2f(-1.0), vec2f(1.0));
-}`
-    : ""
 }
 ${
   isShadingPhase
@@ -1195,7 +1158,7 @@ ${
 @group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
     : ""
 }
-${isRefractive ? (refractiveClosure?"struct NativeOitOutput { @location(0) key:vec4u, @location(1) closure:vec4u }":"alias NativeOitOutput = vec4u;") : profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
@@ -1224,56 +1187,7 @@ ${isRefractive ? (refractiveClosure?"struct NativeOitOutput { @location(0) key:v
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
   if (alpha == 0.0) { discard; }`}
 ${
-  isRefractive
-    ? `
-  ${
-    hasAuthoredHeight
-      ? `let authored_h = vec3f(${effectiveProgram.outputs[AUTHORED_HEIGHT_OUTPUT]!.map(ref=>`values[${ref}u]`).join(", ")});
-  let n_sh_source = ee_authored_height_normal(normal, pos_dx, pos_dy, authored_h, ${scalar(AUTHORED_HEIGHT_STRENGTH, "0.0")}, ${scalar(AUTHORED_HEIGHT_DISTANCE, "0.0")}, 1.0);`
-      : effectiveProgram.outputs.normalTS
-      ? `let basis_r = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
-  let n_ts = vec3f(values[${effectiveProgram.outputs.normalTS[0]}u], values[${effectiveProgram.outputs.normalTS[1]}u], values[${effectiveProgram.outputs.normalTS[2]}u]);
-  let n_sh_raw = basis_r * n_ts;
-  let n_sh_source = select(normal, normalize(n_sh_raw), dot(n_sh_raw, n_sh_raw) > 1e-10);`
-      : "let n_sh_source = normal;"
-  }
-  ${hasAuthoredDeltaGlass?`let source_wo=native_primary_ray_outgoing(view.camera_position.xyz,fragment.world_position.xyz,view.clip_from_world,view.view_matrix);
-  let n_sh=ee_authored_valid_specular_normal(geometric,source_wo,n_sh_source);
-  let source_geom=select(-geometric,geometric,authored_front);`:`let n_sh=n_sh_source;let source_geom=geometric;`}
-  let color=max(${vector("baseColor","vec3f(1.0)")},vec3f(0.0));
-  let rough=clamp(${scalar("roughness","0.05")},${hasAuthoredDeltaGlass?"0.0":"0.002"},1.0);
-  ${refractiveClosure?`
-  let source_key=view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive);
-  let frontKey=vec4u(pack2x16snorm(refr_oct_encode(n_sh)),pack2x16snorm(refr_oct_encode(source_geom)),source_key);
-  // Same actual front fragment, full projected optical graph (including actual vertexColor dependencies).
-  // Unsupported surface terms stay invalid; frozen per-source bulk table independently qualifies IOR/T/medium.
-  let qualified=!${hasAuthoredHeight?"true":"false"} && alpha==1.0 &&
-    clamp(${scalar("metallic","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("coatWeight","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("thinFilmWeight","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("fuzzWeight","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("translucencyWeight","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("transmission","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("anisotropyStrength","0.0")},0.0,1.0)==0.0 &&
-    clamp(${scalar("diffuseRoughness","0.0")},0.0,1.0)==0.0 &&
-    all(clamp(${vector("f82Tint","vec3f(1.0)")},vec3f(0.0),vec3f(1.0))==vec3f(1.0)) &&
-    ${scalar("specularWeight","1.0")}==1.0 &&
-    all(${vector("specularColor","vec3f(1.0)")}==vec3f(1.0)) &&
-    all(max(${vector("emissive","vec3f(0.0)")},vec3f(0.0))==vec3f(0.0)) &&
-    clamp(${scalar("occlusion","1.0")},0.0,1.0)==1.0 &&
-    all(color>=vec3f(0.0))&&all(color<=vec3f(3.402823466e38))&&rough>=0.0&&rough<=1.0&&
-    ${hasAuthoredDeltaGlass?`${scalar(AUTHORED_DELTA_GLASS_OUTPUT,"0.0")}==1.0&&rough==0.0`:"true"};
-  let closure=select(vec4u(0u),vec4u(bitcast<vec3u>(color),bitcast<u32>(rough)|0x80000000u),qualified);
-  return NativeOitOutput(frontKey,closure);
-  `:`let is_delta_glass = ${hasAuthoredDeltaGlass ? `${scalar(AUTHORED_DELTA_GLASS_OUTPUT, "0.0")} == 1.0 && rough == 0.0` : "false"};
-  return vec4u(
-    pack2x16snorm(refr_oct_encode(n_sh)),
-    pack2x16snorm(refr_oct_encode(source_geom)),
-    pack4x8unorm(vec4f(sqrt(clamp(color, vec3f(0.0), vec3f(1.0))), select(sqrt(rough), 0.0, is_delta_glass))),
-    (fragment.material & 0xffffu) | ((fragment.identity.x & 0xffffu) << 16u)
-  );`}
-`
-    : profile.layers === "temporal"
+  profile.layers === "temporal"
     ? `
   let hot_inst = frame_instances[fragment.identity.x];
   var previous_world = fragment.world_position;
@@ -1472,7 +1386,7 @@ ${`
   });
   return {
     source:
-      (profile.layers === "temporal" || (isRefractive&&!refractiveClosure)
+      (profile.layers === "temporal"
         ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
         : shader.source) +
       `
@@ -1481,16 +1395,12 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
-    depthWrite: profile.layers === "temporal" || isRefractive,
+    depthWrite: profile.layers === "temporal",
     ...(isSeparate
       ? { cullModes: ["back", "front"] as const }
-      : isRefractive
-        ? { cullModes: ["back", "back"] as const }
-        : {}),
+      : {}),
     targets:
-      isRefractive
-        ? (refractiveClosure?[{format:"rgba32uint"},{format:"rgba32uint"}]:[{ format: "rgba32uint" }])
-        : profile.layers === "temporal"
+      profile.layers === "temporal"
           ? [{ format: "rgba32float" }]
           : profile.layers === "insert"
             ? []

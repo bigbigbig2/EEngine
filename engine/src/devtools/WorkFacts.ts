@@ -79,6 +79,7 @@ const FACTS = [
     "boolean",
     "Complete IBL publication staged; effective only on submit",
   ],
+  ["transport.worldPreparationOnly","WorldSceneQuery","boolean","Scene-level resources were prepared without submitting any complete view"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

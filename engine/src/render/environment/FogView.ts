@@ -1151,6 +1151,12 @@ export class FogView {
       return null;
     }
 
+    if (frame.snapshot.height.localLighting && frame.localLightCount > 0 && localLightWork === null) {
+      throw new Error("Current medium local-light work is unavailable");
+    }
+    if (frame.snapshot.height.shadows && sharedShadowVolume === undefined && vsm === undefined) {
+      throw new Error("Current medium directional visibility product is unavailable");
+    }
     const withSharedShadowVolume = Boolean(frame.snapshot.height.shadows && sharedShadowVolume !== undefined);
     const withShadows = Boolean(frame.snapshot.height.shadows && !withSharedShadowVolume && vsm !== undefined);
     const withLocalLights = Boolean(
@@ -1211,10 +1217,10 @@ export class FogView {
       wantAlphaResolve = false;
     }
 
-    const needsExactAuthoredVisibility = withLocalLights &&
-      localLightWork?.request.publication.hasShadowedAuthoredRadiometry === true;
-    if (needsExactAuthoredVisibility && (!wantShadowCwbvh || (hasAlphaCandidate && !wantAlphaResolve))) {
-      throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: source demands exact sampled Core8/alpha, no SDF or unshadowed substitution");
+    const needsExactVisibility = withLocalLights &&
+      localLightWork?.request.publication.hasShadowedLocalSources === true;
+    if (needsExactVisibility && (!wantShadowCwbvh || (hasAlphaCandidate && !wantAlphaResolve))) {
+      throw new Error("UNRESOLVED_FOG_VISIBILITY: source demands actual Core8/alpha, no SDF or unshadowed substitution");
     }
 
     const inject = this.getInjectPipeline(
@@ -1240,8 +1246,11 @@ export class FogView {
       return null;
     }
     const injectPipe = inject.requirePrepared();
-    if (needsExactAuthoredVisibility && shadowCwbvhProbeGroup === null) {
-      throw new Error("UNRESOLVED_AUTHORED_FOG_VISIBILITY: actual Core8 visibility binding missing");
+    if (needsExactVisibility && shadowCwbvhProbeGroup === null) {
+      throw new Error("UNRESOLVED_FOG_VISIBILITY: actual Core8 visibility binding missing");
+    }
+    if (wantShadowCwbvh && shadowCwbvhProbeGroup === null) {
+      return null;
     }
     const integratePipe = integrate.requirePrepared();
 

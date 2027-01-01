@@ -982,14 +982,12 @@ export class UnifiedShadowSystem {
         basis.s[1] - this.lastSunDir[1],
         basis.s[2] - this.lastSunDir[2]
       ) > 1e-4;
-    const sunStreamCooldown =
-      inputs.streamingContentRevision !== this.lastSunStreamRev &&
-      (this.lastSunStreamRev < 0 || (inputs.frameIndex & 63) === 0);
+    const sunStreamChanged = inputs.streamingContentRevision !== this.lastSunStreamRev;
     const globalDirty =
       inputs.forceRefresh ||
       sunMoved ||
       inputs.staticSceneVersion !== this.lastSunSceneRev ||
-      sunStreamCooldown;
+      sunStreamChanged;
 
     const cam = inputs.cameraPosition;
     const camLX = cam[0] * basis.r[0] + cam[1] * basis.r[1] + cam[2] * basis.r[2];
@@ -1104,9 +1102,8 @@ export class UnifiedShadowSystem {
     f[99] = inputs.frameIndex & 255;
     command.writeBuffer(this.sunConstantsBuffer, 0, this.sunConstantsData, 0, VSM_PROJECTION_CONSTANT_BYTES);
 
-    if (dirtyIndices.length === 0 || !this.prepared) {
-      return false;
-    }
+    if (dirtyIndices.length === 0) return false;
+    if (!this.prepared) throw new Error("Current Sun shadow raster pipeline is unavailable");
 
     const buildSunHierarchyView = (indices: readonly number[]): GeometryHierarchyView => {
       let minLX = Infinity;
@@ -1321,7 +1318,16 @@ export class UnifiedShadowSystem {
       }
     }
 
-    if (!maskedPending) {
+    if (maskedPending) {
+      for (const ci of dirtyIndices) {
+        const cache = this.sunCascades[ci]!;
+        cache.valid = false;
+        cache.staticValid = false;
+        cache.prevDynScissor = null;
+      }
+      throw new Error("Current Sun shadow alpha raster pipeline is unavailable");
+    }
+    {
       this.lastSunDir = [basis.s[0], basis.s[1], basis.s[2]];
       this.lastSunSceneRev = inputs.staticSceneVersion;
       this.lastSunStreamRev = inputs.streamingContentRevision;
@@ -1434,9 +1440,7 @@ export class UnifiedShadowSystem {
         dynamicHit = true;
       }
 
-      const localStreamDirty =
-        cache.streamRev !== inputs.streamingContentRevision &&
-        (cache.streamRev < 0 || (inputs.demandFrameIndex & 63) === 0);
+      const localStreamDirty = cache.streamRev !== inputs.streamingContentRevision;
       const staticDirty =
         inputs.forceRefresh ||
         !cache.valid ||
@@ -1496,9 +1500,8 @@ export class UnifiedShadowSystem {
       }
     }
 
-    if (dirtyViews.length === 0 || !this.prepared) {
-      return false;
-    }
+    if (dirtyViews.length === 0) return false;
+    if (!this.prepared) throw new Error("Current local shadow raster pipeline is unavailable");
 
     const buildLocalHierarchyView = (views: readonly DirtyRasterView[]): GeometryHierarchyView => {
       let minX = Infinity;
@@ -1706,7 +1709,16 @@ export class UnifiedShadowSystem {
       }
     }
 
-    if (!maskedPending) {
+    if (maskedPending) {
+      for (const fi of dirtyFaces) {
+        const cache = this.localFaceCache[fi]!;
+        cache.valid = false;
+        cache.staticValid = false;
+        cache.prevDynScissor = null;
+      }
+      throw new Error("Current local shadow alpha raster pipeline is unavailable");
+    }
+    {
       for (const fi of dirtyFaces) {
         const cache = this.localFaceCache[fi]!;
         const base = fi * LOCAL_VSM_FACE_PROJ_WORDS;

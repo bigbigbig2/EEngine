@@ -54,8 +54,6 @@ export type SceneFrameBindings = Readonly<{
   displayExposure?: number;
   lightingEnvironmentRevision: number;
   transport: SceneTransportFrame;
-  /** Wave 5.1 272 B AmbientFillUniform buffer containing folded macro bounce RectAreaLights. */
-  ambientFillUniform?: GPUBuffer;
   /** Reset ReSTIR DI temporal reservoirs on camera cut / history invalidation. */
   restirReset?: boolean;
   /** Current frame sub-pixel jitter in internal pixels (used for < 1.00x Separate Translucency composite). */
@@ -67,13 +65,6 @@ export type SceneFrameBindings = Readonly<{
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
   sharedShadowVolumeOwner?: import("../lighting/SharedShadowVolumePass.js").SharedShadowVolumePass;
-  /** Actual source-shadow demand of a published lit forward receiver, independent of GI. */
-  forwardShadowDemand?: boolean;
-  /** Intentional renderer visibility policy, not the readiness of any VSM/query. */
-  forwardVisibilityEnabled?: boolean;
-  transparentCasterBounds?: import("../lighting/SunShadowPass.js").TransparentShadowCasterBounds | null;
-  /** True when at least one active shadowed local light's range overlaps transparentCasterBounds. */
-  localLightsOverlapTransparentCasters?: boolean;
   /** Actual independent source closure + source-local cast-shadow demand (irrespective of a VSM slot). */
   independentSourceShadowsRequired?: boolean;
   /** Actual active authored emitter cast-shadow demand, independent of surface closure and VSM slots. */
@@ -82,8 +73,6 @@ export type SceneFrameBindings = Readonly<{
   hasMovingInstances?: boolean;
   /** World-space union AABB (old + new) of moving instances on this frame for localized shadow-cone updates. */
   movingCasterBounds?: import("../lighting/SunShadowPass.js").MovingShadowCasterBounds | null;
-  /** Conservative upper bound (meters) on distance from camera to any frustum-visible receiver AABB. */
-  maxVisibleReceiverDistM?: number;
   /** True when GPU auto-exposure is active (pre-exposure buffer can vary frame-to-frame). */
   autoExposureEnabled?: boolean;
   precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;
@@ -94,6 +83,7 @@ export type SceneFrameBindings = Readonly<{
   lightningBoltOwner?: import("../environment/LightningBoltPass.js").LightningBoltPass;
   environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
+  cloudResources?: import("../environment/CloudView.js").CloudViewProducts;
   /** Unified 4096x4096 Shadow Atlas owner (Sun CSM + Cached Local Shadow Atlas); null when shadows are disabled. */
   unifiedShadows: UnifiedShadowSystem | null;
   /** Frame-local Sun CSM parameters. */
@@ -120,7 +110,11 @@ export type SceneFrameBindings = Readonly<{
 export function assertSceneFrameBindings(shape: SceneFrameShape, bindings: SceneFrameBindings): void {
   const r=shape.request;
   const {runtime,job,view,depth}=bindings;
-  if(bindings.transport.lights!==view.environment.lights)throw new Error('Transport does not borrow the current world light facts');
+  const transport=bindings.transport.world;
+  if(transport.lights!==view.environment.lights||transport.runtime!==runtime||
+     transport.frameIndex!==bindings.frameIndex||transport.lightRevision!==transport.lights.publicationRevision||
+     runtime.nativeMaterials?.identity!==transport.materialIdentity||runtime.nativeMaterials.revision!==transport.materialRevision)
+    throw new Error("View does not consume the current common world transport publication");
   const native=runtime.nativeMaterials;
   if(!native || job.runtime!==runtime || r.capabilityProfile!==String(bindings.deviceEpoch) ||
      job.width!==r.internalWidth || job.height!==r.internalHeight ||
@@ -140,13 +134,14 @@ export function assertSceneFrameBindings(shape: SceneFrameShape, bindings: Scene
   if(shape.directLighting!==(bindings.transport.localLightWork!==null) || shape.directLighting!==(bindings.transport.finalPixelLighting!==null)){
     throw new Error("Scene direct-light producer has no current publication");
   }
+  if((bindings.transport.localLightWork?.request.mode??0)!==r.localLightMode)throw new Error("Local light work mode differs from graph topology");
   if(bindings.transport.finalPixelLighting && bindings.transport.localLightWork){
     const l=bindings.transport.localLightWork, f=bindings.transport.finalPixelLighting;
     const lookup=l.lookupBinding;
     if(lookup.buffer!==f.buffer||lookup.offset!==f.plan.lookupOffset||lookup.size!==f.plan.lookupBytes||
        l.request.frameIndex!==bindings.frameIndex||l.request.deviceEpoch!==bindings.deviceEpoch||
-       l.request.publication.buffer!==bindings.transport.lights.buffer_data||
-       l.request.publication.revision!==bindings.transport.lights.publicationRevision){
+       l.request.publication.buffer!==bindings.transport.world.lights.buffer_data||
+       l.request.publication.revision!==bindings.transport.world.lights.publicationRevision){
       throw new Error("Scene direct-light data does not match current light publication");
     }
   }
@@ -160,11 +155,12 @@ export function assertSceneFrameBindings(shape: SceneFrameShape, bindings: Scene
   }
   if((bindings.transport.environment!==null)!==r.physicalEnvironment || bindings.authoredBackground.source!==r.environmentSource ||
      (shape.shadowDemand&&bindings.unifiedShadows===null))throw new Error("Scene environment/shadow producer is missing");
-  if(r.hasLit&&!r.bootstrapShading&&r.environmentSource==="physical"&&!bindings.transport.environment?.ibl){
+  if(r.hasLit&&r.environmentSource==="physical"&&!bindings.transport.environment?.ibl){
     throw new Error("Physical environment requires a current IBL product");
   }
   if(frameTemporalPolicy(r)!=="bypass")bindings.nativeTaa.assertPreparedFrame(r.internalWidth,r.internalHeight,r.outputWidth,r.outputHeight);
   bindings.temporalSeed.assertPreparedFrame(r.internalWidth,r.internalHeight);
+  if(r.clouds&&(!bindings.clouds||!bindings.cloudResources||!bindings.transport.environment?.clouds))throw new Error("Requested cloud producer missing");
   if(r.precipitationOcclusion&&(!bindings.precipitationOcclusion||!bindings.precipitationOcclusionOwner) ||
      r.precipitation&&(!bindings.precipitation||!bindings.precipitationOwner) ||
      r.lightningBolt&&(!bindings.lightningBolt||!bindings.lightningBoltOwner)) {

@@ -158,8 +158,7 @@ export class LocalVsmDirector {
     cameraPosition: readonly [number, number, number],
     staticSceneVersion: number,
     settings: LocalVsmDirectorSettings = DEFAULT_LOCAL_VSM_SETTINGS,
-    frustumPlanes?: readonly (readonly [number, number, number, number])[],
-    contactChannelByLight?: ReadonlyMap<Light, number>
+    frustumPlanes?: readonly (readonly [number, number, number, number])[]
   ): Readonly<{ plan: LocalVsmFramePlan; shadowIdsChanged: boolean }> {
     this.frameSerial = (this.frameSerial + 1) >>> 0;
     if (this.frameSerial === 0) {
@@ -428,7 +427,6 @@ export class LocalVsmDirector {
 
       // Pack LocalVsmLightHeader (8 words)
       const hBase = idx * LOCAL_VSM_LIGHT_HEADER_WORDS;
-      const contactCh = contactChannelByLight?.get(c.light) ?? 0xff;
       const typeCode =
         c.type === "point"
           ? LOCAL_VSM_LIGHT_TYPE.point
@@ -439,7 +437,7 @@ export class LocalVsmDirector {
       this.headerScratch[hBase + 0] = firstFace >>> 0;
       this.headerScratch[hBase + 1] = c.faceCount >>> 0;
       this.headerScratch[hBase + 2] = filterCode >>> 0;
-      this.headerScratch[hBase + 3] = ((contactCh & 0xff) | ((typeCode & 0xff) << 8) | movedFlag) >>> 0;
+      this.headerScratch[hBase + 3] = (((typeCode & 0xff) << 8) | movedFlag) >>> 0;
       this.headerFloats[hBase + 4] = c.near;
       this.headerFloats[hBase + 5] = c.far;
       this.headerFloats[hBase + 6] = c.radius;

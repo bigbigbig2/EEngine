@@ -18,9 +18,6 @@ import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { lightingTermsCaptureArmed, sunShadowAuditCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
-  NATIVE_LOCAL_CONTACT_SHADOW_BINDING
-} from "../../shaders/native/native_surface.js";
-import {
   DEFERRED_SUN_SHADOW_MASK_BINDING,
   OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
   OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING,
@@ -100,7 +97,6 @@ export interface OpaqueDeferredPrepareDemand {
   /** Whether any active local light currently casts shadows; omitted follows profile.localShadows. */
   readonly localShadowCasters?: boolean;
   /** Whether screen-space local contact shadows are actually active (false in current production SceneFrameGraph). */
-  readonly hasLocalContactShadows?: boolean;
   /** Whether any active RectAreaLight casts shadows (always routed to MegaLightsV2 VNDF split-lobe). */
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasShadowedSpotCoverageRisk?: boolean;
@@ -119,8 +115,6 @@ export interface OpaqueDeferredPrepareDemand {
   /** Whether any transparent/refractive shadow caster exists and CWBVH-8 inline shadows are available. */
   readonly hasTransmissiveShadowCasters?: boolean;
   readonly hasShadowedLocalSources?:boolean;
-  /** Whether the scene currently has active `ambientFill` RectAreaLights (avoids compiling unused duplicate environment PSO). */
-  readonly hasAmbientFill?: boolean;
   /** Active AO quality mode (`performance` | `fast` | `directional` | `reference`) so VBAO compiles its exact `(slices:steps)` variant once. */
   readonly aoMode?: AmbientOcclusionMode;
 }
@@ -175,7 +169,6 @@ const LOCAL_EXT_AND_IND_INDIRECT_RESET = new Uint32Array([
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
     Number(profile.localShadows),
-    Number(profile.localContactShadows),
     Number(profile.hasRectAreaLights !== false)
   ].join("/");
 }
@@ -505,7 +498,6 @@ export class OpaqueDeferredLightingPass {
     }
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
-      ambientFill: false,
       hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures,
       hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
     };
@@ -523,7 +515,6 @@ export class OpaqueDeferredLightingPass {
       jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material, vbaoSlices, vbaoSteps, revertVbao));
     }
     if (profile.localLights) {
-      const noContact = profile.localContactShadows ? { ...profile, localContactShadows: false } : profile;
       const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
       const hasShadowedRect =
         hasLocalShadows && (demand === undefined ? profile.hasRectAreaLights !== false : demand.hasShadowedRectAreaLights === true);
@@ -540,7 +531,7 @@ export class OpaqueDeferredLightingPass {
         hasRect && (demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry) === true;
       const runSplitBoth = hasRect && hasPunctualOrDir;
       const directProfile: OpaqueDeferredLightingDescriptorProfile = {
-        ...noContact,
+        ...profile,
         localShadows: hasLocalShadows,
         hasRectAreaLights: hasRect,
         hasIndependentSourceClosures: hasInd,
@@ -565,7 +556,6 @@ export class OpaqueDeferredLightingPass {
               this.prepareLocalRectFast(
                 {
                   hasShadowedRect,
-                  localContactShadows: false,
                   hasInd,
                   hasAuthoredRect,
                   hasScratchHdr: runSplitBoth
@@ -579,7 +569,6 @@ export class OpaqueDeferredLightingPass {
               this.prepareLocalPunctualFast(
                 {
                   localShadows: hasLocalShadows,
-                  localContactShadows: false,
                   hasInd,
                   hasPrevRectHdr: runSplitBoth
                 },
@@ -590,7 +579,6 @@ export class OpaqueDeferredLightingPass {
                     this.prepareLocalPunctualIndFast(
                       {
                         localShadows: hasLocalShadows,
-                        localContactShadows: false,
                         hasPrevRectHdr: runSplitBoth
                       },
                       PipelineCompilationPriority.Material
@@ -602,7 +590,6 @@ export class OpaqueDeferredLightingPass {
         this.prepareLocalExt(
           {
             localShadows: hasLocalShadows,
-            localContactShadows: false,
             hasRectAreaLights: hasRect,
             hasAuthoredRect,
             hasPrevRectHdr: runSplitBoth,
@@ -618,74 +605,6 @@ export class OpaqueDeferredLightingPass {
         ),
         ...(profile.localShadows ? [this.prepareLocalShadowResolve(PipelineCompilationPriority.Material)] : [])
       );
-      if (hasLocalShadows && profile.localContactShadows && demand?.hasLocalContactShadows === true) {
-        const contactProfile: OpaqueDeferredLightingDescriptorProfile = {
-          ...profile,
-          localShadows: true,
-          hasRectAreaLights: hasRect,
-          hasIndependentSourceClosures: hasInd,
-          hasAuthoredSourceRadiometry: hasAuthoredRect
-        };
-        jobs.push(
-          this.prepareLocal(contactProfile, PipelineCompilationPriority.Material),
-          ...(hasRect
-            ? [
-                this.prepareLocalRectFast(
-                  {
-                    hasShadowedRect,
-                    localContactShadows: hasShadowedRect,
-                    hasInd,
-                    hasAuthoredRect,
-                    hasScratchHdr: runSplitBoth
-                  },
-                  PipelineCompilationPriority.Material
-                )
-              ]
-            : []),
-          ...(hasPunctualOrDir
-            ? [
-                this.prepareLocalPunctualFast(
-                  {
-                    localShadows: true,
-                    localContactShadows: true,
-                    hasInd,
-                    hasPrevRectHdr: runSplitBoth
-                  },
-                  PipelineCompilationPriority.Material
-                ),
-                ...(hasInd
-                  ? [
-                      this.prepareLocalPunctualIndFast(
-                        {
-                          localShadows: true,
-                          localContactShadows: true,
-                          hasPrevRectHdr: runSplitBoth
-                        },
-                        PipelineCompilationPriority.Material
-                      )
-                    ]
-                  : [])
-              ]
-            : []),
-          this.prepareLocalExt(
-            {
-              localShadows: true,
-              localContactShadows: true,
-              hasRectAreaLights: hasRect,
-              hasAuthoredRect,
-              hasPrevRectHdr: runSplitBoth,
-              hasInd
-            },
-            {
-              hasCoat: profile.hasCoat !== false,
-              hasTranslucency: profile.hasTranslucency !== false,
-              hasSlab2: profile.hasSlab2 !== false,
-              hasThinFilm: profile.hasThinFilm !== false
-            },
-            PipelineCompilationPriority.Material
-          )
-        );
-      }
     }
     return Promise.all(jobs).then(() => undefined);
   }
@@ -1046,7 +965,7 @@ export class OpaqueDeferredLightingPass {
   }
 
   private localRectFastKey(opts: LocalRectOnlyFastOptions): string {
-    return `${Number(opts.hasShadowedRect)}/${Number(opts.localContactShadows)}/${Number(opts.hasInd)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasScratchHdr)}`;
+    return `${Number(opts.hasShadowedRect)}/${Number(opts.hasInd)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasScratchHdr)}`;
   }
 
   private prepareLocalRectSpecFast(
@@ -1061,7 +980,7 @@ export class OpaqueDeferredLightingPass {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const needRanges = opts.hasShadowedRect || opts.localContactShadows;
+    const needRanges = opts.hasShadowedRect;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -1086,9 +1005,7 @@ export class OpaqueDeferredLightingPass {
         ...(opts.hasShadowedRect ? [texture(10, "uint")] : []),
         { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
         { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" } },
-        ...(opts.localContactShadows
-          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-          : [])
+
       ]
     });
     const layouts = [g0Layout, g1Layout];
@@ -1127,7 +1044,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const needRanges = opts.hasShadowedRect || opts.localContactShadows;
+    const needRanges = opts.hasShadowedRect;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -1156,9 +1073,7 @@ export class OpaqueDeferredLightingPass {
         ...(opts.hasShadowedRect ? [texture(10, "uint")] : []),
         { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
         { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" } },
-        ...(opts.localContactShadows
-          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-          : [])
+
       ]
     });
     const layouts = [g0Layout, g1Layout];
@@ -1198,7 +1113,7 @@ export class OpaqueDeferredLightingPass {
   }
 
   private localPunctualFastKey(opts: LocalPunctualFastOptions): string {
-    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasInd)}/${Number(opts.hasPrevRectHdr)}`;
+    return `${Number(opts.localShadows)}/${Number(opts.hasInd)}/${Number(opts.hasPrevRectHdr)}`;
   }
 
   private prepareLocalPunctualFast(
@@ -1214,7 +1129,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const needRanges = opts.localShadows || opts.localContactShadows;
+    const needRanges = opts.localShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -1238,9 +1153,7 @@ export class OpaqueDeferredLightingPass {
         uniform(4),
         ...(needRanges ? [uniform(9)] : []),
         ...(opts.localShadows ? [texture(10, "uint")] : []),
-        ...(opts.localContactShadows
-          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-          : [])
+
       ]
     });
     const layouts = [g0Layout, g1Layout];
@@ -1276,7 +1189,7 @@ export class OpaqueDeferredLightingPass {
   }
 
   private localPunctualIndFastKey(opts: LocalPunctualIndFastOptions): string {
-    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasPrevRectHdr)}`;
+    return `${Number(opts.localShadows)}/${Number(opts.hasPrevRectHdr)}`;
   }
 
   private prepareLocalPunctualIndFast(
@@ -1291,7 +1204,7 @@ export class OpaqueDeferredLightingPass {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const needRanges = opts.localShadows || opts.localContactShadows;
+    const needRanges = opts.localShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -1313,9 +1226,7 @@ export class OpaqueDeferredLightingPass {
         uniform(4),
         ...(needRanges ? [uniform(9)] : []),
         ...(opts.localShadows ? [texture(10, "uint")] : []),
-        ...(opts.localContactShadows
-          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-          : [])
+
       ]
     });
     const layouts = [g0Layout, g1Layout];
@@ -1354,7 +1265,7 @@ export class OpaqueDeferredLightingPass {
     opts: LocalLightExtOptions,
     spec: Readonly<{ hasCoat: boolean; hasTranslucency: boolean; hasSlab2: boolean; hasThinFilm: boolean }>
   ): string {
-    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}/${Number(opts.hasInd === true)}/${Number(spec.hasCoat)}/${Number(spec.hasTranslucency)}/${Number(spec.hasSlab2)}/${Number(spec.hasThinFilm)}`;
+    return `${Number(opts.localShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}/${Number(opts.hasInd === true)}/${Number(spec.hasCoat)}/${Number(spec.hasTranslucency)}/${Number(spec.hasSlab2)}/${Number(spec.hasThinFilm)}`;
   }
 
   private prepareLocalExt(
@@ -1375,7 +1286,7 @@ export class OpaqueDeferredLightingPass {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "uniform" } });
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const needRanges = opts.localShadows || opts.localContactShadows;
+    const needRanges = opts.localShadows;
     const g0Layout = this.device.createBindGroupLayout({
       entries: [
         uniform(0),
@@ -1401,9 +1312,7 @@ export class OpaqueDeferredLightingPass {
           { binding: NATIVE_LTC_LUT_BINDING, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const } },
           { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, visibility: COMPUTE, sampler: { type: "filtering" as const } }
         ] : []),
-        ...(opts.localContactShadows
-          ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-          : [])
+
       ]
     });
     const layouts = [g0Layout, g1Layout];
@@ -1689,15 +1598,7 @@ export class OpaqueDeferredLightingPass {
             }
           ]
         : []),
-      ...(profile.localContactShadows
-        ? [
-            {
-              binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
-              visibility: COMPUTE,
-              texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const }
-            }
-          ]
-        : [])
+
     ];
     return {
       layouts: [
@@ -2038,7 +1939,6 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveLocalPassWork?: boolean;
       readonly hasActiveLocalShadows?: boolean;
       readonly hasShadowedLocalSources?:boolean;
-      readonly hasActiveLocalContactShadows?: boolean;
       readonly hasShadowedRectAreaLights?: boolean;
       readonly hasShadowedSpotCoverageRisk?: boolean;
       readonly hasUnshadowedRectAreaLights?: boolean;
@@ -2072,7 +1972,6 @@ export class OpaqueDeferredLightingPass {
       readonly hasTranslucency?: boolean;
       readonly hasSlab2?: boolean;
       readonly hasThinFilm?: boolean;
-      readonly hasAmbientFill?: boolean;
       readonly hasDebugView?: boolean;
       readonly vbaoParams?: InlineVbaoParamsInput;
       readonly inlineAerial?: Readonly<{
@@ -2120,8 +2019,6 @@ export class OpaqueDeferredLightingPass {
         frame.profile.localShadows &&
         frame.hasActiveLocalShadows !== false &&
         frame.lightingEntries.some((entry) => entry.binding === 10);
-      const localContactShadows =
-        frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
       const localTerms = lightingTerms;
       const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const hasShadowedRect = frame.hasShadowedRectAreaLights === true && localShadows;
@@ -2135,7 +2032,6 @@ export class OpaqueDeferredLightingPass {
       const runSplitBoth = hasRectLights && hasPunctualOrDir;
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
         localShadows === frame.profile.localShadows &&
-        localContactShadows === frame.profile.localContactShadows &&
         localTerms === (frame.profile.lightingTerms === true) &&
         hasRectLights === (frame.profile.hasRectAreaLights !== false) &&
         hasIndLocal === (frame.profile.hasIndependentSourceClosures === true)
@@ -2143,7 +2039,6 @@ export class OpaqueDeferredLightingPass {
           : {
               ...frame.profile,
               localShadows,
-              localContactShadows,
               hasRectAreaLights: hasRectLights,
               hasIndependentSourceClosures: hasIndLocal,
               lightingTerms: localTerms
@@ -2169,7 +2064,6 @@ export class OpaqueDeferredLightingPass {
         useFastDirect && hasRectLights
           ? this.getReadyLocalRectFastOrKickAsync({
               hasShadowedRect,
-              localContactShadows: hasShadowedRect && localProfile.localContactShadows,
               hasInd: hasIndLocal,
               hasAuthoredRect,
               hasScratchHdr: runSplitBoth
@@ -2179,7 +2073,6 @@ export class OpaqueDeferredLightingPass {
         useFastDirect && hasPunctualOrDir
           ? this.getReadyLocalPunctualFastOrKickAsync({
               localShadows: localProfile.localShadows,
-              localContactShadows: localProfile.localContactShadows,
               hasInd: hasIndLocal,
               hasPrevRectHdr: runSplitBoth
             })
@@ -2188,7 +2081,6 @@ export class OpaqueDeferredLightingPass {
         useFastDirect && hasPunctualOrDir && hasIndLocal
           ? this.getReadyLocalPunctualIndFastOrKickAsync({
               localShadows: localProfile.localShadows,
-              localContactShadows: localProfile.localContactShadows,
               hasPrevRectHdr: runSplitBoth
             })
           : null;
@@ -2196,7 +2088,6 @@ export class OpaqueDeferredLightingPass {
         ? this.getReadyLocalExtOrKickAsync(
             {
               localShadows: localProfile.localShadows,
-              localContactShadows: localProfile.localContactShadows,
               hasRectAreaLights: hasRectLights,
               hasAuthoredRect,
               hasPrevRectHdr: runSplitBoth,
@@ -2283,9 +2174,7 @@ export class OpaqueDeferredLightingPass {
           }
         }
         const localShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
-        if (localProfile.localContactShadows) {
-          localShadeG1Wanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
-        }
+
         const buildG1Entries = (
           includeRectLut: boolean,
           includeShadowMask: boolean,
@@ -2302,9 +2191,7 @@ export class OpaqueDeferredLightingPass {
           const cullWanted = new Set<number>([0, 1, 3, 4]);
           const fastShadeNoRangesWanted = new Set<number>([0, 3, 4]);
           const fastShadeWithRangesWanted = new Set<number>([0, 3, 4, 9]);
-          if (localProfile.localContactShadows) {
-            fastShadeWithRangesWanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
-          }
+
 
           // Pass 2A-0: HZB-mip2 tile culler (1 thread per 8x8 tile -> ~510 WGs at 1080p!).
           const depthPyrView = createNativeTextureView(frame.depthPyramid!);
@@ -2348,7 +2235,7 @@ export class OpaqueDeferredLightingPass {
 
           // Pass 2A-1a/1b: 2-stage ultra-lean Diffuse-Only RectAreaLight -> Compacted 100%-dense Glossy Spec RectAreaLight.
           if (hasRectLights && compiledRectFast !== null) {
-            const rectNeedRanges = hasShadowedRect || localProfile.localContactShadows;
+            const rectNeedRanges = hasShadowedRect;
             const rectG0 = this.bindGroups.create(this.device, {
               layout: compiledRectFast.diff.layouts[0]!,
               entries: [
@@ -2415,7 +2302,7 @@ export class OpaqueDeferredLightingPass {
 
           // Pass 2A-2: Indirect LDS-cached Punctual fast kernel (active punctual tiles only; 0 work on empty tiles).
           if (hasPunctualOrDir && compiledPuncFast !== null) {
-            const puncNeedRanges = localProfile.localShadows || localProfile.localContactShadows;
+            const puncNeedRanges = localProfile.localShadows;
             const puncG0 = this.bindGroups.create(this.device, {
               layout: compiledPuncFast.layouts[0]!,
               entries: [
@@ -2486,7 +2373,7 @@ export class OpaqueDeferredLightingPass {
           }
 
           // Pass 2A-3: Indirect active-light-filtered extended-closure kernel.
-          const extNeedRanges = localProfile.localShadows || localProfile.localContactShadows;
+          const extNeedRanges = localProfile.localShadows;
           const extG0 = this.bindGroups.create(this.device, {
             layout: compiledLocalExt!.layouts[0]!,
             entries: [
@@ -2554,9 +2441,7 @@ export class OpaqueDeferredLightingPass {
         const compiledWaveLocal = this.getReadyLocalOrKickAsync(localProfile);
         if (compiledWaveLocal !== null && compiledWaveLocal.wavePipeline !== undefined) {
           const localShadeG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
-          if (localContactShadows) {
-            localShadeG1Wanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
-          }
+
           const g0 = this.bindGroups.create(this.device, {
             layout: compiledWaveLocal.layouts[0]!,
             entries: [
@@ -2688,7 +2573,6 @@ export class OpaqueDeferredLightingPass {
             hasTranslucency,
             hasSlab2,
             hasThinFilm,
-            ambientFill: false,
             hasIndependentSourceClosures: frame.hasIndependentSourceClosures === true,
             inlineAerial: wantInlineAerial,
             inlineAnalyticFog: wantInlineAnalyticFog,

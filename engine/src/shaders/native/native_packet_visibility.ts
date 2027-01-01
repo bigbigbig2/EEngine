@@ -872,7 +872,7 @@ ${
     ? `@group(1) @binding(${NATIVE_MRT_CLOSURE_POOL_BINDING}) var<storage, read_write> deferred_closure_pool: array<atomic<u32>>;
 @group(1) @binding(${NATIVE_MRT_CLOSURE_CTRL_BINDING}) var<storage, read_write> deferred_closure_ctrl: array<atomic<u32>>;
 ${SPARSE_CLOSURE_POOL_FRAGMENT_WRITE_WGSL}
-${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING,mrtClass.reflectionF90===true)}`
+${sssrLobeWriterWgsl(1, SSSR_LOBE_FRAGMENT_BINDING)}`
     : ""
 }
 @group(2) @binding(0) var<storage, read> native_constants: array<u32>;
@@ -1325,7 +1325,7 @@ fn native_visibility_fragment(
     select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
   );
   // Constant EON is published from the actual final Visibility winner by the tile compute pass.
-  publish_reflection_lobes(pixel, packed.slab1, packed.slab2${mrtClass.reflectionF90?",material.specularF90":""});
+  publish_reflection_lobes(pixel, packed.slab1, packed.slab2);
   closure_pool_write_fragment(pixel, packed.has_slab1, packed.has_slab2, packed.tile_flags, packed.slab1, packed.slab2,packed.f90_tail);
   return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
       : `let packed = deferred_pack_mrt_fast_coat(
@@ -1384,7 +1384,7 @@ fn native_visibility_fragment(
       ? [
           { binding: NATIVE_MRT_CLOSURE_POOL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
           { binding: NATIVE_MRT_CLOSURE_CTRL_BINDING, visibility: 2, buffer: { type: "storage" as const } },
-          sssrLobeStorageLayout(SSSR_LOBE_FRAGMENT_BINDING, 2,mrtClass.reflectionF90===true)
+          sssrLobeStorageLayout(SSSR_LOBE_FRAGMENT_BINDING, 2)
         ]
       : [])
   ];

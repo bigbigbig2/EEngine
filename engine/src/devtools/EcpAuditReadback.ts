@@ -62,7 +62,6 @@ export type EcpAovChannel =
   | "term_total"
   | "term_local_diff"
   | "term_local_spec"
-  | "term_ambient_fill"
   | "term_sun_diff"
   | "term_sun_spec"
   | "term_env_diff"
@@ -83,12 +82,11 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_diff_ind: 9,
   term_spec_ind: 12,
   term_total: 16,
-  // Card B RGB sub-terms of term_local (term_local_diff + term_local_spec == term_local; term_ambient_fill subset).
+  // Card B RGB sub-terms of term_local (term_local_diff + term_local_spec == term_local).
   term_local_diff: 19,
   // Legacy fallback luminance half (used only if extBuffer absent); Card E reads RGB term_sun_diff from extBuffer.
   term_sun_diff: 22,
   term_local_spec: 24,
-  term_ambient_fill: 27
 });
 
 /** Extended RGB lighting term channels -> first f16 in the packed 12-half record. */
@@ -129,7 +127,6 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "term_total",
   "term_local_diff",
   "term_local_spec",
-  "term_ambient_fill",
   "term_sun_diff",
   "term_sun_spec",
   "term_env_diff",
@@ -200,7 +197,6 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_total: TERM("term_total", "the composition's own total (direct + env) of the same pixel: closure reference"),
   term_local_diff: TERM("term_local_diff", "RGB DIFFUSE lobe of term_local (Direct + ReSTIR Mode A/B local diffuse + ambient-fill diffuse); sub-term: term_local_diff + term_local_spec == term_local"),
   term_local_spec: TERM("term_local_spec", "RGB SPECULAR lobe of term_local (Direct + ReSTIR Mode A/B local specular + ambient-fill specular); sub-term: term_local_diff + term_local_spec == term_local"),
-  term_ambient_fill: TERM("term_ambient_fill", "RGB authored rect-light ambient-fill contribution inside term_local (subset of term_local_diff + term_local_spec)"),
   term_sun_diff: TERM("term_sun_diff", "RGB DIFFUSE + subsurface lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
   term_sun_spec: TERM("term_sun_spec", "RGB SPECULAR (base GGX + coat) lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
   term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff == term_diff_ind in the current analytical environment path"),
@@ -829,9 +825,9 @@ export class EcpAuditReadback {
     const inv = 1.0 / Math.max(preExposure, 1e-20);
     const n = w * h;
     const out = new Float32Array(n * 4);
-    const rowBytes = w * 60;
+    const rowBytes = w * 56;
     const extRowBytes = w * 24;
-    const stripRows = Math.max(1, Math.min(h, Math.floor((16 * 1024 * 1024) / Math.max(rowBytes, 60))));
+    const stripRows = Math.max(1, Math.min(h, Math.floor((16 * 1024 * 1024) / Math.max(rowBytes, 56))));
     const maxStripBytes = stripRows * rowBytes;
     const read = device.createBuffer({
       label: "ECP2/lighting-terms-strip",
@@ -867,7 +863,7 @@ export class EcpAuditReadback {
           const stripPixels = rows * w;
           const dstBasePixel = y0 * w;
           for (let lp = 0; lp < stripPixels; lp++) {
-            const wBase = lp * 15;
+            const wBase = lp * 14;
             const halfAt = (j: number): number => {
               const word = words[wBase + (j >> 1)]!;
               return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
@@ -1722,7 +1718,6 @@ export class EcpAuditReadback {
       case "term_total":
       case "term_local_diff":
       case "term_local_spec":
-      case "term_ambient_fill":
       case "term_sun_diff":
       case "term_sun_spec":
       case "term_env_diff":

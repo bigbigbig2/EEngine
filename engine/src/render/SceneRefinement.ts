@@ -9,7 +9,6 @@ export interface SceneRefinementSample {
   readonly vsmFrame: number;
   readonly vsmValid: boolean;
   readonly texturesFull: boolean;
-  readonly bootstrapShading?: boolean;
   readonly textureFrame?: number;
   readonly pendingGeometry: number;
   readonly stagedGeometry: number;
@@ -139,10 +138,6 @@ export class SceneRefinement {
       this.state.phase = "failed";
       this.state.error = sample.error;
       this.terminal = true;
-    } else if (sample.bootstrapShading) {
-      this.candidateFrame = -1;
-      this.state.phase = first ? "first-completed" : "refining";
-      this.state.settledAtMs = null;
     } else if (
       feedback &&
       sample.limited &&

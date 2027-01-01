@@ -103,24 +103,6 @@ export interface NativeSeparateCompositeFrame {
   readonly resetHistory?: boolean;
 }
 
-export interface NativeRefractiveFrontGbufFrame {
-  readonly geometry: NativeSurfaceGeometry;
-  readonly publication: GpuNativeMaterialPublication;
-  readonly capacity: number;
-  readonly execution: ViewGeometryExecution;
-  readonly camera: GPUBuffer;
-  readonly preExposure: GPUBuffer;
-  readonly frameIndex: number;
-  readonly lightingDiagnostic: number;
-  readonly worldToUnit: number;
-  readonly opaqueDepth: GPUTexture;
-  readonly glassGbuf: GPUTexture;
-  /** Optional private rgba32uint optical surface data, same depth winner. */
-  readonly glassOpticalClosure?:GPUTexture;
-  readonly glassDepth: GPUTexture;
-  readonly virtualFeedback?: GPUBuffer;
-}
-
 interface Allocation {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
@@ -515,7 +497,7 @@ export class NativeTransparency {
     }
     if (
       frame.publication.transparentRoutes.some(
-        (route) => route.order === "oit" && !route.refractive && route.program.virtualTextures
+        (route) => route.order === "oit" && route.program.virtualTextures
       ) &&
       !frame.virtualFeedback
     ) {
@@ -649,7 +631,7 @@ export class NativeTransparency {
             : { view: createNativeTextureView(frame.depth), depthReadOnly: true }
         });
         for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-          if (route.order !== "oit" || route.refractive) {
+          if (route.order !== "oit") {
             continue;
           }
 
@@ -781,7 +763,7 @@ export class NativeTransparency {
     }
     if (
       frame.publication.transparentRoutes.some(
-        (route) => route.order === "separate" && !route.refractive && route.program.virtualTextures
+        (route) => route.order === "separate" && route.program.virtualTextures
       ) &&
       !frame.virtualFeedback
     ) {
@@ -843,7 +825,7 @@ export class NativeTransparency {
 
     let sortBinCount = 0;
     for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-      if (route.order !== "separate" || route.refractive) {
+      if (route.order !== "separate") {
         continue;
       }
       if (sortBinCount + 2 <= 63) {
@@ -921,7 +903,7 @@ export class NativeTransparency {
         }
       });
       for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-        if (route.order !== "separate" || route.refractive) {
+        if (route.order !== "separate") {
           continue;
         }
         if (first) {
@@ -1194,20 +1176,8 @@ export class NativeTransparency {
     }
     const device = this.graphics.device;
     if (this.compositePipeline === null || this.compositeLayout === null) {
-      // Card D3: zero synchronous PSO creation in main loop; pass through opaque HDR while compiling async.
       void this.prepareSeparatePipelines().catch(() => undefined);
-      if (
-        frame.opaqueHdr.width === frame.outputHdr.width &&
-        frame.opaqueHdr.height === frame.outputHdr.height &&
-        frame.opaqueHdr.format === frame.outputHdr.format
-      ) {
-        command.gpu_encoder.copyTextureToTexture(
-          { texture: frame.opaqueHdr },
-          { texture: frame.outputHdr },
-          [frame.outputHdr.width, frame.outputHdr.height, 1]
-        );
-      }
-      return;
+      throw new Error("Current Separate Translucency composite pipeline is unavailable");
     }
     command.onFinished.addOne(() => {
       this.lastFence = command.gpuDone;
@@ -1288,12 +1258,10 @@ export class NativeTransparency {
     this.compositeParamsF32[15] = 0;
     command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsScratch, 0, 64);
 
-    let velAccumTex = frame.separateVelAccum;
-    let depthMaxTex = frame.separateDepthMax;
+    const velAccumTex = frame.separateVelAccum;
+    const depthMaxTex = frame.separateDepthMax;
     if (velAccumTex === undefined || depthMaxTex === undefined) {
-      const fb = this.ensureSeparateFallbackMrts(inW, inH);
-      velAccumTex ??= fb.velAccum;
-      depthMaxTex ??= fb.depthMax;
+      throw new Error("Separate Translucency temporal reconstruction requires actual motion/depth products");
     }
 
     const pass = beginNativeComputePass(command, 370, {
@@ -1436,145 +1404,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     );
     pass.dispatchWorkgroups(Math.ceil(frame.width / 8), Math.ceil(frame.height / 8));
     pass.end();
-  }
-
-  /**
-   * Card I/M6 Refractive Front G-Buffer (`Transparency/RefractiveFrontGbuf`, Scope 387):
-   * rasterizes front-facing refractive solid meshes (`route.refractive === true`, `transmission_factor > 0`)
-   * into transient `rgba32uint` (`N_sh`, `N_geom`, `sqrt(baseColor/roughness)`, `matSlot | (instOrd << 16)`)
-   * + Reverse-Z `depth32float`, strictly rejecting fragments behind opaque `opaqueDepth`.
-   */
-  encodeRefractiveFrontGbuf(
-    command: GPUCommandContext,
-    frame: NativeRefractiveFrontGbufFrame
-  ): boolean {
-    if (this.stopped || command.closed || !frame.publication.hasRefractiveTransmission) {
-      return false;
-    }
-    const device = this.graphics.device;
-    if (
-      frame.glassGbuf.format !== "rgba32uint" ||
-      frame.glassDepth.format !== "depth32float" ||
-      frame.opaqueDepth.format !== "depth32float" ||
-      frame.glassGbuf.width !== frame.opaqueDepth.width ||
-      frame.glassGbuf.height !== frame.opaqueDepth.height ||
-      frame.glassDepth.width !== frame.opaqueDepth.width ||
-      frame.glassDepth.height !== frame.opaqueDepth.height
-    ) {
-      throw new RangeError(
-        "Refractive front G-Buffer requires matched rgba32uint target, glass depth32float, and opaque depth32float"
-      );
-    }
-    const closure=frame.glassOpticalClosure;
-    if(closure&&(closure.format!=="rgba32uint"||closure.width!==frame.glassGbuf.width||closure.height!==frame.glassGbuf.height||
-      frame.publication.transparentRoutes.some(r=>r.refractive&&!r.refractiveClosure)))
-      throw new RangeError("Refractive optical closure MRT requires complete current route and matching extent");
-    if (
-      frame.publication.transparentRoutes.some(
-        (route) => route.refractive && route.program.virtualTextures
-      ) &&
-      !frame.virtualFeedback
-    ) {
-      throw new Error("Refractive front G-Buffer requires the shared frame VT feedback writer");
-    }
-    const state = this.ensureAllocation(frame.geometry, frame.publication);
-    const encoder = command.gpu_encoder;
-    command.onFinished.addOne(() => {
-      this.lastFence = command.gpuDone;
-    });
-    command.writeBuffer(
-      state.separateParameters,
-      0,
-      new Float32Array([1, frame.worldToUnit, frame.frameIndex, frame.lightingDiagnostic]).buffer,
-      0,
-      16
-    );
-    encoder.copyBufferToBuffer(frame.preExposure, 0, state.separateParameters, 0, 4);
-    encoder.copyBufferToBuffer(frame.camera, 384, state.separateView, 0, 64);
-    encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
-    encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
-
-    let indirectDraws = 0;
-    frame.execution.encodePackets(command, (first) => {
-      const pass = beginNativeRenderPass(command, 387, {
-        label: "Transparency/RefractiveFrontGbuf",
-        colorAttachments: [
-          {
-            view: createNativeTextureView(frame.glassGbuf),
-            loadOp: first ? "clear" : "load",
-            storeOp: "store",
-            clearValue: [0, 0, 0, 0]
-          },
-          ...(closure?[{view:createNativeTextureView(closure),loadOp:first?"clear" as const:"load" as const,storeOp:"store" as const,clearValue:[0,0,0,0]}]:[])
-        ],
-        depthStencilAttachment: {
-          view: createNativeTextureView(frame.glassDepth),
-          depthLoadOp: first ? "clear" : "load",
-          depthStoreOp: "store",
-          depthClearValue: 0
-        }
-      });
-      for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-        if (!route.refractive) {
-          continue;
-        }
-        const compiled = closure?frame.publication.refractiveClosurePipeline(bin):frame.publication.forwardPipeline(bin);
-        const descriptor = closure?route.refractiveClosure!:route.descriptor;
-        pass.setBindGroup(
-          1,
-          this.groups.create(device, { layout: compiled.layouts[1]!, entries: [] })
-        );
-        const needsFeedback = descriptor.groups[2]!.some((entry) => entry.binding === 1);
-        pass.setBindGroup(
-          2,
-          this.groups.create(device, {
-            layout: compiled.layouts[2]!,
-            entries: [
-              { binding: 0, resource: { buffer: frame.publication.data } },
-              { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
-              { binding: 4, resource: { buffer: state.inputs[bin]! } },
-              ...(needsFeedback
-                ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
-                : [])
-            ]
-          })
-        );
-        const phaseMaterialEntries = descriptor.groups[3]!.length > 0 ? route.materialEntries : [];
-        pass.setBindGroup(
-          3,
-          this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
-        );
-        const needsRouteUniform = descriptor.groups[0]!.some((entry) => entry.binding === 5);
-        const needsBinControl = descriptor.groups[0]!.some((entry) => entry.binding === 6);
-        const geometry = frame.geometry;
-        for (let partition = 0; partition < 2; partition++) {
-          const packetBin = bin * 2 + partition;
-          const entries: GPUBindGroupEntry[] = [
-            { binding: 0, resource: { buffer: frame.execution.hwClusters } },
-            { binding: 2, resource: { buffer: geometry.residentClusters } },
-            { binding: 3, resource: { buffer: geometry.instances } },
-            { binding: 4, resource: { buffer: state.separateView } },
-            ...(needsRouteUniform ? [{ binding: 5, resource: { buffer: state.routes[packetBin]! } }] : []),
-            ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
-            ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
-            { binding: 13, resource: createNativeTextureView(frame.opaqueDepth) },
-            { binding: 14, resource: { buffer: state.separateParameters } }
-          ];
-          pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
-          pass.setPipeline(compiled.pipelines[partition & 1]!);
-          const indirectOffset =
-            (VIEW_GEOMETRY_BIN_HEADER_WORDS +
-              packetBin * VIEW_GEOMETRY_BIN_WORDS +
-              VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET) *
-            4;
-          pass.drawIndirect(frame.execution.binControl, indirectOffset);
-          indirectDraws++;
-        }
-      }
-      pass.end();
-    });
-    recordNativeFact(encoder, "transparency.refractiveIndirectDraws", indirectDraws);
-    return indirectDraws > 0;
   }
 
   private allocate(

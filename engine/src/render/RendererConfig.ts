@@ -3,7 +3,6 @@ import {
   resolveScreenSpaceReflectionsSettings,
   type ScreenSpaceReflectionsSettings
 } from "./reflections/ScreenSpaceReflectionsSettings.js";
-import { resolveSssrMemorySettings, type SssrMemorySettings } from "./reflections/ScreenSpaceReflectionsSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "./temporal/ExposureSettings.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "./vsm/VsmSettings.js";
 import {
@@ -151,15 +150,13 @@ export interface RendererConfig {
   /** Pinned kernels supplied under the caller's applicable Spark rights. The engine
    * does not download evaluation shaders or imply production redistribution rights. */
   readonly imageTextureKernels?: ImageKernelSource;
-  /** Scheme S GI: `{ enabled, profile: "performance" | "quality" }`. */
+  /** Request the physically complete indirect solver. */
   readonly globalIllumination?: Partial<GlobalIlluminationSettings>;
   /** Immutable atlas/metadata/upload ceilings, admitted before VT allocation.
    * No VT resources are created until a tiled material actually needs them. */
   readonly virtualTextures?: Partial<VirtualTextureSettings>;
   /** Initial reflection controls; runtime edits use the atomic Renderer setter. */
   readonly screenSpaceReflections?: Partial<ScreenSpaceReflectionsSettings>;
-  /** Immutable per-view / active+candidate+retired admission ceilings in bytes. */
-  readonly screenSpaceReflectionsMemory?: SssrMemorySettings;
   /** Initial AO controls; runtime edits use Renderer.setAmbientOcclusionSettings. */
   readonly ambientOcclusion?: Partial<AmbientOcclusionSettings>;
   /** Opt in to extended Display-P3 when canvas and display report support. */
@@ -235,9 +232,8 @@ export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.fre
  * Canonical physically neutral full-stack EEngine configuration (`preset: "standard"`).
  * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, restrained dual-gated RCAS `0.22`)
  * - VSM `soft-pcss` (`lightSize=1.0` physical solar disk) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows
- * - 32-bit directional VBAO (`finalValuePower=1.2`, GI-coupled `0.35 m` near-field)
- * - Scheme S Multi-Bounce GI (`performance`, `sssrMaxRoughness=0.35` handing rough specular cleanly to GI)
- * - Hybrid Reflections (`low-rate`, `maxRoughness=0.35`, `roughnessFadeEnd=0.40`, `thickness=0.025`, `temporalStability=0.72`)
+ * - 32-bit directional VBAO (`finalValuePower=1.2`, actual direct surface AO)
+ * - GI and directional reflection requested; unavailable until real production algorithms exist.
  * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + physically neutral `STANDARD_POST_PROCESS_SETTINGS`.
  */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
@@ -271,23 +267,8 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
     strength: 1,
     finalValuePower: 1.2
   }),
-  screenSpaceReflections: Object.freeze({
-    enabled: true,
-    strength: 1,
-    reflectionResolution: "low-rate",
-    maxRoughness: 0.45,
-    roughnessFadeEnd: 0.5,
-    thicknessMeters: 0.025,
-    metersPerWorldUnit: 1,
-    temporalStability: 0.72
-  }),
-  globalIllumination: Object.freeze({
-    enabled: true,
-    profile: "performance",
-    contactOcclusion: 0.4,
-    shortRangeAoRadiusMeters: 0.35,
-    sssrMaxRoughness: 0.32
-  }),
+  screenSpaceReflections:Object.freeze({enabled:true}),
+  globalIllumination:Object.freeze({enabled:true}),
   bloom: true,
   toneMapping: "engine",
   postProcess: STANDARD_POST_PROCESS_SETTINGS
@@ -385,10 +366,6 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
       ...base.screenSpaceReflections,
       ...override.screenSpaceReflections
     }),
-    screenSpaceReflectionsMemory: Object.freeze({
-      ...base.screenSpaceReflectionsMemory,
-      ...override.screenSpaceReflectionsMemory
-    }),
     ambientOcclusion: Object.freeze({ ...base.ambientOcclusion, ...override.ambientOcclusion }),
     ...(base.vsm || override.vsm ? { vsm: Object.freeze({ ...base.vsm, ...override.vsm }) } : {}),
     ...(base.exposure || override.exposure ? { exposure: Object.freeze({ ...base.exposure, ...override.exposure }) } : {}),
@@ -456,7 +433,6 @@ export function validateRendererConfig(config: RendererConfig): void {
     SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
     config.screenSpaceReflections ?? {}
   );
-  resolveSssrMemorySettings(config.screenSpaceReflectionsMemory);
   resolveAmbientOcclusionSettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, config.ambientOcclusion ?? {});
   if (config.vsm !== undefined) {
     resolveVsmSettings(VSM_DEFAULT_SETTINGS, config.vsm);

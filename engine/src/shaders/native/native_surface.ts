@@ -95,7 +95,7 @@ export type NativeSurfaceCostSlice = "A" | "B0" | "B" | "C" | "D" | "E" | "F" | 
 export { NATIVE_SURFACE_VT_PROBES, type NativeSurfaceVtProbe } from "./native_surface_probes.js";
 import type { NativeSurfaceVtProbe } from "./native_surface_probes.js";
 
-// Profiles without the pattern (bootstrap, non-fast VT) are left unchanged; the
+// Profiles without the pattern (non-fast VT) are left unchanged; the
 // contract test pins that each probe rewrites the fast-surface helpers.
 function rewriteOnce(source: string, pattern: RegExp, replacement: string, _probe: string): string {
   return source.replace(pattern, replacement);
@@ -167,11 +167,9 @@ export interface NativeSurfaceShaderProfile {
   readonly virtualTextures?: boolean;
   /** Lightweight first-frame Surface. It keeps the complete material ABI and
    * execution bins, but shades BaseColor with the solar direct term only. */
-  readonly bootstrap?: boolean;
   /** Hardware forward profile shares eager material/light math without diagnostics. */
   readonly forward?: boolean;
 
-  readonly reflectionF90?:boolean;
   readonly compact: boolean;
   readonly unlit: boolean;
   readonly reactive: boolean;
@@ -186,7 +184,6 @@ export interface NativeSurfaceShaderProfile {
   readonly finalPixel?: boolean;
   readonly localLights?: boolean;
   readonly localShadows?: boolean;
-  readonly localContactShadows?: boolean;
   /** True only for wind-animated material bins; non-wind bins keep zero wind bindings. */
   readonly wind?: boolean;
   /** Decouple LocalLights/LocalVSM/GI/IBL/SSSR into OpaqueDeferredLightingPass (Stage C). */
@@ -230,7 +227,7 @@ export function canUseMicroVisAttr(
 export function nativeSurfaceNeedsColdInstances(profile: NativeSurfaceShaderProfile): boolean {
   const costSlice = profile.costSlice ?? "G";
   const streamed = !["A", "B0", "B", "C"].includes(costSlice);
-  const foliageOptics = profile.foliageOptics !== false && !profile.unlit && !profile.bootstrap;
+  const foliageOptics = profile.foliageOptics !== false && !profile.unlit;
   if (profile.microVisAttr && isDeferredLightingProfile(profile)) {
     return Boolean(foliageOptics);
   }
@@ -241,7 +238,6 @@ export function isDeferredLightingProfile(profile: NativeSurfaceShaderProfile): 
   return (
     !!profile.deferredLighting &&
     !!profile.finalPixel &&
-    !profile.bootstrap &&
     !profile.diagnostic &&
     !profile.unlit &&
     !profile.forward &&
@@ -250,7 +246,6 @@ export function isDeferredLightingProfile(profile: NativeSurfaceShaderProfile): 
 }
 
 export const NATIVE_SURFACE_SETTINGS_BYTES = 272;
-export const NATIVE_LOCAL_CONTACT_SHADOW_BINDING = 26;
 
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
 
@@ -368,9 +363,6 @@ export function nativeSurfaceDescriptor(
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   profile: NativeSurfaceShaderProfile
 ): AppearanceProgramDescriptor {
-  if (profile.bootstrap && profile.diagnostic) {
-    throw new Error("Bootstrap Surface cannot publish the diagnostic shader profile");
-  }
   const source = nativeSurfaceWgsl(program, profile);
   const usesMicroVisAttr = profile.microVisAttr === true && isDeferredLightingProfile(profile) && profile.compact;
   const completion = /struct GeometryCompletion \{([^}]+)\}/.exec(source);
@@ -389,7 +381,6 @@ export function nativeSurfaceDescriptor(
 
         localLights: profile.localLights !== false,
         localShadows: !!profile.localShadows && profile.localLights !== false,
-        localContactShadows: !!profile.localContactShadows && profile.localLights !== false,
         ambientOcclusion: profile.ambientOcclusion ?? ("off" as const),
 
       }
@@ -426,8 +417,6 @@ export function nativeSurfaceBindingGroups(
   const usesMicroVisAttr = profile.microVisAttr === true && deferred && profile.compact;
   const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
-  const localContactShadows =
-    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   if (profile.finalPixel && !profile.reactive) {
     throw new RangeError("Final Pixel requires all three Temporal outputs");
   }
@@ -435,7 +424,7 @@ export function nativeSurfaceBindingGroups(
     const surfaceWeather = profile.surfaceWeather !== false;
     const foliageOptics = profile.foliageOptics !== false;
     const microGeometry: GPUBindGroupLayoutEntry[] = [
-      sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE,profile.reflectionF90===true),
+      sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
       uniform(0),
       read(1),
       ...(foliageOptics ? [read(4)] : []),
@@ -490,7 +479,7 @@ export function nativeSurfaceBindingGroups(
     texture(5, "uint"),
     ...(deferred
       ? [
-          sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE,profile.reflectionF90===true),
+          sssrLobeStorageLayout(SSSR_LOBE_COMPUTE_BINDING, COMPUTE),
           {
             binding: OPAQUE_DEFERRED_RT0_BINDING,
             visibility: COMPUTE,
@@ -623,9 +612,7 @@ export function nativeSurfaceBindingGroups(
                 ]
               : [])
           ]),
-      ...(localContactShadows
-        ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
-        : [])
+
     );
 
 
@@ -658,7 +645,7 @@ export function nativeSurfaceBindingGroups(
       if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
     }
   }
-  if (!profile.unlit && !profile.forward && !profile.bootstrap) {
+  if (!profile.unlit && !profile.forward) {
     if (profile.surfaceWeather !== false) {
       lighting.push(...nativeSurfaceWeatherLayoutEntries());
     }
@@ -671,9 +658,6 @@ export function nativeSurfaceBindingGroups(
   }
   if (profile.wind) {
     material.push(...foliageWindConsumerLayoutEntries(5, 6, 7, COMPUTE));
-  }
-  if (profile.bootstrap) {
-    return [geometry, !profile.unlit && profile.physicalSun ? nativeSurfacePhysicalSunLayoutEntries() : [], material, materialLayout];
   }
   return [geometry, lighting, material, materialLayout];
 }
@@ -731,8 +715,6 @@ export function nativeSurfaceShadingWgsl(
   const fusedSun = true;
   const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
-  const localContactShadows =
-    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const scalar = (name: string, fallback: string): string => {
     const output = program.outputs[name];
     return output === undefined ? fallback : `values[${output[0]}u]`;
@@ -746,48 +728,6 @@ export function nativeSurfaceShadingWgsl(
           .map((slot) => `values[${slot}u]`)
           .join(", ")})`;
   };
-  if (profile.bootstrap) {
-    if (profile.forward) {
-      throw new Error("Bootstrap Surface cannot use the forward transparency profile");
-    }
-    const solarDeclarations = profile.unlit
-      ? ""
-      : profile.physicalSun
-        ? /* wgsl */ `
-${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
-@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
-${directionalProduct ? "@group(1) @binding(13) var opaque_directional: texture_2d<f32>;" : ""}
-${profile.finalPixel ? "var<private> final_pixel_receiver: vec2u;" : ""}
-const BOOTSTRAP_RECIPROCAL_PI: f32 = 0.31830988618379067154;
-`
-        : /* wgsl */ `
-${profile.finalPixel ? "var<private> final_pixel_receiver: vec2u;" : ""}
-const BOOTSTRAP_RECIPROCAL_PI: f32 = 0.31830988618379067154;
-`;
-    let bootstrapMaterial: string;
-    if (profile.unlit) {
-      bootstrapMaterial = `  let color = max(${vector("baseColor", "vec3f(0.0)")}, vec3f(0.0));`;
-    } else {
-      const solar =
-        directionalProduct
-          ? `  let sun_direction = normalize(native_physical_sun.sun_direction_world);
-  let sun = textureLoad(opaque_directional, vec2i(pixel), 0);
-  let solar = sun.rgb * max(sun.a, 0.0) * max(dot(normal, sun_direction), 0.0) * BOOTSTRAP_RECIPROCAL_PI;`
-          : profile.physicalSun
-          ? `  let sun_direction = normalize(native_physical_sun.sun_direction_world);
-  let irradiance = select(native_physical_sun.sun_irradiance, vec3f(0.0), native_physical_sun.solar_disabled != 0u);
-  let solar = irradiance * max(dot(normal, sun_direction), 0.0) * BOOTSTRAP_RECIPROCAL_PI;`
-          : `  let sun_direction = normalize(vec3f(0.35, 0.8, 0.45));
-  let solar = vec3f(2.4) * max(dot(normal, sun_direction), 0.0) * BOOTSTRAP_RECIPROCAL_PI;`;
-      bootstrapMaterial = /* wgsl */ `
-  let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
-  let emissive = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
-${solar}
-  let color = base * (solar + vec3f(0.035)) + emissive;
-`;
-    }
-    return { lighting: solarDeclarations, material: bootstrapMaterial };
-  }
   if (isDeferredLightingProfile(profile)) {
     const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
     const hasBaseNormal = program.outputs.normalTS !== undefined;
@@ -820,7 +760,7 @@ ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${OPAQUE_DEFERRED_PACK_WGSL}
 ${sourceIndependentNormalWgsl(program)}
-${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING,profile.reflectionF90===true)}
+${sssrLobeWriterWgsl(0, SSSR_LOBE_COMPUTE_BINDING)}
 `;
     const isIndependent = program.outputs._eeClosureDistribution !== undefined;
     const independentMaterialBlock = isIndependent
@@ -1007,14 +947,14 @@ ${independentMaterialBlock}
   if (route.w == 0u) {
     // Material directory already published the exact current constant winner.
     cl_eon=select(deferred_packed.eon_u8,0u,(raster_flags & ${NATIVE_MATERIAL_CONSTANT_EON_FLAG}u)!=0u);
-    publish_reflection_lobes(pixel, cl_s1, cl_s2${profile.reflectionF90?",material.specularF90":""});
+    publish_reflection_lobes(pixel, cl_s1, cl_s2);
   }
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
   // Forward GI uses a separate exact receiver response; opaque GI stays in its own probe domain.
-  const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap && profile.surfaceWeather !== false;
-  const foliageOptics = !profile.unlit && !profile.forward && !profile.bootstrap && profile.foliageOptics !== false;
+  const surfaceWeather = !profile.unlit && !profile.forward && profile.surfaceWeather !== false;
+  const foliageOptics = !profile.unlit && !profile.forward && profile.foliageOptics !== false;
   const specAaVarExpr =
     !profile.forward && !["A", "B0", "B", "C"].includes(costSlice) ? "attributes.center.input_5.w" : "0.0";
   const hasCoat = program.outputs.coatWeight !== undefined;
@@ -1025,7 +965,7 @@ ${independentMaterialBlock}
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
-      : nativeLocalLighting(fusedSun,localShadows,localContactShadows,!!profile.forward,false,true,false,false,false,false);
+      : nativeLocalLighting(fusedSun,localShadows,!!profile.forward,false,true,false,false,false,false);
   const lighting = profile.unlit
     ? profile.finalPixel
       ? FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL.replace(
@@ -1067,12 +1007,12 @@ ${directionalProduct ? `@group(1) @binding(13) var opaque_directional: texture_2
 @group(1) @binding(15) var environment_sampler: sampler;
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
-${""}
-${""}
-${""}
+
+
+
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
-${localContactShadows ? `@group(1) @binding(${NATIVE_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   // Opaque deferred Pass 2B runs 32-bit VBAO + Bitmask-GGX; forward fallback uses material occlusion only.
   return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);
@@ -1082,7 +1022,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   if (lighting_mode == 1u || lighting_mode == 4u || lighting_mode == 5u || lighting_mode == 8u) {
     return vec3f(0.0);
   }
-  ${""}
+
   // Bent normal steers only diffuse IBL, not resolved GI.
   var diffuse_direction = normal;
   ${
@@ -1093,10 +1033,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${""}
+
   let reflection = environment_aniso_reflection(normal, direction, material.anisoTangent, material.roughness, material.anisotropyStrength);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-  ${""}
+
   let radiance = ${
     "environment_radiance"
   };
@@ -1212,7 +1152,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
   }
-  ${""}
+
   let color = direct${" + native_environment(material, mapped_normal, normal, direction, pixel, view_depth, occlusion)"};`;
   if (!profile.forward && (costSlice === "D" || costSlice === "E") && !profile.unlit) {
     // One real shared BRDF evaluation under unit irradiance. F replaces this
@@ -1418,8 +1358,6 @@ export function nativeSurfaceWgsl(
   const fusedSun = true;
   const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
-  const localContactShadows =
-    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const streamed = !["A", "B0", "B", "C"].includes(costSlice);
   if (costSlice === "Q0") {
     throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");
@@ -1605,7 +1543,6 @@ export function nativeSurfaceWgsl(
       program.outputs._eeClosureDistribution !== undefined ||
       foliageOptics ||
       surfaceWeather ||
-      profile.reflectionF90 === true ||
       program.outputs.emissive !== undefined ||
       program.outputs.coatWeight !== undefined ||
       program.outputs.translucencyWeight !== undefined ||
@@ -1764,7 +1701,7 @@ ${microMaterial}
 `;
     return nativeSurfaceVtProbeWgsl(microSource, profile.vtProbe);
   }
-  // Unlit and bootstrap shading return before the GI helpers are emitted
+  // Unlit shading returns without the physical lighting helpers
   // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
   const reactiveDeclaration = deferred
     ? ""
@@ -2317,7 +2254,6 @@ ${
   ${
     profile.physicalSun &&
     !profile.unlit &&
-    !profile.bootstrap &&
     !directionalProduct &&
     ["G", "K"].includes(costSlice)
       ? `if ((${directEnabled}) &&

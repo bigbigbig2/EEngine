@@ -1591,8 +1591,7 @@ fn pre_alloc_extended_tiles(
  * for all `ConstExtFastMrt` pixels (`(vis.y & 0x80000000u) != 0u && (rdir.w & 4u) != 0u`).
  * Also provides `materialize_const_ext_wave` for lossless Wave 1+ multi-wave spill safety at 4K/8K.
  */
-export function tileClosurePreAllocConstExtWgsl(exactReflectionF90: boolean): string {
-  const lobeFormat = exactReflectionF90 ? "rgba32uint" : "rg32uint";
+export function tileClosurePreAllocConstExtWgsl(): string {
   return /* wgsl */ `
 ${GPU_FRAME_INSTANCE_WGSL}
 
@@ -1611,7 +1610,7 @@ struct TileClosurePreAllocSettings {
 @group(0) @binding(5) var<storage, read_write> ctrl: array<atomic<u32>>;
 @group(0) @binding(6) var rt3_aux_tex: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> const_closures: array<vec4u>;
-@group(0) @binding(8) var reflection_lobes_out: texture_storage_2d<${lobeFormat}, write>;
+@group(0) @binding(8) var reflection_lobes_out: texture_storage_2d<rg32uint, write>;
 
 var<workgroup> wg_m1_lo: atomic<u32>;
 var<workgroup> wg_m1_hi: atomic<u32>;

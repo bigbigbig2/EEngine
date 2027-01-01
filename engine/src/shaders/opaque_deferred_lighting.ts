@@ -127,7 +127,6 @@ export {
 /** 8 B/px rgba16float hardware FP16 local direct radiance texture stride (0 B when no local lights). */
 export const OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES = 8;
 /** Local contact shadow texture array binding inside Group 1 (shared with NativeSurface). */
-const DEFERRED_LOCAL_CONTACT_SHADOW_BINDING = 26;
 /** Sun shadow mask binding inside Group 1 (reuses retired opaque_directional slot 13). */
 export const DEFERRED_SUN_SHADOW_MASK_BINDING = 13;
 /** Capture-only lighting-term storage buffer binding inside Group 0 of the env-gi pass (M0 / C0). */
@@ -155,20 +154,13 @@ export const OPAQUE_DEFERRED_FOG_INSCATTER_BINDING = 30;
 export const OPAQUE_DEFERRED_FOG_HORIZON_BINDING = 31;
 export const OPAQUE_DEFERRED_FOG_PARAMS_BINDING = 32;
 export const OPAQUE_DEFERRED_FOG_FRAME_BINDING = 33;
-/** Lighting-term record: 15 x u32 (30 x f16) per pixel: 5 closure terms, attributed flag, total, local_diff, sun_diff_lum, local_spec, ambient_fill. */
-export const OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS = 15;
+/** Lighting-term record: 14 x u32 (28 x f16) per pixel: 5 closure terms, attributed flag, total, local_diff, sun_diff_lum, local_spec. */
+export const OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS = 14;
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_BYTES = OPAQUE_DEFERRED_LIGHTING_TERMS_WORDS * 4;
 /** Extended RGB lighting terms: six u32 (12 f16) per pixel: sun diffuse/specular and environment diffuse/specular. */
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_WORDS = 6;
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES = OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_WORDS * 4;
 
-/**
- * Pure CPU mirror of Card F6 3D point-to-plane bilateral upsample weight used by
- * `deferred_upsample_half_gi` and `deferred_sample_reflection`.
- * Grazing flat surfaces (`dPlane ~ 0`, large `relZ`) retain weight near `1.0`, while
- * foreground dark pillars in front of bright parallel background walls (`dPlane >> planeTol`)
- * are hard-rejected (`weight = 0`, `accepted = false`).
- */
 export const DEFERRED_SETTINGS_AND_VIEW_WGSL = /* wgsl */ `
 struct NativeSurfaceSettings {
   source: vec4u,
@@ -290,7 +282,6 @@ export function opaqueDeferredLocalLightWgsl(
   const lighting = nativeLocalLighting(
     true,
     profile.localShadows,
-    profile.localContactShadows,
     true,
     true,
     includeRect,
@@ -340,7 +331,7 @@ ${directoryDecl}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 ${profile.localShadows ? `@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;` : ""}
 ${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
-${profile.localContactShadows ? `@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+
 
 @compute @workgroup_size(8, 8)
 ${
@@ -1047,7 +1038,6 @@ fn main() {
 
 export interface LocalRectOnlyFastOptions {
   readonly hasShadowedRect: boolean;
-  readonly localContactShadows: boolean;
   readonly hasInd: boolean;
   readonly hasAuthoredRect: boolean;
   readonly hasScratchHdr: boolean;
@@ -1061,9 +1051,9 @@ export interface LocalRectOnlyFastOptions {
  * to `frame.hdr` scratch ONLY on tiles overlapping punctual lights (zero full-screen copy!).
  */
 export function opaqueDeferredLocalRectOnlyFastWgsl(opts: LocalRectOnlyFastOptions): string {
-  const { hasShadowedRect, localContactShadows, hasInd, hasAuthoredRect, hasScratchHdr, useSubgroups = false } = opts;
-  const needRanges = hasShadowedRect || localContactShadows;
-  const needMeta = hasAuthoredRect || localContactShadows;
+  const { hasShadowedRect, hasInd, hasAuthoredRect, hasScratchHdr, useSubgroups = false } = opts;
+  const needRanges = hasShadowedRect;
+  const needMeta = hasAuthoredRect;
   return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -1105,7 +1095,7 @@ ${localFastCommonHelpersWgsl(hasShadowedRect)}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;${needRanges ? `\n${localLightingRangesDecl()}` : ""}${
   hasShadowedRect ? "\n@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;" : ""
 }
-${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 
 // 2.5 KiB LDS active rect light cache + precomputed per-light (cross(r,u), rr+uu, rr-uu, 2*dot(r,u)).
 var<workgroup> wg_rc_pos_invd2: array<vec4f, 24>;
@@ -1374,21 +1364,7 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
                     if (r2 >= 1.0) {
                       continue;
                     }${
-                      localContactShadows
-                        ? `
-                    if (receives_shadow_bit) {
-                      let tup = wg_rc_meta[li].x;
-                      let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-                      if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-                        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-                        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-                        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-                        if (shadow <= 0.0) {
-                          continue;
-                        }
-                      }
-                    }`
-                        : ""
+                      ""
                     }
                     if (!surf_ready) {
                       let rt0 = textureLoad(deferred_rt0, vec2i(pixel), 0);
@@ -1617,9 +1593,9 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
  * Storage buffers: 3 (or 4 when hasInd) <= 8 WebGPU Core.
  */
 export function opaqueDeferredLocalRectSpecFastWgsl(opts: LocalRectOnlyFastOptions): string {
-  const { hasShadowedRect, localContactShadows, hasInd, hasAuthoredRect, hasScratchHdr } = opts;
-  const needRanges = hasShadowedRect || localContactShadows;
-  const needMeta = hasAuthoredRect || localContactShadows;
+  const { hasShadowedRect, hasInd, hasAuthoredRect, hasScratchHdr } = opts;
+  const needRanges = hasShadowedRect;
+  const needMeta = hasAuthoredRect;
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -1658,7 +1634,7 @@ ${localFastCommonHelpersWgsl(hasShadowedRect, hasInd)}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;${needRanges ? `\n${localLightingRangesDecl()}` : ""}${
   hasShadowedRect ? "\n@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;" : ""
 }
-${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 
 var<workgroup> wg_rc_pos_invd2: array<vec4f, 24>;
 var<workgroup> wg_rc_col_sm: array<vec4f, 24>;
@@ -1862,21 +1838,7 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
     if (r2 >= 1.0) {
       continue;
     }${
-      localContactShadows
-        ? `
-    if (receives_shadow_bit) {
-      let tup = wg_rc_meta[li].x;
-      let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-      if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-        if (shadow <= 0.0) {
-          continue;
-        }
-      }
-    }`
-        : ""
+      ""
     }
     if (!surf_ready) {
       let rt0 = textureLoad(deferred_rt0, vec2i(pixel), 0);
@@ -1982,7 +1944,6 @@ ${hasShadowedRect ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0
 
 export interface LocalPunctualFastOptions {
   readonly localShadows: boolean;
-  readonly localContactShadows: boolean;
   readonly hasInd: boolean;
   readonly hasPrevRectHdr: boolean;
 }
@@ -1994,8 +1955,8 @@ export interface LocalPunctualFastOptions {
  * on tiles that overlap both Rect and Punctual lights.
  */
 export function opaqueDeferredLocalPunctualFastWgsl(opts: LocalPunctualFastOptions): string {
-  const { localShadows, localContactShadows, hasInd, hasPrevRectHdr } = opts;
-  const needRanges = localShadows || localContactShadows;
+  const { localShadows, hasInd, hasPrevRectHdr } = opts;
+  const needRanges = localShadows;
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -2032,14 +1993,14 @@ ${localFastCommonHelpersWgsl(localShadows)}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;${needRanges ? `\n${localLightingRangesDecl()}` : ""}${
   localShadows ? "\n@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;" : ""
 }
-${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 
 // 1.5 KiB LDS active punctual light cache (zero depth/AABB/culling scratch, zero LDS atomic contention).
 var<workgroup> wg_p_pos_invd: array<vec4f, 24>; // xyz=pos, w=inv_cutoff (0 if unbounded)
 var<workgroup> wg_p_col_rad: array<vec4f, 24>;  // xyz=color, w=max(radius, 0)
 var<workgroup> wg_p_dir_cone: array<vec4f, 24>; // xyz=dir, w=coneCos
 var<workgroup> wg_p_info: array<vec4u, 24>;     // x=kind|(flags<<2)|(shid<<18), y=bitcast(bnd2), z=penumbraCos, w=smooth
-${localContactShadows ? "var<workgroup> wg_p_tuples: array<u32, 24>;" : ""}
+
 var<workgroup> wg_dir_mask: u32;
 var<workgroup> wg_spill: vec2u;
 var<workgroup> wg_s1_hdr: vec4u;
@@ -2382,7 +2343,7 @@ fn main(
   }
 
   if (valid_j && lid < lds_cnt && ((tile_punc_mask & (1u << lid)) != 0u)) {
-    let tuple = local_light_all_tuple(lid);${localContactShadows ? "\n    wg_p_tuples[lid] = tuple;" : ""}
+    let tuple = local_light_all_tuple(lid);
     let kind = tuple >> 24u;
     let slot = tuple & 0xffffffu;
     if (kind == 0u) {
@@ -2545,21 +2506,7 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
       if (!any(inc_col != vec3f(0.0))) {
         continue;
       }${
-        localContactShadows
-          ? `
-      if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-        let tup = wg_p_tuples[li];
-        let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-        if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-          let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-          let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-          shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-          if (shadow <= 0.0) {
-            continue;
-          }
-        }
-      }`
-          : ""
+        ""
       }
       if (!view_ready) {
         view_dir = native_safe_normal(settings.camera_position_exposure.xyz - world_pos, mapped_normal);
@@ -2718,21 +2665,7 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
                   if (!any(inc_col != vec3f(0.0))) {
                     continue;
                   }${
-                    localContactShadows
-                      ? `
-                  if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-                    let tup = wg_p_tuples[li];
-                    let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-                    if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-                      let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-                      let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-                      shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-                      if (shadow <= 0.0) {
-                        continue;
-                      }
-                    }
-                  }`
-                      : ""
+                    ""
                   }
                   if (!view_ready) {
                     view_dir = native_safe_normal(settings.camera_position_exposure.xyz - world_pos, mapped_normal);
@@ -2796,7 +2729,6 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
 
 export interface LocalPunctualIndFastOptions {
   readonly localShadows: boolean;
-  readonly localContactShadows: boolean;
   readonly hasPrevRectHdr: boolean;
 }
 
@@ -2806,8 +2738,8 @@ export interface LocalPunctualIndFastOptions {
  * `hasIndependentSourceClosures === true` (0 B / 0 dispatches on OpenPBR scenes like Atrium/Barcelona/Lone Monk).
  */
 export function opaqueDeferredLocalPunctualIndFastWgsl(opts: LocalPunctualIndFastOptions): string {
-  const { localShadows, localContactShadows, hasPrevRectHdr } = opts;
-  const needRanges = localShadows || localContactShadows;
+  const { localShadows, hasPrevRectHdr } = opts;
+  const needRanges = localShadows;
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
@@ -2843,13 +2775,13 @@ ${localFastCommonHelpersWgsl(localShadows)}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;${needRanges ? `\n${localLightingRangesDecl()}` : ""}${
   localShadows ? "\n@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;" : ""
 }
-${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 
 var<workgroup> wg_p_pos_invd: array<vec4f, 24>;
 var<workgroup> wg_p_col_rad: array<vec4f, 24>;
 var<workgroup> wg_p_dir_cone: array<vec4f, 24>;
 var<workgroup> wg_p_info: array<vec4u, 24>;
-${localContactShadows ? "var<workgroup> wg_p_tuples: array<u32, 24>;" : ""}
+
 var<workgroup> wg_dir_mask: u32;
 var<workgroup> wg_s1_hdr: vec4u;
 var<workgroup> wg_s1_meta: vec2u;${localShadows ? "\nvar<workgroup> wg_any_shadowed: atomic<u32>;" : ""}
@@ -2900,7 +2832,7 @@ fn main(
   }
 
   if (valid_j && lid < lds_cnt && ((tile_punc_mask & (1u << lid)) != 0u)) {
-    let tuple = local_light_all_tuple(lid);${localContactShadows ? "\n    wg_p_tuples[lid] = tuple;" : ""}
+    let tuple = local_light_all_tuple(lid);
     let kind = tuple >> 24u;
     let slot = tuple & 0xffffffu;
     if (kind == 0u) {
@@ -3091,21 +3023,7 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
     if (!any(inc_col != vec3f(0.0))) {
       continue;
     }${
-      localContactShadows
-        ? `
-    if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-      let tup = wg_p_tuples[li];
-      let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-      if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-        if (shadow <= 0.0) {
-          continue;
-        }
-      }
-    }`
-        : ""
+      ""
     }
     if (!surf_ready) {
       let rt0 = textureLoad(deferred_rt0, vec2i(pixel), 0);
@@ -3148,7 +3066,6 @@ ${localShadows ? "  let tile_has_shadowed = atomicLoad(&wg_any_shadowed) != 0u;\
 
 export interface LocalLightExtOptions {
   readonly localShadows: boolean;
-  readonly localContactShadows: boolean;
   readonly hasRectAreaLights: boolean;
   readonly hasAuthoredRect: boolean;
   readonly hasPrevRectHdr: boolean;
@@ -3162,8 +3079,8 @@ export interface LocalLightExtOptions {
  * into LDS ONCE per 64-pixel workgroup.
  */
 export function opaqueDeferredLocalLightExtWgsl(opts: LocalLightExtOptions): string {
-  const { localShadows, localContactShadows, hasRectAreaLights, hasAuthoredRect, hasPrevRectHdr, hasInd = false } = opts;
-  const needRanges = localShadows || localContactShadows;
+  const { localShadows, hasRectAreaLights, hasAuthoredRect, hasPrevRectHdr, hasInd = false } = opts;
+  const needRanges = localShadows;
   const extPixStrideMul = hasInd ? 4 : 3;
   return /* wgsl */ `
 override HAS_COAT: bool = true;
@@ -3200,7 +3117,7 @@ ${localFastCommonHelpersWgsl(localShadows)}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;${needRanges ? `\n${localLightingRangesDecl()}` : ""}${
   localShadows ? "\n@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;" : ""
 }
-${localLightConsumerHelpersWgsl("local_data", "local_light")}${localContactShadows ? `\n@group(1) @binding(${DEFERRED_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
+${localLightConsumerHelpersWgsl("local_data", "local_light")}
 
 var<workgroup> wg_e_pos_dist: array<vec4f, 24>;
 var<workgroup> wg_e_col_rad: array<vec4f, 24>;
@@ -3436,21 +3353,7 @@ fn main(
     if (!any(inc_col != vec3f(0.0))) {
       continue;
     }${
-      localContactShadows
-        ? `
-    if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-      let tup = info.z;
-      let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-      if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-        if (shadow <= 0.0) {
-          continue;
-        }
-      }
-    }`
-        : ""
+      ""
     }
     var inc_p: GpuPrimitiveTypeTable;
     inc_p.direction = l_dir;
@@ -3526,21 +3429,7 @@ fn main(
         if (r2 >= 1.0) {
           continue;
         }${
-          localContactShadows
-            ? `
-        if ((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
-          let tup = info.z;
-          let cs_ch = select(select(select(select(-1, 3, tup == lighting_ranges.local_contact_tuples.w), 2, tup == lighting_ranges.local_contact_tuples.z), 1, tup == lighting_ranges.local_contact_tuples.y), 0, tup == lighting_ranges.local_contact_tuples.x);
-          if (cs_ch >= 0 && cs_ch < i32(textureNumLayers(local_contact_shadow_mask))) {
-            let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-            let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-            shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_ch, 0).r);
-            if (shadow <= 0.0) {
-              continue;
-            }
-          }
-        }`
-            : ""
+          ""
         }
         let w_rng = saturate(1.0 - r2 * r2);
         let range_window = w_rng * w_rng;
@@ -3718,7 +3607,7 @@ export function opaqueDeferredEnvironmentWgsl(
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}${useFastSubgroups ? "enable subgroups;\n" : ""}
 ${fastSplit ? "const HAS_COAT: bool = false;\nconst HAS_TRANSLUCENCY: bool = false;\nconst HAS_SLAB2: bool = false;\nconst HAS_THIN_FILM: bool = false;" : "override HAS_COAT: bool = true;\noverride HAS_TRANSLUCENCY: bool = true;\noverride HAS_SLAB2: bool = true;\noverride HAS_THIN_FILM: bool = true;"}
-${""}${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 const PI: f32 = 3.1415926535897932384626433832795;
 const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
 const EPSILON: f32 = 1e-6;
@@ -3778,7 +3667,7 @@ ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${NATIVE_DIFFUSE_AO_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
-${""}
+
 ${DEFERRED_CODEC_WGSL}
 ${SPARSE_CLOSURE_POOL_READ_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
@@ -3789,12 +3678,12 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;${T(`
-// Lighting terms, 15 x u32 (30 x f16) per pixel, linear Rec.709 x pre-exposure:
+// Lighting terms, 14 x u32 (28 x f16) per pixel, linear Rec.709 x pre-exposure:
 // [0..3]:   [emit.rg][emit.b sun.r][sun.gb][local.rg]
 // [4..7]:   [local.b diff.r][diff.gb][spec.rg][spec.b attributed]
 // [8..11]:  [total.rg][total.b local_diff.r][local_diff.gb][sun_diff_lum 0]
-// [12..14]: [local_spec.rg][local_spec.b ambient_fill.r][ambient_fill.gb]
-// All local sub-terms (local_diff, local_spec, ambient_fill) are direct RGB writers across Direct + MegaLights.
+// [12..13]: [local_spec.rg][local_spec.b padding]
+// All local sub-terms (local_diff, local_spec) are direct RGB writers across Direct + MegaLights.
 @group(0) @binding(${OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING}) var<storage, read_write> lighting_terms: array<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TERMS_BINDING}) var local_terms_in: texture_2d<u32>;
 // Extended RGB sub-terms (Card E): 9 x u32 (18 x f16) per pixel, linear Rec.709 x pre-exposure:
@@ -3817,7 +3706,6 @@ fn lighting_terms_store(
   total: vec3f,
   local_diff: vec3f,
   local_spec: vec3f,
-  ambient_fill_term: vec3f,
   sun_diff: vec3f,
   sun_spec: vec3f,
   env_diff: vec3f,
@@ -3833,7 +3721,6 @@ fn lighting_terms_store(
   let to = lighting_terms_finite(total, s);
   let ld = lighting_terms_finite(local_diff, s);
   let ls = lighting_terms_finite(local_spec, s);
-  let af = lighting_terms_finite(ambient_fill_term, s);
   let sd = lighting_terms_finite(sun_diff, s);
   let ss = lighting_terms_finite(sun_spec, s);
   let ed = lighting_terms_finite(env_diff, s);
@@ -3852,8 +3739,7 @@ fn lighting_terms_store(
   lighting_terms[i + 10u] = pack2x16float(ld.yz);
   lighting_terms[i + 11u] = pack2x16float(vec2f(dot(sd, vec3f(0.2126, 0.7152, 0.0722)), 0.0));
   lighting_terms[i + 12u] = pack2x16float(ls.xy);
-  lighting_terms[i + 13u] = pack2x16float(vec2f(ls.z, af.x));
-  lighting_terms[i + 14u] = pack2x16float(af.yz);
+  lighting_terms[i + 13u] = pack2x16float(vec2f(ls.z, 0.0));
   let j = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_WORDS}u;
   lighting_terms_ext[j + 0u] = pack2x16float(sd.xy);
   lighting_terms_ext[j + 1u] = pack2x16float(vec2f(sd.z, ss.x));
@@ -3864,7 +3750,7 @@ fn lighting_terms_store(
 }`)}
 ${
   inlineAerial || inlineAnalyticFog
-    ? `${""}var<workgroup> wg_cam_b: vec3f;`
+    ? `var<workgroup> wg_cam_b: vec3f;`
     : ""
 }
 ${
@@ -4372,14 +4258,14 @@ fn main(
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
     textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
   let flags = rt2.y;
   if (!deferred_is_valid_pixel(flags, shading_view.frame_index)) {
     // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!${T(`
-    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
+    lighting_terms_store(pixel, dims, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0);`)}
     return;
   }
 
@@ -4443,7 +4329,6 @@ fn main(
   var t_local = vec3f(0.0);
   var t_local_diff = vec3f(0.0);
   var t_local_spec = vec3f(0.0);
-  var t_ambient_fill = vec3f(0.0);
   var t_diff = vec3f(0.0);
   var t_env_diff = vec3f(0.0);
   var t_env_spec = vec3f(0.0);
@@ -4484,7 +4369,7 @@ fn main(
   var has_cached_dfg = false;
   ${
     profile.physicalSun
-      ? `${hasDebugView ? "var vsm_debug_active = false;\n  var vsm_debug_rgb = vec3f(0.0);" : ""}${""}`
+      ? `${hasDebugView ? "var vsm_debug_active = false;\n  var vsm_debug_rgb = vec3f(0.0);" : ""}`
       : ""
   }
   {
@@ -4558,7 +4443,7 @@ fn main(
             ${T(" t_sun += d+sp; t_sun_diff += d; t_sun_spec += sp;")}
           }
         }
-        ${""}${hasDebugView ? " dbg_sun_vis = max(vd.r, max(vd.g, vd.b));" : ""}
+        ${hasDebugView ? " dbg_sun_vis = max(vd.r, max(vd.g, vd.b));" : ""}
       }
     } else` : ""} if (run_sun) {
       let sun_dir = wg_sun_dir;
@@ -4715,7 +4600,7 @@ fn main(
         // When ray-traced CWBVH-8 + screen-depth contact sunShadows is active, do not double-shadow
         // sunlit rims with 1.0 m-radius half-res VBAO scr_micro; preserve baked material micro-cavity mat_micro.
         let vis_rgb = min(clamp(sun_shadow_rgb, vec3f(0.0), vec3f(1.0)), vec3f(min(mat_micro, scr_micro)));
-        let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));${""}${hasDebugView ? "\n        dbg_sun_vis = vis;" : ""}
+        let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));${hasDebugView ? "\n        dbg_sun_vis = vis;" : ""}
         let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
         if (!(${sunShadows ? "receives_shadow && vis == 0.0" : "false"})) {
           var incident = wg_sun_base_irr;
@@ -4991,7 +4876,7 @@ fn main(
     }
     if (lighting_mode == 2u) {
       let diff_total_p2 = diffuse * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2;
-      direct = diff_total_p2;${hasDebugView ? " dbg_indirect_diff = max(diff_total_p2, vec3f(0.0)); dbg_emit = vec3f(0.0); dbg_sun = vec3f(0.0); dbg_local = vec3f(0.0);" : ""}${T(` t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_sun_spec = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_local_spec = vec3f(0.0); t_ambient_fill = vec3f(0.0); t_diff = direct;
+      direct = diff_total_p2;${hasDebugView ? " dbg_indirect_diff = max(diff_total_p2, vec3f(0.0)); dbg_emit = vec3f(0.0); dbg_sun = vec3f(0.0); dbg_local = vec3f(0.0);" : ""}${T(` t_emit = vec3f(0.0); t_sun = vec3f(0.0); t_sun_diff = vec3f(0.0); t_sun_spec = vec3f(0.0); t_local = vec3f(0.0); t_local_diff = vec3f(0.0); t_local_spec = vec3f(0.0); t_diff = direct;
       t_env_diff = clamp(diffuse_env * base_attenuation * fuzz_atten_p3 + fuzz_ibl_p2, vec3f(0.0), max(t_diff, vec3f(0.0)));
       t_env_diff = t_diff;`)}
     } else if (lighting_mode != 3u && lighting_mode != 6u && lighting_mode != 7u) {
@@ -5326,7 +5211,7 @@ fn main(
   }`
       : ""
   }
-${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_ambient_fill, t_sun_diff, t_sun_spec, t_env_diff, t_env_spec, select(0.0,1.0,local_visibility_complete));
+${T(`  lighting_terms_store(pixel, dims, t_emit, t_sun, t_local, t_diff, env, color, t_local_diff, t_local_spec, t_sun_diff, t_sun_spec, t_env_diff, t_env_spec, select(0.0,1.0,local_visibility_complete));
 `)}  // Display HDR is not an incident-lighting cache. Alpha retains opaque coverage.
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
   ${fastSplit ? "}" : ""}

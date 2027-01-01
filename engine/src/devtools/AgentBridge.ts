@@ -21,7 +21,6 @@ import { compareCaptures } from "./CaptureCompare.js";
 import { gpuFrameIntervals, nativeScopeSummary } from "./FrameQueries.js";
 import { prepareRendererProfile } from "./RendererInstrumentation.js";
 import { summarizeSeries } from "./Statistics.js";
-import type { ScreenSpaceReflectionResolution } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import { loadModel } from "../loaders/loadModel.js";
 import { loadAssetRelease, type AssetReleaseScene } from "../loaders/loadAssetRelease.js";
 import { lookupCameraControls } from "../camera/CameraControlsRegistry.js";
@@ -786,7 +785,6 @@ export class EngineAgentBridge {
       cameraPresets: this.enrichment.cameraPresets?.choices.map((c) => c.value) ?? [],
       checkpoints: [...this.checkpoints.keys()],
       hasSurfaceProducts: renderer.inspectSurfaceProducts() !== null,
-      bootstrapShading: this.scene ? renderer.sceneUsesBootstrapShading(this.scene) : false,
       sceneRefinement: (() => {
         const ref = this.scene ? renderer.sceneRefinementEvidence(this.scene) : null;
         return ref
@@ -2776,9 +2774,7 @@ export class EngineAgentBridge {
       ao: renderer.ambientOcclusionSettings.enabled,
       aoMode: renderer.ambientOcclusionSettings.mode,
       sssr: renderer.screenSpaceReflectionsSettings.enabled,
-      reflectionResolution: renderer.screenSpaceReflectionsSettings.reflectionResolution,
       gi: renderer.globalIlluminationSettings.enabled,
-      giProfile: renderer.globalIlluminationSettings.profile,
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
       clouds: this.scene ? this.scene.physical_environment.weather.snapshot().enabled : false,
@@ -2809,11 +2805,6 @@ export class EngineAgentBridge {
     }
     if (typeof args.sssr === "boolean") {
       renderer.setScreenSpaceReflectionsSettings({ enabled: args.sssr });
-    }
-    if (typeof args.reflectionResolution === "string") {
-      renderer.setScreenSpaceReflectionsSettings({
-        reflectionResolution: args.reflectionResolution as ScreenSpaceReflectionResolution
-      });
     }
     if (typeof args.gi === "boolean") {
       renderer.setGlobalIlluminationSettings({ enabled: args.gi });
@@ -2906,7 +2897,6 @@ export class EngineAgentBridge {
       before.ao !== renderer.ambientOcclusionSettings.enabled ||
       before.aoMode !== renderer.ambientOcclusionSettings.mode ||
       before.sssr !== renderer.screenSpaceReflectionsSettings.enabled ||
-      before.reflectionResolution !== renderer.screenSpaceReflectionsSettings.reflectionResolution ||
       before.gi !== renderer.globalIlluminationSettings.enabled ||
       before.shadows !== renderer.shadowVisibilityEnabled ||
       before.bloom !== renderer.bloom_enabled ||

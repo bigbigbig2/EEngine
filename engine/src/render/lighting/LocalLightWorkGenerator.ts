@@ -2,7 +2,7 @@ import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
-import { PipelineCompilationQueue, type CompilationJobOptions, type CompilationWaitWitness } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import {
   LOCAL_LIGHT_ABI_VERSION,
@@ -38,35 +38,14 @@ import {
 
 /** LightDatabase publishes active non-zero typed slots in its staged frame transaction. */
 export function localLightPublication(lights: GPULightCollection): LocalLightPublication {
-  const active = lights.activeLocalLightIds;
-  let ids: Uint32Array;
-  if (active !== undefined) {
-    if (active.length > LOCAL_LIGHT_MAX_ADMITTED) {
-      throw new RangeError("Local light admission exceeds the complete-list profile");
-    }
-    ids = active;
-  } else {
-    const points = lights.pointLights.count;
-    const spots = lights.spotLights.count;
-    const rects = lights.rectAreaLights?.count ?? 0;
-    if (points + spots + rects > LOCAL_LIGHT_MAX_ADMITTED) {
-      throw new RangeError("Local light admission exceeds the complete-list profile");
-    }
-    ids = new Uint32Array(points + spots + rects);
-    for (let slot = 0; slot < points; slot++) {
-      ids[slot] = localLightId(slot, 0);
-    }
-    for (let slot = 0; slot < spots; slot++) {
-      ids[points + slot] = localLightId(slot, 1);
-    }
-    for (let slot = 0; slot < rects; slot++) {
-      ids[points + spots + slot] = localLightId(slot, 2);
-    }
+  const ids = lights.activeLocalLightIds;
+  if (ids.length > LOCAL_LIGHT_MAX_ADMITTED) {
+    throw new RangeError("Local light admission exceeds the complete-list profile");
   }
   return {
     buffer: lights.buffer_data,
     revision: lights.publicationRevision,
-    hasShadowedAuthoredRadiometry: lights.hasShadowedAuthoredRadiometry,
+    hasShadowedLocalSources: lights.hasShadowedLocalSources,
     ids,
     currentRevision: () => lights.publicationRevision
   };
@@ -75,11 +54,17 @@ export function localLightPublication(lights: GPULightCollection): LocalLightPub
 export interface LocalLightPublication {
   readonly buffer: GPUBuffer;
   readonly revision: number;
-  /** Actual staged authored sources that require a true visibility route. */
-  readonly hasShadowedAuthoredRadiometry?: boolean;
+  /** Any actual staged local source requiring a true visibility route. */
+  readonly hasShadowedLocalSources: boolean;
   /** Exact staged-or-active DB slots; no old filtered list. */
   readonly ids: Uint32Array;
   readonly currentRevision: () => number;
+}
+
+/** Small direct lists need no auxiliary occupancy/scan shaders. Froxel
+ * receivers require a clustered domain even for small non-empty lists. */
+export function localLightWorkMode(count:number, media:boolean): 0 | 1 | 2 {
+  return count===0 ? LOCAL_LIGHT_MODE.NONE : count<=16 && !media ? LOCAL_LIGHT_MODE.DIRECT : LOCAL_LIGHT_MODE.SPARSE;
 }
 
 export interface LocalLightView {
@@ -117,13 +102,13 @@ interface ScanStage {
 
 interface Allocation {
   readonly parameters: GPUBuffer;
-  readonly settings: GPUBuffer;
+  readonly settings?: GPUBuffer;
   readonly lookup: GPUBuffer;
   readonly lookupBinding: GPUBufferBinding;
   readonly ownsLookup: boolean;
   readonly data: GPUBuffer;
-  readonly scratch: GPUBuffer;
-  readonly indirect: GPUBuffer;
+  readonly scratch?: GPUBuffer;
+  readonly indirect?: GPUBuffer;
   readonly scans: GPUBuffer[];
   readonly bytes: number;
   readonly key: string;
@@ -163,12 +148,28 @@ export class LocalLightWorkGenerator {
   private disposed = false;
   private readonly targetIds = new WeakMap<GPUBuffer, number>();
   private nextTargetId = 1;
-  private readonly readiness: { job: Promise<void> | null };
-  get ready(): Promise<void> {
-    return (this.readiness.job ??= this.createPipelines().catch((error: unknown) => {
-      this.readiness.job = null;
-      throw error;
-    }));
+  private readonly jobs: Map<"sparse" | "media" | "transparent", Promise<void>>;
+  private readonly readyGroups: Set<"sparse" | "media" | "transparent">;
+
+  /** Compile the actual sparse receiver domain; direct/empty lists do not
+   * need this at all. Optional receiver occupancy is independent of base
+   * clustering and therefore neither a compulsory PSO nor a serial wait. */
+  preparePipelines(demand: { readonly media?:boolean; readonly transparent?:boolean } = {}): Promise<void> {
+    if(this.disposed) return Promise.reject(new Error("LocalLightWork owner is retired"));
+    const ensure = (kind:"sparse"|"media"|"transparent"):Promise<void> => {
+      const prior=this.jobs.get(kind);
+      if(prior) return prior;
+      const work=(kind==="sparse" ? this.createSparsePipelines() : this.createOccupancyPipelines(kind))
+        .then(()=>{this.readyGroups.add(kind);})
+        .catch(error=>{this.jobs.delete(kind);throw error;});
+      this.jobs.set(kind,work);
+      return work;
+    };
+    return Promise.all([
+      ensure("sparse"),
+      ...(demand.media?[ensure("media")]:[]),
+      ...(demand.transparent?[ensure("transparent")]:[])
+    ]).then(()=>{});
   }
 
   constructor(
@@ -178,7 +179,8 @@ export class LocalLightWorkGenerator {
     programs?: LocalLightWorkGenerator
   ) {
     this.pipelines = programs?.pipelines ?? new Map();
-    this.readiness = programs?.readiness ?? { job: null };
+    this.jobs = programs?.jobs ?? new Map();
+    this.readyGroups = programs?.readyGroups ?? new Set();
     if (!Number.isInteger(deviceEpoch) || deviceEpoch < 0 || deviceEpoch > 0xffffffff) {
       throw new RangeError("LocalLightWork epoch must fit the GPU context");
     }
@@ -211,61 +213,32 @@ export class LocalLightWorkGenerator {
     return bytes;
   }
 
-  private async createPipelines(): Promise<void> {
-    const queue = PipelineCompilationQueue.forDevice(this.device);
-    const scope = queue.captureScope();
-    let priorWait: CompilationWaitWitness | null = null;
-    const jobOpts = (label: string) => ({
-      label,
-      caller: "LocalLightWorkGenerator",
-      phase: scope?.phase ?? ("initialize" as const),
-      dependencies: scope?.dependencies,
-      waitedOn: priorWait ? [priorWait] : []
+  private async createOccupancyPipelines(kind:"media"|"transparent"): Promise<void> {
+    const queue=PipelineCompilationQueue.forDevice(this.device);
+    const scope=queue.captureScope();
+    const module=this.device.createShaderModule({
+      label:`LocalLightWork/${kind} occupancy`,
+      code:kind==="media"?LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL:LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL
     });
-    // Observe already-existing serial waits before enqueuing the other jobs;
-    // the later stage/scan PSOs retain their original concurrent scheduling.
-    const serialRun = async (compile: () => Promise<GPUComputePipeline>, opts: CompilationJobOptions) => {
-      const { value, wait } = await queue.awaitTracked(queue.runTracked(compile, opts));
-      priorWait = wait;
-      return value;
-    };
-    const mediaModule = this.device.createShaderModule({ code: LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL });
-    this.pipelines.set(
-      "media_occupancy",
-      await serialRun(
-        () =>
-          this.device.createComputePipelineAsync({
-            layout: "auto",
-            compute: { module: mediaModule, entryPoint: "main" }
-          }),
-        jobOpts("Fog/media receiver")
-      )
-    );
-    const transparentModule = this.device.createShaderModule({
-      code: LOCAL_LIGHT_TRANSPARENT_OCCUPANCY_WGSL
+    const entries: readonly (readonly [string,string])[]=kind==="media"
+      ? [["media_occupancy","main"]]
+      : [["transparent_prepare","transparent_prepare"],["transparent_occupancy","transparent_occupancy"]];
+    await Promise.all(entries.map(async ([key,entryPoint])=>{
+      const pipeline=await queue.run(
+        ()=>this.device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint}}),
+        {label:`LocalLightWork/${key}`,caller:"LocalLightWorkGenerator",phase:scope?.phase??"initialize",dependencies:scope?.dependencies}
+      );
+      this.pipelines.set(key,pipeline);
+    }));
+  }
+
+  private async createSparsePipelines(): Promise<void> {
+    const queue=PipelineCompilationQueue.forDevice(this.device);
+    const scope=queue.captureScope();
+    const jobOpts=(label:string)=>({
+      label,caller:"LocalLightWorkGenerator",phase:scope?.phase??("initialize" as const),
+      dependencies:scope?.dependencies
     });
-    this.pipelines.set(
-      "transparent_prepare",
-      await serialRun(
-        () =>
-          this.device.createComputePipelineAsync({
-            layout: "auto",
-            compute: { module: transparentModule, entryPoint: "transparent_prepare" }
-          }),
-        jobOpts("LocalLightWork/transparent prepare")
-      )
-    );
-    this.pipelines.set(
-      "transparent_occupancy",
-      await serialRun(
-        () =>
-          this.device.createComputePipelineAsync({
-            layout: "auto",
-            compute: { module: transparentModule, entryPoint: "transparent_occupancy" }
-          }),
-        jobOpts("LocalLightWork/transparent occupancy")
-      )
-    );
     const stages = [
       "bounds",
       "occupancy",
@@ -351,9 +324,6 @@ export class LocalLightWorkGenerator {
             }),
           jobOpts(`LocalLightWork/${entryPoint}`)
         );
-        if (this.disposed) {
-          throw new Error("LocalLightWork scan initialization cancelled");
-        }
         this.pipelines.set(entryPoint, pipeline);
       })
     );
@@ -362,7 +332,7 @@ export class LocalLightWorkGenerator {
 
   prepare(request: LocalLightWorkRequest): LocalLightWorkFrame {
     const sparseRequest = request.mode === LOCAL_LIGHT_MODE.SPARSE && request.publication.ids.length > 0;
-    if (this.disposed || (sparseRequest && !this.pipelines.has("add"))) {
+    if (this.disposed || (sparseRequest && !this.readyGroups.has("sparse"))) {
       throw new Error("LocalLightWork is unavailable or not ready");
     }
     this.validate(request);
@@ -424,17 +394,20 @@ export class LocalLightWorkGenerator {
     const target = request.lookupTarget;
     const targetBytes=target?(target.size??target.buffer.size-(target.offset??0)):0;
     const lookupBytes=sparse?clusters*8:(target?targetBytes:8);
-    const dataFixed=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,2*n))*4;
-    const scratchBytes=Math.max(4,scratchWords*4);
-    const fixedBytes=128+32+(target?0:lookupBytes)+dataFixed+scratchBytes+16+scanStages.length*16;
+    const idWords=sparse?2*n:n;
+    const dataFixed=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,idWords))*4;
+    const scratchBytes=sparse?Math.max(4,scratchWords*4):0;
+    const settingsBytes=sparse?32:0;
+    const indirectBytes=sparse?16:0;
+    const fixedBytes=128+settingsBytes+(target?0:lookupBytes)+dataFixed+scratchBytes+indirectBytes+scanStages.length*16;
     const deviceMax=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
     if(sparse && (fixedBytes>LOCAL_LIGHT_FRAME_BUDGET || scratchBytes>deviceMax || lookupBytes>deviceMax)) {
       // The direct route consumes the full admitted list, not a truncated prefix.
       return this.prepare({...request,mode:LOCAL_LIGHT_MODE.DIRECT});
     }
     capacity=Math.min(capacity,Math.max(0,Math.floor(Math.min(LOCAL_LIGHT_FRAME_BUDGET-fixedBytes,deviceMax-dataFixed)/4)));
-    const dataBytes=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,2*n+capacity))*4;
-    const sizes=[128,32,lookupBytes,dataBytes,scratchBytes,16];
+    const dataBytes=(LOCAL_LIGHT_HEADER_WORDS+Math.max(1,idWords+capacity))*4;
+    const sizes=[128,settingsBytes,lookupBytes,dataBytes,scratchBytes,indirectBytes];
     if (
       target &&
       ((target.buffer.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
@@ -503,13 +476,15 @@ export class LocalLightWorkGenerator {
       const lookup = target?.buffer ?? create("lookup", sizes[2]!, GPUBufferUsage.STORAGE);
       allocation = {
         parameters: create("parameters", sizes[0]!, GPUBufferUsage.UNIFORM),
-        settings: create("settings", sizes[1]!, GPUBufferUsage.UNIFORM),
+        ...(sparse?{settings:create("settings", sizes[1]!, GPUBufferUsage.UNIFORM)}:{}),
         lookup,
         lookupBinding: target ? { ...target } : { buffer: lookup },
         ownsLookup: target === undefined,
         data: create("data", sizes[3]!, GPUBufferUsage.STORAGE),
-        scratch: create("scratch", sizes[4]!, GPUBufferUsage.STORAGE),
-        indirect: create("indirect", sizes[5]!, GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT),
+        ...(sparse?{
+          scratch:create("scratch", sizes[4]!, GPUBufferUsage.STORAGE),
+          indirect:create("indirect", sizes[5]!, GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT)
+        }:{}),
         scans: scanStages.map(() => create("scan parameters", 16, GPUBufferUsage.UNIFORM)),
         bytes,
         key,
@@ -547,7 +522,7 @@ export class LocalLightWorkGenerator {
       n,
       sparse ? clusters : 0,
       capacity,
-      2 * n,
+      idWords,
       0,
       0,
       request.taskBudget ?? 8 * LOCAL_LIGHT_INDEX_CAPACITY
@@ -555,7 +530,7 @@ export class LocalLightWorkGenerator {
     header.set(request.publication.ids, LOCAL_LIGHT_HEADER_WORDS);
     this.device.queue.writeBuffer(allocation.parameters, 0, packed);
     this.device.queue.writeBuffer(allocation.data, 0, header);
-    this.device.queue.writeBuffer(
+    if (allocation.settings) this.device.queue.writeBuffer(
       allocation.settings,
       0,
       new Uint32Array([
@@ -577,7 +552,7 @@ export class LocalLightWorkGenerator {
           layout: this.pipelines.get(stage.entry)!.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: allocation!.scans[index]! } },
-            { binding: 1, resource: { buffer: allocation!.scratch } }
+            { binding: 1, resource: { buffer: allocation!.scratch! } }
           ]
         })
       };
@@ -587,10 +562,10 @@ export class LocalLightWorkGenerator {
           layout: this.pipelines.get("count")!.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: allocation.parameters } },
-            { binding: 1, resource: { buffer: allocation.settings } },
+            { binding: 1, resource: { buffer: allocation.settings! } },
             { binding: 2, resource: { buffer: request.publication.buffer } },
             { binding: 3, resource: { buffer: allocation.data } },
-            { binding: 4, resource: { buffer: allocation.scratch } },
+            { binding: 4, resource: { buffer: allocation.scratch! } },
             { binding: 5, resource: allocation.lookupBinding }
           ]
         })
@@ -645,6 +620,10 @@ export class LocalLightWorkGenerator {
     // prepare() owns the complete bounded allocation pool. No separate
     // two-frame encode gate: it would contradict that pool and frame admission.
     this.validate(frame.request);
+    if(frame.request.mode===LOCAL_LIGHT_MODE.SPARSE&&frame.request.publication.ids.length>0&&
+       ((inputs?.media&&!this.readyGroups.has("media")) || (inputs?.transparent&&!this.readyGroups.has("transparent")))){
+      throw new Error("LocalLightWork requested receiver occupancy was not prepared");
+    }
     const allocation = state.allocation;
     allocation.state = "encoded";
     allocation.command = command;
@@ -670,14 +649,15 @@ export class LocalLightWorkGenerator {
     });
     const encoder = command.gpu_encoder;
     command.diagnostics?.hostFact("lighting.admittedLocalLights", frame.request.publication.ids.length);
+    // Direct/empty shader consumers read the complete ID list only; no
+    // cluster range is sampled, so no compute work or lookup clear is needed.
+    if (frame.request.mode !== LOCAL_LIGHT_MODE.SPARSE || frame.request.publication.ids.length === 0) return;
+    if(!allocation.settings||!allocation.scratch||!allocation.indirect) throw new Error("Missing sparse light work buffers");
     encoder.clearBuffer(
       allocation.lookup,
       allocation.lookupBinding.offset ?? 0,
       allocation.lookupBinding.size ?? allocation.lookup.size
     );
-    if (frame.request.mode !== 2 || frame.request.publication.ids.length === 0) {
-      return;
-    }
     encoder.clearBuffer(allocation.scratch);
     encoder.clearBuffer(allocation.indirect);
     const depth = inputs?.depth ?? frame.request.depth;
@@ -688,12 +668,12 @@ export class LocalLightWorkGenerator {
       layout: this.pipelines.get("bounds")!.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: allocation.parameters } },
-        { binding: 1, resource: { buffer: allocation.settings } },
+        { binding: 1, resource: { buffer: allocation.settings! } },
         { binding: 2, resource: { buffer: frame.request.publication.buffer } },
         { binding: 3, resource: { buffer: allocation.data } },
-        { binding: 4, resource: { buffer: allocation.scratch } },
+        { binding: 4, resource: { buffer: allocation.scratch! } },
         { binding: 5, resource: allocation.lookupBinding },
-        { binding: 6, resource: { buffer: allocation.indirect } },
+        { binding: 6, resource: { buffer: allocation.indirect! } },
         { binding: 8, resource: depth }
       ]
     });
@@ -717,7 +697,7 @@ export class LocalLightWorkGenerator {
       pass.setPipeline(this.pipelines.get(entry)!);
       pass.setBindGroup(0, indirect ? state.pairGroup! : group);
       if (indirect) {
-        pass.dispatchWorkgroupsIndirect(allocation.indirect, 0);
+        pass.dispatchWorkgroupsIndirect(allocation.indirect!, 0);
       } else {
         pass.dispatchWorkgroups(groups, y);
       }
@@ -750,8 +730,8 @@ export class LocalLightWorkGenerator {
           layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: allocation.parameters } },
-            { binding: 1, resource: { buffer: allocation.settings } },
-            { binding: 2, resource: { buffer: allocation.scratch } },
+            { binding: 1, resource: { buffer: allocation.settings! } },
+            { binding: 2, resource: { buffer: allocation.scratch! } },
             { binding: 34, resource: { buffer: inputs.media.parameters } },
             { binding: 35, resource: { buffer: inputs.media.volumes } }
           ]
@@ -768,7 +748,7 @@ export class LocalLightWorkGenerator {
       const instGen = worldHotInstanceGeneration(receiver.geometry.instances);
       if (instGen !== 0) {
         const instGenWord = new Uint32Array([instGen]);
-        command.writeBuffer(allocation.settings, 28, instGenWord.buffer, 0, 4);
+        command.writeBuffer(allocation.settings!, 28, instGenWord.buffer, 0, 4);
       }
       receiver.execution.selectBatches(command, () => {
         const dispatchBuffer = command.allocateTransientBuffer(
@@ -807,10 +787,10 @@ export class LocalLightWorkGenerator {
             layout: pipeline.getBindGroupLayout(0),
             entries: [
               allocation.parameters,
-              allocation.settings,
+              allocation.settings!,
               receiver.geometry.completion,
               receiver.geometry.instances,
-              allocation.scratch,
+              allocation.scratch!,
               receiver.geometry.residentClusters
             ].map((buffer, binding) => ({ binding, resource: { buffer } }))
           })
@@ -875,6 +855,11 @@ export class LocalLightWorkGenerator {
     const lookup =
       inputs.lookup ?? graph.import_resource("LocalLightWork/lookup", { kind: "imported" }, products.lookup);
     const data = graph.import_resource("LocalLightWork/data", { kind: "imported" }, products.data);
+    // Direct and empty data have already been staged and attached to the
+    // command. Do not create an execution node or declare fictitious writes.
+    if(job.frame.request.mode!==LOCAL_LIGHT_MODE.SPARSE)return localLightWorkProduct({
+      parameters,lookup,data,width:job.frame.request.view.width,height:job.frame.request.view.height,tileSize:32,depthSlices:24
+    });
     const node = graph.add("LocalLightWork/generate", job, (current, resources, context) => {
       this.encode(context.encoder as GPUCommandContext, current.frame, {
         visibility: inputs.visibility !== undefined ? resolveTextureView(resources.get(inputs.visibility)) : undefined,
@@ -993,15 +978,7 @@ export class LocalLightWorkGenerator {
     this.bindGroups.clear();
     for (const allocation of [...this.allocations]) {
       allocation.retired = true;
-      for (const buffer of [
-        allocation.parameters,
-        allocation.settings,
-        allocation.data,
-        allocation.scratch,
-        allocation.indirect,
-        ...allocation.scans,
-        ...(allocation.ownsLookup ? [allocation.lookup] : [])
-      ]) {
+      for (const buffer of this.ownedBuffers(allocation)) {
         const handle = this.accountingHandles.get(buffer);
         if (handle) {
           this.graphics?.resource_accounting.setRetired(handle, true);
@@ -1028,6 +1005,17 @@ export class LocalLightWorkGenerator {
     }
   }
 
+  private ownedBuffers(allocation: Allocation): GPUBuffer[] {
+    return [
+      allocation.parameters,allocation.data,
+      ...(allocation.ownsLookup?[allocation.lookup]:[]),
+      ...(allocation.settings?[allocation.settings]:[]),
+      ...(allocation.scratch?[allocation.scratch]:[]),
+      ...(allocation.indirect?[allocation.indirect]:[]),
+      ...allocation.scans
+    ];
+  }
+
   private release(allocation: Allocation): void {
     if (allocation.state === "destroyed") {
       return;
@@ -1038,15 +1026,7 @@ export class LocalLightWorkGenerator {
       allocation.frame = undefined;
     }
     allocation.command = undefined;
-    for (const buffer of [
-      allocation.parameters,
-      allocation.settings,
-      ...(allocation.ownsLookup ? [allocation.lookup] : []),
-      allocation.data,
-      allocation.scratch,
-      allocation.indirect,
-      ...allocation.scans
-    ]) {
+    for (const buffer of this.ownedBuffers(allocation)) {
       buffer.destroy();
       const handle = this.accountingHandles.get(buffer);
       if (handle) {

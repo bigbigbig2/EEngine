@@ -1,15 +1,7 @@
 import type { Scene } from "../scene/Scene.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import {
-  GPUSceneEnvironmentContext,
-  type GPUSceneEnvironmentEvidence,
-} from "./GPUSceneEnvironmentContext.js";
-
-export interface GPUSceneEnvironmentManagerEvidence {
-  readonly contextCount: number;
-  readonly prepareCount: number;
-}
+import { GPUSceneEnvironmentContext } from "./GPUSceneEnvironmentContext.js";
 
 /** Maintains the single shared light/environment owner for each Scene. */
 export class GPUSceneEnvironmentManager {
@@ -26,10 +18,6 @@ export class GPUSceneEnvironmentManager {
     return context;
   }
 
-  get(scene: Scene): GPUSceneEnvironmentContext | undefined {
-    return this.contexts.get(scene);
-  }
-
   /** Transactional scene retirement; abort preserves the published owner. */
   release(scene: Scene, command: GPUCommandContext): boolean {
     const context = this.contexts.get(scene);
@@ -43,15 +31,6 @@ export class GPUSceneEnvironmentManager {
       );
     });
     return true;
-  }
-
-  evidence(): GPUSceneEnvironmentManagerEvidence {
-    let prepareCount = 0;
-    for (const context of this.contexts.values()) {
-      const evidence: GPUSceneEnvironmentEvidence = context.evidence();
-      prepareCount += evidence.prepareCount;
-    }
-    return Object.freeze({ contextCount: this.contexts.size, prepareCount });
   }
 
   destroy(): void {

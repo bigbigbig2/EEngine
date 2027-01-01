@@ -8,7 +8,7 @@ export class DirectionalLight extends Light {
   declare readonly isDirectionalLight: boolean;
 
   override get type(): string {
-    return "GpuSceneManager";
+    return "DirectionalLight";
   }
 }
 

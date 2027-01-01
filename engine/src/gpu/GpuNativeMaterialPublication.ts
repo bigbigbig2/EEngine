@@ -34,19 +34,14 @@ export interface NativeMaterialPublicationSource {
   readonly descriptor?: AppearanceProgramDescriptor;
   readonly forward?: Readonly<{
     order?: TransparencyOrder;
-    /** Card I/M6: true when `transmission_factor > 0` (mutually exclusive solid refractive glass domain). */
-    refractive?: boolean;
     descriptor: AppearanceRenderDescriptor;
     insertion?: AppearanceRenderDescriptor;
     temporal?: AppearanceRenderDescriptor;
-    refractiveClosure?: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
-  /** True only for transparent material slots deferred during a fast opaque bootstrap frame. */
-  readonly skipBootstrapTransparent?: boolean;
-  /** Actual frozen bulk optics + qualified surface kind (0 invalid, 6/7 valid), eight f32. */
-  readonly rasterOpticalSource?:Float32Array;
+  /** Authored transmission has no raster transport consumer until the new algorithm is implemented. */
+  readonly transmissionOnly?: boolean;
   /** Card H2 Pillar 4 / Card I/M6: generic transparent Beer-Lambert + Fresnel + transmission optical parameters (0 B when opaque). */
   readonly shadowOptics?: Readonly<{
     readonly sigmaA: readonly [number, number, number];
@@ -111,7 +106,7 @@ export interface NativeMaterialPublicationSource {
     extendedTileFlags?: number;
     fractionalF90?: boolean;
     fractionalF90Tail?:boolean;
-    reflectionF90?:boolean;
+
     independentSource?:boolean;
     /** Pre-packed 8-word (`2 x vec4u`) Slab1/Slab2 constant template for Zero-UAV `ConstExtFastMrt`. */
     constExtClosure?: readonly [number, number, number, number, number, number, number, number];
@@ -119,7 +114,7 @@ export interface NativeMaterialPublicationSource {
   /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2` or `+RT3_AUX r32uint`, `<= 32 B` Core WebGPU). */
   readonly mrt?: Readonly<{
     tier: "fast" | "const-ext" | "extended-sparse";
-    reflectionF90?:boolean;
+
     hasSlab2?: boolean;
     tileFlagsHint?: number;
     surfaceWeather: boolean;
@@ -253,7 +248,7 @@ export interface NativeRasterClass {
 export interface NativeMrtClass {
   readonly sides: number;
   readonly tier: "fast" | "const-ext" | "extended-sparse";
-  readonly reflectionF90?:boolean;
+
   readonly masked: boolean;
   readonly wind: boolean;
   readonly rasterClass: number;
@@ -288,14 +283,12 @@ export const NATIVE_MRT_MAX_CLASSES = 64;
 export interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
   readonly order: TransparencyOrder;
-  readonly refractive: boolean;
   readonly descriptor: AppearanceRenderDescriptor;
   readonly materialEntries: readonly GPUBindGroupEntry[];
   readonly unlit: boolean;
   readonly lease: AppearanceRenderLease;
   readonly insertion?: AppearanceRenderDescriptor;
   readonly temporal?: AppearanceRenderDescriptor;
-  readonly refractiveClosure?:AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -357,7 +350,6 @@ export class GpuNativeMaterialPublication {
    * publish an exact absorption-only row through an ordered frame command;
    * appearance/evaluator constants and programs remain immutable. */
   readonly shadowOpticsBuffer: GPUBuffer | null;
-  readonly rasterOpticalSourceBuffer:GPUBuffer|null;
   private readonly authoredRayProfileBuffer:GPUBuffer|null;
   readonly hasTransparentShadowOptics: boolean;
   readonly materialSlotCount: number;
@@ -370,7 +362,6 @@ export class GpuNativeMaterialPublication {
   private renderPipelines: readonly Awaited<AppearanceRenderLease["ready"]>[] = [];
   private readonly renderLeases: AppearanceRenderLease[] = [];
   private readonly renderRouteIndices: number[] = [];
-  private readonly refractiveClosureRouteIndices:number[]=[];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
   private stopListening: (() => void) | null = null;
@@ -436,7 +427,7 @@ export class GpuNativeMaterialPublication {
           registry.preflightRender(source.forward.insertion);
           registry.preflightRender(source.forward.temporal);
         }
-      } else if (!source.skipBootstrapTransparent) {
+      } else if (!source.transmissionOnly) {
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
         }
@@ -600,7 +591,7 @@ export class GpuNativeMaterialPublication {
         const masked = !!source.raster?.alphaMask;
         mrtClass = mrtClasses.findIndex(
           (candidate) =>
-            candidate.tier === mrt.tier && candidate.reflectionF90===mrt.reflectionF90 &&
+            candidate.tier === mrt.tier &&
             candidate.masked === masked &&
             candidate.wind === wind &&
             candidate.rasterClass === rasterClass &&
@@ -624,7 +615,7 @@ export class GpuNativeMaterialPublication {
               Object.freeze({
                 sides,
                 tier: mrt.tier,
-                reflectionF90:mrt.reflectionF90,
+
                 masked,
                 wind,
                 rasterClass,
@@ -669,7 +660,7 @@ export class GpuNativeMaterialPublication {
         0;
       const isConstExtMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "const-ext" && source.raster?.constExtClosure !== undefined;
       if (isConstExtMrt) hasConstExtMrt = true;
-      if (!source.forward && !source.skipBootstrapTransparent && mrtClass === NATIVE_MRT_CLASS_NONE) {
+      if (!source.forward && !source.transmissionOnly && mrtClass === NATIVE_MRT_CLASS_NONE) {
         hasNonMrtOpaque = true;
       }
       const eonByte=source.raster?.constantEonByte;
@@ -724,20 +715,18 @@ export class GpuNativeMaterialPublication {
     }
     const authoredProfiles=packAuthoredMaterialProfiles(sources);
     if(authoredProfiles.byteLength>maximum)throw new RangeError("Authored ray material profile exceeds negotiated limits");
-    const rasterOpticalBytes=sources.some(s=>s.rasterOpticalSource!==undefined)?directoryCount*32:0;
-    if(rasterOpticalBytes>maximum)throw new RangeError("Native raster optical source table exceeds negotiated limits");
     this.physicalBytes =
       NATIVE_PUBLICATION_HEADER_WORDS * 4 +
       constantBytes +
       directoryBytes +
       (sources.some((source) => source.forward) ? 2 : 1) * rasterDirectoryBytes +
-      rasterConstantBytes+authoredProfiles.byteLength+rasterOpticalBytes;
+      rasterConstantBytes+authoredProfiles.byteLength;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
     const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
     try {
       sources.forEach((source, index) => {
-        if (source.skipBootstrapTransparent) {
+        if (source.transmissionOnly) {
           entries[index] = Object.freeze({
             ...entries[index]!,
             programIndex: 0xffffffff,
@@ -749,15 +738,12 @@ export class GpuNativeMaterialPublication {
         if (source.forward) {
           const forward = source.forward;
           const order: TransparencyOrder = forward.order ?? "oit";
-          const refractive = forward.refractive === true;
           let route = transparentRoutes.findIndex(
             (candidate) =>
               candidate.order === order &&
-              candidate.refractive === refractive &&
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
-              JSON.stringify(candidate.refractiveClosure)===JSON.stringify(forward.refractiveClosure) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource
@@ -775,17 +761,13 @@ export class GpuNativeMaterialPublication {
               this.renderLeases.push(registry.acquireRender(forward.insertion!));
               this.renderLeases.push(registry.acquireRender(forward.temporal!));
             }
-            this.refractiveClosureRouteIndices.push(forward.refractiveClosure?this.renderLeases.length:-1);
-            if(forward.refractiveClosure)this.renderLeases.push(registry.acquireRender(forward.refractiveClosure));
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
                 order,
-                refractive,
                 descriptor: structuredClone(forward.descriptor),
                 ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
                 ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
-                ...(forward.refractiveClosure ? {refractiveClosure:structuredClone(forward.refractiveClosure)} : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 unlit: forward.unlit,
                 lease
@@ -849,12 +831,11 @@ export class GpuNativeMaterialPublication {
       this.rasterClasses = Object.freeze(rasterClasses);
       this.mrtClasses = Object.freeze(mrtClasses);
       this.transparentRoutes = Object.freeze(transparentRoutes);
-      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit" && !route.refractive);
+      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit");
       this.hasSeparateTranslucencyRoutes = transparentRoutes.some(
-        (route) => route.order === "separate" && !route.refractive
+        (route) => route.order === "separate"
       );
       this.hasRefractiveTransmission =
-        transparentRoutes.some((route) => route.refractive) ||
         sources.some((s) => (s.shadowOptics?.transmission ?? 0) > 0);
       this.rasterConstants = device.createBuffer({
         label: "Visibility/coverage constants",
@@ -1004,13 +985,6 @@ export class GpuNativeMaterialPublication {
       } else {
         this.shadowOpticsBuffer = null;
       }
-      if(rasterOpticalBytes>0){
-        this.rasterOpticalSourceBuffer=device.createBuffer({label:"Native/current raster optical source",size:rasterOpticalBytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,mappedAtCreation:true});
-        buffers.push(this.rasterOpticalSourceBuffer);
-        const rows=new Float32Array(this.rasterOpticalSourceBuffer.getMappedRange());
-        for(const source of sources)if(source.rasterOpticalSource){if(source.rasterOpticalSource.length!==8)throw new RangeError("Native raster optical source must be 8 f32");rows.set(source.rasterOpticalSource,source.materialSlot*8);}
-        this.rasterOpticalSourceBuffer.unmap();
-      }else this.rasterOpticalSourceBuffer=null;
       if(authoredProfiles.length!==0 && this.shadowOpticsBuffer!==null){
         this.authoredRayProfileBuffer=device.createBuffer({label:"Native/authored ray material profile",size:authoredProfiles.byteLength,
           usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,mappedAtCreation:true});
@@ -1096,15 +1070,6 @@ export class GpuNativeMaterialPublication {
     return result;
   }
 
-  refractiveClosurePipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
-    this.forwardPipeline(route);
-    const result=this.renderPipelines[this.refractiveClosureRouteIndices[route]??-1];
-    if(!result)throw new Error("Native raster optical closure pipeline is not available");
-    return result;
-  }
-
-
-
   insertionPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
     this.forwardPipeline(route);
     const index = this.renderRouteIndices[route]!;
@@ -1130,7 +1095,7 @@ export class GpuNativeMaterialPublication {
       this.pipelines.length===other.pipelines.length&&this.pipelines.every((value,index)=>value===other.pipelines![index])&&
       this.renderPipelines.length===other.renderPipelines.length&&this.renderPipelines.every((value,index)=>value===other.renderPipelines[index])&&
       this.transparentRoutes.length===other.transparentRoutes.length&&this.transparentRoutes.every((value,index)=>
-        value.order===other.transparentRoutes[index]!.order&&value.refractive===other.transparentRoutes[index]!.refractive);
+        value.order===other.transparentRoutes[index]!.order);
   }
 
   get deferredLightingProfiles(): readonly NonNullable<AppearanceProgramDescriptor["deferredLighting"]>[] {
@@ -1220,7 +1185,6 @@ export class GpuNativeMaterialPublication {
     this.vtFeedbackTable.destroy();
     this.constClosureBuffer?.destroy();
     this.shadowOpticsBuffer?.destroy();
-    this.rasterOpticalSourceBuffer?.destroy();
     this.authoredRayProfileBuffer?.destroy();
     if (this.transparentDirectory !== this.rasterDirectory) {
       this.transparentDirectory.destroy();

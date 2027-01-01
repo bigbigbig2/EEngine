@@ -79,6 +79,7 @@ export class SharedShadowVolumePass {
   private paramsBuf: GPUBuffer | null = null;
   private ping = 0;
   private historyValid = false;
+  private pending:{command:GPUCommandContext;view:GPUTextureView;params:GPUBuffer}|null=null;
   private lastPipelineKey: string | null = null;
   private destroyed = false;
 
@@ -89,6 +90,10 @@ export class SharedShadowVolumePass {
 
   get allocatedBytes(): number {
     return this.volA !== null ? SHARED_SHADOW_VOLUME_BYTES + SHARED_SHADOW_VOLUME_PARAMS_BYTES : 0;
+  }
+
+  currentResult(command:GPUCommandContext):Readonly<{view:GPUTextureView;params:GPUBuffer}>|null {
+    return this.pending?.command===command?this.pending:null;
   }
 
   get currentView(): GPUTextureView | null {
@@ -178,6 +183,7 @@ export class SharedShadowVolumePass {
     this.volB = null;
     this.volBView = null;
     this.paramsBuf = null;
+    this.pending=null;
     this.ping = 0;
     this.historyValid = false;
     this.lastPipelineKey = null;
@@ -373,6 +379,7 @@ export class SharedShadowVolumePass {
   }
 
   encode(input: SharedShadowVolumeEncodeInput): boolean {
+    if(this.pending!==null)throw new Error("Volume shadow already has an unsubmitted publication");
     if (this.destroyed) {
       return false;
     }
@@ -403,6 +410,7 @@ export class SharedShadowVolumePass {
       if(resolve?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial,alphaMode:"resolve"},PipelineCompilationPriority.Material).catch(()=>undefined);
     }
     const useAlpha=source!==null&&append?.pipeline!==undefined&&resolve?.pipeline!==undefined;
+    if(hasCwbvh&&input.shadowQuery!.hasAlphaTestedShadowCasters&&!useAlpha)return false;
     const entry=useAlpha?append!:base;
     const res = this.ensureResources();
     // Invalidate temporal history on pipeline feature transitions (e.g. CWBVH-8 becoming ready on cold start)
@@ -497,9 +505,10 @@ export class SharedShadowVolumePass {
         batch.reset(input.command,pass);
         pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0,[offset]);pass.setBindGroup(1,g1);
         pass.dispatchWorkgroupsIndirect(partition.args,offset);
-        if(batch.encode(input.command,pass,input.shadowQuery!,source.coverage.materials,source.feedback)) {
-          pass.setPipeline(resolve.pipeline);pass.setBindGroup(0,r0);pass.setBindGroup(1,r1);pass.dispatchWorkgroupsIndirect(batch.args,0);
+        if(!batch.encode(input.command,pass,input.shadowQuery!,source.coverage.materials,source.feedback)){
+          pass.end();throw new Error("Shared volume Alpha visibility is not ready");
         }
+        pass.setPipeline(resolve.pipeline);pass.setBindGroup(0,r0);pass.setBindGroup(1,r1);pass.dispatchWorkgroupsIndirect(batch.args,0);
       }
     } else {
       pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0);
@@ -508,12 +517,21 @@ export class SharedShadowVolumePass {
     }
     pass.end();
 
-    for (let i = 0; i < 16; i++) {
-      this.prevViewProj[i] = Number(input.currViewProjection[i] ?? 0);
-    }
-    this.ping ^= 1;
-    this.historyValid = true;
-    this.lastPipelineKey = key;
+    const nextVP=Float32Array.from(input.currViewProjection);
+    const pending={command:input.command,view:res.currView,params:res.paramsBuf};
+    this.pending=pending;
+    input.command.observeSubmission({
+      submitted:()=>{
+        if(this.pending!==pending)return;
+        this.prevViewProj.set(nextVP);
+        this.ping^=1;
+        this.historyValid=true;
+        this.lastPipelineKey=key;
+        this.pending=null;
+      },
+      aborted:()=>{if(this.pending===pending)this.pending=null;},
+      failed:()=>{if(this.pending===pending)this.pending=null;this.historyValid=false;}
+    });
     return true;
   }
 

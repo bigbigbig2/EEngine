@@ -151,6 +151,8 @@ export interface GpuRenderWorldRuntime {
   readonly instanceCount: number;
   /** Number of resident instances whose current material class is BLEND. */
   readonly transparentInstanceCount: number;
+  /** Active geometry with authored transparent material and the actual castShadow bit. */
+  readonly transparentShadowCasterCount: number;
   /** Number of resident BLEND instances requesting on-demand Layered OIT (`transparency_order === "oit"`). */
   readonly oitInstanceCount: number;
   /** Number of resident BLEND instances routed to Post-TSR Separate Translucency (`transparency_order === "separate"`). */
@@ -189,6 +191,7 @@ interface PackedSceneClassificationState {
   readonly materialInputs: readonly GeometryMaterialInputs[];
   readonly geometryProfiles: readonly Readonly<GpuShadingGeometryProfile>[];
   transparentInstanceCount: number;
+  transparentShadowCasterCount: number;
   oitInstanceCount: number;
   separateTranslucencyCount: number;
   refractiveInstanceCount: number;
@@ -244,7 +247,6 @@ export class GpuRenderWorld {
     retained: Int32Array,
     frameId: number | (() => number),
     command: GPUCommandContext,
-    replaceBootstrap = false,
   ): GpuRenderWorldHandle {
     const prior = this.byScene.get(scene);
     // The structural producer captured current authoring fields. A retry left
@@ -309,7 +311,6 @@ export class GpuRenderWorld {
       : captureAppearance(source);
     const previousAppearance = prior && this.nativeDescriptions.get(prior);
     const reuseAppearance =
-      !replaceBootstrap &&
       prior !== undefined &&
       prior.nativeMaterials !== null &&
       previousAppearance !== undefined &&
@@ -518,6 +519,9 @@ export class GpuRenderWorld {
       get transparentInstanceCount() {
         return classification.transparentInstanceCount;
       },
+      get transparentShadowCasterCount() {
+        return classification.transparentShadowCasterCount;
+      },
       get oitInstanceCount() {
         return classification.oitInstanceCount;
       },
@@ -602,7 +606,6 @@ export class GpuRenderWorld {
     vsmFilter: VsmFilterMode = "stable-pcf",
     ambientOcclusion: AmbientOcclusionConsumer = "scalar",
     clouds = false,
-    bootstrapFirstFrame = false,
     fog = false,
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
@@ -642,7 +645,6 @@ export class GpuRenderWorld {
         ambientOcclusion,
         clouds,
         previous,
-        bootstrapFirstFrame && previous === undefined,
         fog,
         activeGeometryBankCount(this.graphics.device)
       );
@@ -876,6 +878,12 @@ export class GpuRenderWorld {
   }
 }
 
+function activeClassification(flags:number):number {
+  return (flags & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) === GPU_INSTANCE_FLAGS.Active
+    ? flags & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow)
+    : 0;
+}
+
 function createPackedSceneClassificationState(
   source: VirtualGeometrySceneSource,
   materialSources: readonly NativeSceneMaterialSource[],
@@ -886,16 +894,14 @@ function createPackedSceneClassificationState(
     materialIndices: source.materialIndices.slice(),
     geometryIndices: (source.geometryProfileIndices ?? source.geometryIndices).slice(),
     active: Uint8Array.from({ length: source.count }, (_, index) =>
-      ((source.flags?.[index] ?? 7) & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
-      GPU_INSTANCE_FLAGS.Active
-        ? 1
-        : 0,
+      activeClassification(source.flags?.[index] ?? 7),
     ),
     textureSetRefCounts: new Uint32Array(Math.max(0, ...materialBindingSetIds) + 1),
     materialBindingSetIds: Object.freeze(materialBindingSetIds),
     materialInputs: Object.freeze(materialSources.map((source) => geometryMaterialInputs(source.graph, !source.material.is_unlit))),
     geometryProfiles: Object.freeze([...geometryProfiles]),
     transparentInstanceCount: 0,
+    transparentShadowCasterCount: 0,
     oitInstanceCount: 0,
     separateTranslucencyCount: 0,
     refractiveInstanceCount: 0,
@@ -988,10 +994,7 @@ function reconcilePackedSceneClassificationState(
     state.materialIndices[index] = source.materialIndices[index]!;
     state.geometryIndices[index] = (source.geometryProfileIndices ?? source.geometryIndices)[index]!;
     state.active[index] =
-      ((source.flags?.[index] ?? 7) & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
-      GPU_INSTANCE_FLAGS.Active
-        ? 1
-        : 0;
+      activeClassification(source.flags?.[index] ?? 7);
     validateInstanceShadingInput(state, index);
     addClassificationContribution(state, index, source.materials);
   }
@@ -1028,11 +1031,7 @@ function applyClassificationPatch(
       assertInstanceIndex(instanceIndex, state, `visibility patch indices[${patchIndex}]`);
       nextActive.set(
         instanceIndex,
-        (batch.visibility.flags[patchIndex]! &
-          (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) ===
-          GPU_INSTANCE_FLAGS.Active
-          ? 1
-          : 0,
+        activeClassification(batch.visibility.flags[patchIndex]!),
       );
     }
   }
@@ -1046,6 +1045,7 @@ function applyClassificationPatch(
   const previousSummary = state.summary;
   const previousTextureSetRefCounts = state.textureSetRefCounts.slice();
   const previousTransparentInstanceCount = state.transparentInstanceCount;
+  const previousTransparentShadowCasterCount = state.transparentShadowCasterCount;
   const previousOitInstanceCount = state.oitInstanceCount;
   const previousSeparateTranslucencyCount = state.separateTranslucencyCount;
   const previousRefractiveInstanceCount = state.refractiveInstanceCount;
@@ -1079,6 +1079,7 @@ function applyClassificationPatch(
     }
     state.textureSetRefCounts.set(previousTextureSetRefCounts);
     state.transparentInstanceCount = previousTransparentInstanceCount;
+    state.transparentShadowCasterCount = previousTransparentShadowCasterCount;
     state.oitInstanceCount = previousOitInstanceCount;
     state.separateTranslucencyCount = previousSeparateTranslucencyCount;
     state.refractiveInstanceCount = previousRefractiveInstanceCount;
@@ -1116,6 +1117,8 @@ function addClassificationContribution(
   const material = materials[state.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
   if (transparent) {
+    if ((state.active[instanceIndex]! & GPU_INSTANCE_FLAGS.CastsShadow) !== 0)
+      state.transparentShadowCasterCount = incrementU32(state.transparentShadowCasterCount, "Transparent shadow caster count");
     state.transparentInstanceCount = incrementU32(
       state.transparentInstanceCount,
       "Transparent instance count",
@@ -1149,6 +1152,8 @@ function removeClassificationContribution(
   const material = materials[records.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
   if (transparent) {
+    if ((records.active[instanceIndex]! & GPU_INSTANCE_FLAGS.CastsShadow) !== 0)
+      state.transparentShadowCasterCount = decrementU32(state.transparentShadowCasterCount, "Transparent shadow caster count");
     state.transparentInstanceCount = decrementU32(
       state.transparentInstanceCount,
       "Transparent instance count",
