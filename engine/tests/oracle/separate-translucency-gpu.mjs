@@ -174,16 +174,17 @@ export async function runSeparateTranslucencyGpu() {
 
     // Verify 0 OIT stages, Post-TSR separate-translucency order, and inline temporal classify unlocked!
     const graph1x = renderer.mainFrameGraphEvidence();
-    assert.equal(graph1x.program.stages.includes("transparency"), false, "OIT stage must be inactive");
-    assert.equal(graph1x.program.stages.includes("separate-translucency"), true);
+    const passNames = graph1x.dump.passes.filter(p => !p.culled).map(p => p.name);
+    assert.equal(passNames.includes("Transparency/native layered OIT"), false, "OIT stage must be inactive");
+    assert.equal(passNames.includes("Transparency/separate translucency"), true);
     assert.equal(
-      graph1x.program.stages.includes("temporal-classification"),
+      passNames.includes("Temporal/Seed classification"),
       false,
       "Inline temporal classify must be unlocked when OIT is inactive"
     );
     assert.ok(
-      graph1x.program.stages.indexOf("separate-translucency") >
-        graph1x.program.stages.indexOf("native-taa"),
+      passNames.indexOf("Transparency/separate translucency") >
+        passNames.indexOf("Temporal/NativeTaa reconstruct"),
       "separate-translucency must run after native-taa"
     );
     const resourceList = Array.isArray(graph1x.resources)

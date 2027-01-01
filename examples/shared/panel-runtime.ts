@@ -902,6 +902,8 @@ function mountDiagnostics(
   const eligible = RENDER_DEBUG_VIEW_OPTIONS.filter(
     (view) =>
       view.status === "supported" &&
+      !view.view.startsWith("screen-space-reflection-") &&
+      !view.view.startsWith("gi-") &&
       (!view.view.startsWith("vt-") || includeVt) &&
       (!options.nativeBaseline ||
         (!view.view.startsWith("ao-") &&
@@ -977,7 +979,7 @@ function mountDiagnostics(
         throw new Error("该视图需要开启 Native TSR v2 时域重建；独立 AO 历史请选择 AO Temporal");
       if (
         value.startsWith("screen-space-reflection-") &&
-        (!r.screenSpaceReflectionsSettings.enabled || r.screenSpaceReflectionsSettings.strength === 0)
+        !r.screenSpaceReflectionsSettings.enabled
       )
         throw new Error("该视图需要开启 SSSR 且强度大于 0");
       if (value.startsWith("gi-") && !r.globalIlluminationSettings.enabled)
@@ -995,7 +997,7 @@ function mountDiagnostics(
       if (!r || !debugBinding.setChoiceDisabled) return;
       const aoOn = r.ambientOcclusionSettings.enabled && r.ambientOcclusionSettings.strength > 0;
       const sssrOn =
-        r.screenSpaceReflectionsSettings.enabled && r.screenSpaceReflectionsSettings.strength > 0;
+        r.screenSpaceReflectionsSettings.enabled;
       const giOn = r.globalIlluminationSettings.enabled;
       for (const entry of viewEntries) {
         const v = String(entry.value);
@@ -1031,18 +1033,6 @@ function mountDiagnostics(
       options: {
         options: { 关闭: "none", 阴影可见性: "visibility", "Clip 层级": "clip-level", 页状态: "page-state" }
       }
-    });
-  }
-
-  if (!options.nativeBaseline || options.modules.includes("sssr")) {
-    panel.bind(folder, {
-      label: "SSSR 反射 Lobe",
-      read: () => String(renderer()?.screenSpaceReflectionDebugLobe ?? 0),
-      write: (value) => {
-        renderer()!.screenSpaceReflectionDebugLobe = Number(value) as 0 | 1;
-      },
-      disabled: () => !renderer()?.screenSpaceReflectionsSettings.enabled,
-      options: { options: { "Base specular": "0", Clearcoat: "1" } }
     });
   }
 

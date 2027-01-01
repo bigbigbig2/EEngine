@@ -397,7 +397,7 @@ function report() {
     meta,
     gpuErrors: [...gpuErrors],
     camera: { position: [camera.position.x, camera.position.y, camera.position.z], fov: camera.fovDegrees },
-    gi: active?.globalIlluminationEvidence(scene) ?? null,
+    gi: active?.transportAvailability(scene) ?? null,
     refinement: active?.sceneRefinementEvidence(scene) ?? null,
     geometry: active ? geometryProductGpuBudgetEvidence(active.device) : null,
     accounting: active?.graphics.resource_accounting.snapshot(true) ?? null,
@@ -538,7 +538,7 @@ function buildPanel(): void {
       diagNote.textContent = [
         `FPS ${s.timing.framesPerSecond?.toFixed(1) ?? "--"} · CPU p50 ${s.timing.renderCallMs?.p50.toFixed(2) ?? "--"} ms`,
         `几何 ${mib(s.geometry?.totalBytes)} · 总账 ${mib(s.accounting?.totalBytes)}`,
-        `GI ${s.gi?.worldReady ? "live" : "preparing"} · ${mib(s.gi ? s.gi.worldBytes + s.gi.screenBytes : undefined)}`
+        `Transport ${s.gi?.complete ? "available" : (s.gi ? [...s.gi.missing, ...s.gi.pending].join(", ") : "not initialized")}`
       ].join("\n");
     },
     { folder: diagFolder, intervalMs: 1000 }

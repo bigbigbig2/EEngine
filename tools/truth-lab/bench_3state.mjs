@@ -45,7 +45,7 @@ async function waitReady(page, fatalErrors, timeoutMs = 240000) {
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
       const transport = r.transportAvailability(b.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const demo = globalThis.blenderDemo?.report?.();
       const ready =
         r.frame_count >= 15 &&

@@ -155,7 +155,7 @@ async function start(): Promise<void> {
     enablePhysicalEnvironment: true,
     ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: false },
     screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: false },
-    globalIllumination: globalIlluminationSettings({ enabled: false, profile: "performance" }),
+    globalIllumination: globalIlluminationSettings({ enabled: false }),
     autoExposure: false,
     fixedExposure: 3.2,
     renderScale: 1

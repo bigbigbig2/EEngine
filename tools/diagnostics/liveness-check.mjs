@@ -457,7 +457,7 @@ async function main() {
     let effectResult = null;
     if (Object.keys(args.effects).length) {
       effectResult = await session.ecp("perf", "set_effects", args.effects);
-      // Toggling effects (e.g. sssr=false) can trigger async FrameProgram/shader recompilation;
+      // Toggling effects (e.g. sssr=false) can trigger async frame graph/shader recompilation;
       // wait until frames genuinely resume rendering before starting the aligned Arm B settle.
       if (!(await adapter.waitForFrames(session)).ready) {
         throw new Error("Arm B did not resume rendering after perf.set_effects");

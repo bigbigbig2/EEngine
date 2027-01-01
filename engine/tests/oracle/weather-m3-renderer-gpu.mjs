@@ -131,10 +131,10 @@ export async function runWeatherM3RendererGpu() {
       [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 800, -2000, 1],
     );
     scene.add(ground);
-    renderer.setScreenSpaceReflectionsSettings({ enabled: true });
+    renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     await renderer.prepare(scene);
     await draw(3);
-    await capture("cloud-sssr");
+    await capture("cloud-geometry");
     // W2/W3 retired CloudDemand ray-prefix pages; CloudView owns only packed luminance/depth & temporal history.
     const state = [...renderer.viewStates.values()].find((s) => s.clouds.products);
     const products = state.clouds.products;
@@ -246,7 +246,7 @@ export async function runWeatherM3RendererGpu() {
       ),
     });
     renderer.devtoolsPort.control.mode("off");
-    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
+    assert.equal(renderer.transportAvailability(scene).complete, true);
     await renderer.prepare(scene);
     await draw(3);
     await capture("cloud-optional-gi");
@@ -265,7 +265,7 @@ export async function runWeatherM3RendererGpu() {
       images,
       samples,
       frames: renderer.frame_count,
-      stages: renderer.mainFrameGraphEvidence().program.stages,
+      stages: renderer.mainFrameGraphEvidence().dump.passes.filter(p => !p.culled).map(p => p.name),
     };
   } finally {
     await renderer.device.queue.onSubmittedWorkDone();

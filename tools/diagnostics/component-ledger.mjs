@@ -203,7 +203,7 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       ch,
       await captureChannels(
         session,
-        ["term_sun_diff", "term_sun_spec", "term_local_diff", "term_local_spec", "term_ambient_fill", "sssr_raw"],
+        ["term_sun_diff", "term_sun_spec", "term_local_diff", "term_local_spec"],
         { float32: false }
       )
     );
@@ -211,12 +211,12 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       ch,
       await captureChannels(
         session,
-        ["term_env_diff", "term_gi_diff", "term_env_spec", "term_gi_spec", "term_media", "term_transmission"],
+        ["term_env_diff", "term_env_spec", "term_media", "term_transmission"],
         { float32: false }
       )
     );
     if (f === 0) {
-      Object.assign(ch, await captureChannels(session, ["depth_linear", "gi_irradiance", "gi_sky_vis", "albedo", "roughness_metallic", "ao"], { float32: false }));
+      Object.assign(ch, await captureChannels(session, ["depth_linear", "albedo", "roughness_metallic", "ao"], { float32: false }));
       names.push("depth_linear", "albedo");
     }
     const terms = Object.keys(ch).filter((name) => name.startsWith("term_") && ch[name]?.available);
@@ -236,14 +236,6 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
       if (ch.ao?.available) {
         writeF32(join(dir, "engine.ao.f32"), pick(ch.ao, [0]));
       }
-      if (ch.gi_irradiance?.available) {
-        writeF32(join(dir, "engine.giIrr.f32"), pick(ch.gi_irradiance, [0, 1, 2]));
-        writeFileSync(join(dir, "engine.giIrr.json"), JSON.stringify({ width: ch.gi_irradiance.width, height: ch.gi_irradiance.height }));
-      }
-      if (ch.gi_sky_vis?.available) {
-        writeF32(join(dir, "engine.giSkyVis.f32"), pick(ch.gi_sky_vis, [0]));
-        writeFileSync(join(dir, "engine.giSkyVis.json"), JSON.stringify({ width: ch.gi_sky_vis.width, height: ch.gi_sky_vis.height }));
-      }
     }
     const addRgb = (key, c) => {
       if (!c?.available) return;
@@ -257,16 +249,12 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     for (const [key, name] of TERMS) addRgb(key, ch[name]);
     addRgb("localDiff", ch.term_local_diff);
     addRgb("localSpec", ch.term_local_spec);
-    addRgb("ambientFill", ch.term_ambient_fill);
     addRgb("media", ch.term_media);
     addRgb("trans", ch.term_transmission);
-    addRgb("sssrRaw", ch.sssr_raw);
     addRgb("sunDiff", ch.term_sun_diff);
     addRgb("sunSpec", ch.term_sun_spec);
     addRgb("envDiff", ch.term_env_diff);
-    addRgb("giDiff", ch.term_gi_diff);
     addRgb("envSpec", ch.term_env_spec);
-    addRgb("giSpec", ch.term_gi_spec);
 
     const a = pick(ch.term_emit, [3]);
     if (!attributed) attributed = new Uint8Array(a.length).fill(1);
@@ -285,7 +273,6 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   const sunSpec = sums.sunSpec ? meanLum(sums.sunSpec, 3, attributed) : null;
   const localDiff = sums.localDiff ? meanLum(sums.localDiff, 3, attributed) : null;
   const localSpec = sums.localSpec ? meanLum(sums.localSpec, 3, attributed) : null;
-  const ambientFill = sums.ambientFill ? meanLum(sums.ambientFill, 3, attributed) : null;
   const media = sums.media ? meanLum(sums.media, 3, attributed) : null;
   const trans = sums.trans ? meanLum(sums.trans, 3, attributed) : null;
   const envDiff = sums.envDiff ? meanLum(sums.envDiff, 3, attributed) : null;
@@ -322,7 +309,7 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
     closure: Object.values(terms).reduce((s, v) => s + v, 0) / Math.max(all, 1e-12),
     signals: captures,
     observedCounts: counts,
-    ambientFill, media, transmission: trans,
+    media, transmission: trans,
     drift: early !== null ? +(all / Math.max(early, 1e-12)).toFixed(5) : null
   };
   writeFileSync(join(dir, "engine.summary.json"), JSON.stringify(summary, null, 2));

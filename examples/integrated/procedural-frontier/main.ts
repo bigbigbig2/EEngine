@@ -282,9 +282,6 @@ interface WeatherMeta {
   readonly snowAccumulation: number;
   readonly skyIblScale: number;
   readonly sssrEnabled: boolean;
-  readonly sssrMaxRoughness: number;
-  readonly sssrRoughnessFadeEnd: number;
-  readonly sssrStrength: number;
   readonly exposureKey: readonly [keyValue: number, speedUp: number, speedDown: number];
   readonly exteriorLightScale: number;
   readonly interiorLightScale: number;
@@ -317,9 +314,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.82,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.28,
-    sssrRoughnessFadeEnd: 0.34,
-    sssrStrength: 0.94,
     exposureKey: [0.28, 2.2, 2.8],
     exteriorLightScale: 0.18,
     interiorLightScale: 0.35,
@@ -398,9 +392,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.74,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 0.84,
     exposureKey: [0.27, 2.2, 2.8],
     exteriorLightScale: 0.18,
     interiorLightScale: 0.75,
@@ -488,9 +479,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.74,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 0.78,
     exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.54,
     interiorLightScale: 1.15,
@@ -580,9 +568,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 1.04,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 0.96,
     exposureKey: [0.26, 2.2, 2.8],
     exteriorLightScale: 0.24,
     interiorLightScale: 1.10,
@@ -669,9 +654,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.50,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 1.0,
     exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 1.05,
     interiorLightScale: 1.35,
@@ -755,9 +737,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.0,
     skyIblScale: 0.68,
     sssrEnabled: true,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 0.82,
     exposureKey: [0.22, 2.2, 2.8],
     exteriorLightScale: 0.90,
     interiorLightScale: 1.40,
@@ -841,9 +820,6 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     snowAccumulation: 0.90,
     skyIblScale: 1.04,
     sssrEnabled: false,
-    sssrMaxRoughness: 0.35,
-    sssrRoughnessFadeEnd: 0.40,
-    sssrStrength: 0.80,
     exposureKey: [0.25, 2.2, 2.8],
     exteriorLightScale: 0.85,
     interiorLightScale: 1.35,
@@ -1367,10 +1343,6 @@ function setWeather(id: FrontierWeatherId): void {
             : meta.sssrEnabled;
     renderer.setScreenSpaceReflectionsSettings({
       enabled: sssrOn,
-      reflectionResolution: activeQualityTier === "ultra" ? "full-rate" : "low-rate",
-      strength: meta.sssrStrength,
-      maxRoughness: meta.sssrMaxRoughness,
-      roughnessFadeEnd: meta.sssrRoughnessFadeEnd
     });
     const [keyValue, speedUp, speedDown] = meta.exposureKey;
     renderer.setExposureSettings({ keyValue, speedUp, speedDown });

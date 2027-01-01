@@ -69,10 +69,8 @@ function frame(fill) {
     planes.term_total.set([...(t.total ?? tot), 1], p * 4);
     const localDiff = t.localDiff ?? t.term_local.map((v) => v * 0.75);
     const localSpec = t.localSpec ?? t.term_local.map((v, c) => v - localDiff[c]);
-    const ambientFill = t.ambientFill ?? t.term_local.map((v) => v * 0.15);
     planes.term_local_diff.set([...localDiff, 1], p * 4);
     planes.term_local_spec.set([...localSpec, 1], p * 4);
-    planes.term_ambient_fill.set([...ambientFill, 1], p * 4);
   }
   return planes;
 }
@@ -111,8 +109,6 @@ test("negative controls: cancelling errors, equal-luminance colour swap, iso-lum
   const split = judgeClosure(frame((t, p) => { if (p < 10) t.localDiff = t.term_local.map((v) => v * 1.5); }), N);
   assert.equal(split.status, "INVALID", "term_local_diff > term_local -> negative term_local_spec");
   // Ambient fill exceeding term_local is INVALID.
-  const badFill = judgeClosure(frame((t, p) => { if (p < 5) t.ambientFill = t.term_local.map((v) => v * 1.25); }), N);
-  assert.equal(badFill.status, "INVALID", "term_ambient_fill > term_local");
   // f16-scale rounding stays inside the budget.
   const round = judgeClosure(frame((t) => {
     t.total = [0, 1, 2].map((c) => CLOSURE_TERMS.reduce((s, k) => s + t[k][c], 0) * (1 + 2 ** -11));
@@ -122,19 +118,17 @@ test("negative controls: cancelling errors, equal-luminance colour swap, iso-lum
   assert.equal(round.status, "PASS", JSON.stringify(round));
 });
 
-test("table: all C3 lighting + multi-domain rows (sun/local/env/gi/transmission/media) are real RGB writers", () => {
+test("table: current captured terms and explicit missing transport", () => {
   const miss = missingEvidence();
-  assert.equal(miss.length, 0, "all C3 contribution rows including transmission and participating media have real RGB writers");
+  assert.ok(miss.some(r => r.path.includes("multi-bounce")));
+  assert.ok(miss.some(r => r.path.includes("reflection")));
   for (const ch of [
     "term_local_diff",
     "term_local_spec",
-    "term_ambient_fill",
     "term_sun_diff",
     "term_sun_spec",
     "term_env_diff",
-    "term_gi_diff",
     "term_env_spec",
-    "term_gi_spec",
     "term_transmission",
     "term_media",
   ]) {

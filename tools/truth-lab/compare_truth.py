@@ -288,7 +288,8 @@ def main():
         "comparison_exposure": a.exposure,
         "instrument_audit": instrument,
         "comparison": comparison,
-        "gi_evidence": man.get("giEvidence"),
+        "transport_availability": man.get("transportAvailability"),
+        "historical_gi_evidence": man.get("giEvidence"),
         "console_errors": man.get("consoleErrors", []),
     }
     report_path = os.path.join(out_dir, "truth_report.json")

@@ -48,24 +48,8 @@ export const EFFECT_FIELDS: Record<EffectModule, readonly EffectFieldSpec[]> = {
     ["strength", "强度", { min: 0, max: 1, step: 0.05 }],
     ["finalValuePower", "最终幂", { min: 0.5, max: 5, step: 0.1 }]
   ],
-  sssr: [
-    [
-      "reflectionResolution",
-      "反射分辨率",
-      { options: { "性能（宽高各四分之一）": "quarter-rate", "低率（宽高各半）": "low-rate", 全率: "full-rate" } }
-    ],
-    ["strength", "强度", { min: 0, max: 1, step: 0.05 }],
-    ["maxRoughness", "最大感知粗糙度", { min: 0.01, max: 1, step: 0.01 }],
-    ["roughnessFadeEnd", "粗糙度淡出上限", { min: 0.01, max: 1, step: 0.01 }],
-    ["thicknessMeters", "命中厚度（m）", { min: 0.01, max: 2, step: 0.01 }],
-    ["temporalStability", "历史稳定性", { min: 0, max: 1, step: 0.05 }]
-  ],
-  gi: [
-    ["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }],
-    ["contactOcclusion", "接触 AO 权重（VBAO→GI）", { min: 0, max: 1, step: 0.05 }],
-    ["shortRangeAoRadiusMeters", "短程 AO 半径上限（m，0=关）", { min: 0, max: 1.5, step: 0.05 }],
-    ["sssrMaxRoughness", "GI 协同 SSSR 粗糙度上限（0=关）", { min: 0, max: 1, step: 0.01 }]
-  ]
+  sssr: [],
+  gi: []
 };
 
 const EFFECT_SUBGROUPS: Partial<
@@ -105,20 +89,13 @@ const EFFECT_SUBGROUPS: Partial<
       fields: [["metersPerWorldUnit", "米 / 世界单位", { min: 0.01, max: 10, step: 0.01 }]]
     }
   ],
-  sssr: [
-    {
-      title: "高级标定",
-      fields: [["metersPerWorldUnit", "米 / 世界单位", { min: 0.01, max: 10, step: 0.01 }]]
-    }
-  ]
+
 };
 
 function defaultFieldValue(property: string): SettingValue {
   if (property === "mode") return "fast";
   if (property === "filterMode") return "stable-pcf";
   if (property === "localShadowFilterMode") return "soft-pcss";
-  if (property === "reflectionResolution") return "low-rate";
-  if (property === "profile") return "performance";
   if (property === "localShadowsEnabled" || property === "separateStaticDynamicCache") return true;
   return 0;
 }
@@ -259,28 +236,11 @@ export function mountEffectModules(
       bindFieldList(subFolder, sub.fields);
     }
 
-    if (module === "gi") {
-      panel.note(
-        folder,
-        "G6 架构：16×16 屏幕探针 + 稀疏世界 SDF/表面缓存 + 2 级世界辐亮度缓存（WRC）；关闭时严格 A5 释放全部显存与 Pass。"
-      );
+    if (module === "gi" || module === "sssr") {
+      panel.note(folder, "Transport request only; algorithm unavailable during structural cutover.");
     }
     if (module === "ao") {
       panel.note(folder, "32-bit VBAO 拥有独立时域历史，与 Native TSR v2 颜色重建分离；关闭时严格 0 Pass / 0 B。");
-    }
-    if (module === "sssr") {
-      const note = panel.note(folder, "");
-      panel.onRefresh(
-        () => {
-          const s = renderer()?.screenSpaceReflectionsSettings;
-          const adaptiveHint =
-            s?.reflectionResolution === "low-rate" ? "（8 GB+ 显存自动升至内部全率 2×2 隔行）" : "";
-          note.textContent = s
-            ? `有效粗糙度上限 ${Math.min(s.maxRoughness, s.roughnessFadeEnd).toFixed(2)}${adaptiveHint}；混合反射历史独立于 Native TSR v2，关闭时严格 0 Pass / 0 B。`
-            : "未就绪";
-        },
-        { folder }
-      );
     }
     if (!options.hideModuleReset) {
       panel.action(folder, "恢复本示例模块预设", () => {

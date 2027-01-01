@@ -5,7 +5,7 @@ import {
   mountDevTools,
   type CaptureConditions
 } from "../../engine/src/devtools.ts";
-import type { Renderer, RendererConfig, ScreenSpaceReflectionResolution } from "../../engine/src/index.ts";
+import type { Renderer, RendererConfig } from "../../engine/src/index.ts";
 import { notifyDevToolsChange, registerDevToolsController } from "./devtools-bridge.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
@@ -293,7 +293,6 @@ export function createDevToolsHost(options: {
       ao?: boolean;
       aoMode?: "performance" | "fast" | "directional" | "reference";
       sssr?: boolean;
-      reflectionResolution?: ScreenSpaceReflectionResolution;
       temporal?: boolean;
       bloom?: boolean;
       shadows?: boolean;
@@ -311,9 +310,6 @@ export function createDevToolsHost(options: {
       }
       if (settings.sssr !== undefined) {
         renderer.setScreenSpaceReflectionsSettings({ enabled: settings.sssr });
-      }
-      if (settings.reflectionResolution !== undefined) {
-        renderer.setScreenSpaceReflectionsSettings({ reflectionResolution: settings.reflectionResolution });
       }
       if (settings.temporal !== undefined) {
         renderer.fsr3_enabled = settings.temporal;

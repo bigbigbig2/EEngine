@@ -78,7 +78,7 @@ export async function captureClassroomRightOpeningTerms(session,captureChannels,
         c.stage.unmap();c.stage.destroy();geometry[c.name]={format:c.format,x0:gx,width:gw,rows:fullYS,words:Array.from(new Uint32Array(outBytes.buffer))};
        }
        const {buffer,...route}=owner().lastAuditProducts.directDemand;
-       return {viewFrame:audit.frameIndex,lightingSerial:terms.frame,renderedFrameCount:after,params,sourceIdentity,start,shadow,geometry,route,submission:r.frameSubmissionEvidence(),actualGraph:r.mainFrameGraphEvidence()?.program?.stages};
+       return {viewFrame:audit.frameIndex,lightingSerial:terms.frame,renderedFrameCount:after,params,sourceIdentity,start,shadow,geometry,route,submission:r.frameSubmissionEvidence(),actualGraph:r.mainFrameGraphEvidence()?.dump};
      }
      if(prep){prep.stage.destroy();prep=null;}if(vis){vis.stage.destroy();vis=null;}
      if(performance.now()>deadline)throw Error("no actual Classroom term+MegaLights same-frame publication");
@@ -98,7 +98,7 @@ export async function captureClassroomRightOpeningTerms(session,captureChannels,
    fs.writeFileSync(path.join(outDir,name),buf);receipt.raw[phase]={...meta,path:name,bytes:buf.length,sha256:hash(buf)};
   }
   // Existing actual ECP channels. Read one at a time, crop only ROI, no additional frames.
-  const names=["term_total","term_emit","term_sun","term_sun_diff","term_sun_spec","term_local","term_local_diff","term_local_spec","term_diff_ind","term_spec_ind","term_env_diff","term_gi_diff","term_env_spec","term_gi_spec","instance_id"];
+  const names=["term_total","term_emit","term_sun","term_sun_diff","term_sun_spec","term_local","term_local_diff","term_local_spec","term_diff_ind","term_spec_ind","term_env_diff","term_env_spec","instance_id"];
   for(const name of names){guard();
    const c=(await captureChannels(session,[name],{float32:false}))[name];
    if(!c?.available){receipt.terms[name]={available:false,meta:c?.meta};continue;}

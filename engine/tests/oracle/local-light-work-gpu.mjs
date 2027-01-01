@@ -277,7 +277,7 @@ export async function runLocalLightWorkGpuOracle(device) {
     };
   };
   try {
-    await owner.ready;
+    await owner.preparePipelines();
     const rows = [];
     for (const count of [0, 1, 4, 8, 32, 65, 257]) rows.push(await run(count));
     rows.push(await run(32, { empty: true }));

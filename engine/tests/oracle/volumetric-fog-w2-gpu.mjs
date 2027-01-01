@@ -814,7 +814,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       await GPUDatabase.preparePipelines(graphics);
       const lightCol = new GPULightCollection(graphics, scene.lights);
       const localWorkGen = new LocalLightWorkGenerator(device, 1, graphics);
-      await localWorkGen.ready;
+      await localWorkGen.preparePipelines({media:true});
       const gpuCam = new GPUCameraState(device, cam);
 
       const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
@@ -1273,7 +1273,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       await GPUDatabase.preparePipelines(graphics);
       const lightCol = new GPULightCollection(graphics, sceneCluster.lights);
       const localWorkGen = new LocalLightWorkGenerator(device, 1, graphics);
-      await localWorkGen.ready;
+      await localWorkGen.preparePipelines({media:true});
       const gpuCam = new GPUCameraState(device, camCluster);
 
       // Empty winner/depth (all sky) so ONLY LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL populates fog clusters!

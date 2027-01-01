@@ -281,12 +281,6 @@ export async function runM1NativeTaaPostSkyGpu(sharedDevice) {
     await stepFrames(1);
     const frame0Pixels = await readTarget(target);
     const graphNoBloom = renderer.mainFrameGraphEvidence();
-    assert.ok(graphNoBloom.program.stages.includes("native-taa"), "Native 1.0 uses native-taa");
-    assert.ok(!graphNoBloom.program.stages.includes("fsr3"), "Native 1.0 omits fsr3");
-    assert.ok(
-      !graphNoBloom.program.stages.includes("temporal-classification"),
-      "Native 1.0 inline classification omits standalone Temporal/Seed classification",
-    );
     const activePassesNoBloom = graphNoBloom.dump.passes.filter((p) => !p.culled).map((p) => p.name);
     assert.ok(activePassesNoBloom.includes("Temporal/NativeTaa reconstruct"));
     assert.ok(!activePassesNoBloom.some((p) => p.startsWith("FSR3/")));

@@ -23,11 +23,6 @@ import {
   Scene,
   type StandardMaterial
 } from "../../../engine/src/index.ts";
-import {
-  GLOBAL_ILLUMINATION_DEFAULTS,
-  globalIlluminationSettings
-} from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
-import type { ScreenSpaceReflectionResolution } from "../../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { resolveExampleRendererConfig } from "../../shared/example-config.ts";
@@ -190,10 +185,7 @@ let selectedViewpoint: ViewpointId = "interior-hero";
 let selectedMood: WarehouseMoodId = "rt-daylight";
 // Real-time Scheme S GI enabled by default (profile-budgeted GiSceneLease supports 20M+ unique tris).
 let giEnabled = query.get("gi") !== "0";
-let giProfile: "performance" | "quality" = query.get("gi") === "quality" ? "quality" : "performance";
 // Grounding short-range contact AO coupled with GI (0.75 m near crevices / 1.20 m far handoff).
-let giContactOcclusion = Number(query.get("giAo") ?? "0.85");
-let giShortRangeAoRadius = Number(query.get("giAoRadius") ?? "0.75");
 let localLightsEnabled = query.get("localLights") !== "0";
 let localShadowsEnabled = query.get("localShadows") === "1";
 let contactShadowsEnabled = query.get("contactShadows") !== "0";
@@ -617,10 +609,7 @@ function report() {
     fps: Number(smoothedFps.toFixed(1)),
     renderScale: resEv?.renderScale ?? null,
     giEnabled,
-    giProfile,
-    giContactOcclusion,
-    giShortRangeAoRadius,
-    giEvidence: renderer?.globalIlluminationEvidence(scene) ?? null,
+    giEvidence: renderer?.transportAvailability(scene) ?? null,
     localLightsEnabled,
     localShadowsEnabled,
     contactShadowsEnabled,
@@ -631,7 +620,7 @@ function report() {
     highbayIntensityScale,
     trussFillScale,
     emissiveScale,
-    sssr: sssrEv ? { enabled: sssrEv.enabled, resolution: sssrEv.reflectionResolution, strength: sssrEv.strength, maxRoughness: sssrEv.maxRoughness } : null,
+    sssr: sssrEv ?? null,
     ao: aoEv ? { enabled: aoEv.enabled, mode: aoEv.mode, radiusMeters: aoEv.radiusMeters, strength: aoEv.strength } : null,
     refinementPhase: refinement?.phase ?? null,
     geoStreaming: renderer?.geometryStreamingStatus(scene) ?? null,
@@ -1151,23 +1140,9 @@ async function start(): Promise<void> {
       setExposureKey: (keyValue: number) => {
         renderer?.setExposureSettings({ keyValue });
       },
-      setGi: (
-        enabled: boolean,
-        profile: "performance" | "quality" = "performance",
-        contactOcclusion = giContactOcclusion,
-        shortRangeAoRadiusMeters = giShortRangeAoRadius
-      ) => {
+      setGi: (enabled: boolean) => {
         giEnabled = enabled;
-        giProfile = profile;
-        giContactOcclusion = contactOcclusion;
-        giShortRangeAoRadius = shortRangeAoRadiusMeters;
-        renderer?.setGlobalIlluminationSettings(
-          globalIlluminationSettings(
-            enabled
-              ? { enabled: true, profile, contactOcclusion, shortRangeAoRadiusMeters }
-              : { enabled: false }
-          )
-        );
+        renderer?.setGlobalIlluminationSettings({ enabled });
       },
       setSssr: (patch: Parameters<Renderer["setScreenSpaceReflectionsSettings"]>[0]) => {
         renderer?.setScreenSpaceReflectionsSettings(patch);

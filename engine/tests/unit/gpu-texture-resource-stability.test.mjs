@@ -9,7 +9,6 @@ import { GPUTextureAllocator } from "../../.test-dist/gpu/GPUTextureAllocator.js
 import { GPUTextureContext } from "../../.test-dist/gpu/GPUTextureContext.js";
 import { GPUTextureManager } from "../../.test-dist/gpu/GPUTextureManager.js";
 import { GPUCameraState } from "../../.test-dist/render/GPUCameraState.js";
-import { GPUVolumetrics } from "../../.test-dist/gpu/GPUVolumetrics.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { resolveTextureView } from "../../.test-dist/render/RenderTargetViews.js";
 
@@ -135,6 +134,4 @@ test("owner teardown destroys shared imports once, clears mip work and preserves
   assert.notEqual(firstCamera.buffer, secondCamera.buffer, "shared authored Camera must not share GPU observation state");
   firstCamera.destroy(); secondCamera.destroy();
   assert.equal(destroyed.filter(label => label === "GPUCameraState/Ud").length, 2);
-  new GPUVolumetrics(device, { version: 0, volumes: [] }).destroy();
-  assert.ok(destroyed.includes("GPUVolumetrics/settings"));
 });

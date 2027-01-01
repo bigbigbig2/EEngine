@@ -198,7 +198,7 @@ test("typed IDs reject identity truncation and log-depth end slices are unbounde
 test("consumer runtime array has one physical word even with zero logical lights", async () => {
   const { device } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const frame = owner.prepare(requestFor());
   assert.equal(frame.data.size, 132);
   owner.destroy();
@@ -208,7 +208,7 @@ test("consumer runtime array has one physical word even with zero logical lights
 test("maximum admitted profile and three retained allocations remain below 6/18MiB", async () => {
   const { device } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const ids = new Uint32Array(16380);
   for (let slot = 0; slot < ids.length; slot++) ids[slot] = localLightId(slot, 0);
   const frames = [
@@ -225,7 +225,7 @@ test("maximum admitted profile and three retained allocations remain below 6/18M
 test("snapshot, stale revision, abort/retry and reused-slot ABA do not advance an old frame", async () => {
   const { device } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const request = requestFor(new Uint32Array([localLightId(0, 0)]));
   const first = owner.prepare(request);
   request.publication.ids[0] = 99;
@@ -260,7 +260,7 @@ test("epoch and scan limits reject before pipeline/resource construction", async
 test("three bounded products retain admission until abort or their submitted fence", async () => {
   const { device } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const frames = [owner.prepare(requestFor()), owner.prepare(requestFor()), owner.prepare(requestFor())];
   const a = commandFor(device),
     b = commandFor(device),
@@ -285,7 +285,7 @@ test("three bounded products retain admission until abort or their submitted fen
 test("retirement retains submitted allocations until their exact fence, not replacement completion", async () => {
   const { device, buffers } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const first = owner.prepare(requestFor());
   const a = commandFor(device);
   owner.encode(a.command, first);
@@ -313,7 +313,7 @@ test("retirement retains submitted allocations until their exact fence, not repl
 test("idle replacement retires each submitted allocation at its own fence and permits return", async () => {
   const { device, buffers } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const first = owner.prepare(requestFor());
   assert.throws(() => owner.releaseFrameResources(), /frame boundary/);
   const a = commandFor(device);
@@ -344,7 +344,7 @@ test("idle replacement retires each submitted allocation at its own fence and pe
 test("device loss cancels prepared work and rejects the old epoch", async () => {
   const { device, loss } = fakeDevice();
   const owner = new LocalLightWorkGenerator(device, 3);
-  await owner.ready;
+  await owner.preparePipelines();
   const frame = owner.prepare(requestFor());
   loss.resolve({ reason: "destroyed" });
   await Promise.resolve();

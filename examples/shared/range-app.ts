@@ -5,8 +5,7 @@ import {
   Renderer,
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   type AmbientOcclusionMode,
-  type Scene,
-  type ScreenSpaceReflectionResolution
+  type Scene
 } from "../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { ExampleLoadingScreen } from "./loading-screen.ts";
@@ -154,7 +153,6 @@ export function runRangeApp<
     fixedExposure,
     autoExposure
   };
-  const reflResParam = query.get("reflRes") as ScreenSpaceReflectionResolution | null;
   const viewIds = Object.keys(options.views) as TViewId[];
   const requestedView = query.get("view") as TViewId | null;
   const initialView: TViewId =
@@ -316,7 +314,7 @@ export function runRangeApp<
       meshCount: built.meshCount,
       ...(built.getSunDir ? { sunDirection: built.getSunDir() } : {}),
       ...(options.createDynamics ? { dynamics: { ...dynamics }, motionSeconds } : {}),
-      gi: renderer?.globalIlluminationEvidence(built.scene) ?? null,
+      gi: renderer?.transportAvailability(built.scene) ?? null,
       resolution: renderer?.resolutionEvidence() ?? null,
       ...(built.extraReport ? built.extraReport() : {})
     };
@@ -347,8 +345,7 @@ export function runRangeApp<
     if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
     const ssrSettings = {
       ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-      enabled: flags.ssr,
-      ...(reflResParam ? { reflectionResolution: reflResParam } : {})
+      enabled: flags.ssr
     };
     renderer = new Renderer({
       quality: flags.profile,
@@ -357,7 +354,7 @@ export function runRangeApp<
       enablePhysicalEnvironment: flags.sky,
       ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: flags.ao, mode: flags.aoMode },
       screenSpaceReflections: ssrSettings,
-      globalIllumination: globalIlluminationSettings({ enabled: flags.gi, profile: flags.profile }),
+      globalIllumination: globalIlluminationSettings({ enabled: flags.gi }),
       autoExposure: flags.autoExposure,
       fixedExposure: flags.fixedExposure,
       renderScale: flags.renderScale

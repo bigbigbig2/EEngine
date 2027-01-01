@@ -22,7 +22,7 @@ export async function captureLoneMonkCausalTransport({session,step,pose,captureC
     // Pure capture gate: copy real production sun shadow before aliasing, no terms variant.
     await session.page.evaluate(async root=>{const m=await import('/@fs/'+root.replaceAll('\\','/')+'/engine/src/devtools/LightingTermsCapture.ts');m.setLightingTermsCapture(false);m.setSunShadowAuditCapture(true);},repoRoot);
     await session.ecp('visual','set_capture_taps',{taps:['physical.composite']});
-    if(!lightweight) await snapshot('production',['physical_composite','albedo','geo_normal','roughness_metallic','depth_linear','sun_shadow','gi_irradiance','gi_sky_vis'],0);
+    if(!lightweight) await snapshot('production',['physical_composite','albedo','geo_normal','roughness_metallic','depth_linear','sun_shadow'],0);
     else {rows.push({label:"production",note:"ordinary same-session main live_linear.f32 capture precedes this extension"});save();}
     await gi(false);await snapshot('no-gi',lightweight?['physical_composite']:['physical_composite','sun_shadow'],16);
     await sun(false);await snapshot('no-gi-no-sun',['physical_composite'],16);

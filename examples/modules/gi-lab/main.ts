@@ -34,7 +34,6 @@ const boolParam = (key: string, fallback: boolean): boolean => {
 };
 const initialPaused = query.has("paused");
 const enableDevTools = boolParam("devtools", true);
-const initialProfile = query.get("profile") === "quality" ? "quality" : "performance";
 const initialAutoExposure = (query.get("exposure") ?? "fixed") === "auto";
 const initialFixedExposure = Math.max(0.1, Math.min(64, Number(query.get("fixedExposure") ?? 3.2)));
 const initialView = (
@@ -250,7 +249,7 @@ function report() {
     lightingPreset: state.lightingPreset,
     debugView: renderer?.render_debug_view ?? "none",
     meshCount,
-    gi: renderer?.globalIlluminationEvidence(scene) ?? null,
+    gi: renderer?.transportAvailability(scene) ?? null,
     resolution: renderer?.resolutionEvidence() ?? null,
     gpuErrors: [...gpuErrors]
   };
@@ -482,17 +481,8 @@ function buildPanel(): void {
       submittedFps = ((renderer.frame_count - prevFpsFrame) * 1000) / dtMs;
       prevFpsFrame = renderer.frame_count;
       prevFpsTime = now;
-      const gi = renderer.globalIlluminationEvidence(scene);
-      if (!gi) {
-        telemetryNote.textContent = `${submittedFps.toFixed(1)} FPS · GI 已关闭 · ${meshCount} 网格`;
-        return;
-      }
-      const mb = ((gi.worldBytes + gi.screenBytes) / (1024 * 1024)).toFixed(1);
-      telemetryNote.textContent = [
-        `${submittedFps.toFixed(1)} FPS · ${gi.worldReady ? "GI 就绪" : "GI 构建中"} (${gi.profile}) · ${mb} MiB`,
-        `SDF 局部失效: ${gi.worldSdf?.localTilesInvalidated ?? 0} · 全清: ${gi.changeCounters?.clears ?? 0} · 动态体: ${gi.dynamicClassifier?.dynamicCount ?? 0}`,
-        `LightGrid: ${gi.lightGrid?.lightCount ?? 0} 灯 · Screen Views: ${gi.screens} · GPU错: ${gpuErrors.length}`
-      ].join("\n");
+      const transport = renderer.transportAvailability(scene);
+      telemetryNote.textContent = `${submittedFps.toFixed(1)} FPS · Transport: ${transport.complete ? "available" : [...transport.missing, ...transport.pending].join(", ")} · GPU errors: ${gpuErrors.length}`;
     },
     { folder: diagFolder, intervalMs: 500 }
   );
@@ -513,7 +503,7 @@ async function start(): Promise<void> {
     enablePhysicalEnvironment: true,
     ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
     screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
-    globalIllumination: globalIlluminationSettings({ enabled: giEnabled, profile: initialProfile }),
+    globalIllumination: globalIlluminationSettings({ enabled: giEnabled }),
     autoExposure: initialAutoExposure,
     fixedExposure: initialFixedExposure,
     renderScale: 1

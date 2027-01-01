@@ -131,7 +131,7 @@ function observeQuality(active: Renderer | undefined): void {
     (evidence.virtual?.sources ? evidence.virtual.complete && !evidence.virtual.limited : evidence.pendingTextureCount === 0) &&
     !evidence.pendingTextureCount;
   const giEnabled = active.globalIlluminationSettings.enabled;
-  const giReady = !giEnabled || active.globalIlluminationEvidence(scene)?.worldReady === true;
+  const giReady = active.transportAvailability(scene).complete;
   if (giEnabled && giReady && giLiveMs === null) {
     giLiveMs = performance.now() - started;
     setPhase("GI world live");
@@ -188,7 +188,7 @@ function liveReport() {
           fixedExposure: active.fixedExposure
         }
       : null,
-    gi: active?.globalIlluminationEvidence(scene) ?? null,
+    gi: active?.transportAvailability(scene) ?? null,
     refinement: active?.sceneRefinementEvidence(scene) ?? null,
     load: {
       fullGeometrySettled: active?.sceneRefinementEvidence(scene)?.phase === "view-settled",
@@ -403,7 +403,7 @@ async function releaseAll(): Promise<void> {
           }
         : null,
       textureOwnerZero,
-      sceneGi: initialized ? (active?.globalIlluminationEvidence(scene) ?? null) : null
+      sceneGi: initialized ? (active?.transportAvailability(scene) ?? null) : null
     };
     if (!textureOwnerZero) throw new Error("Sponza texture owner did not retire after release fence");
     if (content && (content.leases !== 0 || content.sharedGeometryProducts !== 0)) {
@@ -492,7 +492,7 @@ function buildPanel(): void {
       diagNote.textContent = [
         `FPS ${s.timing.framesPerSecond?.toFixed(1) ?? "--"} · CPU p50 ${s.timing.renderCallMs?.p50.toFixed(2) ?? "--"} ms`,
         `纹理 ${s.quality.liveProducts} live · 几何 ${mib(s.geometry?.totalBytes)} · 总账 ${mib(s.accounting?.totalBytes)}`,
-        `GI ${s.gi?.worldReady ? "live" : "preparing"} · ${mib(s.gi ? s.gi.worldBytes + s.gi.screenBytes : undefined)}`
+        `Transport ${s.gi?.complete ? "available" : (s.gi ? [...s.gi.missing, ...s.gi.pending].join(", ") : "not initialized")}`
       ].join("\n");
     },
     { folder: diagFolder, intervalMs: 1000 }

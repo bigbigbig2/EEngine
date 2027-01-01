@@ -1,19 +1,13 @@
 # Sponza Integrated
 
-Complete original Khronos Sponza on the production EEngine Renderer. Bistro
-defaults are reused: Stable PCF VSM, Ultra XeGTAO/3 denoise, Kitchen Balanced
-SSSR, Physical Sky, fixed exposure 5, FSR3 Native AA/jitter at scale 1. Bloom is
-off. Production GI (scheme S, `globalIllumination: { enabled: true, profile:
-"performance" }`) is on: a sparse voxel world (radiance cache, built in the
-background, never blocking frames) plus 16 px screen probes with 36 rays,
-updated 1/4 per frame, producing half-resolution irradiance D that Native
-Surface reads once (bilateral upsample). Surfel GI V2 and its controls were
-retired in W5. Startup controls and Restore Integrated both use the same preset
-instead of overriding it with HTML defaults.
+Complete original Khronos Sponza on EEngine. The scene retains its requested
+GI and reflection transport, but these production algorithms are unavailable
+during the structural cutover. A complete render must refuse unsupported
+requests rather than silently render an incomplete image. Direct-only
+diagnostic modes are not full-product quality results.
+
 No material overrides, substitute meshes, baked light probes or extra lights.
-The integrated display preset adds +1 EV after HDR reconstruction; physical
-lights, GI transport and the fixed exposure 5 remain the same. The live display
-exposure slider does not reload assets, reset GI or compile another pipeline.
+The integrated display preset adds +1 EV after HDR reconstruction.
 
 ## Run And Prepare
 

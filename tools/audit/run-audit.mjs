@@ -357,6 +357,10 @@ async function captureAovPack(page, outDir, channels, maxWidth = 0) {
   fs.mkdirSync(outDir, { recursive: true });
   const merged = { protocol: "ecp-aov-v2", channels: {} };
   for (const ch of channels) {
+    if (["indirect_diffuse", "indirect_specular", "gi_irradiance", "gi_sky_vis", "sssr_raw", "sssr_trace"].includes(ch)) {
+      merged.channels[ch] = { available: false, reason: "Retired production transport channel" };
+      continue;
+    }
     const res = await ecp(page, "visual", "capture_aov_float", {
       channel: ch,
       ...(maxWidth > 0 ? { maxWidth } : {})
@@ -574,7 +578,7 @@ async function runStage2GiLab(outDir, viteUrl, opts) {
         const bridge = globalThis.__EENGINE_ECP__;
         if (!bridge?.renderer) throw new Error("EEngine renderer unavailable");
         const transport = bridge.renderer.transportAvailability(bridge.scene);
-        if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+        if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       });
       await ecp(page, "visual", "wait_settle", { frames: 64 });
 
@@ -908,14 +912,6 @@ async function runColdStartTimeline(outDir, viteUrl, opts, sceneKey) {
       const status = await ecp(page, "session", "status", {});
       const fg = await ecp(page, "arch", "audit_framegraph", {});
       const vram = await ecp(page, "arch", "vram_snapshot", {});
-      const giStats = await ecp(page, "visual", "capture_aov_float", {
-        channel: "indirect_diffuse",
-        includeBinary: false
-      }).catch(() => null);
-      const skyStats = await ecp(page, "visual", "capture_aov_float", {
-        channel: "gi_sky_vis",
-        includeBinary: false
-      }).catch(() => null);
       const probe = await ecp(page, "visual", "inspect_pixel_full", { u: 0.5, v: 0.5 }).catch(() => null);
       const giOwners = (vram.owners || []).filter((o) => String(o.owner).startsWith("GI/"));
       samples.push({
@@ -930,8 +926,8 @@ async function runColdStartTimeline(outDir, viteUrl, opts, sceneKey) {
         })),
         liveMiB: vram.liveMiB,
         giTotalMiB: Number(giOwners.reduce((s, o) => s + (o.miB || 0), 0).toFixed(2)),
-        giDiffuseMean: giStats?.channels?.indirect_diffuse?.stats?.lumaMean ?? null,
-        giSkyVisMean: skyStats?.channels?.gi_sky_vis?.stats?.mean ?? null,
+        giDiffuseMean: null,
+        giSkyVisMean: null,
         centerGiValid: probe?.gi?.valid ?? null,
         centerIndirectDiffuse: probe?.gi?.indirectDiffuse ?? null
       });

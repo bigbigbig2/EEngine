@@ -55,7 +55,7 @@ async function waitReady(session, deadlineMs, logPath) {
       const guardedLabels=jobs=>(jobs??[]).filter(j=>j.status==="active"||j.status==="queued").slice(0,24).map(j=>({jobId:j.jobId,label:j.label,caller:j.caller,status:j.status}));
       const bootstrap = renderer.sceneUsesBootstrapShading(bridge.scene);
       const transport = renderer.transportAvailability(bridge.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const surface=renderer.inspectSurfaceProducts(),audit=renderer.inspectAuditProducts();
       const rendered=renderer.frameSubmissionEvidence()?.renderedFrameCount??0;
       const currentOwner=renderer.defaultView?.scene===bridge.scene&&renderer.defaultView?.camera===bridge.camera;
@@ -196,7 +196,7 @@ try {
               const tap= requireTap ? captureTapRecord("physical.composite") : null, tr=tap?.record;
               const currentOwner=r.defaultView?.scene===b.scene&&r.defaultView?.camera===b.camera&&demo?.sceneId===id;
               const pendingOwner=r.pendingDefaultView?.scene===b.scene&&r.pendingDefaultView?.camera===b.camera;
-              const submission=r.frameSubmissionEvidence(),program=r.mainFrameGraphEvidence()?.program;
+              const submission=r.frameSubmissionEvidence(),program=r.mainFrameGraphEvidence()?.shape;
               const receipt={event,beforeGlobal,afterGlobal:r.frame_count,beforeView,afterView:count(),advanced:stepped?.advanced??0,error,deviceLost:r.deviceLost,
                  currentOwner,pendingOwner,viewId:r.defaultView?.id??null,sceneId:demo?.sceneId??null,surfaceFrame:surface?.currentFrameIndex??null,resolve:resolve??null,
                  products:!!products,auditFrame:audit?.frameIndex??null,stamp:stamp?{id:stamp.id,event:stamp.event,viewFrame:stamp.viewFrame}:null,
@@ -207,17 +207,17 @@ try {
                  tap:tr?{ownerFrame:tr.ownerFrame,commitSerial:tr.commitSerial,width:tr.width,height:tr.height,sourceLabel:tr.sourceLabel}:null,tapReason:tap?.reason??null};
               if(safety){const st=stagingByCommand.get(world?.command?.id);receipt.memory=r.memoryEvidence();receipt.governor=r.graphics.vram_governor.evidence();receipt.staging=st?{requests:st.requests,buffers:st.buffers.size,bytes:st.bytes}:null;receipt.queryGroups=world?.query?.lastExactQueryBindingEvidence??null;receipt.queryArena=world?.query?.lastMultiWaveArenaEvidence??null;receipt.queryAlpha=world?.query?.lastExactAlphaRouteEvidence??null;receipt.materialGroups=world?.fullMaterials?.materials?.lastBindGroupReceipt??null;receipt.coverageGroups=world?.coverageMaterials?.materials?.lastBindGroupReceipt??null;receipt.coverageCensus=world?.coverageMaterials?.materials?.coverageRouteCensus??null;receipt.fullMaterialCensus=world?.fullMaterials?.materials?.coverageRouteCensus??null;receipt.secondaryRouteCensus=world?.fullMaterials?.materials?.secondaryRouteCensus??null;receipt.secondaryRoutePlan=globalThis.__eeLinkedPlan?.(r.graphics.device)??null;receipt.coverageRoutePlan=globalThis.__eeLinkedCoveragePlan?.(r.graphics.device)??null;receipt.secondaryUnresolvedSlots=world?.fullMaterials?.materials?.secondaryUnresolvedSlots?[...world.fullMaterials.materials.secondaryUnresolvedSlots.entries()]:null;receipt.queryFused=world?.query?.lastSharedPassReceipt??null;receipt.queryWave=world?.query?.lastQueryWaveRouteEvidence??null;receipt.stackCertificate=world?.query?.queryStackTopologyCertificate??null;receipt.actualNative=globalThis.__eeSafetyCounts?.snapshot()??null;}
               observations.push(receipt);
-              const hard=error||receipt.deviceLost||receipt.failed||!receipt.transport.complete||receipt.gpuErrors.length||receipt.demoFailure||receipt.sceneId!==id||(!currentOwner&&!pendingOwner&&r.defaultView!==null);
+              const hard=error||receipt.deviceLost||receipt.failed||receipt.transport.missing.length||receipt.gpuErrors.length||receipt.demoFailure||receipt.sceneId!==id||(!currentOwner&&!pendingOwner&&r.defaultView!==null);
               if(hard)return {ok:false,reason:"real source/product failure",observations};
               const actualAdvance=receipt.afterView-beforeView;
-              const actualCurrent=currentOwner&&actualAdvance===1&&products&&audit?.frameIndex===receipt.afterView&&stamp?.event===event&&stamp.viewFrame===receipt.afterView&&
+              const actualCurrent=receipt.transport.complete&&currentOwner&&actualAdvance===1&&products&&audit?.frameIndex===receipt.afterView&&stamp?.event===event&&stamp.viewFrame===receipt.afterView&&
                 resolve?.commandId!==null&&resolve?.commandId!==undefined&&resolve.globalFrame===beforeGlobal&&surface.currentFrameIndex===beforeGlobal&&r.frame_count===beforeGlobal+1;
               const tapCurrent=!requireTap||!!tr&&tr.ownerFrame===receipt.afterView-1&&tr.width===products?.width&&tr.height===products?.height;
               if(actualCurrent&&tapCurrent)return {ok:true,stamp,observations};
               if(actualAdvance>1)return {ok:false,reason:"multiple actual View samples in one step",observations};
               // A completed View under ready production settings must not
               // be silently discarded just to find a later good image.
-              const admission=receipt.bootstrap||receipt.queued>0||receipt.active>0;
+              const admission=receipt.transport.pending.length>0||receipt.bootstrap||receipt.queued>0||receipt.active>0;
               if(actualAdvance===1&&!admission)return {ok:false,reason:"ready actual View missing current NativeSurface or physical tap",observations};
               if(performance.now()-started>=deadlineMs)return {ok:false,reason:"actual View product admission timed out",observations};
               await new Promise(res=>setTimeout(res,receipt.active||receipt.queued?100:30));

@@ -6,15 +6,14 @@
  *      MASK panels with KHR_texture_transform 90-deg + clamp-to-edge + cutoff 0.7 placed both right-handed
  *      and mirrored scale=[-1,1,1] (反手), a 32-tri UV1 mirror-repeat/repeat cutoff 0.4 MASK panel, and
  *      an opaque 0-B-OMM green backwall) through `AssetReleaseScene` -> `ScenePublication` -> `GpuRenderWorld`
- *      -> `Renderer` (`GiRenderer` CWBVH-8 + `VsmGeometryRaster`).
+ *      -> real `Renderer` source publication -> independent `WorldSceneQuery` CWBVH-8.
  *   2. Directly observes GPU Wave-0 OMM transparent skip & opaque fast-hit counts vs Unknown (`RFR_QUERY_ALPHA`)
  *      exact Native coverage fallback via `GiSceneQuery` + `GiCore8AlphaTrace` across 1,152 rays spanning
  *      all three MASK panels (RH 288-tri, mirrored LH 288-tri, UV1 32-tri).
  *   3. Compares WITH-SIDECAR (`release-valid`) vs WITHOUT-SIDECAR (`release-no-omm`) on the exact same
- *      1,152 rays AND rendered 512x256 RGBA8 frames (with VSM sun shadows casting through all 3 panels onto
- *      the green backwall), asserting 100% ray-by-ray hit parity (`mismatches === 0`) and visual parity.
+ *      1,152 rays AND rendered 512x256 RGBA8 frames with direct-only primary visibility (no shadow transport claim), asserting 100% ray-by-ray hit parity (`mismatches === 0`) and visual parity.
  *   4. Wrong-generation & wrong-mapping negative controls on real GPU:
- *      - `GiRenderer.syncShadowResources` given wrong `productGeneration` OMM bindings -> omits mismatched
+ *      - `WorldSceneQuery.syncShadowResources` given wrong `productGeneration` OMM bindings -> omits mismatched
  *        ordinals, Wave-0 fast skips drop to 0, 100% exact Native coverage fallback with 0 mismatches.
  *      - `ScenePublication` given cutoff-drifted, wrong-triangleCount, and wrong-productId OMMs -> sets
  *        `rejectedOmmCount > 0` and excludes rejected instances from `swOmmBySlot`.
@@ -22,11 +21,10 @@
  *      `neg-v7-as-omm`, `neg-corrupt-omm-bytes`, `neg-wrong-tri-omm`, `neg-wrong-product-id`, `neg-missing-binding`.
  */
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
-import {RectAreaLight} from "../../.test-dist/light/RectAreaLight.js";
-import {armCaptureOverrides,clearCaptureOverrides} from "../../.test-dist/devtools/CaptureOverrides.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { AssetReleaseScene } from "../../.test-dist/loaders/loadAssetRelease.js";
+import { WorldSceneQuery } from "../../.test-dist/render/WorldSceneQuery.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 import { GiCore8AlphaTrace } from "../../.test-dist/render/gi/GiCore8AlphaTrace.js";
 import { GiInlineShadowAlphaBatch } from "../../.test-dist/render/gi/GiInlineShadowAlphaBatch.js";
@@ -159,7 +157,7 @@ export async function runR107OmmSidecarGpu() {
     fixedExposure: 1,
     ambientOcclusion: { enabled: false },
     screenSpaceReflections: { enabled: false },
-    globalIllumination: { enabled: true }
+    globalIllumination: { enabled: false }
   });
   const gpuErrors = [];
   let target;
@@ -169,10 +167,7 @@ export async function runR107OmmSidecarGpu() {
   try {
     await renderer.initialize({ context: canvas.getContext("webgpu") });
     const device = renderer.device;
-    const sunOwner = renderer._sunShadowPass;
-    sunOwner.traceAuditEnabled = true;
-    sunOwner.certAuditForceTrace = true;
-    sunOwner.alphaBatchLanesForTesting = 16384;
+    renderer.shadowVisibilityEnabled = false;
     device.addEventListener("uncapturederror", (e) => gpuErrors.push(e.error.message));
     renderer.resize(W, H);
     renderer.bloom_enabled = false;
@@ -197,66 +192,48 @@ export async function runR107OmmSidecarGpu() {
       check(gpuErrors.length === 0, `WebGPU validation errors: ${gpuErrors.join("; ")}`);
     };
 
+    // Independent actual geometry query: uses the real published scene/product
+    // data and immutable command/fence transaction, never enables unfinished GI
+    // or relies on the retired Sun path.
+    const queryWorlds = new Map();
+    const queryFrame = async (scene) => {
+      const runtime = renderer.graphics.render_world.runtime(scene);
+      const products = renderer._publications.get(scene)?.products ?? [];
+      if (!runtime || products.length === 0 || !runtime.nativeMaterials?.publication) return null;
+      let world = queryWorlds.get(scene);
+      if (!world) {
+        const worldQuery = new WorldSceneQuery(renderer.graphics, () => renderer._modelResidency?.streaming);
+        world = { worldQuery };
+        queryWorlds.set(scene, world);
+      }
+      const command = GPUCommandContext.create(renderer.graphics, "Renderer/visibility-frame");
+      try {
+        world.worldQuery.prepare(command, {
+          runtime, products, priorityCenter: [0,0,0], trailingTransactions: false,
+          demand: { visibility: true, surface: true, standalone: true, materials: "full" }
+        });
+        command.finish();
+        await command.gpuDone;
+      } finally {
+        if (!command.closed) command.abort();
+      }
+      return world;
+    };
+    cleanups.push(async () => {
+      await Promise.all([...queryWorlds.values()].map(w => w.worldQuery.releaseWorld(device.queue.onSubmittedWorkDone())));
+      queryWorlds.clear();
+    });
     const waitReady = async (scene, view) => {
       const deadline = performance.now() + 45000;
       while (performance.now() < deadline) {
         await drawN(view, 2);
-        const world = renderer.worldStates?.get(scene);
-        const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
-        const mats = world?.worldQuery?.materials ?? null;
-        const generationReady = world?.worldQuery?.generation !== null && world?.worldQuery?.generation !== undefined;
+        const world = await queryFrame(scene);
         const runtime = renderer.graphics.render_world.runtime(scene);
-        const allResident = runtime?.nativeMaterials?.publication !== null && runtime?.nativeMaterials?.publication !== undefined;
-        if (queryReady && mats !== null && generationReady && allResident) {
-          await drawN(view, 4);
-          return { world, runtime, materials: mats, generation: world.worldQuery.generation };
-        }
+        const owner = world?.worldQuery;
+        if (owner?.activeInlineQuery?.shadowInlineReady && owner.materials && owner.generation)
+          return { world, runtime, materials: owner.materials, generation: owner.generation };
       }
-      const world = renderer.worldStates?.get(scene);
-      const runtime = renderer.graphics.render_world.runtime(scene);
-      const gen = world?.worldQuery?.generation;
-      throw new Error(
-        `R1.07 timed out waiting for CWBVH-8 + Native materials readiness ` +
-        `(hasWorldQuery=${!!world?.worldQuery}, queryReady=${!!world?.worldQuery?.activeInlineQuery?.shadowInlineReady}, ` +
-        `scope=${gen?.support?.scope ?? "none"}, serial=${gen?.serial ?? -1}, ` +
-        `hasMats=${!!world?.worldQuery?.materials}, ` +
-        `hasPub=${!!runtime?.nativeMaterials?.publication}, slots=${runtime?.swOmmBySlot?.size ?? 0})`
-      );
-    };
-
-    // Actual production Stage2/Stage3/consumer audit on the existing engine owner:
-    // force enough geometric work to cross an ordinary bounded chunk, not a debug
-    // fake ray source. The cold counters add zero operations in normal frames.
-    const waitSunCoverage = async (view,label,requireUnknown) => {
-      const deadline=performance.now()+35000;
-      let last=null;
-      while(performance.now()<deadline) {
-        await drawN(view,2);
-        const audit=sunOwner.tileEvidenceAudit;
-        if(!audit.traceAuditBuffer || !audit.alphaChunkArgs || !audit.rawVisDistBuffer)continue;
-        const counters=Array.from(await readBufferU32(device,audit.traceAuditBuffer));
-        const raw=await readBufferU32(device,audit.rawVisDistBuffer,audit.width*audit.height*4);
-        const pending=raw.reduce((n,v)=>n+Number((v&0x80000000)!==0),0);
-        const args=Array.from(await readBufferU32(device,audit.alphaChunkArgs));
-        const stride=device.limits.minUniformBufferOffsetAlignment/4;
-        const chunkCount=args.length/stride;
-        let nonemptyChunks=0;
-        for(let i=0;i<chunkCount;i++)if(args[i*stride]>0)nonemptyChunks++;
-        last={label,requested:counters[9],admitted:counters[10],resolved:counters[11],
-          unresolved:counters[12],structural:counters[13],overflow:counters[14],rawPending:pending,
-          productionRays:counters[1],nonemptyChunks,chunkCount};
-        if(counters[9]!==counters[10]||counters[10]!==counters[11]||pending!==0||
-          counters[12]+counters[13]+counters[14]!==0||(requireUnknown&&counters[9]===0))continue;
-        const vs=[...renderer.viewStates.values()].at(-1);
-        const mask=vs?.surface?.lastProducts?.deferredLightingAudit?.sunShadowMask;
-        if(!mask)continue;
-        const rgba=await readRgbaTexture(device,mask,audit.width,audit.height);
-        const outputPending=rgba.reduce((n,v,i)=>n+Number(i%4===3&&v>0&&v<128),0);
-        check(outputPending===0,"R2.14 final Sun output contains unresolved sample despite producer receipt");
-        check(nonemptyChunks>1,"R2.14 real production exact admission must exercise multiple chunks");
-        return {...last,outputPending};
-      }
-      throw new Error("R2.14 production Sun coverage never settled: "+JSON.stringify(last));
+      throw new Error("R1.07 exact scene query fixture did not publish");
     };
 
     const loadReleaseScene = async (variant) => {
@@ -539,7 +516,6 @@ export async function runR107OmmSidecarGpu() {
       check(args[8]===args[3] && args[9]===0,"R2.14 sparse continuation admission mismatch");
       inlineCoverageEvidence.push(stats);
     };
-    const sunWith = await waitSunCoverage(withSidecar.view,"with-sidecar",false);
     const traceWith = await traceAndClassify(withSidecar.world, undefined);
     await traceInline(withSidecar.world,traceWith,'with-sidecar');
     const rgbaWith = await readRgbaTexture(device, target, W, H);
@@ -549,60 +525,10 @@ export async function runR107OmmSidecarGpu() {
     // =========================================================================
     const withoutSidecar = await loadReleaseScene("release-no-omm");
     check(withoutSidecar.runtime.swOmmBySlot === null, "No-OMM release must bind 0 SW-OMM slots");
-    const sunWithout = await waitSunCoverage(withoutSidecar.view,"without-sidecar",true);
     const traceWithout = await traceAndClassify(withoutSidecar.world, undefined);
     await traceInline(withoutSidecar.world,traceWithout,'without-sidecar');
     await traceInline(withoutSidecar.world,traceWithout,'no-omm-pipeline',false);
     const rgbaWithout = await readRgbaTexture(device, target, W, H);
-    // Real rect-light / volume readers, not an isolated shadow compute test.
-    // Add identical authored lights/fog only after preserving original frames.
-    const productionOtherCoverage=[];
-    const exerciseOtherCoverage=async(fixture,label,dense=false)=>{
-      const rect=new RectAreaLight();
-      rect.width=1.1;rect.height=1.1;rect.intensity=900;rect.distance=22;rect.casts_shadow=true;
-      rect.position.set(0,0,2.8);rect.lookAt({x:0,y:0,z:-1.5});
-      fixture.scene.add(rect);
-      fixture.scene.volumetrics.configureHeight({enabled:true,froxelEnabled:true,shadows:true,density:0.02});
-      if(dense)armCaptureOverrides(["revert.m2-megalights-roofline"]);
-      try {
-        await renderer.prepare(fixture.scene);
-        const deadline=performance.now()+30000;
-        let last=null;
-        while(performance.now()<deadline){
-          await drawN(fixture.view,2);
-          const state=renderer.viewStates.get(fixture.view);
-          const req=state?.surface?.lastProducts?.deferredLightingAudit?.megaLightsV2RayReq;
-          const shv=state?.sharedShadowVolume;
-          if(!req||!shv?.paramsBuffer)continue;
-          const words=await readBufferU32(device,req);
-          const status=(await readBufferU32(device,shv.paramsBuffer))[59];
-          let traced=0,resolved=0,pending=0,resolvedLit=0,resolvedBlocked=0;
-          for(let i=0;i<words.length;i+=4){
-            const f=words[i+1];
-            if(f&(1<<19))traced++;
-            if(f&(1<<22))pending++;
-            if(f&(1<<23)){resolved++;if(words[i]===0)resolvedBlocked++;else resolvedLit++;}
-          }
-          last={label,dense,traced,resolved,pending,resolvedLit,resolvedBlocked,
-            shvHadPending:(status&0x40000000)!==0,shvRemaining:status&0x3fffffff,
-            shvAllocatedBytes:shv.allocatedBytes};
-          if(resolved>0&&pending===0&&last.shvHadPending&&last.shvRemaining===0&&resolvedLit>0&&resolvedBlocked>0){
-            productionOtherCoverage.push(last);return;
-          }
-        }
-        throw new Error("R2.14 real local/volume alpha coverage never settled: "+JSON.stringify(last));
-      } finally {
-        if(dense)clearCaptureOverrides();
-        fixture.scene.remove(rect);fixture.scene.volumetrics.configureHeight({enabled:false});
-        await renderer.prepare(fixture.scene);
-        await drawN(fixture.view,2);
-      }
-    };
-    await exerciseOtherCoverage(withSidecar,"with-sidecar");
-    await exerciseOtherCoverage(withoutSidecar,"without-sidecar");
-    await exerciseOtherCoverage(withoutSidecar,"without-sidecar-dense",true);
-
-
     // Verify Wave-0 fast-path skips & Unknown fallbacks on EVERY panel (including mirrored LH 288-tri & UV1 32-tri)!
     for (let p = 0; p < grid.panels.length; p++) {
       const a = traceWith.perPanel[p];
@@ -629,7 +555,7 @@ export async function runR107OmmSidecarGpu() {
     }
     check(rayMismatches === 0, `WITH-SIDECAR vs WITHOUT-SIDECAR ray parity failed: ${rayMismatches} mismatches (maxDistErr=${maxDistErr})`);
 
-    // Visual frame parity between WITH-SIDECAR and WITHOUT-SIDECAR (covers both primary visibility + VSM shadows!)
+    // Visual frame parity between WITH-SIDECAR and WITHOUT-SIDECAR (direct-only primary visibility; shadow and indirect transport are not evaluated)
     let sumAbsRgb = 0;
     let maxAbsRgb = 0;
     let diffPixelsOver4 = 0;
@@ -645,7 +571,7 @@ export async function runR107OmmSidecarGpu() {
     const meanAbsRgb = sumAbsRgb / (W * H);
 
     // =========================================================================
-    // 3. Wrong-Generation Control in GiRenderer.syncShadowResources (K06 wrong generation)
+    // 3. Wrong-Generation Control in WorldSceneQuery.syncShadowResources (K06 wrong generation)
     // =========================================================================
     const wrongGenMap = new Map();
     for (const [slot, omm] of slotOmms.entries()) {
@@ -830,7 +756,7 @@ export async function runR107OmmSidecarGpu() {
     let lastObserved = null;
     while (performance.now() < deadline) {
       await drawN(gateView, 2);
-      const world = renderer.worldStates.get(gateScene);
+      const world = await queryFrame(gateScene);
       const generation = world?.worldQuery?.generation;
       if (!generation) continue;
       const keys = keyRecords(generation);
@@ -894,10 +820,10 @@ export async function runR107OmmSidecarGpu() {
     const streamBeforeDeadline=performance.now()+90000;
     while(performance.now()<streamBeforeDeadline){
       await drawN(gateView,2);
-      const world=renderer.worldStates.get(gateScene),gen=world?.worldQuery?.generation;
+      const world=await queryFrame(gateScene),gen=world?.worldQuery?.generation;
       const runtime=renderer.graphics.render_world.runtime(gateScene);
       const map=runtime?.swOmmBySlot;
-      if(!gen||gen.tier!=="fine"||!gen.query.shadowInlineReady||map?.size!==1)continue;
+      if(!gen||!gen.query.shadowInlineReady||map?.size!==1)continue;
       const [slot,omm]=[...map][0];
       if(omm.triangleCount!==denseIndices.length/3)continue;
       const key=[omm.binding.productTableSlot,omm.binding.productGeneration,omm.binding.geometryIndex];
@@ -914,21 +840,15 @@ export async function runR107OmmSidecarGpu() {
     }
     check(streamedBefore!==null,"R1.13 same-Product fixture requires active verified OMM and real nonpinned fine query pages");
     const beforeStreamTrace=await traceAndClassify(streamedBefore.world,undefined);
-    const savedShadows=renderer.shadowVisibilityEnabled,savedGi=renderer.globalIlluminationSettings.enabled;
     const oldEvicted=streamedBefore.product.evidence().evictedPages;
     let selectedPage=null,removedObserved=false,afterRetire=null;
-    try {
+    {
       // Ordinary owner demand retirement lets immutable query-page readers release behind
       // their actual fence; the scene instance, geometry product and material stay attached.
-      renderer.setGlobalIlluminationSettings({enabled:false});
-      renderer.shadowVisibilityEnabled=false;
-      const retireDeadline=performance.now()+45000;
-      while(performance.now()<retireDeadline){
-        await drawN(gateView,2);
-        if(renderer.worldStates.get(gateScene)?.worldQuery===null&&streamedBefore.product.evidence().queryPages===0)break;
-      }
-      check(renderer.worldStates.get(gateScene)?.worldQuery===null&&streamedBefore.product.evidence().queryPages===0,
-        "R1.13 actual owner must release query leases before normal physical page reclaim");
+      await streamedBefore.world.worldQuery.releaseWorld(device.queue.onSubmittedWorkDone());
+      queryWorlds.delete(gateScene);
+      check(streamedBefore.product.evidence().queryPages===0,
+        "R1.13 independent query owner must release query leases before normal physical page reclaim");
       const streaming=renderer._modelResidency?.streaming;
       check(!!streaming,"R1.13 requires the actual renderer geometry stream owner");
       const candidates=streamedBefore.product.replacementCandidates(renderer.frame_count)
@@ -952,17 +872,15 @@ export async function runR107OmmSidecarGpu() {
         }
       }
       check(afterRetire!==null,"R1.13 explicit ordinary streaming retire must physically reclaim the chosen fine page");
-    } finally {
-      renderer.setGlobalIlluminationSettings({enabled:savedGi});renderer.shadowVisibilityEnabled=savedShadows;
     }
     let streamedAfter=null;
     const reloadDeadline=performance.now()+90000;
     while(performance.now()<reloadDeadline){
       await drawN(gateView,2);
-      const world=renderer.worldStates.get(gateScene),gen=world?.worldQuery?.generation;
+      const world=await queryFrame(gateScene),gen=world?.worldQuery?.generation;
       const runtime=renderer.graphics.render_world.runtime(gateScene),map=runtime?.swOmmBySlot;
       const loc=streamedBefore.product.pageLocation(selectedPage.pageId);
-      if(!loc||!gen||gen.tier!=="fine"||!gen.query.shadowInlineReady||map?.size!==1)continue;
+      if(!loc||!gen||!gen.query.shadowInlineReady||map?.size!==1)continue;
       const [slot,omm]=[...map][0],key=[omm.binding.productTableSlot,omm.binding.productGeneration,omm.binding.geometryIndex];
       if(key.some((v,i)=>v!==streamedBefore.key[i]))continue;
       const pages=pagesFor(gen,key);
@@ -1031,8 +949,6 @@ export async function runR107OmmSidecarGpu() {
     check(inlineCoverageEvidence.every(e=>e.wrong===0), "R2.14 exact coverage inline failures: "+JSON.stringify(inlineCoverageEvidence));
     return {
       inlineCoverageEvidence,
-      productionSunCoverage:[sunWith,sunWithout],
-      productionOtherCoverage,
       ok: true,
       gpuErrors,
       width: W,

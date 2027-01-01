@@ -457,8 +457,8 @@ function snapshot() {
       authoredHdr: false,
       ssr: renderer?.screenSpaceReflectionsSettings ?? null,
       globalIllumination: renderer?.globalIlluminationSettings ?? null,
-      globalIlluminationEvidence: renderer?.globalIlluminationEvidence() ?? null,
-      stages: renderer?.mainFrameGraphEvidence()?.program.stages ?? [],
+      transport: renderer?.transportAvailability() ?? null,
+      stages: renderer?.mainFrameGraphEvidence()?.dump ?? null,
       camera: {
         position: [camera.position.x, camera.position.y, camera.position.z],
         near: camera.near,
@@ -1653,11 +1653,9 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
     if (streetMode === "off" || scale <= 0) clearBistroLocalLights();
     else populateBistroLocalLights(scale);
   };
-  const setSssr = (enabled: boolean, maxRoughness = 0.35, roughnessFadeEnd = 0.4) => {
+  const setSssr = (enabled: boolean) => {
     renderer?.setScreenSpaceReflectionsSettings({
-      enabled,
-      maxRoughness,
-      roughnessFadeEnd
+      enabled
     });
   };
   const setDefaultExposureIfNotOverridden = (keyValue: number, speedUp: number, speedDown: number) => {
@@ -1739,7 +1737,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.82);
-    setSssr(false, 0.35, 0.4);
+    setSssr(false);
     setDefaultExposureIfNotOverridden(0.3, 6.3, 7.1);
     setStreet(0);
     applyPost("default", {
@@ -1823,7 +1821,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.54);
-    setSssr(false, 0.35, 0.4);
+    setSssr(false);
     setDefaultExposureIfNotOverridden(0.25, 5.5, 6.5);
     setStreet(1.72);
     applyPost("default", {
@@ -1916,7 +1914,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(1.06);
-    setSssr(true, 0.35, 0.4);
+    setSssr(true);
     setDefaultExposureIfNotOverridden(0.28, 6.0, 7.0);
     setStreet(0);
     applyPost("default", {
@@ -2008,7 +2006,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.46);
-    setSssr(true, 0.35, 0.4);
+    setSssr(true);
     setDefaultExposureIfNotOverridden(0.25, 5.5, 6.5);
     setStreet(1.85);
     applyPost("default", {
@@ -2098,7 +2096,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.88);
-    setSssr(false, 0.35, 0.4);
+    setSssr(false);
     setDefaultExposureIfNotOverridden(0.29, 6.3, 7.1);
     setStreet(0);
     applyPost("default", {
@@ -2188,7 +2186,7 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       }
     });
     scene.physical_environment.setSkyIblScale(0.58);
-    setSssr(false, 0.35, 0.4);
+    setSssr(false);
     setDefaultExposureIfNotOverridden(0.26, 5.5, 6.5);
     setStreet(1.72);
     applyPost("default", {

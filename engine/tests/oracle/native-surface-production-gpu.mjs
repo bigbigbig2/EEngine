@@ -196,7 +196,7 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
         renderer.setResolutionScale(scale);
         await tick();
         const program = renderer._lastFrameGraph.program;
-        check(program.stages.includes("vsm") === physicalSun, "VSM stage has no Physical Sun consumer");
+        check(program.active.some(name => /^VSM\//.test(name)) === physicalSun, "VSM stage has no Physical Sun consumer");
         check(program.products.includes("shadow-sampling") === physicalSun, "Shadow product demand mismatch");
         check(program.stages.includes("native-taa"), "Temporal domain mismatch");
         domains.push({ scale, stages: program.stages });
@@ -245,11 +245,11 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
       readback = null;
       material.is_unlit = true;
       await tick();
-      check(!renderer._lastFrameGraph.program.stages.includes("vsm"), "All-unlit retained VSM work");
+      check(!renderer._lastFrameGraph.compiled.dump().passes.some(p => !p.culled && /^VSM\//.test(p.name)), "All-unlit retained VSM work");
       material.is_unlit = false;
       await tick();
       check(
-        renderer._lastFrameGraph.program.stages.includes("vsm") === physicalSun,
+        renderer._lastFrameGraph.compiled.dump().passes.some(p => !p.culled && /^VSM\//.test(p.name)) === physicalSun,
         "Lit return lost VSM demand"
       );
       check(errors.length === 0, `Feature demand validation errors: ${errors}`);
@@ -1409,9 +1409,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.setResolutionScale(scale);
       await tick();
       const dump = renderer._lastFrameGraph.compiled.dump();
-      const stages = renderer._lastFrameGraph.program.stages;
-      check(stages.includes("vsm") === shadow, "Feature graph ignored VSM demand");
-      check(stages.includes("contact-ao") === ao, "Feature graph ignored AO demand");
+      const active = dump.passes.filter(p => !p.culled).map(p => p.name);
+      check(active.some(name => /^VSM\//.test(name)) === shadow, "Feature graph ignored VSM demand");
+      check(active.some(name => /^XeGTAO\//.test(name)) === ao, "Feature graph ignored AO demand");
       check(dump.passes.some((p) => /Bloom\//.test(p.name)) === bloom, "Feature graph ignored Bloom demand");
       check(
         renderer._defaultViewState.temporalPolicy === (scale === 1 ? "native" : "upscale"),
@@ -1435,7 +1435,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       renderer.render_debug_view = debugView;
       await tick();
       check(
-        renderer._lastFrameGraph.program.stages.includes("temporal-classification") === expectsClassifier,
+        renderer._lastFrameGraph.compiled.dump().passes.some(p => !p.culled && /Temporal.*classif/i.test(p.name)) === expectsClassifier,
         "Identity debug added an unused classifier or lost validity"
       );
     }
@@ -1572,7 +1572,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     check(
       JSON.stringify(dump).includes("NativeSurface/GBuffer") ||
         JSON.stringify(dump).includes("NativeSurface/native opaque"),
-      "Production FrameProgram did not use NativeSurface"
+      "Production frame graph did not use NativeSurface"
     );
     check(
       !JSON.stringify(dump).match(

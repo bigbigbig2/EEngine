@@ -20,15 +20,13 @@ import { validateTermBatch } from "./signal-identity.mjs";
 
 const W709 = [0.2126, 0.7152, 0.0722];
 export const CLOSURE_TERMS = Object.freeze(["term_emit", "term_sun", "term_local", "term_diff_ind", "term_spec_ind"]);
-export const LOCAL_SUB_TERMS = Object.freeze(["term_local_diff", "term_local_spec", "term_ambient_fill"]);
+export const LOCAL_SUB_TERMS = Object.freeze(["term_local_diff", "term_local_spec"]);
 export const MULTI_DOMAIN_TERMS = Object.freeze(["term_media", "term_transmission"]);
 export const USGRF_SUB_TERMS = Object.freeze([
   "term_sun_diff",
   "term_sun_spec",
   "term_env_diff",
-  "term_gi_diff",
   "term_env_spec",
-  "term_gi_spec"
 ]);
 
 /** C3 paths -> engine carrier. form: rgb | luminance | none. */
@@ -37,15 +35,17 @@ export const CONTRIBUTION_TABLE = Object.freeze([
   { path: "sun direct (diffuse + specular + coat + subsurface)", carrier: "term_sun", form: "rgb", owner: null },
   { path: "sun direct diffuse lobe", carrier: "term_sun_diff", form: "rgb", owner: null, note: "Card E RGB direct writer (diffuse + subsurface); term_sun_diff + term_sun_spec == term_sun" },
   { path: "sun direct specular lobe", carrier: "term_sun_spec", form: "rgb", owner: null, note: "Card E RGB direct writer (base GGX + coat); term_sun_diff + term_sun_spec == term_sun" },
-  { path: "local direct (incl. folded rect-light ambient fill)", carrier: "term_local", form: "rgb", owner: null, note: "sub-decomposed in RGB by term_local_diff + term_local_spec == term_local and term_ambient_fill" },
-  { path: "local direct diffuse lobe", carrier: "term_local_diff", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B (includes ambient-fill diffuse)" },
-  { path: "local direct specular lobe", carrier: "term_local_spec", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B (includes ambient-fill specular)" },
-  { path: "ambient fill", carrier: "term_ambient_fill", form: "rgb", owner: null, note: "real RGB writer for authored rect-light ambient fill (subset of term_local_diff + term_local_spec)" },
-  { path: "indirect diffuse (sky + bounce, incl. translucency back-lighting)", carrier: "term_diff_ind", form: "rgb", owner: null },
-  { path: "indirect diffuse: environment direct vs multi-bounce", carrier: "term_env_diff+term_gi_diff", form: "rgb", owner: null, note: "Card E USGRF Pillar 2 RGB split (0-frame SkyCloudField EnvDirect vs finite-distance MultiBounce); term_env_diff + term_gi_diff == term_diff_ind" },
-  { path: "indirect specular (reflections / GI specular / sky IBL, base + coat)", carrier: "term_spec_ind", form: "rgb", owner: null },
-  { path: "indirect specular: environment direct vs multi-bounce", carrier: "term_env_spec+term_gi_spec", form: "rgb", owner: null, note: "Card E + Card H/M7 RGB split across GI/rough specular, IBL, and smooth HybridReflections (sky escapes routed via sky_frac into term_env_spec, scene hits into term_gi_spec; term_env_spec + term_gi_spec == term_spec_ind)" },
-  { path: "transmission direct / indirect", carrier: "term_transmission", form: "rgb", owner: null, note: "Card I/M6 capture-only RGB writer across OIT, SeparateTranslucency, and SolidGlassRefraction (linear Rec.709, pre-exposure removed)" },
+  { path: "local direct", carrier: "term_local", form: "rgb", owner: null, note: "sub-decomposed in RGB by term_local_diff + term_local_spec == term_local" },
+  { path: "local direct diffuse lobe", carrier: "term_local_diff", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B" },
+  { path: "local direct specular lobe", carrier: "term_local_spec", form: "rgb", owner: null, note: "real RGB writer across Direct + ReSTIR Mode A/B" },
+  { path: "environment diffuse response (no scene transport)", carrier: "term_diff_ind", form: "rgb", owner: null },
+  { path: "environment diffuse", carrier: "term_env_diff", form: "rgb", owner: null },
+  { path: "indirect multi-bounce diffuse", carrier: null, form: "none", owner: "transport", gap: "production unavailable" },
+  { path: "environment specular response (no scene transport)", carrier: "term_spec_ind", form: "rgb", owner: null },
+  { path: "environment specular", carrier: "term_env_spec", form: "rgb", owner: null },
+  { path: "scene reflection transport", carrier: null, form: "none", owner: "transport", gap: "production unavailable" },
+  { path: "ordinary transparent contribution", carrier: "term_transmission", form: "rgb", owner: null, note: "RGB writer across ordinary OIT and SeparateTranslucency (linear Rec.709, pre-exposure removed)" },
+  { path: "physical refractive transmission", carrier: null, form: "none", owner: "transport", gap: "production unavailable" },
   { path: "participating media", carrier: "term_media", form: "rgb", owner: null, note: "Card I/M6 capture-only RGB writer in EnvironmentResolvePass covering Froxel/height fog, aerial perspective, and clouds (linear Rec.709, pre-exposure removed)" }
 ]);
 

@@ -24,10 +24,7 @@ const FLOAT_PLANES = [
   "term_diff_ind",
   "term_spec_ind",
   "term_emit",
-  "indirect_diffuse",
-  "indirect_specular",
   "emissive",
-  "sssr_raw"
 ];
 const HALF_PLANES = ["geo_normal", "roughness_metallic", "local_direct", "albedo", "ao"];
 
@@ -111,8 +108,8 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
   const sunDirect = hasTerms ? take("term_sun", [0, 1, 2]) : null;
   const localDirect = hasTerms ? take("term_local", [0, 1, 2]) : take("local_direct", [0, 1, 2]);
   const localDiffuse = hasTerms ? take("term_local_diff", [0, 1, 2]) : null;
-  const indirectDiffuse = hasTerms ? take("term_diff_ind", [0, 1, 2]) : take("indirect_diffuse", [0, 1, 2]);
-  const indirectSpecular = hasTerms ? take("term_spec_ind", [0, 1, 2]) : take("indirect_specular", [0, 1, 2]);
+  const indirectDiffuse = hasTerms ? take("term_diff_ind", [0, 1, 2]) : null;
+  const indirectSpecular = hasTerms ? take("term_spec_ind", [0, 1, 2]) : null;
   const emissive = (hasTerms ? take("term_emit", [0, 1, 2]) : null) ?? take("emissive", [0, 1, 2]);
   const rm = take("roughness_metallic", [0, 1]);
   const albedo = take("albedo", [0, 1, 2]);
@@ -175,7 +172,7 @@ export async function runPhysicalStage(session, caseDef, pose, result, outDir) {
     truth: comps,
     findings,
     masks: { blockiness: blockMask, "dark-hole": dark.maps.hole, "bright-leak": energy.maps.over },
-    extras: { sssr: take("sssr_raw", [0, 1, 2]), ao: take("ao", [0]), contactAo: comps.contactAo }
+    extras: { sssr: null, ao: take("ao", [0]), contactAo: comps.contactAo }
   });
   const ownersBySeed = {};
   const seedOf = { blockiness: "S2", "dark-hole": "S4", "bright-leak": "S3" };

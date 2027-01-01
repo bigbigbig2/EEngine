@@ -167,7 +167,7 @@ runExampleApp({
               temporal: owner.fsr3_enabled,
               bloom: owner.bloom_enabled,
               resolution: owner.resolutionEvidence(),
-              stages: owner.mainFrameGraphEvidence()?.program.stages ?? []
+              stages: owner.mainFrameGraphEvidence()?.dump ?? null
             }
           : null,
         teardown

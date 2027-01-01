@@ -82,16 +82,6 @@ test("one effect field changes only its owner and invalid input changes nothing"
   assert.equal(writes.length, 1);
 });
 
-test("GI profile writes only the GI owner; restore uses the authored preset", () => {
-  const { bindings, actions, renderer, writes } = fixture();
-  bindings.get("GI/档位").write("quality");
-  assert.deepEqual(writes, [["gi", { profile: "quality" }]]);
-  assert.equal(renderer.globalIlluminationSettings.profile, "quality");
-  assert.throws(() => bindings.get("GI/档位").write("ultra"), /profile/i);
-  actions.get("GI/恢复本示例模块预设")();
-  assert.deepEqual(renderer.globalIlluminationSettings, GLOBAL_ILLUMINATION_DEFAULTS);
-});
-
 test("navigation and observation have stable separate homes", () => {
   assert.equal(PANEL_DIRECTORIES.length, 8);
   assert.equal(controlLocation("camera", "Scene").directory, "相机");

@@ -638,7 +638,7 @@ export async function runCardGSurfaceClosureVtGpu() {
     enableVsm: false,
     enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: true },
+    screenSpaceReflections: { enabled: false },
     globalIllumination: { enabled: false },
     autoExposure: false,
     fixedExposure: 1,

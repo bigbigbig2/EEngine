@@ -46,7 +46,7 @@ async function waitSettled(page, { settle = 8, requireTerms = false, timeoutMs =
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
       const transport = r.transportAvailability(b.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const audit = r.inspectAuditProducts?.();
       const hasTerms = Boolean(audit?.surface?.deferredLightingAudit?.lightingTerms);
       const ready =
@@ -143,7 +143,7 @@ try {
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
       const transport = r.transportAvailability(b.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const ready =
         r.frame_count >= 8 &&
         !bootstrap &&
@@ -190,9 +190,9 @@ try {
     temporal: args.temporal,
     settleFrames: args.settle,
     readyFrame: readyStatus.frame,
-    giEvidence: readyStatus.gi,
+    transportAvailability: readyStatus.transport,
     runtime: await runtimeEvidence(session),
-    resetCapture: args.f0 ? "WARM_IN_PAGE_GI_AND_TEMPORAL_RESET_AT_LEAST_TWO_READY_FRAMES; VSM_AND_EXPOSURE_RETAINED" : "NOT_REQUESTED",
+    resetCapture: args.f0 ? "WARM_IN_PAGE_TEMPORAL_RESET_AT_LEAST_TWO_READY_FRAMES; VSM_AND_EXPOSURE_RETAINED" : "NOT_REQUESTED",
     consoleErrors: [],
     channels: {},
     ablations: {}
@@ -202,9 +202,8 @@ try {
     // Warm in-page reset; waitSettled may advance beyond two frames. Not a cold launch.
     await session.ecp("visual", "reset_temporal_and_caches", { vsm: false, exposure: false });
     await waitSettled(session.page, { settle: 2 });
-    const f0Cap = await captureFrozen(session, ["physical_composite", "gi_irradiance"]);
+    const f0Cap = await captureFrozen(session, ["physical_composite"]);
     manifest.channels.f0_composite = saveChannel(outDir, "f0_composite.f32", f0Cap.physical_composite);
-    manifest.channels.f0_gi_irradiance = saveChannel(outDir, "f0_gi_irradiance.f32", f0Cap.gi_irradiance);
   }
 
   // Settle steady-state frames with PURE production shaders.
@@ -222,12 +221,6 @@ try {
     "geo_normal",
     "roughness_metallic",
     "sun_shadow",
-    "gi_irradiance",
-    "gi_sky_vis",
-    "indirect_diffuse",
-    "indirect_specular",
-    "sssr_raw",
-    "sssr_trace",
     "local_direct"
   ]);
   for (const [k, v] of Object.entries(prodCap)) {
@@ -250,10 +243,8 @@ try {
     "term_local_spec",
     "term_diff_ind",
     "term_env_diff",
-    "term_gi_diff",
     "term_spec_ind",
     "term_env_spec",
-    "term_gi_spec",
     "term_media",
     "term_transmission"
   ];

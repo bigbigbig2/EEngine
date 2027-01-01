@@ -123,9 +123,9 @@ export async function runSeparateTranslucencyVsmGpu() {
 
     await renderer.prepare(scene);
     await drawN(view, 12);
-    const stages = renderer.mainFrameGraphEvidence().program.stages;
-    assert.ok(stages.includes("vsm"), `directional VSM must be active, stages=${stages.join(",")}`);
-    assert.ok(stages.includes("separate-translucency"), "separate translucency stage must be active");
+    const stages = renderer.mainFrameGraphEvidence().dump.passes.filter(p=>!p.culled).map(p=>p.name);
+    assert.ok(stages.some(name=>/^VSM\//.test(name)), `directional VSM must be active, stages=${stages.join(",")}`);
+    assert.ok(stages.includes("Transparency/separate translucency"), "separate translucency stage must be active");
     const bg = roiMeanRgb(await readTextureBytes(renderer.device, target, W, H), W, 112, 80, 144, 112);
 
     glassMesh.position.set(0, 0, 0);
@@ -135,7 +135,7 @@ export async function runSeparateTranslucencyVsmGpu() {
       glass[2] - bg[2] > 35,
       `Separate Translucency glass missing with VSM active: glass=${glass.map(Math.round)} bg=${bg.map(Math.round)}`
     );
-    return { ok: true, stages: stages.filter((s) => /vsm|translucen/.test(s)), bg: bg.map(Math.round), glass: glass.map(Math.round) };
+    return { ok: true, stages: stages.filter((s) => /vsm|translucen/i.test(s)), bg: bg.map(Math.round), glass: glass.map(Math.round) };
   } finally {
     target?.destroy();
     renderer.destroy();

@@ -3,7 +3,7 @@ import { globalIlluminationSettings } from "../../../engine/src/render/gi/Global
 export const SPONZA_CENTER = [-0.484151390183456, 5.211963168697533, -0.3095244287641208] as const;
 
 // Scheme S GI, performance profile (half-resolution D), on by default.
-export const SPONZA_GI = globalIlluminationSettings({ enabled: true, profile: "performance" });
+export const SPONZA_GI = globalIlluminationSettings({ enabled: true });
 
 // Display adjustment only: photographic GT7 (0.18 -> sRGB 117/255) requires 0 EV display boost.
 export const SPONZA_PRESENTATION_EV = 0;

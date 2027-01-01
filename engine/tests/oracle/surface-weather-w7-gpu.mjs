@@ -1,8 +1,7 @@
 /**
  * W7 Hard Gate Real-GPU Oracle (`surface-weather-w7`):
- * 1. Lagarde Porous Wetness + SSSR Real-Time Reflection Linkage:
+ * 1. Lagarde Porous Wetness:
  *    - Outdoor porous concrete darkens (BaseColor) and drops roughness (Roughness debug view) when wet/puddled.
- *    - Active SSSR reflection energy on wet puddles jumps drastically vs dry rough concrete (auto-routed by roughness).
  * 2. Procedural Raindrop Ripples & Far Distance Anti-Aliasing Fadeout (> 30 m):
  *    - Near outdoor puddle normals (`RenderDebugView.ShadingNormal`) animate significantly between t1 and t2.
  *    - Far outdoor ground (> 32 m) ripple normal delta drops to ~0 (no far aliasing / moire).
@@ -300,8 +299,8 @@ export async function runSurfaceWeatherW7GpuOracle() {
   const kernels = await evaluationImageKernels();
   const gpuErrors = [];
   const report = {
-    scope: "W7 hard gate: Zero-PSO Lagarde Wetness + SSSR Linkage + Rain Ripples + Slope Snow + Timestamps",
-    wetnessAndSssr: {},
+    scope: "W7 hard gate: Zero-PSO Lagarde Wetness + Rain Ripples + Slope Snow + Timestamps",
+    wetness: {},
     ripples: {},
     snowAndIsolation: {},
     timestamps1080p: {},
@@ -327,7 +326,7 @@ export async function runSurfaceWeatherW7GpuOracle() {
     autoExposure: false,
     fixedExposure: 1.0,
     ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: true, strength: 0.9, maxRoughness: 0.45 },
+    screenSpaceReflections: { enabled: false },
     globalIllumination: { enabled: false },
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
   });
@@ -375,18 +374,11 @@ export async function runSurfaceWeatherW7GpuOracle() {
   const probeFarGround = projectWorldToPixel(camera, [42.0, 0.0, 4.2], WIDTH, HEIGHT);
 
   // =========================================================================
-  // 1. DRY BASELINE vs WET + PUDDLE + SSSR LINKAGE
+  // 1. DRY BASELINE vs WET + PUDDLE
   // =========================================================================
   scene.weather.setInertiaState({ wetness: 0, puddleLevel: 0, snowAccumulation: 0 });
   renderer.render_debug_view = RenderDebugView.None;
-  renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 0.9, maxRoughness: 0.45 });
-  await pumpFrames(renderer, view, scene, 5, 1 / 60);
-  const drySssrOnFrame = await readTargetRgba8(device, targetTex);
-
   renderer.setScreenSpaceReflectionsSettings({ enabled: false });
-  await pumpFrames(renderer, view, scene, 3, 1 / 60);
-  const drySssrOffFrame = await readTargetRgba8(device, targetTex);
-
   renderer.render_debug_view = RenderDebugView.Roughness;
   // Wait for D3 async debugView PSO compilation to settle before capturing dry diagnostic baselines.
   await pumpFrames(renderer, view, scene, 2, 1 / 60);
@@ -418,14 +410,6 @@ export async function runSurfaceWeatherW7GpuOracle() {
   const wetAlbedoFrame = await readTargetRgba8(device, targetTex);
 
   renderer.render_debug_view = RenderDebugView.None;
-  renderer.setScreenSpaceReflectionsSettings({ enabled: false });
-  await pumpFrames(renderer, view, scene, 4, 1 / 60);
-  const wetSssrOffFrame = await readTargetRgba8(device, targetTex);
-
-  renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 0.9, maxRoughness: 0.45 });
-  await pumpFrames(renderer, view, scene, 6, 1 / 60);
-  const wetSssrOnFrame = await readTargetRgba8(device, targetTex);
-
   const state = getViewState(renderer, view);
   assert.ok(
     state?.precipitationOcclusion?.allocatedBytes >=
@@ -469,23 +453,11 @@ export async function runSurfaceWeatherW7GpuOracle() {
   assert.ok(indoorRoughDiff < 0.005, `Indoor floor leaked wetness roughness delta=${indoorRoughDiff}`);
   assert.ok(exemptRoughDiff < 0.005, `Exempt slab leaked wetness roughness delta=${exemptRoughDiff}`);
 
-  // 1C: SSSR real-time reflection enhancement on wet puddles vs dry rough concrete
-  const sssrDryDelta = patchDiffL1(drySssrOnFrame, drySssrOffFrame, probeOutdoorPuddle.px, probeOutdoorPuddle.py, 24).mean;
-  const sssrWetDelta = patchDiffL1(wetSssrOnFrame, wetSssrOffFrame, probeOutdoorPuddle.px, probeOutdoorPuddle.py, 24).mean;
-  const sssrWetMax = patchDiffL1(wetSssrOnFrame, wetSssrOffFrame, probeOutdoorPuddle.px, probeOutdoorPuddle.py, 24).max;
-  assert.ok(
-    sssrWetDelta > Math.max(0.015, sssrDryDelta * 3.0),
-    `Expected SSSR reflection jump on wet puddle (dryDelta=${sssrDryDelta.toFixed(4)}, wetDelta=${sssrWetDelta.toFixed(4)}, wetMax=${sssrWetMax.toFixed(4)})`
-  );
-
-  report.wetnessAndSssr = {
+  report.wetness = {
     dryOutAlbedoLuma: round4(dryOutAlb.luma),
     wetOutAlbedoLuma: round4(wetOutAlb.luma),
     dryOutRoughness: round4(dryOutRough),
     wetOutRoughness: round4(wetOutRough),
-    sssrDryDelta: round4(sssrDryDelta),
-    sssrWetDelta: round4(sssrWetDelta),
-    sssrWetMax: round4(sssrWetMax),
     indoorWetAlbedoDiff: round4(indoorWetAlbedoDiff),
     indoorRoughDiff: round4(indoorRoughDiff),
     exemptWetAlbedoDiff: round4(exemptWetAlbedoDiff),
@@ -632,7 +604,7 @@ export async function runSurfaceWeatherW7GpuOracle() {
   // 4. REAL GPUQuerySet("timestamp") @ 1920x1080 NativeSurface BUDGETS
   // =========================================================================
   renderer.render_debug_view = RenderDebugView.None;
-  renderer.setScreenSpaceReflectionsSettings({ enabled: true, strength: 0.9, maxRoughness: 0.45 });
+  renderer.setScreenSpaceReflectionsSettings({ enabled: false });
 
   const profiler = createNativeSurfaceTimestampInterceptor(device, 64);
   const measureMedian = async (label, samples = 10) => {

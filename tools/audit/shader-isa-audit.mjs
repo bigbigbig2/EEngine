@@ -134,7 +134,6 @@ async function collectCoreShaders() {
     globalIllumination: true,
     reflections: "base-coat",
     ambientOcclusion: "scalar",
-    ambientFill: true,
     clouds: false,
     hasCoat: true,
     hasTranslucency: true,

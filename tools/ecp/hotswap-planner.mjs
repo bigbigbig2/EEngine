@@ -140,19 +140,19 @@ const BOUNDARY_BY_KEY = new Map(
 const ALLOWED_STATIC_IMPORTER_EDGES = new Map([
   [
     "engine/src/shaders/native/native_surface_lighting.ts",
-    new Set(["engine/src/render/program/frameprogramlowering.ts"])
+    new Set(["engine/src/render/program/sceneframegraph.ts"])
   ],
   [
     "engine/src/shaders/opaque_deferred_lighting.ts",
     new Set([
-      "engine/src/render/program/frameprogramlowering.ts",
+      "engine/src/render/program/sceneframegraph.ts",
       "engine/src/render/surface/nativesurface.ts"
     ])
   ],
   [
     "engine/src/shaders/opaque_directional_light.ts",
     new Set([
-      "engine/src/render/program/frameprogramlowering.ts",
+      "engine/src/render/program/sceneframegraph.ts",
       "engine/src/render/surface/nativesurface.ts"
     ])
   ],

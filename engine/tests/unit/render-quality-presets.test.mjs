@@ -113,14 +113,7 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(std.exposure?.meteringCenterWeight, 0.35);
   assert.equal(std.exposure?.compensationCurve?.length, 0);
   assert.equal(std.screenSpaceReflections?.enabled, true);
-  assert.equal(std.screenSpaceReflections?.maxRoughness, 0.35);
-  assert.equal(std.screenSpaceReflections?.roughnessFadeEnd, 0.4);
-  assert.equal(std.screenSpaceReflections?.thicknessMeters, 0.025);
-  assert.equal(std.screenSpaceReflections?.temporalStability, 0.72);
   assert.equal(std.globalIllumination?.enabled, true);
-  assert.equal(std.globalIllumination?.profile, "performance");
-  assert.equal(std.globalIllumination?.shortRangeAoRadiusMeters, 0.35);
-  assert.equal(std.globalIllumination?.sssrMaxRoughness, 0.35);
   assert.equal(std.bloom, true);
   assert.equal(std.toneMapping, "engine");
   assert.equal(std.postProcess?.localExposure?.enabled, false);

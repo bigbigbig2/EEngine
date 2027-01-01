@@ -64,7 +64,7 @@ async function waitReady(page, fatalErrors, timeoutMs = 240000) {
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
       const transport = r.transportAvailability(b.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const demo = globalThis.blenderDemo?.report?.();
       const ready =
         r.frame_count >= 16 &&
@@ -280,7 +280,7 @@ const lock = await acquireGpuLock({
 const fullManifest = { timestamp: new Date().toISOString(), status: "INCOMPLETE", evidence,
   reference: "SAME_ENGINE_SETTLED_NATIVE_NOT_INDEPENDENT_PHYSICAL_TRUTH",
   diagnosticAovMaxWidth: 960, scenes: {} };
-const AOV_CORE = ["post_taa_hdr", "pre_taa_hdr", "sssr_raw", "indirect_diffuse", "sun_shadow", "velocity"];
+const AOV_CORE = ["post_taa_hdr", "pre_taa_hdr", "sun_shadow", "velocity"];
 const AOV_HDR_ONLY = ["post_taa_hdr", "pre_taa_hdr", "velocity"];
 
 try {

@@ -149,7 +149,7 @@ export async function runDistributionConsumer() {
     check(errors.length === 0, errors.join("\n"));
     // Explicitly request unfinished transport and require rejection instead of
     // a successful frame backed by a retired implementation.
-    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
+    renderer.setGlobalIlluminationSettings({ enabled: true });
     const transport = renderer.transportAvailability(scene);
     check(!transport.complete && transport.missing.length > 0, "unfinished transport is explicit");
     renderer.setGlobalIlluminationSettings({ enabled: false });

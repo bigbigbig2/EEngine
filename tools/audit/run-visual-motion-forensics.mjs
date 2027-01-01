@@ -256,15 +256,11 @@ try {
       await ecp(page, "visual", "set_ui_visible", { visible: false }).catch(() => {});
       // Wait for GI World SDF + async GiScreenProbes pipelines + initial SurfaceCache updates so
       // static_60hz & static-iso never catch cold-start GI crossfade activation mid-capture.
-      const giWaitStart = Date.now();
-      while (Date.now() - giWaitStart < 45_000) {
-        const h = await ecp(page, "session", "health", {}).catch(() => null);
-        const gi = h?.gi;
-        if (!gi || !gi.enabled || (gi.worldReady && gi.screens > 0 && gi.probesPerUpdate > 0 && gi.worldUpdates >= 32)) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
+      await page.evaluate(() => {
+        const bridge = globalThis.__EENGINE_ECP__;
+        const transport = bridge.renderer.transportAvailability(bridge.scene);
+        if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      });
       await ecp(page, "visual", "wait_settle", { frames: spec.settleFrames, waitVsmClean: true, timeoutMs: 25_000 }).catch(() => {});
 
       // 2A. Static Pass Isolation A/B at Default Hero Camera!
@@ -289,19 +285,6 @@ try {
         isoPngs[key] = p;
         await ecp(page, "perf", "set_effects", patchOn);
         await ecp(page, "visual", "wait_settle", { frames: 16, timeoutMs: 15_000 });
-        if (key === "gi_off") {
-          const giDeadline = Date.now() + 20_000;
-          while (Date.now() < giDeadline) {
-            try {
-              const h = await ecp(page, "session", "health", {});
-              if (h?.gi?.worldReady && h.gi.screens > 0 && h.gi.probesPerUpdate > 0 && h.gi.worldUpdates >= 32) {
-                break;
-              }
-            } catch {}
-            await new Promise((r) => setTimeout(r, 200));
-          }
-          await ecp(page, "visual", "wait_settle", { frames: 24, timeoutMs: 15_000 });
-        }
       }
 
       const staticRep = runPy([
@@ -379,8 +362,6 @@ try {
           const idx = String(i).padStart(3, "0");
           await page.screenshot({ path: path.join(seqDir, `frame_${idx}.png`) });
           await dumpChannels(page, seqDir, idx, [
-            ["indirect_diffuse", "gi", "<f4", (c) => [c.height, c.width, 4]],
-            ["indirect_specular", "sssr", "<f4", (c) => [c.height, c.width, 4]]
           ]);
         }
         await ecp(page, "session", "resume", {});

@@ -255,11 +255,11 @@ export async function runFogM4RendererGpu() {
     await renderer.prepare(scene);
     await draw(2);
     await capture("cloud-overlap");
-    renderer.setScreenSpaceReflectionsSettings({ enabled: true });
+    renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     renderer.fsr3_enabled = true;
     await renderer.prepare(scene);
     await draw(3);
-    await capture("fog-sssr-fsr");
+    await capture("fog-fsr");
     const state = [...renderer.viewStates.values()].find((s) => s.fog.evidence.bytes > 0);
     const originalOit = state.transparency.encode;
     const originalSep = state.transparency.encodeSeparateTranslucency;

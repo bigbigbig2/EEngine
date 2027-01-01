@@ -11,16 +11,14 @@ import {
   LocalExposurePass
 } from "../../.test-dist/render/post/LocalExposurePass.js";
 import {
-  FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
   FINAL_PIXEL_LIGHTING_RANGES_BYTES,
   planFinalPixelLightingDirectory
 } from "../../.test-dist/gpu/FinalPixelAbi.js";
 import { FrameGraph } from "../../.test-dist/framegraph/FrameGraph.js";
+import { LOCAL_VSM_LIGHT_HEADER_BYTES, LOCAL_VSM_FACE_PROJ_BYTES } from "../../.test-dist/gpu/GpuLocalVsmAbi.js";
 
 globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 globalThis.GPUBufferUsage ??= { STORAGE: 0x80, UNIFORM: 0x40, COPY_DST: 0x08 };
-const { nativeLocalLighting } = await import("../../.test-dist/shaders/native/native_local_lighting.js");
-const { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } = await import("../../.test-dist/shaders/native/native_surface.js");
 
 test("SunShadowPass (Card H2) retires BendScreenSpaceShadowsPass while keeping ContactShadowSettings defaults", () => {
   const defaults = createDefaultContactShadowSettings();
@@ -28,36 +26,24 @@ test("SunShadowPass (Card H2) retires BendScreenSpaceShadowsPass while keeping C
   assert.ok(defaults.surfaceThickness > 0 && defaults.surfaceThickness < 0.1);
 });
 
-test("FinalPixelAbi packs 80 B lighting_ranges with 4 hero contact shadow tuples", () => {
-  assert.equal(FINAL_PIXEL_LIGHTING_RANGES_BYTES, 80);
+test("FinalPixelAbi publishes only real lookup, VSM and local shadow ranges", () => {
+  assert.equal(FINAL_PIXEL_LIGHTING_RANGES_BYTES, 48);
   const limits = {
     minStorageBufferOffsetAlignment: 256,
     maxBufferSize: 256 * 1024 * 1024,
     maxStorageBufferBindingSize: 128 * 1024 * 1024
   };
-  const planDefault = planFinalPixelLightingDirectory(limits, 4, 4, 0);
-  assert.equal(planDefault.words.length, 20);
-  assert.equal(planDefault.words[16], FINAL_PIXEL_CONTACT_SHADOW_UNUSED);
-  assert.equal(planDefault.words[19], FINAL_PIXEL_CONTACT_SHADOW_UNUSED);
-
-  const planActive = planFinalPixelLightingDirectory(limits, 4, 4, 0, undefined, [
-    0,
-    (1 << 24) | 2,
-    5,
-    FINAL_PIXEL_CONTACT_SHADOW_UNUSED
-  ]);
-  assert.equal(planActive.words[16], 0);
-  assert.equal(planActive.words[17], ((1 << 24) | 2) >>> 0);
-  assert.equal(planActive.words[18], 5);
-  assert.equal(planActive.words[19], FINAL_PIXEL_CONTACT_SHADOW_UNUSED);
+  const plan = planFinalPixelLightingDirectory(limits, 4, 4, 0, {lightCount:2,faceCount:7});
+  assert.equal(plan.words.length, 12);
+  assert.deepEqual([...plan.words.subarray(0,4)],[plan.lookupOffset / 4,4,plan.descriptorOffset / 4,4]);
+  assert.equal(plan.words[5], plan.filterNoiseOffset / 4);
+  assert.deepEqual([...plan.words.subarray(8)], [plan.localShadowHeaderOffset / 4, 2, plan.localShadowFaceOffset / 4, 7]);
+  assert.equal(plan.localShadowHeaderBytes, 2 * LOCAL_VSM_LIGHT_HEADER_BYTES);
+  assert.equal(plan.localShadowFaceBytes, 7 * LOCAL_VSM_FACE_PROJ_BYTES);
+  assert.equal(plan.bytes, plan.localShadowFaceOffset + plan.localShadowFaceBytes);
 });
 
-test("NativeSurface local contact shadow WGSL & LocalExposurePass 64x36x32 A5 contract", () => {
-  assert.equal(NATIVE_LOCAL_CONTACT_SHADOW_BINDING, 26);
-  const wgsl = nativeLocalLighting(true, true, true).source;
-  assert.match(wgsl, /local_contact_tuples/u);
-  assert.match(wgsl, /local_contact_shadow_mask/u);
-
+test("LocalExposurePass 64x36x32 production contract", () => {
   assert.equal(LOCAL_EXPOSURE_GRID_X, 64);
   assert.equal(LOCAL_EXPOSURE_GRID_Y, 36);
   assert.equal(LOCAL_EXPOSURE_GRID_Z, 32);

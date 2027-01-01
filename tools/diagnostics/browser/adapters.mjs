@@ -27,9 +27,9 @@ function makeHookAdapter(id, hook, defaultPage) {
           try {
             const bridge = globalThis.__EENGINE_ECP__;
             const transport = bridge?.renderer?.transportAvailability(bridge.scene);
-            if (transport && !transport.complete) return {failure: "EEngine transport unavailable: " + transport.missing.join(", ")};
+            if (transport?.missing.length) return {failure: "EEngine transport unavailable: " + transport.missing.join(", ")};
             const report = lab.report();
-            return { ready: report.ready, failure: report.failure, gpuErrors: report.gpuErrors, frame: report.frame, phase, detail };
+            return { ready: report.ready && (transport?.complete ?? false), transport, failure: report.failure, gpuErrors: report.gpuErrors, frame: report.frame, phase, detail };
           } catch (error) {
             return { phase, detail, reportError: error.message };
           }
@@ -153,7 +153,7 @@ function makeHookAdapter(id, hook, defaultPage) {
       const deadline = Date.now() + timeoutMs;
       const productsReady = () => session.page.evaluate(() => {
         const r = globalThis.__EENGINE_ECP__?.renderer;
-        if (r) { const transport = r.transportAvailability(globalThis.__EENGINE_ECP__?.scene); if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", ")); }
+        if (r) { const transport = r.transportAvailability(globalThis.__EENGINE_ECP__?.scene); if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", ")); if (transport.pending.length) return false; }
         return !!r?.inspectAuditProducts?.() && (r._defaultViewState?.frameCount ?? 0) > 0;
       });
       const startCount = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
@@ -196,11 +196,11 @@ export async function waitProductionQuiet(session, adapter, { consecutiveFrames 
       const renderer = bridge?.renderer;
       if (!renderer) return { ready: false };
       const transport = renderer.transportAvailability(bridge.scene);
-      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const stream = renderer.geometryStreamingEvidence?.(bridge.scene);
       const pipelines = renderer.pipelinePreparationEvidence();
       const streamComplete = !stream || (stream.feedback?.complete !== false && (stream.scheduler?.inFlightReads ?? 0) === 0 && (stream.scheduler?.queuedDemands ?? 0) === 0);
-      return { ready: streamComplete && !pipelines.queued && !pipelines.active && !pipelines.failed && !renderer.sceneUsesBootstrapShading(bridge.scene) && !!renderer.inspectAuditProducts?.() };
+      return { ready: transport.complete && streamComplete && !pipelines.queued && !pipelines.active && !pipelines.failed && !renderer.sceneUsesBootstrapShading(bridge.scene) && !!renderer.inspectAuditProducts?.() };
     });
     await adapter.step(session, status.ready ? stepBatch : 2, 0);
     waited += status.ready ? stepBatch : 2;
@@ -218,7 +218,7 @@ export async function resetPoseState(session, adapter, { vsm = true, exposure = 
     const renderer = bridge?.renderer;
     if (!renderer) throw new Error("renderer missing");
     const transport = renderer.transportAvailability(bridge.scene);
-    if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+    if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
     const vsmInvalidated = vsm && typeof renderer.invalidateVsmPages === "function";
     if (vsmInvalidated) renderer.invalidateVsmPages();
     renderer.invalidateTemporalHistory();

@@ -133,11 +133,11 @@ function emitStandaloneMode(preset, options) {
     if (l.ao) {
       lines.push(`  renderer.setAmbientOcclusionSettings(${indentBlock(JSON.stringify(l.ao, null, 2), 2).trimStart()});`);
     }
-    if (l.sssr) {
-      lines.push(`  renderer.setScreenSpaceReflectionsSettings(${indentBlock(JSON.stringify(l.sssr, null, 2), 2).trimStart()});`);
+    if (typeof l.sssr?.enabled === "boolean") {
+      lines.push(`  renderer.setScreenSpaceReflectionsSettings(${indentBlock(JSON.stringify({enabled:l.sssr.enabled}, null, 2), 2).trimStart()});`);
     }
-    if (l.gi) {
-      lines.push(`  renderer.setGlobalIlluminationSettings(${indentBlock(JSON.stringify(l.gi, null, 2), 2).trimStart()});`);
+    if (typeof l.gi?.enabled === "boolean") {
+      lines.push(`  renderer.setGlobalIlluminationSettings(${indentBlock(JSON.stringify({enabled:l.gi.enabled}, null, 2), 2).trimStart()});`);
     }
     lines.push(``);
   }

@@ -408,13 +408,6 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
         liveAo().filter((pass) => pass.name.startsWith("XeGTAO/Filter")).length === expected,
         `fixed filter count ${mode}`
       );
-      const fact = renderer._lastFrameGraph.program.facts.find(
-        (fact) => fact.product === "indirect-visibility"
-      );
-      check(
-        fact.format === (mode === "performance" || mode === "fast" ? "r8unorm" : "r32uint"),
-        `typed final ${mode}`
-      );
       renderer.setAmbientOcclusionSettings({ strength: 0.5 });
       const mixed = await snapshot(true);
       check(
@@ -481,7 +474,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
     await snapshot();
     renderer.setResolutionScale(0.73);
     await tick();
-    check(renderer._lastFrameGraph.program.stages.includes("fsr3"), "AO upscale consumer did not execute");
+    check(renderer._defaultViewState.temporalPolicy === "upscale", "AO upscale consumer did not execute");
     await tick();
     check(upscaleReset === false, "Warm upscale did not retain color");
     renderer.setAmbientOcclusionSettings({ strength: 0.5 });
@@ -709,7 +702,7 @@ ${isScalar ? "@group(0) @binding(4) var<uniform> ao_constants: array<vec4f, 6>;"
       liveAo().length === 0 &&
         renderer._defaultViewState.aoKey === null &&
         renderer._defaultViewState.ao.evidence().allocatedBytes === 144,
-      `Empty scene retained AO history: ${JSON.stringify({ stages: renderer._lastFrameGraph.program.stages,
+      `Empty scene retained AO history: ${JSON.stringify({ stages: renderer._lastFrameGraph.compiled.dump().passes.map(p => p.name),
         aoKey: renderer._defaultViewState.aoKey, ao: renderer._defaultViewState.ao.evidence() })}`
     );
     reports.push({

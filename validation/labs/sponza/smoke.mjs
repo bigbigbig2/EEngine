@@ -108,7 +108,8 @@ try {
       () => {
         const s = window.sponzaDemo?.report();
         if (s?.failure) throw new Error(s.failure);
-        return s?.ready;
+        if (s?.gi?.missing.length) throw new Error("EEngine transport unavailable: " + s.gi.missing.join(", "));
+        return s?.ready && s?.gi?.complete;
       },
       null,
       { timeout: 300000 }
@@ -148,10 +149,8 @@ try {
   assert.equal(result.initial.asset.materials, 25);
   assert.equal(result.initial.asset.images, 69);
   assert.equal(result.initial.effects.gi.enabled, true);
-  assert.equal(result.initial.effects.gi.profile, "performance");
   assert.equal(result.initial.effects.ao.mode, "fast");
   assert.equal(result.initial.effects.ao.mode, "fast");
-  assert.equal(result.initial.effects.ssr.reflectionResolution, "low-rate");
   assert.equal(result.initial.effects.vsmSettings.dirtyPageBudget, 1287);
   assert.equal(result.initial.effects.fixedExposure, 5);
   assert.equal(result.initial.quality.maskMaterials, 3);
@@ -182,7 +181,7 @@ try {
         JSON.stringify({
           frame: warm.frame,
           refinement: warm.refinement,
-          gi: warm.gi ? { worldReady: warm.gi.worldReady, screens: warm.gi.screens } : null,
+          gi: warm.gi,
           vt: {
             pending: warm.texture?.virtual?.pending,
             resident: warm.texture?.virtual?.resident,
@@ -199,14 +198,13 @@ try {
         "view-settled",
         "Complete current-view geometry/textures/shadows must settle"
       );
-    assert.equal(warm.gi.worldReady, true);
-    assert(warm.gi.worldBytes + warm.gi.screenBytes > 0);
+    assert.equal(warm.gi.complete, true, "All requested transport families must be available");
     await capture("atrium-combined");
     await page.screenshot({ path: resolve(output, "desktop-panel.png") });
     stage("GI off / on image and retirement");
     await check("gi", false);
     const off = await frames(24);
-    assert.equal(off.gi, null);
+    assert.equal(off.gi?.complete, true);
     await capture("atrium-gi-off");
     await check("gi", true);
     await frames(64);

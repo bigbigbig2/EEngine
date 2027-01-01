@@ -242,7 +242,7 @@ export async function runM2SurfaceDirectionalVtGpu(harnessDevice) {
     enableVsm: true,
     enablePhysicalEnvironment: true,
     ambientOcclusion: { enabled: true },
-    screenSpaceReflections: { enabled: true },
+    screenSpaceReflections: { enabled: false },
     globalIllumination: { enabled: false },
     autoExposure: false,
     fixedExposure: 1.0,

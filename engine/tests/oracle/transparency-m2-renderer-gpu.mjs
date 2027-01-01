@@ -74,8 +74,8 @@ export async function runTransparencyM2RendererGpu() {
     await renderer.prepare(scene);
     await draw(3);
     const graph = renderer.mainFrameGraphEvidence();
-    assert.ok(graph.program.stages.includes("transparency"));
-    assert.ok(graph.program.stages.includes("environment-resolve"));
+    assert.ok(graph.dump.passes.some(p=>!p.culled && p.name === "Transparency/native layered OIT"));
+    assert.ok(graph.dump.passes.some(p=>!p.culled && /Environment/.test(p.name)));
     const row = 512;
     const buffer = renderer.device.createBuffer({
       size: row * 64,
@@ -293,17 +293,16 @@ export async function runTransparencyM2RendererGpu() {
     box.material = material;
     await renderer.prepare(scene);
     await draw();
-    assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("transparency"));
+    assert.ok(!renderer.mainFrameGraphEvidence().dump.passes.some(p=>!p.culled && p.name === "Transparency/native layered OIT"));
     material.transparency_mode = 2;
     await renderer.prepare(scene);
     await draw();
-    assert.ok(renderer.mainFrameGraphEvidence().program.stages.includes("transparency"));
+    assert.ok(renderer.mainFrameGraphEvidence().dump.passes.some(p=>!p.culled && p.name === "Transparency/native layered OIT"));
     // Default screen effects must stay off with only transparent receivers.
-    renderer.setScreenSpaceReflectionsSettings({ enabled: true });
+    renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     renderer.setAmbientOcclusionSettings({ enabled: true });
     await draw(2);
-    assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("sssr"));
-    assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("contact-ao"));
+    assert.ok(!renderer.mainFrameGraphEvidence().dump.passes.some(p=>!p.culled && /^XeGTAO\//.test(p.name)));
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     renderer.setAmbientOcclusionSettings({ enabled: false });
     // Single layer with known alpha; inspect real attachments at the encoder
@@ -541,7 +540,7 @@ export async function runTransparencyM2RendererGpu() {
       errors,
       summaries,
       images,
-      stages: graph.program.stages,
+      stages: graph.dump.passes.filter(p=>!p.culled).map(p=>p.name),
       checks: ["transparent-only", "FSR", "lit physical", "BLEND-MASK-BLEND"],
     };
   } finally {
