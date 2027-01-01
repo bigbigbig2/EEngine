@@ -151,7 +151,7 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@buil
   let z=max(1u,(rows+y-1u)/y);
   let dst=i*${strideWords}u;
   commands[dst]=x;commands[dst+1u]=y;commands[dst+2u]=z;commands[dst+3u]=first;
-  ${strideWords >= 8 ? "commands[dst+4u]=select(0u,1u,groups>0u);commands[dst+5u]=1u;commands[dst+6u]=1u;commands[dst+7u]=0u;" : ""}
+  ${strideWords >= 8 ? "commands[dst+4u]=select(0u,1u,groups>0u);commands[dst+5u]=1u;commands[dst+6u]=1u;commands[dst+7u]=n;" : ""}
 }
 `;
 }

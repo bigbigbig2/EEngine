@@ -4682,7 +4682,7 @@ export class Renderer {
       group.transport=Object.freeze({
         frameIndex:this._frame_count,
         runtime,lights:environment.lights,query,incident:incidentWanted&&incidentReady?world.incident:null,primaryVisibility:primaryVisibilityWanted&&primaryReady?world.primaryVisibility:null,lightRevision:environment.lights.publicationRevision,
-        materialIdentity:material.identity,materialRevision:material.revision
+        materialIdentity:material.identity,materialRevision:material.revision,geometryCasterRevision:world.casterRevision
       });
       return incidentReady&&primaryReady&&(!mediumGeometry||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedShadowCasters||query.coverageMaterials!==null)));
     }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}

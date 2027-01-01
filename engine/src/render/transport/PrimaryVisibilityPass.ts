@@ -145,11 +145,11 @@ export class PrimaryVisibilityPass {
     const source=query.resolveInlineShadowAlpha(command,Math.min(domain,ALPHA_WANTED));
     if(source===null)return false;
     const batch=source.batch,resolve=resolveEntry(this.device,endpoint);
-    const partition=batch.partition(command,domain,PRIMARY_VISIBILITY_WORKGROUP,1);
+    const partition=batch.partition(command,domain,PRIMARY_VISIBILITY_WORKGROUP,1,actualDispatch?.buffer,actualDispatch?(actualDispatch.offset/4+3):0);
     source.coverage.materials.resetGatedDispatchArgs(command);
     const local=this.device.createBindGroup({layout:trace.layouts[0]!,entries:[...base,
       {binding:6,resource:{buffer:batch.requests}},{binding:7,resource:{buffer:batch.args}},
-      {binding:8,resource:{buffer:partition.args,size:16}}]});
+      {binding:8,resource:{buffer:partition.args,size:32}}]});
     const finish=this.device.createBindGroup({layout:resolve.layouts[0]!,entries:[
       {binding:0,resource:{buffer:result,size:domain*16}},{binding:1,resource:{buffer:batch.requests}},
       {binding:2,resource:{buffer:batch.state}},{binding:3,resource:{buffer:batch.args,size:16}},

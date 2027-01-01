@@ -72,6 +72,7 @@ ${physicalSun ? atmosphereUniformSunWgsl() : ""}
 @group(0) @binding(7) var<storage,read_write> states:array<IncidentEndpointState>;
 @group(0) @binding(8) var sky:texture_2d<f32>;
 @group(0) @binding(9) var sky_sampler:sampler;
+@group(0) @binding(11) var<storage,read> actual_dispatch:array<u32>;
 ${physicalSun ? "@group(0) @binding(10) var<uniform> physical_environment:PhysicalEnvironmentParameters;" : ""}
 
 fn ep_unit(v:vec3f)->bool {
@@ -129,6 +130,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   if lane>=p.control.x {return;}
   states[lane]=IncidentEndpointState(vec4f(0.0),vec4f(0.0));
   visibility_rays[lane]=ep_no_ray();
+  // Rounded indirect workgroups clear, but never evaluate, unadmitted lanes.
+  if lane>=actual_dispatch[bitcast<u32>(p.reserved0.x)]{return;}
   let ray=rays[lane];
   let hit=hits[lane];
   if !ep_unit(ray.directionFar.xyz) {return;}

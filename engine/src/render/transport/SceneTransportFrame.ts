@@ -19,6 +19,8 @@ export type WorldTransportFrame = Readonly<{
   lightRevision:number;
   materialIdentity:number;
   materialRevision:number;
+  /** Non-rigid/static/material visibility epoch, distinct from rigid swept bounds. */
+  geometryCasterRevision:number;
 }>;
 
 /** Each view consumes the common world product and produces its actual shared

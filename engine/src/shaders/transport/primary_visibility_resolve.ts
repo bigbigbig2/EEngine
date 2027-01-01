@@ -47,13 +47,13 @@ ${transportVisibilityWgsl(withWpo,bankCount)}
 @group(0) @binding(3) var scene_depth:texture_depth_2d;
 @group(0) @binding(4) var deferred_rt2:texture_2d<u32>;
 @group(0) @binding(5) var<storage,read> node:array<u32>;
-${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\n@group(0) @binding(8) var<uniform> chunk:vec4u;" : ""}
+${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
 
 @compute @workgroup_size(${PRIMARY_VISIBILITY_WORKGROUP})
 fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {
   let local=(wg.x+ext.x*(wg.y+ext.y*wg.z))*${PRIMARY_VISIBILITY_WORKGROUP}u+lid;
-  ${alpha ? "if(local>=arrayLength(&shi_alpha_requests)/4u){return;}" : ""}
-  let index=local${alpha ? "+chunk.w":""};
+  ${alpha ? "if(local>=arrayLength(&shi_alpha_requests)/4u||local>=chunk.count.w){return;}" : ""}
+  let index=local${alpha ? "+chunk.dispatch.w":""};
   let dims=settings.dimensions.xy;
   if(index>=dims.x*dims.y || index>=arrayLength(&demands)){return;}
   let demand=demands[index];
@@ -144,12 +144,12 @@ ${transportVisibilityWgsl(withWpo,bankCount)}
 @group(0) @binding(0) var<storage,read_write> received:array<vec4f>;
 @group(0) @binding(1) var<storage,read> states:array<IncidentEndpointState>;
 @group(0) @binding(2) var<storage,read> rays:array<GiSceneRay>;
-${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\n@group(0) @binding(8) var<uniform> chunk:vec4u;" : ""}
+${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
 @compute @workgroup_size(${PRIMARY_VISIBILITY_WORKGROUP})
 fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {
   let local=(wg.x+ext.x*(wg.y+ext.y*wg.z))*${PRIMARY_VISIBILITY_WORKGROUP}u+lid;
-  ${alpha ? "if(local>=arrayLength(&shi_alpha_requests)/4u){return;}" : ""}
-  let index=local${alpha ? "+chunk.w":""};
+  ${alpha ? "if(local>=arrayLength(&shi_alpha_requests)/4u||local>=chunk.count.w){return;}" : ""}
+  let index=local${alpha ? "+chunk.dispatch.w":""};
   if(index>=arrayLength(&received)){return;}
   received[index]=vec4f(0.0);
   if(index>=arrayLength(&states)||index>=arrayLength(&rays)){return;}
