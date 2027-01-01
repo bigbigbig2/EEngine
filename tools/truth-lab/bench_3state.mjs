@@ -10,6 +10,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 import { beginEvidence, endEvidence, claimFreshDirectory, sceneInput, runtimeEvidence, validatePerfCapture } from "./evidence.mjs";
 
 const REPO = resolve(import.meta.dirname, "../..");
@@ -18,10 +19,12 @@ const { openSession } = await imp("tools/diagnostics/browser/session.mjs");
 const { acquireGpuLock } = await imp("tools/ecp/gpu-lock.mjs");
 
 function parseArgs(argv) {
-  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"] };
+  const out = { out: null, scenes: ["atrium", "classroom", "barcelona", "lone-monk"], captureColor:false, postGpuTrace:false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--out") out.out = argv[++i];
     else if (argv[i] === "--scenes") out.scenes = argv[++i].split(",");
+    else if (argv[i] === "--capture-color") out.captureColor = true;
+    else if (argv[i] === "--post-gpu-trace") out.postGpuTrace = true;
   }
   if (!out.out) throw new Error("Required: --out <dir>");
   return out;
@@ -98,6 +101,30 @@ function summarizeCapture(cap) {
   };
 }
 
+// Optional bounded non-injected Windows kernel GPU scheduling trace, AFTER all
+// ordinary timing intervals. No device/profile settings changed, never stops
+// an existing external trace, and does not claim graphics hardware PMU counters.
+async function postGpuTrace(session, outDir) {
+  if (process.platform !== "win32") return {status:"unsupported",reason:"Windows ETW required"};
+  const read = (file, args) => {const r=spawnSync(file,args,{encoding:"utf8",timeout:15000,windowsHide:true});return {status:r.status,stdout:r.stdout,stderr:r.stderr,error:r.error?.message??null};};
+  const name=`EEngineGpuObservation-${process.pid}`;
+  const trace=join(outDir,"post-gpu-scheduler.etl");
+  // Base + profiler + GPU scheduler + present; no stack capture, bounded 64MiB ring.
+  const start=read("logman.exe",["start",name,"-p","Microsoft-Windows-DxgKrnl","0x08008003","4","-o",trace,"-f","bincirc","-max","64","-bs","64","-nb","16","64","-ets"]);
+  const out={qualification:"untimed post-observation kernel GPU scheduling diagnostic only",startedAt:new Date().toISOString(),trace,name,start,status:"unavailable",telemetry:[]};
+  if(start.status!==0)return out;
+  try {
+    const a=await session.page.evaluate(()=>globalThis.__EENGINE_ECP__.renderer.frame_count);
+    for(let i=0;i<4;i++){
+      out.telemetry.push({at:new Date().toISOString(),...read("nvidia-smi.exe",["--query-gpu=memory.used,utilization.gpu,utilization.memory,temperature.gpu,clocks.gr,clocks.mem","--format=csv,noheader,nounits"])});
+      await session.page.waitForTimeout(500);
+    }
+    out.frames=[a,await session.page.evaluate(()=>globalThis.__EENGINE_ECP__.renderer.frame_count)];
+    out.status="captured";
+  } catch(e){out.status="failed";out.error=String(e);}
+  finally {out.stop=read("logman.exe",["stop",name,"-ets"]);if(out.stop.status!==0)out.status="stop-unconfirmed";}
+  return out;
+}
 const args = parseArgs(process.argv.slice(2));
 const outRoot = resolve(REPO, args.out);
 claimFreshDirectory(outRoot);
@@ -157,6 +184,7 @@ try {
       // 1. STATIC SETTLED (settle 48 frames -> capture 16 frames)
       await waitFrames(session.page, 48);
       const staticCap = await session.ecp("perf", "capture", { frames: 16, warmup: 4, profile: "daily", timeoutMs: 90000 });
+      if(args.captureColor) await session.page.locator("canvas").first().screenshot({path:join(outDir,"production-static.png")});
 
       // 2. CONTINUOUS CAMERA MOTION (smooth 0.6 deg/frame yaw oscillation, cut=false -> capture 20 frames)
       await session.page.evaluate((pose) => {
@@ -190,6 +218,7 @@ try {
       const f0Cap = await session.ecp("perf", "capture", { frames: 8, warmup: 0, profile: "daily", timeoutMs: 120000 });
 
       const finalRuntime = await runtimeEvidence(session);
+      const postProfile = args.postGpuTrace ? await postGpuTrace(session,outDir) : null;
       const errors = [...session.consoleErrors, ...fatalErrors];
       const captureFailures = {
         static: validatePerfCapture(staticCap, 16),
@@ -202,7 +231,7 @@ try {
         evidence,
         input,
         initialRuntime,
-        finalRuntime,
+        finalRuntime,postProfile,
         route,
         query: q.toString(),
         basePose,
