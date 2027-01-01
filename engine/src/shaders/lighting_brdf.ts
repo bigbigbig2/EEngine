@@ -839,7 +839,7 @@ fn V_GGX_SmithCorrelated(alpha: f32, no_l: f32, no_v: f32) -> f32 {
 }
 `;
 
-export const LIGHTING_BRDF_MATH_WGSL = /* wgsl */ `${LIGHTING_GGX_WGSL}
+export const LIGHTING_PROJECTED_BRDF_WGSL = /* wgsl */ `${LIGHTING_GGX_WGSL}
 fn F_Schlick(f0: vec3f, f90: f32, cosine: f32) -> vec3f {
   // Filament surface BRDF invariant: Schlick's fifth-power Fresnel, with
   // scene-linear F0/F90 endpoints. The old implementation interpolated to
@@ -1126,6 +1126,9 @@ fn apply_direct_physical(
   apply_direct_physical_visible(incident_color, 1.0, response, reflected);
 }
 
+`;
+// Only actual direct-light consumers need the primitive light record.
+export const LIGHTING_BRDF_MATH_WGSL = /* wgsl */ `${LIGHTING_PROJECTED_BRDF_WGSL}
 fn re_direct_physical(
   incident: GpuPrimitiveTypeTable,
   geometry: SurfaceGeometry,

@@ -3686,9 +3686,9 @@ export class Renderer {
       const hasRefraction=(runtime?.refractiveInstanceCount??0)>0||rawRefraction;
       if(hasRefraction){
         if(!native)pending.push("current authored optical material publication");
-        else if(native.hasUnsupportedRefractiveTransport)missing.push("rough or thin optical transmission");
+        else if(native.hasUnsupportedRefractiveTransport)missing.push("unsupported solid/compound optical transmission");
         else {
-          limited.push("source-authored delta Glass with exact sparse dielectric events; only proven closed convex volumes, camera-vacuum support, unresolved tails, dynamic reconstruction and focused caustics incomplete");
+          limited.push("actual thin and source-authored delta dielectric events; only proven closed convex solid volumes, camera-vacuum support, unresolved tails, dynamic reconstruction and focused caustics incomplete");
           const paths=this.worldStates.get(scene)?.incident?.opticalPathEvidence;
           if(paths&&(paths.overflow||paths.unknown||paths.remaining))pending.push(`current optical path demand: ${paths.overflow} capacity, ${paths.unknown} physical context, ${paths.remaining} live tail`);
           if(runtime&&(runtime.oitInstanceCount>0||runtime.separateTranslucencyCount>0))missing.push("joint OIT / refractive surface ordering");
@@ -3704,8 +3704,12 @@ export class Renderer {
       const solarShadow=scene.physical_environment.solarEnabled&&scene.physical_environment.sunDirectionWorld[1]!>-.15;
       if(this._shadowVisibilityEnabled&&hasLit){
         if(hasLitForward&&(facts.localSourceShadowCasters||solarShadow))missing.push("transparent receiver geometric light visibility");
-        if(transparentCasters&&(solarShadow||facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources))
-          missing.push("transparent-caster visibility / spectral transmission");
+        if(transparentCasters&&(solarShadow||facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources)){
+          if(!native)pending.push("actual transparent-caster closure publication");
+          else if(!native.hasNoStraightTransparentTransmission||scene.volumetrics.enabled)
+            missing.push("straight spectral transmission / participating medium visibility");
+          else limited.push("continuous thin-caster straight visibility; direction-changing transfer is separate, focused caustics remain unqualified");
+        }
       }
       const fog=scene.volumetrics.heightFog;
       if(scene.volumetrics.enabled&&fog.enabled&&fog.skyContribution>0)
@@ -4669,7 +4673,7 @@ export class Renderer {
       }
       let primaryReady=!primaryVisibilityWanted;
       if((primaryVisibilityWanted||incidentWanted)&&query){
-        if(query.hasTransparentCasters&&(primaryVisibilityWanted||incidentWanted&&endpointVisibilityWanted))throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
+        if(query.hasTransparentCasters&&!query.directionChangingTransparentCasters&&(primaryVisibilityWanted||incidentWanted&&endpointVisibilityWanted))throw new Error("EEngine transport unavailable: actual straight spectral transmission visibility");
         world.primaryVisibility??=new PrimaryVisibilityPass(this.device);
         if(primaryVisibilityWanted)primaryReady=world.primaryVisibility.prepare(query);
       }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}

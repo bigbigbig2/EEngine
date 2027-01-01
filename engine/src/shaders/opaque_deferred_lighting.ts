@@ -4899,7 +4899,7 @@ fn main(
             if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;incident_reactivity=1.0;}
             else {
               let result=exact_optical_radiance[lane];
-              if result.a==1.0&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;}else{incident_complete=false;incident_reactivity=1.0;}
+              if (result.a==1.0||result.a==4.0)&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;if result.a==4.0{incident_complete=false;incident_reactivity=1.0;}}else{incident_complete=false;incident_reactivity=1.0;}
             }
             // Virtual analytic emitters are not actual world intersection
             // geometry. Until their delta response is solved this domain

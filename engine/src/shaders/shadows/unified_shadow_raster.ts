@@ -87,6 +87,7 @@ struct ShadowCullParams {
   max_items_back: u32,
   max_items_none: u32,
   max_items_masked: u32,
+  direction_changing_casters: u32,
 }
 
 struct ShadowTargetView {
@@ -209,7 +210,13 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let hot_inst = frame_instances[rec.instance_slot];
-  if ((hot_inst.flags & CASTER_MASK_FLAGS) != CASTER_REQUIRED_FLAGS) {
+  // Scene-level current Native proof admits only dielectric casters with no
+  // discrete straight-through transmission. Their redirected energy is a
+  // separate transport product; this depth atlas is only the straight term.
+  let transparent=(hot_inst.flags&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
+  let directionChanging=transparent&&cull_params.direction_changing_casters!=0u;
+  let casterMask=select(CASTER_MASK_FLAGS,CASTER_MASK_FLAGS&~${GPU_INSTANCE_FLAGS.Transparent|GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow}u,directionChanging);
+  if ((hot_inst.flags & casterMask) != CASTER_REQUIRED_FLAGS) {
     return;
   }
 
@@ -230,7 +237,7 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01) + wind_pad;
 
   let double_sided = (hot_inst.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
-  var bin_kind = select(0u, 1u, double_sided);
+  var bin_kind = select(0u, 1u, double_sided||directionChanging);
   if ((hot_inst.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
     let mat_slot = hot_instance_material(hot_inst);
     if (mat_slot < arrayLength(&raster_directory)) {

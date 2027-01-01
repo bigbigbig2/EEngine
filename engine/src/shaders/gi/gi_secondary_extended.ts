@@ -66,6 +66,14 @@ export function giSecondaryExtendedProducerWgsl(program:NativeMaterialProgram):s
  * kind-5 record with its actual tail. Existing base/independent routes
  * retain their old field mapping, not a fake coat approximation. */
 export const GI_SECONDARY_EXTENDED_BRDF_WGSL=/* wgsl */ `
+fn gi_secondary_extended_valid(e:GiSecondaryMaterial)->bool{
+ let a=dot(e.diffuse.xyz,e.diffuse.xyz);
+ return a>0.999&&a<1.001&&e.diffuse.w>=0.0&&e.diffuse.w<=1.0&&
+  all(e.specular.xyz>=vec3f(0.0))&&all(e.specular.xyz<=vec3f(1.0))&&e.specular.w>0.0&&e.specular.w<=1.0&&
+  e.normal.w>=0.0&&e.normal.w<=1.0&&
+  all(e.glossy.xyz>=vec3f(0.0))&&all(e.glossy.xyz<=vec3f(1.0))&&e.glossy.w>=1.0&&e.glossy.w<=2.5&&
+  e.emission.x>=0.0&&e.emission.x<=1.0;
+}
 fn gi_secondary_apply_extended(m:ptr<function,StandardMaterial>,e:GiSecondaryMaterial){
   (*m).coatNormal=e.diffuse.xyz;(*m).coatFactor=e.diffuse.w;
   (*m).coatTint=e.specular.xyz;(*m).coatRoughness=e.specular.w;
@@ -82,54 +90,5 @@ fn gi_secondary_extended_weight(m:StandardMaterial,g:SurfaceGeometry,l:vec3f)->v
   var reflected:ReflectedLight;
   apply_direct_physical(vec3f(1.0),response,&reflected);
   return reflected.diffuse+reflected.specular;
-}
-struct GiSecondaryExtendedSample{direction:vec3f,weight:vec3f,valid:bool}
-fn gi_sec_ext_half(n:vec3f,t:vec3f,a:vec2f,u:f32,v:f32)->vec3f{
-  let phi=6.28318530718*v;
-  let r=sqrt(u/max(1.0-u,1.0e-20));
-  return normalize(n+t*(a.x*r*cos(phi))+cross(n,t)*(a.y*r*sin(phi)));
-}
-fn gi_sec_ext_pdf(n:vec3f,t:vec3f,a:vec2f,wo:vec3f,l:vec3f)->f32{
-  let hv=wo+l;let hl=dot(hv,hv);
-  if hl<=1.0e-20{return 0.0;}
-  let h=hv*inverseSqrt(hl);
-  let nh=dot(n,h);let vh=dot(wo,h);
-  if nh<=0.0||vh<=0.0{return 0.0;}
-  let x=dot(t,h)/a.x;let y=dot(cross(n,t),h)/a.y;
-  let d=x*x+y*y+nh*nh;
-  return nh/(4.0*vh*PI*a.x*a.y*d*d);
-}
-// Continuous lobe mixture. A geometric cosine component gives support to
-// every front-side direction, including off-axis coat relative to base.
-fn gi_secondary_extended_sample(m:StandardMaterial,g:SurfaceGeometry,choose:f32,u:f32,v:f32)->GiSecondaryExtendedSample{
-  let gn=g.geometric_normal;let n=g.shading_normal;let wo=g.view_direction;
-  let cn=m.coatNormal;
-  let gt=openpbr_orthonormal_tangent(gn,vec3f(0.0));
-  let t=openpbr_orthonormal_tangent(n,m.anisoTangent);
-  let ct=openpbr_orthonormal_tangent(cn,vec3f(0.0));
-  let alpha=max(m.roughness*m.roughness,1.0e-4);
-  let a=select(vec2f(alpha),openpbr_aniso_alphas(alpha,m.anisotropyStrength),m.anisotropyStrength>0.001);
-  let ca=vec2f(max(m.coatRoughness*m.coatRoughness,1.0e-4));
-  let pc=select(0.0,0.3333333333333333,m.coatFactor>0.0&&dot(cn,wo)>0.0);
-  let ps=select(0.0,0.5*(1.0-pc),dot(n,wo)>0.0);
-  let pd=1.0-pc-ps;
-  var l=vec3f(0.0);
-  if choose<pd{
-    let phi=6.28318530718*v;let r=sqrt(u);
-    l=normalize(gt*(r*cos(phi))+cross(gn,gt)*(r*sin(phi))+gn*sqrt(1.0-u));
-  }else if choose<pd+ps{
-    let h=gi_sec_ext_half(n,t,a,u,v);
-    if dot(wo,h)<=0.0{return GiSecondaryExtendedSample(vec3f(0.0),vec3f(0.0),true);}
-    l=normalize(reflect(-wo,h));
-  }else{
-    let h=gi_sec_ext_half(cn,ct,ca,u,v);
-    if dot(wo,h)<=0.0{return GiSecondaryExtendedSample(vec3f(0.0),vec3f(0.0),true);}
-    l=normalize(reflect(-wo,h));
-  }
-  if dot(gn,l)<=0.0{return GiSecondaryExtendedSample(l,vec3f(0.0),true);}
-  let pdf=pd*max(dot(gn,l),0.0)*RECIPROCAL_PI+ps*gi_sec_ext_pdf(n,t,a,wo,l)+pc*gi_sec_ext_pdf(cn,ct,ca,wo,l);
-  if !(pdf>0.0&&pdf<=3.402823466e38){return GiSecondaryExtendedSample(l,vec3f(0.0),false);}
-  let weight=gi_secondary_extended_weight(m,g,l)/pdf;
-  return GiSecondaryExtendedSample(l,weight,all(weight>=vec3f(0.0))&&all(weight<=vec3f(3.402823466e38)));
 }
 `;

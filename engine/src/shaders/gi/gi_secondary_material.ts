@@ -113,9 +113,11 @@ fn gi_hit_material_secondary(base:u32,inputs:NativeMaterialInputs,hit:GiSceneHit
     let fuzz=clamp(${scalar("fuzzWeight","0.0")},0.0,1.0);
     let aniso=clamp(${scalar("anisotropyStrength","0.0")},0.0,1.0);
     let trans=clamp(${scalar("translucencyWeight","0.0")},0.0,1.0);
-    let transmission=clamp(${scalar("transmission","0.0")},0.0,1.0);
+    // A positive dielectric transmission is consumed by its actual Native
+    // dielectric producer below, not by the ordinary reflective closure.
+    let transmission=${scalar("transmission","0.0")};
     let f82=clamp(${vector("f82Tint","vec3f(1.0)")},vec3f(0.0),vec3f(1.0));
-    if(!(thinFilm==0.0&&fuzz==0.0&&trans==0.0&&transmission==0.0)){return unknown;}
+    if(!(thinFilm==0.0&&fuzz==0.0&&trans==0.0&&${program.secondaryDielectric ? "transmission>=0.0&&transmission<=1.0" : "transmission==0.0"})){return unknown;}
     ${program.secondaryExtended?"": "if(!(coat==0.0&&aniso==0.0&&all(f82==vec3f(1.0)))){return unknown;}"}
     let color=max(${vector("baseColor","vec3f(1.0)")},vec3f(0.0));
     let metallic=clamp(${scalar("metallic","0.0")},0.0,1.0);

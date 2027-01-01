@@ -469,6 +469,22 @@ export class UnifiedShadowSystem {
   private lastSunDir: [number, number, number] = [0, 1, 0];
   private lastSunSceneRev = -1;
   private lastSunStreamRev = -1;
+  private directionChangingCasterProfile=false;
+
+  private hasDirectionChangingCasters(runtime:GpuRenderWorldRuntime):boolean {
+    return runtime.transparentShadowCasterCount>0&&runtime.nativeMaterials?.hasNoStraightTransparentTransmission===true;
+  }
+  /** The straight-channel caster admission is a physical geometry property,
+   * not a material color, roughness magnitude or VT address revision. Only a
+   * change of admitted domain invalidates the atlas here. Existing caster/
+   * coverage/streaming/motion revisions still own actual geometry changes. */
+  private syncStraightCasterSource(runtime:GpuRenderWorldRuntime):void {
+    const next=this.hasDirectionChangingCasters(runtime);
+    if(this.directionChangingCasterProfile===next)return;
+    this.directionChangingCasterProfile=next;
+    for(const c of this.sunCascades){c.valid=false;c.staticValid=false;c.prevDynScissor=null;}
+    for(const c of this.localFaceCache){c.valid=false;c.staticValid=false;c.prevDynScissor=null;}
+  }
 
   // Local shadow atlas static cell occupancy (12x8 grid of 256x256 cells)
   private readonly localCellGrid = new Uint8Array(LOCAL_GRID_W * LOCAL_GRID_H);
@@ -598,7 +614,7 @@ export class UnifiedShadowSystem {
     );
     this.cullParamsBuf = mkBuf(
       "UnifiedShadow/cull params",
-      16,
+      32,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
     this.targetViewsBuf = mkBuf(
@@ -975,6 +991,7 @@ export class UnifiedShadowSystem {
       command.writeBuffer(this.sunConstantsBuffer, 0, this.sunConstantsData, 0, VSM_PROJECTION_CONSTANT_BYTES);
       return false;
     }
+    this.syncStraightCasterSource(inputs.runtime);
     const basis = sunLightBasis(inputs.sunDirectionToLight);
     const sunMoved =
       Math.hypot(
@@ -1359,6 +1376,7 @@ export class UnifiedShadowSystem {
       return false;
     }
 
+    this.syncStraightCasterSource(inputs.runtime);
     const faceCount = Math.min(plan.faceCount, LOCAL_VSM_MAX_FACES);
     const lightCount = Math.min(plan.lightCount, LOCAL_VSM_MAX_LIGHTS);
     const faceWordsIn = plan.faceWords;
@@ -1895,6 +1913,7 @@ export class UnifiedShadowSystem {
     if (viewCount === 0) {
       return false;
     }
+    const directionChangingCasters=this.hasDirectionChangingCasters(runtime);
     const pub = runtime.nativeMaterials?.publication;
     if (pub === undefined) {
       return false;
@@ -1949,10 +1968,11 @@ export class UnifiedShadowSystem {
         viewCount,
         UNIFIED_SHADOW_BACK_CAP_PER_VIEW,
         UNIFIED_SHADOW_NONE_CAP_PER_VIEW,
-        UNIFIED_SHADOW_MASKED_CAP_PER_VIEW
+        UNIFIED_SHADOW_MASKED_CAP_PER_VIEW,
+        Number(directionChangingCasters),0,0,0
       ]).buffer,
       0,
-      16
+      32
     );
     command.writeBuffer(
       this.targetViewsBuf,
@@ -1998,8 +2018,7 @@ export class UnifiedShadowSystem {
       previousHzb: null,
       requiredFlags: (GPU_INSTANCE_FLAGS.CastsShadow | (options?.requiredExtraFlags ?? 0)) >>> 0,
       excludedFlags:
-        (GPU_INSTANCE_FLAGS.Transparent |
-          GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
+        ((directionChangingCasters?0:GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow) |
           (options?.excludedExtraFlags ?? 0)) >>>
         0,
       demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,

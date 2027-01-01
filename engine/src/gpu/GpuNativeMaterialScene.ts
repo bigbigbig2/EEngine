@@ -12,6 +12,7 @@ import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompile
 import { appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
 import { evaluateAppearanceOperation } from "../material/AppearanceGraph.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
+import { hasAuthoredDeltaGlass } from "../material/InternalAuthoredHeightMaterial.js";
 import {
   computeBeerLambertSigmaA,
   isMaterialWindAnimated,
@@ -72,7 +73,7 @@ import {
 } from "./UberStandardMaterialBindings.js";
 import {decodeGpuTextureRef,GPU_TEXTURE_REF_ROUTING} from "./GpuTextureRefAbi.js";
 import { NativeMaterialProducts } from "./NativeMaterialProducts.js";
-import { giResolveHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
+import { giResolveHitMaterialBindings, giUnsupportedHitInputs } from "../render/gi/GiHitMaterial.js";
 import { GI_MATERIAL_UNRESOLVED_REASON } from "../shaders/gi/gi_scene_material.js";
 import type { TextureBindingSet, TextureQueryLease } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
@@ -424,13 +425,73 @@ export function nativeConstantExtendedClosure(
   return [s1w0, s1w1, s1w2, s1w3, s2w0, s2w1, s2w2, s2w3];
 }
 
+/** Source-domain admission for the actual kind6/7 Native dielectric producer.
+ * Per-hit validity (geometry, footprint, alpha and medium boundary) still
+ * belongs to that producer. This is neither a GPU summary nor a cache key. */
+export function nativeRefractiveSourceDomain(
+  source:Pick<NativeSceneMaterialSource,"graph"|"material">,
+  profile:Readonly<{transparent:boolean;masked:boolean;unlit:boolean;wind?:boolean}>,
+  surfaceWeather=false
+):Pick<NativeMaterialPublicationSource,"refractiveTransport"|"continuousThinTransmission"> {
+  const {graph,material:mat}=source;
+  const optics=materialOpticalMedium(mat);
+  if(!profile.transparent||profile.masked||profile.unlit||mat.alpha_method==="hashed"||
+    !(Math.fround(mat.transmission_factor)>0&&mat.transmission_factor<=1)||
+    !(Number.isFinite(Math.fround(mat.ior_factor))&&mat.ior_factor>=1)||
+    !(Number.isFinite(Math.fround(mat.thickness_factor))&&mat.thickness_factor>=0)||
+    mat.dispersion_factor!==0||optics.absorptionSigmaA.some(x=>!(Number.isFinite(Math.fround(x))&&x>=0)))return {};
+  const delta=hasAuthoredDeltaGlass(mat.appearance_definition)&&graph.outputs._eeAuthoredDeltaGlass!==undefined;
+  if(graph.authoredSky||graph.outputs._eeClosureDistribution!==undefined||giUnsupportedHitInputs(graph).length!==0)return {};
+  // Standard thin walls use the real declared zero thickness. An unrelated
+  // custom graph or rounded-down positive volume thickness is not a thin wall.
+  const thin=!delta&&mat.appearance_definition===undefined&&mat.thickness_factor===0;
+  if(!delta&&!thin)return {};
+  if(thin&&surfaceWeather&&mat.weather_response)return {};
+  const standard=standardAppearanceParameters(mat);
+  const parameter=(name:string,channel:number)=>{
+    const value=mat.appearance_inputs.get(name)?.[channel]??standard.get(name);
+    return value===undefined?undefined:Math.fround(value);
+  };
+  const eq=(name:string,value:readonly number[],fallback=value)=>graph.outputs[name]===undefined
+    ?value.length===fallback.length&&value.every((v,i)=>Math.fround(v)===Math.fround(fallback[i]!))
+    :appearanceFieldEquals(graph,name,value.map(Math.fround),parameter);
+  const width=(name:string,n:number)=>graph.outputs[name]?.length===n;
+  const fields:Readonly<Record<string,number>>={baseColor:3,alpha:1,roughness:1,ior:1,metallic:1,specularWeight:1,specularColor:3,
+    emissive:3,normalTS:3,coatWeight:1,coatRoughness:1,coatNormalTS:3};
+  if(Object.entries(fields).some(([k,n])=>!width(k,n)))return {};
+  if(!eq("alpha",[1])||!eq("metallic",[0])||!eq("specularWeight",[1])||!eq("specularColor",[1,1,1])||
+    !eq("f82Tint",[1,1,1])||!eq("anisotropyStrength",[0])||!eq("diffuseRoughness",[0])||
+    !eq("thinFilmWeight",[0])||!eq("fuzzWeight",[0])||!eq("translucencyWeight",[0]))return {};
+  const graphIor=parameter("IOR",0)??Math.fround(mat.ior_factor);
+  if(!(graphIor>=1&&graphIor<100&&Number.isFinite(graphIor))||!eq("ior",[graphIor]))return {};
+  if(delta){
+    if(!eq("_eeAuthoredDeltaGlass",[1])||!eq("roughness",[0])||!eq("transmission",[1],[mat.transmission_factor])||
+      mat.transmission_factor!==1||graphIor!==Math.fround(optics.ior)||!eq("coatWeight",[0]))return {};
+    return {refractiveTransport:"authoredDelta"};
+  }
+  if(!eq("coatWeight",[0])){
+    const coatRough=parameter("coat roughness",0)??Math.fround(mat.clearcoat_roughness_factor);
+    // The current dielectric producer implements standard neutral glTF
+    // coating only. Do not admit a zero-width or arbitrary mapped second lobe
+    // on the basis of an average roughness/normal summary.
+    if(!(coatRough>0&&coatRough<=1)||!eq("coatRoughness",[coatRough])||
+      !eq("coatIor",[1.5])||!eq("coatDarkening",[0])||!eq("coatTint",[1,1,1])||
+      !eq("coatNormalTS",[0,0,1])||!eq("normalTS",[0,0,1]))return {};
+  }
+  const rough=parameter("roughness",0)??Math.fround(mat.roughness_factor);
+  // A positive base factor alone cannot prove a positive per-hit roughness
+  // through a roughness texture. Check the actual frozen source expression.
+  const noStraightAtom=graphIor>1&&rough>0&&rough<=1&&eq("roughness",[rough]);
+  return {refractiveTransport:"thin",...(noStraightAtom?{continuousThinTransmission:true}:{})};
+}
+
 /** Capture the actual immutable query inputs once, before any value-equality
  * or snapshot reuse decision. No independent approximation or fallback row. */
 function nativeMaterialLightingRecord(
   source:NativeSceneMaterialSource,
   profile:Readonly<{transparent:boolean;masked:boolean;unlit:boolean;wind?:boolean}>,
   program:NativeMaterialPublicationSource["program"],surfaceWeather=false
-):Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary"> {
+):Pick<NativeMaterialPublicationSource,"shadowOptics"|"surfaceSummary"|"refractiveTransport"|"continuousThinTransmission"> {
   const matObj = source.material;
   const baseR = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.r) ? matObj.diffuse_color.r : 0.8));
   const baseG = Math.max(0, Math.min(1, Number.isFinite(matObj.diffuse_color.g) ? matObj.diffuse_color.g : 0.8));
@@ -696,7 +757,8 @@ function nativeMaterialLightingRecord(
       eq("anisotropyStrength",[0])&&eq("f82Tint",[1,1,1])&&eq("diffuseRoughness",[0])&&eq("thinFilmWeight",[0])&&
       eq("specularWeight",[1])&&eq("specularColor",[1,1,1])&&eq("fuzzWeight",[0])&&eq("translucencyWeight",[0])&&
       (!authoredDeltaGlass||eq("_eeAuthoredDeltaGlass",[1]));
-    return {surfaceSummary:qualifiedSolid?Object.freeze({...surfaceSummary,causticSolidRoughness:rough}):surfaceSummary,shadowOptics};
+    return {surfaceSummary:qualifiedSolid?Object.freeze({...surfaceSummary,causticSolidRoughness:rough}):surfaceSummary,shadowOptics,
+      ...nativeRefractiveSourceDomain(source,profile,surfaceWeather)};
   }
   return {surfaceSummary};
 }
@@ -1626,7 +1688,16 @@ export class GpuNativeMaterialScene {
   private get deferredClosureSources():readonly NativeMaterialPublicationSource[] {
     return (this.prepared??this.candidate??this.active)?.sources??[];
   }
-  get hasUnsupportedRefractiveTransport():boolean{return this.deferredClosureSources.some(s=>s.transmissionOnly===true&&s.surfaceSummary?.authoredDeltaGlass!==true);}
+  get hasUnsupportedRefractiveTransport():boolean{return this.deferredClosureSources.some(s=>s.transmissionOnly===true&&s.refractiveTransport===undefined);}
+  /** True only for actual published transparent sources with a continuous
+   * thin transmission. Alpha blending, solid delta and an unknown source can
+   * never qualify. This does not itself authorize a visibility shortcut. */
+  get hasNoStraightTransparentTransmission():boolean{
+    const snapshot=this.prepared??this.candidate??this.active;
+    if(!snapshot)return false;
+    const transparent=snapshot.sources.filter(s=>s.shadowOptics!==undefined);
+    return transparent.length>0&&transparent.every(s=>s.transmissionOnly===true&&s.refractiveTransport==="thin"&&s.continuousThinTransmission===true);
+  }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
   /** Constant finite authored lobes allocate no sparse exact scene product.
    * Nonconstant source programs can produce a real zero; the winning pixel
@@ -1719,6 +1790,7 @@ export class GpuNativeMaterialScene {
       if(!source||!captured||!old||!this.materialProfiles[index]!.transparent)return false;
       const lighting=nativeMaterialLightingRecord(source,this.materialProfiles[index]!,captured.program,active.surfaceWeather);
       const row=packNativeLightingRecord(lighting);
+      if(lighting.refractiveTransport!==captured.refractiveTransport||lighting.continuousThinTransmission!==captured.continuousThinTransmission)return false;
       if(sameNativeLightingRecord(row,old))continue;
       // Attenuation edits may change absorption only. Any other actual physical
       // word change is a failed narrow proof and must use the full publisher.
@@ -2592,6 +2664,8 @@ export class GpuNativeMaterialScene {
       // native code/key reconstruction; every numeric input was validated above.
       bindings.every((bound, index) => bound === previous.bindings[index]) &&
       unlit.every((value, index) => value === previous.unlit[index]) &&
+      sources.every((value,index)=>value.refractiveTransport===previous.sources[index]?.refractiveTransport&&
+        value.continuousThinTransmission===previous.sources[index]?.continuousThinTransmission) &&
       values.every(
         (data, index) =>
           previous.values[index]!.length === data.length &&

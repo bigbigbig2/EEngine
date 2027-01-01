@@ -7,7 +7,7 @@ import {
 } from "./StandardMaterial.js";
 import type { Texture } from "../texture/Texture.js";
 import { TextureFilterType } from "../texture/TextureFilterType.js";
-import { compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
+import { appearanceFieldEquals, compileAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import { lowerStandardAppearanceGraph } from "./StandardAppearanceGraph.js";
 import { AUTHORED_SOURCE_CLOSURE_OUTPUTS, appendAuthoredIndependentClosureSource } from "./InternalAuthoredSourceGraph.js";
@@ -492,6 +492,9 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
       translucencyWeight: 1,
       subsurfacePower: 1,
       subsurfaceThickness: 1,
+      // A custom Native graph may own the complete local amount of specular
+      // transmission. StandardMaterial itself currently publishes the scalar.
+      transmission: 1,
       diffuseRoughness: 1,
       f82Tint: 3,
       coatTint: 3,
@@ -524,6 +527,15 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     graph,
     Object.fromEntries(Object.entries(demanded).map(([name, width]) => [name, (1 << width) - 1]))
   );
+  // A graph amount may vary at each hit, but the declared surface must be
+  // routed through the actual optical domain from scene publication onward.
+  // A provably constant-zero graph output needs no dielectric route. Do not
+  // qualify mutable parameter defaults as a permanent zero declaration.
+  if (source.outputs.transmission!==undefined &&
+      (transmission<=0 || coverage!=="transparent") &&
+      !appearanceFieldEquals(source,"transmission",[0])) {
+    throw new RangeError(`Appearance '${material.name}' transmission requires a declared transmissive surface`);
+  }
   for (const [name, width] of Object.entries(expected))
     if (source.outputs[name]?.length !== width) {
       throw new RangeError(`Appearance '${material.name}' requires ${name} width ${width}`);

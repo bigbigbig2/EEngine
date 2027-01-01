@@ -233,7 +233,7 @@ ${GI_SCENE_RAY_WGSL}
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=min(p.y,args[p.w]){return;}
  var v=li[i];
- let valid=(v.w==1.0||v.w==2.0)&&all(v.rgb>=vec3f(0.0))&&all(v.rgb<=vec3f(3.402823466e38));
+ let valid=(v.w==1.0||v.w==2.0||v.w==3.0)&&all(v.rgb>=vec3f(0.0))&&all(v.rgb<=vec3f(3.402823466e38));
  // Exact physical escape is complete. A surface carries the real known
  // direct/emissive plus available iterative diffuse/glossy field estimate.
  // Its unrepresented higher-order contribution is not a completed escape.

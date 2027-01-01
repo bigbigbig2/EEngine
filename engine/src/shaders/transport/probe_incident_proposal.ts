@@ -1,28 +1,10 @@
-// Adapted from AMD FidelityFX SDK v1.1.4 ffx_sssr_intersect.h,
-// SampleGGXVNDF, Copyright (C) 2024 Advanced Micro Devices, Inc.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
-// OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-// ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-// OTHER DEALINGS IN THE SOFTWARE.
+import { GGX_VISIBLE_NORMAL_WGSL } from "../ggx_visible_normal.js";
 
 /** Heitz GGX visible-normal guide, folded across the true geometric horizon.
  * It is only a directional proposal: the receiving Native BRDF still defines
  * the physical response, including closures not represented by this guide. */
 export const PROBE_INCIDENT_PROPOSAL_WGSL=/* wgsl */`
+${GGX_VISIBLE_NORMAL_WGSL}
 const PP_PI=3.14159265358979323846;
 struct ProbeProposal{direction:vec3f,inversePdf:f32}
 fn pp_basis(n:vec3f)->mat3x3f{
@@ -30,16 +12,7 @@ fn pp_basis(n:vec3f)->mat3x3f{
  return mat3x3f(t,cross(n,t),n);
 }
 fn pp_vndf(v:vec3f,alpha:f32,u:vec2f)->vec3f{
- let vh=normalize(vec3f(v.xy*alpha,v.z));
- let lensq=dot(vh.xy,vh.xy);
- var t1=vec3f(1,0,0);
- if lensq>0.0{t1=vec3f(-vh.y,vh.x,0.0)*inverseSqrt(lensq);}
- let t2=cross(vh,t1);let radius=sqrt(u.x);let phi=2.0*PP_PI*u.y;
- let p1=radius*cos(phi);var p2=radius*sin(phi);let s=0.5*(1.0+vh.z);
- p2=(1.0-s)*sqrt(max(0.0,1.0-p1*p1))+s*p2;
- let nh=p1*t1+p2*t2+sqrt(max(0.0,1.0-p1*p1-p2*p2))*vh;
- let h=normalize(vec3f(nh.xy*alpha,max(0.0,nh.z)));
- return normalize(reflect(-v,h));
+ return normalize(reflect(-v,ggx_visible_normal(v,alpha,u)));
 }
 fn pp_vndf_pdf(v:vec3f,w:vec3f,alpha:f32)->f32{
  let hsum=v+w;let h2=dot(hsum,hsum);

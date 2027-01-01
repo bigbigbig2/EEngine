@@ -175,6 +175,8 @@ export class GiSceneMaterials extends GiGpuOwner {
   private readonly routeHasSourceHeight:boolean;
   private readonly routeSecondaryExtended:boolean;
   private readonly routeSecondaryDielectric:boolean;
+  private readonly routeSecondaryContinuousDielectric:boolean;
+  private readonly routeSecondaryIndependent:boolean;
   private secondaryProfile:GiSceneMaterials|null=null;
   private attributeDemand:GPUBuffer|null=null;
   private attributeDemandCount=0;
@@ -190,6 +192,8 @@ export class GiSceneMaterials extends GiGpuOwner {
   get secondaryExact():boolean{return this.exactEvaluator||this.secondaryProfile?.valid===true;}
   get secondaryExtended():boolean{return this.exactEvaluator?this.routeSecondaryExtended:(this.secondaryProfile?.routeSecondaryExtended??false);}
   get secondaryDielectric():boolean{return this.exactEvaluator?this.routeSecondaryDielectric:(this.secondaryProfile?.routeSecondaryDielectric??false);}
+  get secondaryContinuousDielectric():boolean{return this.exactEvaluator?this.routeSecondaryContinuousDielectric:(this.secondaryProfile?.routeSecondaryContinuousDielectric??false);}
+  get secondaryIndependent():boolean{return this.exactEvaluator?this.routeSecondaryIndependent:(this.secondaryProfile?.routeSecondaryIndependent??false);}
   get secondaryRecordBytes():number{return GI_SECONDARY_MATERIAL_BYTES*(this.secondaryExtended?2:1);}
   get secondaryVirtual():boolean{return this.exactEvaluator?this.virtual:(this.secondaryProfile?.virtual??false);}
   get secondaryUnavailableReason():string|null{return this.secondaryFailure;}
@@ -267,6 +271,8 @@ export class GiSceneMaterials extends GiGpuOwner {
       route.linked?route.linked.members.some(member=>predicate(member.program)):predicate(route.bindings.program);
     this.routeSecondaryExtended=exactEvaluator&&routes[0].some(r=>anyProgram(r,p=>p.secondaryExtended===true));
     this.routeSecondaryDielectric=exactEvaluator&&routes[0].some(r=>anyProgram(r,p=>p.secondaryDielectric===true));
+    this.routeSecondaryContinuousDielectric=exactEvaluator&&routes[0].some(r=>anyProgram(r,p=>p.secondaryDielectric===true&&p.outputs._eeAuthoredDeltaGlass===undefined));
+    this.routeSecondaryIndependent=exactEvaluator&&routes[0].some(r=>anyProgram(r,p=>p.outputs._eeClosureDistribution!==undefined));
     this.routeHasSourceHeight=routes[0].some(r=>anyProgram(r,giProgramNeedsSourceHeight));
     this.unresolvedSlots = unresolvedSlots;
     // Frozen source directory -> actual expanded Native member; preserve original

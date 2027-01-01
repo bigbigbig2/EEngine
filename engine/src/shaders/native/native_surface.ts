@@ -295,6 +295,10 @@ export function nativeSurfaceMaterialGraph(
   }
   if (transparent) {
     consumed.add("alpha");
+    // The optical hit evaluator reads the same immutable material value/input
+    // publication. Retain authored transmission parameters here even when
+    // this transmission-only surface has no ordinary forward raster draw.
+    if(graph.outputs.transmission!==undefined) consumed.add("transmission");
     if(graph.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined) consumed.add(AUTHORED_DELTA_GLASS_OUTPUT);
     if (graph.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined) {
       for (const field of AUTHORED_HEIGHT_OUTPUTS) consumed.add(field);

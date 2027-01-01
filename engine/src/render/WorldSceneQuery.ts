@@ -130,6 +130,8 @@ export interface WorldSceneQuerySnapshot {
   /** Same-generation shadow optics buffer bound into `inlineQuery`. */
   readonly shadowOpticsBuffer: GPUBuffer | null;
   readonly hasTransparentCasters: boolean;
+  /** Actual current Native source closure has no unscattered straight transmission atom. */
+  readonly directionChangingTransparentCasters: boolean;
   readonly hasAlphaOmmCasters: boolean;
   /** Same-generation Native coverage materials for Core8 alpha continuation (`null` when absent or out-of-epoch). */
   readonly coverageMaterials: ActiveCoverageMaterials | null;
@@ -902,7 +904,7 @@ export class WorldSceneQuery {
         qualifiedCurrentCommand: command,
         swOmmBySlot: input.runtime.swOmmBySlot,
         optics: pub.shadowOpticsBuffer,
-        hasTransparentCasters: pub.hasTransparentShadowOptics,
+        hasTransparentCasters: input.runtime.transparentShadowCasterCount>0,
         opticsIdentity,
         opticsRevision
       });
@@ -969,6 +971,7 @@ export class WorldSceneQuery {
       transportVisibilityQuery,
       shadowOpticsBuffer: opticsBuf,
       hasTransparentCasters: query.hasTransparentShadowCasters,
+      directionChangingTransparentCasters: input.runtime.nativeMaterials?.hasNoStraightTransparentTransmission===true,
       hasAlphaOmmCasters: query.hasAlphaOmmShadowCasters,
       coverageMaterials,
       fullMaterials,
@@ -1008,6 +1011,7 @@ export class WorldSceneQuery {
       transportVisibilityQuery: null,
       shadowOpticsBuffer: null,
       hasTransparentCasters: false,
+      directionChangingTransparentCasters: false,
       hasAlphaOmmCasters: false,
       coverageMaterials: null,
       fullMaterials: null,

@@ -42,6 +42,11 @@ export interface NativeMaterialPublicationSource {
   }>;
   /** Authored transmission has no raster transport consumer until the new algorithm is implemented. */
   readonly transmissionOnly?: boolean;
+  /** Supported optical source family from the current unquantized Native graph
+   * and actual material declaration, not the approximate lighting summary. */
+  readonly refractiveTransport?: "authoredDelta" | "thin";
+  /** The actual thin transmission has no straight-through delta atom. */
+  readonly continuousThinTransmission?: boolean;
   /** Card H2 Pillar 4 / Card I/M6: generic transparent Beer-Lambert + Fresnel + transmission optical parameters (0 B when opaque). */
   readonly shadowOptics?: Readonly<{
     readonly sigmaA: readonly [number, number, number];

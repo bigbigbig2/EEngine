@@ -40,13 +40,25 @@ export function giSecondaryDielectricProducerWgsl(program:NativeMaterialProgram)
     // or authenticated pure Glass. Never relabel alpha-blended, extended
     // coated, dispersed or other unsupported optical closures.
     let sigma=vec3f(${constant(0)},${constant(1)},${constant(2)});
-    let glassIor=${constant(3)};
-    let glassT=${constant(4)};
+    let publishedIor=${constant(3)};
+    let publishedT=${constant(4)};
+    // StandardMaterial and authenticated authored sources currently publish
+    // specular transmission as a real scalar. When the Native graph owns a
+    // transmission output, it is already the complete authored amount at
+    // this hit (not a texture multiplier for the published scalar).
+    let glassT=${program.outputs.transmission!==undefined?"transmission":"publishedT"};
     let thicknessIntent=${constant(5)};
     let dispersion=${constant(6)};
     let standardThinCoat=${constant(7)}==1.0;
-    let glassRough=clamp(${scalar("roughness","0.05")},${delta?"0.0":"0.002"},1.0);
-    let glassAlpha=clamp(${scalar("alpha","1.0")},0.0,1.0);
+    let thin=${delta?"false":"thicknessIntent==0.0"};
+    let glassIor=${scalar("ior","publishedIor")};
+    // Preserve zero roughness as an actual discrete interface, rather than
+    // manufacturing a finite lobe. Finite standard lobes use the same
+    // measured normal-map footprint variance as the ordinary Native closure.
+    let authoredRough=${scalar("roughness","1.0")};
+    let glassA=authoredRough*authoredRough;
+    let glassRough=${delta?"authoredRough":"min(max(authoredRough,sqrt(sqrt(glassA*glassA+variance))),1.0)"};
+    let glassAlpha=${scalar("alpha","1.0")};
     let glassNSource=${height?`ee_authored_height_normal(baseNormal,context.attributes.geometric.xyz,context.attributes.normal.xyz,
       ${program.pointHeight?`select(${vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")},vec3f(0.0,${vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")}.yz),context.attributes.normal.w==2.0)`:vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")},${scalar(AUTHORED_HEIGHT_STRENGTH,"0.0")},
       ${scalar(AUTHORED_HEIGHT_DISTANCE,"0.0")},1.0)`:"n"};
@@ -66,16 +78,17 @@ export function giSecondaryDielectricProducerWgsl(program:NativeMaterialProgram)
       (!coatMapped||(coatL2>1.0e-20&&coatL2<1.0e20))&&gi_secondary_finite3(coatN)&&dot(coatN,coatN)>0.999&&
       gi_hit_ray_context_valid(hit)&&dot(coatN,gi_hit_ray_outgoing(hit))>0.0&&dot(glassN,gi_hit_ray_outgoing(hit))>0.0);
     if(!((hit.identity.w & ${GPU_INSTANCE_FLAGS.Transparent}u)!=0u&&metallic==0.0&&coatAdmitted&&aniso==0.0&&all(f82==vec3f(1.0))&&
-          glassAlpha==1.0&&dispersion==0.0&&glassT>0.0&&glassT<=1.0&&glassIor>=1.0&&glassIor<=3.402823466e38&&
-          thicknessIntent>=0.0&&thicknessIntent<=3.402823466e38&&glassRough>=0.0&&glassRough<=1.0&&eon==0.0&&
-          ior==glassIor&&${scalar("specularWeight","1.0")}==1.0&&all(${vector("specularColor","vec3f(1.0)")}==vec3f(1.0))&&
+          glassAlpha==1.0&&dispersion==0.0&&publishedT>0.0&&publishedT<=1.0&&glassT>=0.0&&glassT<=1.0&&
+          glassIor>=1.0&&glassIor<=3.402823466e38&&publishedIor>=1.0&&publishedIor<=3.402823466e38&&
+          thicknessIntent>=0.0&&thicknessIntent<=3.402823466e38&&authoredRough>=0.0&&authoredRough<=1.0&&glassRough>=0.0&&glassRough<=1.0&&eon==0.0&&
+          (thin||publishedIor==glassIor)&&ior==glassIor&&${scalar("specularWeight","1.0")}==1.0&&all(${vector("specularColor","vec3f(1.0)")}==vec3f(1.0))&&
           ${delta?`${scalar(AUTHORED_DELTA_GLASS_OUTPUT,"0.0")}==1.0&&glassT==1.0&&glassRough==0.0`:"true"})||
       !gi_secondary_finite3(sigma)||any(sigma<vec3f(0.0))||!gi_secondary_finite3(glassN)||
       dot(glassN,glassN)<0.999||!gi_secondary_finite3(color)||any(color<vec3f(0.0))){return unknown;}
     var extension:GiSecondaryMaterial;
     extension.diffuse=vec4f(color,glassT);
     extension.specular=vec4f(sigma,glassIor);
-    extension.normal=vec4f(thicknessIntent,dispersion,${delta?"0.0":"f32(thicknessIntent==0.0)"},0.0);
+    extension.normal=vec4f(thicknessIntent,dispersion,f32(thin),0.0);
     var coatedLe=le;
     if coat>0.0 {
       extension.glossy=vec4f(coatN,coat);

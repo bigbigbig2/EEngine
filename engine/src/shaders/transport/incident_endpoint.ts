@@ -9,6 +9,8 @@ import {
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { GI_SECONDARY_MATERIAL_WGSL } from "../gi/gi_secondary_material.js";
+import { GI_SECONDARY_EXTENDED_BRDF_WGSL } from "../gi/gi_secondary_extended.js";
+import { GI_DIELECTRIC_TRANSPORT_WGSL } from "../gi/gi_dielectric_transport.js";
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
@@ -46,7 +48,8 @@ fn endpoint_finite(v:vec3f)->bool {
 }
 `;
 
-export function incidentEndpointWgsl(hasExtended=false, physicalSun=false, ordinarySunVisibility=false): string {
+export function incidentEndpointWgsl(hasExtended=false, physicalSun=false, ordinarySunVisibility=false, dielectric=false): string {
+  if(dielectric&&!hasExtended)throw new Error("Actual dielectric endpoint needs its Native tail");
   return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
 ${GI_SECONDARY_MATERIAL_WGSL}
@@ -87,6 +90,8 @@ fn ep_done(rgb:vec3f)->IncidentEndpointState {
 }
 
 ${INCIDENT_SOURCE_BRDF_WGSL}
+${hasExtended?GI_SECONDARY_EXTENDED_BRDF_WGSL:""}
+${dielectric?GI_DIELECTRIC_TRANSPORT_WGSL:""}
 @compute @workgroup_size(${INCIDENT_ENDPOINT_WORKGROUP})
 fn main(@builtin(global_invocation_id) id:vec3u){
   let lane=id.x;
@@ -106,16 +111,33 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     }
     return;
   }
-  if hit.identity.x!=1u || (hit.identity.w&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u {return;}
+  if hit.identity.x!=1u {return;}
+  let transparent=(hit.identity.w&${GPU_INSTANCE_FLAGS.Transparent}u)!=0u;
+  ${dielectric?"":"if transparent{return;}"}
   let s=materials[lane];
   if s.energy.w==2.0 {
+    if transparent{return;}
     states[lane]=ep_done(s.emission.xyz);return;
   }
   if s.energy.w!=1.0 {return;}
   if hit.attributes.geometric.w==0.0 {return;}
   let kind=bitcast<u32>(s.glossy.w);
-  if kind>2u && kind!=5u {return;}
+  if kind>2u && kind!=5u${dielectric?"&&kind!=6u":""} {return;}
   if kind==5u && !${hasExtended ? "true" : "false"} {return;}
+  ${dielectric?`
+  if transparent!=(kind==6u){return;}
+  var dielectricTail:GiSecondaryMaterial;
+  if kind==6u{
+    if p.control.x+lane>=arrayLength(&materials){return;}
+    dielectricTail=materials[p.control.x+lane];
+    // A thin glTF interface may evaluate the finite projected response on
+    // either side in surrounding vacuum. Solid medium NEE needs actual
+    // path interface/Beer state and is not this estimator.
+    if dielectricTail.normal.z!=1.0||dielectricTail.normal.y!=0.0||
+       !(dielectricTail.diffuse.w>=0.0&&dielectricTail.diffuse.w<=1.0)||
+       !(dielectricTail.specular.w>=1.0&&dielectricTail.specular.w<100.0)||
+       !endpoint_finite(dielectricTail.diffuse.xyz){return;}
+  }`:""}
   // A perfect independently authored mirror is a delta-continuation problem,
   // not a valid zero from a continuous direct-light proposal.
   if (kind==1u||kind==2u)&&s.normal.w<=0.0 {return;}
@@ -132,16 +154,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   var material=ep_material(s,kind);
   ${hasExtended ? `if kind==5u {
     let ext=materials[p.control.x+lane];
-    if !ep_unit(ext.diffuse.xyz)||!(ext.diffuse.w>=0.0&&ext.diffuse.w<=1.0)||
-      !endpoint_finite(ext.specular.xyz)||!(ext.specular.w>=0.002&&ext.specular.w<=1.0)||
-      !(ext.normal.w>=0.0&&ext.normal.w<=1.0)||
-      !endpoint_finite(ext.glossy.xyz)||!(ext.glossy.w>=1.0&&ext.glossy.w<=2.5)||
-      !(ext.emission.x>=0.0&&ext.emission.x<=1.0) {return;}
-    material.coatNormal=ext.diffuse.xyz; material.coatFactor=ext.diffuse.w;
-    material.coatTint=ext.specular.xyz; material.coatRoughness=ext.specular.w;
-    material.anisoTangent=ext.normal.xyz; material.anisotropyStrength=ext.normal.w;
-    material.f82Tint=ext.glossy.xyz; material.coatIor=ext.glossy.w;
-    material.coatDarkening=ext.emission.x;
+    if !gi_secondary_extended_valid(ext){return;}
+    gi_secondary_apply_extended(&material,ext);
   }` : ""}
   let g=SurfaceGeometry(s.normal.xyz,geom,pos,wo);
   if dot(g.geometric_normal,wo)<=0.0 {return;}
@@ -218,17 +232,24 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   if all(incident.color==vec3f(0.0)) {states[lane]=ep_done(s.emission.xyz);return;}
   let l=incident.direction;
   if !ep_unit(l) {return;}
-  if dot(g.geometric_normal,l)<=0.0 {states[lane]=ep_done(s.emission.xyz);return;}
-  let response=prepare_direct_physical(l,g,material);
-  var reflected:ReflectedLight;
-  apply_direct_physical(incident.color,response,&reflected);
-  let weighted=(reflected.diffuse+reflected.specular)*f32(n_sources);
+  var weighted=vec3f(0.0);
+  ${dielectric?`if kind==6u{
+    let response=dielectric_eval(s,dielectricTail,g,l,1.0,dielectricTail.specular.w,hit.surface.w!=0.0,true);
+    if !response.valid{return;}
+    weighted=incident.color*response.value*f32(n_sources);
+  }else{`:""}
+    if dot(g.geometric_normal,l)<=0.0 {states[lane]=ep_done(s.emission.xyz);return;}
+    let response=prepare_direct_physical(l,g,material);
+    var reflected:ReflectedLight;
+    apply_direct_physical(incident.color,response,&reflected);
+    weighted=(reflected.diffuse+reflected.specular)*f32(n_sources);
+  ${dielectric?"}":""}
   if !endpoint_finite(weighted) {return;}
   if all(weighted==vec3f(0.0)) || !shadow ||
      (hit.identity.w&${GPU_INSTANCE_FLAGS.ReceivesShadow}u)==0u {
     states[lane]=ep_done(s.emission.xyz+weighted);return;
   }
-  ${ordinarySunVisibility?`if selected_sun {
+  ${ordinarySunVisibility?`if selected_sun${dielectric?"&&kind!=6u":""} {
     // Same current raster CSM/PCSS physical Sun visibility product as the
     // ordinary source lighting. Only a genuinely supported atlas footprint
     // may avoid a repeated exact shadow query; other sources and the true

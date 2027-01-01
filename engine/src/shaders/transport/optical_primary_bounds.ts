@@ -123,8 +123,8 @@ struct Out{@location(0) rgb:vec4f,@location(1) response:vec4f}
  var color=vec3f(1.0,0.0,1.0); // unresolved, not a false sky/zero
  if lane<0xfffffffeu&&lane<arrayLength(&radiance)-min(domain.x,arrayLength(&radiance)){
   let result=radiance[domain.x+lane];
-  if result.w==1.0||result.w==3.0{discard;} // mirror already material-resolved / true non-glass
-  if result.w==2.0 {color=eengine_linear_rec709_to_rec2020_fp16_safe(result.rgb)*exposure[0];}
+  if result.w==1.0||result.w==4.0||result.w==3.0{discard;} // mirror already material-resolved / true non-glass
+  if result.w==2.0||result.w==5.0 {color=eengine_linear_rec709_to_rec2020_fp16_safe(result.rgb)*exposure[0];}
  }
  return Out(vec4f(color,1.0),vec4f(1.0,0.0,1.0,16.0/255.0));
 }

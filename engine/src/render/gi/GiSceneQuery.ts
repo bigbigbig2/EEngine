@@ -1805,6 +1805,95 @@ export class GiSceneQuery extends GiGpuOwner {
     const buffer=this.allocate("actual raster to exact query source rows",data.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
     this.device.queue.writeBuffer(buffer,0,data);this.rasterSpawnRowsCache=buffer;return buffer;
   }
+  private opticalRasterTasksCache?: { readonly signature: string; readonly tasks: GPUBuffer; readonly triangleCount: number };
+  private opticalRasterRejectedSignature?: string;
+  /** Complete original retained transparent triangles, never coarse coverage.
+   * A null result keeps the original instance-bound demand route. All transparent
+   * objects are admitted (including non-refractive ones), a conservative superset.
+   * The GPU raster is only a demand producer; the actual closest-ray solver owns
+   * physical intersection, coverage and material semantics. */
+  get opticalRasterRows(): { readonly tasks: GPUBuffer; readonly triangleCount: number } | null {
+    const flags = this.source.instanceFlags, keys = this.source.geometryKeys;
+    if (!this.valid || !this.leasesValid || this.domain !== undefined || !flags || !keys ||
+        flags.length !== this.source.count || keys.length !== flags.length * 3) return null;
+    const F = GPU_INSTANCE_FLAGS;
+    const unsupported = F.GeometryPending | F.WindAnimated | F.AlphaTested |
+      F.AuthoredSourceHeight | F.HasImpostor | F.ImpostorProxyFollower | F.ForceImpostor;
+    const active: { ordinal: number; key: string }[] = [];
+    const identity = (slot: number, generation: number, asset: number) => slot + "/" + generation + "/" + asset;
+    for (let ordinal = 0; ordinal < flags.length; ordinal++) {
+      const f = flags[ordinal]!;
+      if ((f & (F.Active | F.Transparent)) !== (F.Active | F.Transparent)) continue;
+      if ((f & unsupported) !== 0 || (f & F.VirtualGeometry) === 0) return null;
+      active.push({ ordinal, key: identity(keys[ordinal * 3]!, keys[ordinal * 3 + 1]!, keys[ordinal * 3 + 2]!) });
+    }
+    if (active.length === 0) return null;
+    const signature = active.map(x => x.ordinal + ":" + x.key).join(";");
+    if (this.opticalRasterTasksCache) {
+      return this.opticalRasterTasksCache.signature === signature ? this.opticalRasterTasksCache : null;
+    }
+    // The retained cut is immutable. A failed geometry plan is not rebuilt per frame.
+    if (this.opticalRasterRejectedSignature === signature) return null;
+    this.opticalRasterRejectedSignature = signature;
+    const needed = new Set(active.map(x => x.key));
+    const assets = new Map<string, number[][]>(), invalid = new Set<string>();
+    const expected = new Map<string, number>();
+    let ci = 0;
+    for (const lease of this.leases) {
+      const cut = lease.cut, ix = geometryQueryIndex(cut.descriptor);
+      const assetRecords = new DataView(cut.descriptor.assetRecords.buffer, cut.descriptor.assetRecords.byteOffset,
+        cut.descriptor.assetRecords.byteLength);
+      const missing = new Set((cut.missingGroups ?? []).map(group =>
+        ix.view.getUint32(ix.groups + group * GEOMETRY_QUERY_GROUP_BYTES + 4, true)));
+      let begin = 0;
+      for (const segment of lease.segments) {
+        const copy = this.index.copies[ci++];
+        if (!copy || copy.buffer !== segment.metadata || (copy.offset & 3) !== 0 ||
+            segment.queryAssets.length !== ix.assetCount || begin + copy.rows > cut.clusters.length) return null;
+        for (let local = 0; local < segment.queryAssets.length; local++) {
+          const id = identity(lease.productTableSlot, lease.productGeneration, lease.assetReferenceBegin + local);
+          if (!needed.has(id)) continue;
+          const asset = segment.queryAssets[local]!, demand = cut.assets[local];
+          if (!demand?.active || demand.domain !== null || missing.has(local) ||
+              asset.cutBegin + asset.cutCount > copy.rows) { invalid.add(id); continue; }
+          const sourceTriangles = assetRecords.getUint32(local * 128 + 104, true);
+          if (expected.has(id) && expected.get(id) !== sourceTriangles) { invalid.add(id); continue; }
+          expected.set(id, sourceTriangles);
+          const list = assets.get(id) ?? [];
+          let segmentTriangles = 0;
+          for (let row = asset.cutBegin; row < asset.cutBegin + asset.cutCount; row++) {
+            const cluster = cut.clusters[begin + row]!, at = ix.clusters + cluster * GEOMETRY_QUERY_CLUSTER_BYTES;
+            const group = ix.groups + geometryQueryClusterGroup(ix, cluster) * GEOMETRY_QUERY_GROUP_BYTES;
+            const n = ix.view.getUint32(at + 4, true) & 65535;
+            if (ix.view.getUint32(at, true) !== 0xffffffff || n < 1 || n > 128 ||
+                ix.view.getUint32(group + 4, true) !== local) { invalid.add(id); continue; }
+            list.push([copy.offset / 4, row, n]);
+            segmentTriangles += n;
+          }
+          if (segmentTriangles !== asset.primitiveCount) invalid.add(id);
+          if (list.length) assets.set(id, list);
+        }
+        begin += copy.rows;
+      }
+      if (begin !== cut.clusters.length) return null;
+    }
+    if (ci !== this.index.copies.length || active.some(x => invalid.has(x.key) || !assets.get(x.key)?.length ||
+      assets.get(x.key)!.reduce((n, row) => n + row[2]!, 0) !== expected.get(x.key))) return null;
+    let count = 0;
+    for (const a of active) for (const row of assets.get(a.key)!) count += row[2]!;
+    const bytes = count * 16;
+    if (!Number.isSafeInteger(bytes) || count * 6 > 0xffffffff ||
+        bytes > Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize) ||
+        this.byteLength + bytes > this.maximumBytes) return null;
+    const data = new Uint32Array(count * 4); let i = 0;
+    for (const a of active) for (const [dir, row, n] of assets.get(a.key)!) {
+      for (let lane = 0; lane < n!; lane++) { data.set([a.ordinal, dir!, row!, lane], i); i += 4; }
+    }
+    const tasks = this.allocate("original transparent triangle demand tasks", bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.device.queue.writeBuffer(tasks, 0, data);
+    this.opticalRasterTasksCache = { signature, tasks, triangleCount: count };
+    return this.opticalRasterTasksCache;
+  }
   get queryHeadersBuffer(): GPUBuffer | null {
     // Arena can exist for earlier or explicit diagnostics. Do not advertise
     // conservation receipts for an ordinary route that did not produce them.

@@ -166,7 +166,21 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     let v=farther-near;let v2=dot(v,v);
     if !eo_finite_position(near)||!eo_finite_position(farther)||!(v2>1e-20&&v2<3.402823466e38)||
        !(settings.rayMax>0.0&&settings.rayMax<=3.402823466e38){eo_reject(p);return;}
-    let ray=GiSceneRay(vec4f(near,0.0),vec4f(v*inverseSqrt(v2),settings.rayMax),vec4u(0u,11u,bitcast<u32>(-1.0),0u));
+    let direction=v*inverseSqrt(v2);
+    var far=settings.rayMax;var domain=11u;
+    if opaqueZ>0.0{
+      // The current visible raster surface is the camera compositor's
+      // physical stopping depth. Query only the actual competing interval;
+      // a supported finite miss is not sky, it simply leaves that surface.
+      let opaque=deferred_reconstruct_position(p,dims,opaqueZ,settings.inverseVP);
+      if !eo_finite_position(opaque){eo_reject(p);return;}
+      let t=dot(opaque-near,direction);
+      let spatial=max(max(abs(opaque.x),abs(opaque.y)),abs(opaque.z));
+      let eps=max(1e-5,1.9073486328125e-6*max(max(spatial,abs(t)),1.0));
+      if !(t>=0.0&&t+eps>0.0&&t+eps<=settings.rayMax){eo_reject(p);return;}
+      far=t+eps;domain=9u;
+    }
+    let ray=GiSceneRay(vec4f(near,0.0),vec4f(direction,far),vec4u(0u,domain,bitcast<u32>(-1.0),0u));
     // Store integer-valued f32 coordinates, not subnormal bitcasts which an
     // implementation may flush. The continuation owner must verify actual
     // closest hit and Native closure; a false-positive candidate is not a hit.
@@ -273,11 +287,7 @@ fn exact_optical_consume(lane:u32,weights:ptr<storage,array<vec4f>,read>,
 // Native BRDF dependencies. It performs no storage allocation or scheduling.
 // The caller must own the current medium stack and certified actual volume
 // identity; the current engine does not yet publish these for every hit.
-export const EXACT_OPTICAL_GLASS_EVENTS_WGSL=/* wgsl */`
-struct ExactGlassPair {
-  reflected:ExactOpticalEvent,
-  transmitted:ExactOpticalEvent,
-}
+export const EXACT_OPTICAL_SURFACE_SPAWN_WGSL=/* wgsl */`
 fn eo_glass_zero()->ExactOpticalEvent{
   return ExactOpticalEvent(eo_no_ray(),vec4f(0.0,0.0,0.0,1.0));
 }
@@ -296,6 +306,14 @@ fn eo_glass_spawn(point:vec3f,gn:vec3f,direction:vec3f,far:f32,color:vec3f,trans
   if !eo_finite_position(origin){return eo_glass_unknown();}
   return ExactOpticalEvent(GiSceneRay(vec4f(origin,0.0),vec4f(direction,far),vec4u(0u,11u,bitcast<u32>(-1.0),0u)),vec4f(color,2.0));
 }
+`;
+
+export const EXACT_OPTICAL_GLASS_EVENTS_WGSL=/* wgsl */`
+struct ExactGlassPair {
+  reflected:ExactOpticalEvent,
+  transmitted:ExactOpticalEvent,
+}
+${EXACT_OPTICAL_SURFACE_SPAWN_WGSL}
 fn eo_glass_delta_pair(ray:GiSceneRay,hit:GiSceneHit,base:GiSecondaryMaterial,tail:GiSecondaryMaterial,
     medium:GiPathMedium,volume:vec4u,lease:u32,far:f32)->ExactGlassPair{
   let unknown=ExactGlassPair(eo_glass_unknown(),eo_glass_unknown());

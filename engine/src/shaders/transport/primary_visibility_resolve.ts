@@ -1,21 +1,23 @@
 import { LIGHT_DATABASE_READ_WGSL } from "../../gpu/LightDatabase.js";
 import { DEFERRED_OCT_CODEC_WGSL, DEFERRED_RECONSTRUCT_POSITION_WGSL } from "../deferred_surface_read.js";
 import { DEFERRED_SETTINGS_AND_VIEW_WGSL } from "../opaque_deferred_lighting.js";
-import { GI_CWBVH8_MASK_ALPHA_OMM, GI_CWBVH8_MASK_OPAQUE, giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
+import { GI_CWBVH8_MASK_ALPHA_OMM, GI_CWBVH8_MASK_OPAQUE, GI_CWBVH8_MASK_TRANSPARENT_TINT, giCwbvh8RefractTraceCore8InlineWgsl } from "../gi/gi_cwbvh8.js";
 import { giMissingLeafFeedbackWgsl } from "../gi/gi_missing_leaf_feedback.js";
 import { giInlineShadowAlphaAppendWgsl, giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
 
 export const PRIMARY_VISIBILITY_WORKGROUP = 64;
-const mask = GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM;
+const straightMask = (directionChangingCasters: boolean) => GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM | (directionChangingCasters ? GI_CWBVH8_MASK_TRANSPARENT_TINT : 0);
 // Both real selected-light consumers directly query the same packed scene
 // facts as exact Native alpha replay. No single-bank visibility prerequisite.
-function transportVisibilityWgsl(withWpo:boolean,bankCount:number):string {
+function transportVisibilityWgsl(withWpo:boolean,bankCount:number,mask:number):string {
   return `${giCwbvh8RefractTraceCore8InlineWgsl(PRIMARY_VISIBILITY_WORKGROUP,1,16,true,withWpo,false,true,bankCount)}
 fn transport_visibility_finite(v:f32)->bool{return abs(v)<=3.402823466e38;}
 fn transport_visibility(origin:vec3f,direction:vec3f,near:f32,far:f32,lid:u32)->vec4f {
   let q=rfr_trace_with_alpha_candidate(origin,direction,near,far,${mask}u,0xffffffffu,false,true,true,lid,vec3u(0u));
+  // A qualified direction-changing caster removes this unscattered straight
+  // channel only. Its redirected radiance belongs to optical transport.
   if(q.status==RFR_QUERY_HIT){return vec4f(0.0,0.0,0.0,bitcast<f32>(q.key.x));}
   if(q.status==RFR_QUERY_MISS){return vec4f(1.0,1.0,1.0,far);}
   // Native point coverage must resolve the actual candidate; missing geometry
@@ -28,7 +30,8 @@ fn transport_visibility(origin:vec3f,direction:vec3f,near:f32,far:f32,lid:u32)->
 // One per receiver, reconstructed from the same physical source proposal used
 // for its contribution. No extra per-pixel ray/normal/closure storage.
 // x=0: completed (including no demand); x=0xffffffff: unknown; otherwise tuple+1.
-export function primaryVisibilityTraceWgsl(alpha:boolean,withWpo:boolean,partial:boolean,bankCount=1):string {
+export function primaryVisibilityTraceWgsl(alpha:boolean,withWpo:boolean,partial:boolean,bankCount=1,directionChangingCasters=false):string {
+  const mask=straightMask(directionChangingCasters);
   return giMissingLeafFeedbackWgsl(/* wgsl */ `
 const PI:f32=3.14159265358979323846;
 const RECIPROCAL_PI:f32=0.31830988618379067154;
@@ -40,14 +43,14 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${LIGHT_DATABASE_READ_WGSL}
 ${PRIMARY_VISIBILITY_INCIDENT_WGSL}
 ${GI_SCENE_RAY_WGSL}
-${transportVisibilityWgsl(withWpo,bankCount)}
+${transportVisibilityWgsl(withWpo,bankCount,mask)}
 @group(0) @binding(0) var<storage,read_write> demands:array<vec4u>;
 @group(0) @binding(1) var<uniform> settings:NativeSurfaceSettings;
 @group(0) @binding(2) var<uniform> shading_view:NativeShadingView;
 @group(0) @binding(3) var scene_depth:texture_depth_2d;
 @group(0) @binding(4) var deferred_rt2:texture_2d<u32>;
 @group(0) @binding(5) var<storage,read> node:array<u32>;
-${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
+${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7,directionChangingCasters)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
 
 @compute @workgroup_size(${PRIMARY_VISIBILITY_WORKGROUP})
 fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {
@@ -136,15 +139,16 @@ fn endpoint_visibility_resolved(s:IncidentEndpointState,v:vec3f)->vec4f {
   return vec4f(0.0);
 }
 `;
-export function endpointVisibilityTraceWgsl(alpha:boolean,withWpo:boolean,partial:boolean,bankCount=1):string {
+export function endpointVisibilityTraceWgsl(alpha:boolean,withWpo:boolean,partial:boolean,bankCount=1,directionChangingCasters=false):string {
+  const mask=straightMask(directionChangingCasters);
   return giMissingLeafFeedbackWgsl(/* wgsl */`
 ${GI_SCENE_RAY_WGSL}
 ${ENDPOINT_VISIBILITY_STATE_WGSL}
-${transportVisibilityWgsl(withWpo,bankCount)}
+${transportVisibilityWgsl(withWpo,bankCount,mask)}
 @group(0) @binding(0) var<storage,read_write> received:array<vec4f>;
 @group(0) @binding(1) var<storage,read> states:array<IncidentEndpointState>;
 @group(0) @binding(2) var<storage,read> rays:array<GiSceneRay>;
-${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
+${alpha ? giInlineShadowAlphaAppendWgsl(0,6,7,directionChangingCasters)+"\nstruct ActualPartition{dispatch:vec4u, count:vec4u} @group(0) @binding(8) var<uniform> chunk:ActualPartition;" : ""}
 @compute @workgroup_size(${PRIMARY_VISIBILITY_WORKGROUP})
 fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {
   let local=(wg.x+ext.x*(wg.y+ext.y*wg.z))*${PRIMARY_VISIBILITY_WORKGROUP}u+lid;

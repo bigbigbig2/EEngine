@@ -26,6 +26,6 @@ test("thin GGX transmission has same actual solid-angle Jacobian as reflection",
  // Production code uses the exact same reflection Jacobian in the thin
  // branch, not the solid refraction eta-squared measure or stack transition.
  const thin=code.slice(code.indexOf("if thin{\n    // KHR_materials_transmission"),code.indexOf("let hv=v+eta*l"));
- assert.ok(thin.includes("d*nh/(4.0*vh)")&&thin.includes("dielectric_thin_G")&&!thin.includes("eta*eta"));
+ assert.ok(thin.includes("ggx_visible_projected_density(d,nv,vh,a)/(4.0*vh)")&&thin.includes("dielectric_thin_G")&&!thin.includes("eta*eta"));
  assert.ok(code.includes("!reflectBranch&&!thin,false"));
 });
