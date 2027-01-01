@@ -525,7 +525,7 @@ export class UnifiedShadowSystem {
   private opaqueWindNonePipe?: PreparedRenderPipeline;
   private readonly maskedPipelines = new Map<
     string,
-    { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer }
+    { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer; task:Promise<void>; failure?:unknown }
   >();
   private maskedPublication: object | null = null;
   private prepared = false;
@@ -1749,6 +1749,117 @@ export class UnifiedShadowSystem {
     return true;
   }
 
+  /** Prepare the actual Native alpha-caster shader classes before any graph
+   * attempts to sample their atlas. No draw can convert compiling into clear. */
+  prepareMaskedRaster(command:GPUCommandContext,pub:NonNullable<GpuRenderWorldRuntime["nativeMaterials"]>["publication"],windEnabled:boolean):readonly Promise<void>[] {
+    if(this.maskedPublication!==pub){
+      const stale=[...this.maskedPipelines.values()];
+      this.maskedPipelines.clear();this.maskedPublication=pub;
+      if(stale.length)command.retireAfterGpuDone(()=>{for(const entry of stale)entry.frameInputsBuffer.destroy();});
+    }
+    const pending:Promise<void>[]=[];
+    for(let classIdx=1;classIdx<pub.rasterClasses.length;classIdx++){
+      const route=pub.rasterClasses[classIdx]!;
+      if(route.program===null)continue;
+      const key=`${classIdx}/${Number(route.hashed)}/${Number(windEnabled)}`;
+      let cached=this.maskedPipelines.get(key);
+      if (cached === undefined) {
+        const mod = this.device.createShaderModule({
+          label: `UnifiedShadow/masked_${classIdx}`,
+          code: shadowMaskedRasterWgsl(route.program, classIdx, route.hashed, this.bankCount, windEnabled)
+        });
+        const g0Layout = this.device.createBindGroupLayout({
+          entries: [
+            {
+              binding: 0,
+              visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+              buffer: { type: "uniform", hasDynamicOffset: true }
+            },
+            { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+            { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+            ...Array.from({ length: this.bankCount }, (_, i) => ({
+              binding: 4 + i,
+              visibility: GPUShaderStage.VERTEX,
+              buffer: { type: "read-only-storage" as const }
+            }))
+          ]
+        });
+        const g1Layout = this.device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+            {
+              binding: 2,
+              visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+              buffer: { type: "read-only-storage" }
+            },
+            { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            ...(windEnabled
+              ? [
+                  { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" as const } },
+                  { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" as const } },
+                  { binding: 8, visibility: GPUShaderStage.VERTEX, texture: { sampleType: "float" as const } },
+                  { binding: 9, visibility: GPUShaderStage.VERTEX, sampler: { type: "filtering" as const } }
+                ]
+              : [])
+          ]
+        });
+        const g2Layout = this.device.createBindGroupLayout({
+          entries: route.layoutEntries.map((entry) => ({
+            ...entry,
+            visibility: GPUShaderStage.FRAGMENT
+          }))
+        });
+        const pipeLayout = this.device.createPipelineLayout({
+          bindGroupLayouts: [g0Layout, g1Layout, g2Layout]
+        });
+        const frameInputsBuffer = this.device.createBuffer({
+          label: `UnifiedShadow/masked_inputs_${classIdx}`,
+          size: Math.max(16, route.frameInputs.byteLength),
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        });
+        this.device.queue.writeBuffer(frameInputsBuffer, 0, route.frameInputs);
+        const entry: { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer; task:Promise<void>; failure?:unknown } = {
+          pipeline: null, frameInputsBuffer, task:Promise.resolve()
+        };
+        this.maskedPipelines.set(key, entry);
+        entry.task=PipelineCompilationQueue.forDevice(this.device)
+          .run(
+            () =>
+              this.device.createRenderPipelineAsync({
+                label: `UnifiedShadow/masked_${classIdx}`,
+                layout: pipeLayout,
+                vertex: { module: mod, entryPoint: "vs" },
+                fragment: { module: mod, entryPoint: "fs", targets: [] },
+                primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+                depthStencil: {
+                  format: "depth32float",
+                  depthWriteEnabled: true,
+                  depthCompare: "greater",
+                  depthBias: -1,
+                  depthBiasSlopeScale: -1.0
+                }
+              }),
+            `UnifiedShadow/masked_${classIdx}`,
+            PipelineCompilationPriority.Normal
+          )
+          .then(
+            (pipeline) => {
+              if (this.maskedPipelines.get(key) === entry) {
+                entry.pipeline = pipeline;
+              }
+            },
+            (error) => {entry.failure=error;}
+          );
+        cached = entry;
+      }
+      if(cached.failure!==undefined)throw cached.failure;
+      if(cached.pipeline===null)pending.push(cached.task);
+    }
+    return pending;
+  }
+
   private rasterDirtyViews(
     command: GPUCommandContext,
     geoMap: Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>,
@@ -1891,122 +2002,16 @@ export class UnifiedShadowSystem {
       throw new Error(`UnifiedShadowSystem bank count mismatch: ${banks.length} != ${this.bankCount}`);
     }
 
-    // Prepare any masked alpha-tested raster pipelines lazily (async compile).
-    if (this.maskedPublication !== pub) {
-      for (const entry of this.maskedPipelines.values()) {
-        entry.frameInputsBuffer.destroy();
-      }
-      this.maskedPipelines.clear();
-      this.maskedPublication = pub;
-    }
-
-    const maskedDraws: {
-      readonly pipeline: GPURenderPipeline;
-      readonly g0: GPUBindGroup;
-      readonly g1: GPUBindGroup;
-      readonly g2: GPUBindGroup;
-    }[] = [];
-    let maskedPending = false;
-
-    for (let classIdx = 1; classIdx < pub.rasterClasses.length; classIdx++) {
-      const route = pub.rasterClasses[classIdx]!;
-      if (route.program === null) {
-        continue;
-      }
-      const key = `${classIdx}/${Number(route.hashed)}/${Number(windEnabled)}`;
-      let cached = this.maskedPipelines.get(key);
-      if (cached === undefined) {
-        const mod = this.device.createShaderModule({
-          label: `UnifiedShadow/masked_${classIdx}`,
-          code: shadowMaskedRasterWgsl(route.program, classIdx, route.hashed, this.bankCount, windEnabled)
-        });
-        const g0Layout = this.device.createBindGroupLayout({
-          entries: [
-            {
-              binding: 0,
-              visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-              buffer: { type: "uniform", hasDynamicOffset: true }
-            },
-            { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-            { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-            { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-            ...Array.from({ length: this.bankCount }, (_, i) => ({
-              binding: 4 + i,
-              visibility: GPUShaderStage.VERTEX,
-              buffer: { type: "read-only-storage" as const }
-            }))
-          ]
-        });
-        const g1Layout = this.device.createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-            {
-              binding: 2,
-              visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-              buffer: { type: "read-only-storage" }
-            },
-            { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-            ...(windEnabled
-              ? [
-                  { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" as const } },
-                  { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" as const } },
-                  { binding: 8, visibility: GPUShaderStage.VERTEX, texture: { sampleType: "float" as const } },
-                  { binding: 9, visibility: GPUShaderStage.VERTEX, sampler: { type: "filtering" as const } }
-                ]
-              : [])
-          ]
-        });
-        const g2Layout = this.device.createBindGroupLayout({
-          entries: route.layoutEntries.map((entry) => ({
-            ...entry,
-            visibility: GPUShaderStage.FRAGMENT
-          }))
-        });
-        const pipeLayout = this.device.createPipelineLayout({
-          bindGroupLayouts: [g0Layout, g1Layout, g2Layout]
-        });
-        const frameInputsBuffer = this.device.createBuffer({
-          label: `UnifiedShadow/masked_inputs_${classIdx}`,
-          size: Math.max(16, route.frameInputs.byteLength),
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        });
-        this.device.queue.writeBuffer(frameInputsBuffer, 0, route.frameInputs);
-        const entry: { pipeline: GPURenderPipeline | null; readonly frameInputsBuffer: GPUBuffer } = {
-          pipeline: null,
-          frameInputsBuffer
-        };
-        this.maskedPipelines.set(key, entry);
-        void PipelineCompilationQueue.forDevice(this.device)
-          .run(
-            () =>
-              this.device.createRenderPipelineAsync({
-                label: `UnifiedShadow/masked_${classIdx}`,
-                layout: pipeLayout,
-                vertex: { module: mod, entryPoint: "vs" },
-                fragment: { module: mod, entryPoint: "fs", targets: [] },
-                primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
-                depthStencil: {
-                  format: "depth32float",
-                  depthWriteEnabled: true,
-                  depthCompare: "greater",
-                  depthBias: -1,
-                  depthBiasSlopeScale: -1.0
-                }
-              }),
-            `UnifiedShadow/masked_${classIdx}`,
-            PipelineCompilationPriority.Normal
-          )
-          .then(
-            (pipeline) => {
-              if (this.maskedPipelines.get(key) === entry) {
-                entry.pipeline = pipeline;
-              }
-            },
-            () => undefined
-          );
-        cached = entry;
-      }
+    if(this.maskedPublication!==pub)throw new Error("Native shadow material generation was not prepared");
+    const maskedDraws: { readonly pipeline: GPURenderPipeline; readonly g0: GPUBindGroup; readonly g1: GPUBindGroup; readonly g2: GPUBindGroup }[]=[];
+    let maskedPending=false;
+    for(let classIdx=1;classIdx<pub.rasterClasses.length;classIdx++){
+      const route=pub.rasterClasses[classIdx]!;
+      if(route.program===null)continue;
+      const key=`${classIdx}/${Number(route.hashed)}/${Number(windEnabled)}`;
+      const cached=this.maskedPipelines.get(key);
+      if(!cached)throw new Error("Native shadow material shader was not prepared");
+      if(cached.failure!==undefined)throw cached.failure;
       if (cached.pipeline === null) {
         maskedPending = true;
         continue;

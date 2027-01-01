@@ -4621,6 +4621,13 @@ export class Renderer {
       group.windOwner=needWind?this._graphics.windFieldForScene(scene):null;
       const windSnapshot=scene.wind.snapshot();
       if(group.windOwner!==null)group.windOwner.encode(command,windSnapshot);
+      const sunRaster=this._shadowVisibilityEnabled&&world.physical!==null&&scene.physical_environment.solarEnabled&&
+        scene.physical_environment.sunDirectionWorld[1]>-0.01&&(material.hasLit||fogActive&&scene.volumetrics.heightFog.shadows);
+      if(world.unifiedShadows!==null&&(sunRaster||prepared.plan.active)){
+        const windActive=material.hasWindAnimated&&(group.windOwner?.publicationFor(command)?.plan.activeMaxDisplacement??0)>0;
+        const pending=world.unifiedShadows.prepareMaskedRaster(command,material.publication,windActive);
+        if(pending.length){for(const task of pending)this.observePendingWakeup(task);return false;}
+      }
       // CSM and local VSM raster their own actual visibility; neither consumes
       // a world ray query. Only the froxel optical consumers currently need it.
       // Geometry residency for these consumers is an exact per-segment fact.
