@@ -20,6 +20,16 @@ import { GiSceneMaterials } from "./gi/GiSceneMaterials.js";
 import { GiInlineShadowAlphaBatch } from "./gi/GiInlineShadowAlphaBatch.js";
 import { GI_SCENE_HIT_BYTES } from "../shaders/gi/gi_scene_query.js";
 import type { GiSceneQuery } from "./gi/GiSceneQuery.js";
+import { requestWorldVolumes, buildWorldVolumeWords } from "./WorldOpticalVolumes.js";
+
+export interface WorldOpticalVolumePublication {
+  readonly buffer: GPUBuffer;
+  readonly serial: number;
+}
+interface OwnedWorldOpticalVolume extends WorldOpticalVolumePublication {
+  readonly key: string;
+  readonly handle: ResourceHandle | null;
+}
 const WORLD_MATERIAL_ENTRIES = 98304;
 const WORLD_MATERIAL_BYTES = 10 * 1024 * 1024;
 /** Near-region streaming priority only: does not limit physical query support. */
@@ -121,6 +131,9 @@ export interface WorldSceneQuerySnapshot {
   readonly coverageMaterials: ActiveCoverageMaterials | null;
   /** Same-generation full Native hit materials for closest-surface consumers (`null` when not built or out-of-epoch). */
   readonly fullMaterials: ActiveWorldMaterials | null;
+  /** Actual current solid component identity. Unavailable rows/whole absent
+   * publication are Unknown, never a material-slot or slab fallback. */
+  readonly opticalVolumes: WorldOpticalVolumePublication | null;
   /** Query execution available, NOT proof that every requested ray resolved. */
   readonly ready: boolean;
   readonly support: (GiSceneGeometrySupport & { readonly pendingInstanceCount:number }) | null;
@@ -194,6 +207,9 @@ export class WorldSceneQuery {
   private inlineAlphaProfile="";
   private inlineAlphaDemand = false;
   private materialPublication: QueryMaterialPublication | null = null;
+  private volumePublication: OwnedWorldOpticalVolume | null = null;
+  private volumeRequest: string | null = null;
+  private volumePending: Promise<void> | null = null;
   private requestedMaterials: QueryMaterialRequest | null = null;
   private materialsPending: Promise<void> | null = null;
   private queryDemandPending: Promise<void> | null = null;
@@ -259,7 +275,7 @@ export class WorldSceneQuery {
       (this.lease?.generation?.query.byteLength ?? 0) +
       (this.materialPublication?.owner.byteLength ?? 0) +
       (this.inlineAlphaBatch?.ownedBytes ?? 0) +
-      (this.ordinalOmmBuffer?.size ?? 0)
+      (this.ordinalOmmBuffer?.size ?? 0) + (this.volumePublication?.buffer.size ?? 0)
     );
   }
 
@@ -534,6 +550,46 @@ export class WorldSceneQuery {
       if (this.materialsPending === task) this.materialsPending = null;
     });
     this.materialsPending = task;
+  }
+
+  private destroyVolumes(publication:OwnedWorldOpticalVolume):void {
+    if(publication.handle!==null)this.graphics.resource_accounting?.destroyed(publication.handle);
+    publication.buffer.destroy();
+  }
+
+  /** Only current scene-owned real source topology is published. Expensive
+   * source decoding happens once per demanded Product asset, asynchronously.
+   * Dynamic affine motion does not change the immutable connected shell ID. */
+  private syncVolumes(runtime:GpuRenderWorldRuntime,generation:GiSceneGeneration,wanted:boolean):WorldOpticalVolumePublication|null {
+    const request=wanted?requestWorldVolumes(this.graphics.gpu_scene,runtime,generation):null;
+    this.volumeRequest=request?.key??null;
+    const previous=this.volumePublication;
+    if(previous!==null&&previous.key!==this.volumeRequest){
+      this.volumePublication=null;
+      this.scheduleRetire(()=>this.destroyVolumes(previous));
+    }
+    if(request===null)return null;
+    if(this.volumePublication!==null)return this.volumePublication;
+    if(this.volumePending!==null)return null;
+    const device=this.graphics.device;
+    const task=buildWorldVolumeWords(request).then(words=>{
+      if(this.stopped||this.volumeRequest!==request.key)return;
+      const bytes=words.byteLength;
+      if(bytes>Math.min(device.limits.maxBufferSize,device.limits.maxStorageBufferBindingSize)||
+         bytes>this.graphics.vram_governor.transportAvailableBytes)return;
+      const buffer=device.createBuffer({label:"World optical component identity",size:bytes,
+        usage:GPUBufferUsage.STORAGE,mappedAtCreation:true});
+      new Uint32Array(buffer.getMappedRange()).set(words);
+      buffer.unmap();
+      const handle=this.graphics.resource_accounting?.created({
+        kind:"buffer",label:buffer.label,owner:"WorldSceneQuery",category:"resident",bytes
+      },buffer)??null;
+      this.volumePublication={key:request.key,serial:request.serial,buffer,handle};
+    }).catch(()=>{/* unsupported source or allocation remains explicitly unknown */}).finally(()=>{
+      if(this.volumePending===task)this.volumePending=null;
+    });
+    this.volumePending=task;
+    return null;
   }
 
   /**
@@ -880,6 +936,8 @@ export class WorldSceneQuery {
       this.scheduleRetire(() => stale.retire());
     }
     const fullMaterials = this.resolveActiveFullMaterials(command);
+    const opticalVolumes=this.syncVolumes(input.runtime,rawGeneration,
+      demand.sourceOptics===true||(demand.visibility&&input.runtime.transparentShadowCasterCount>0));
 
     const epochs: WorldSceneQueryEpochs = Object.freeze({
       leaseSerial: rawGeneration.serial,
@@ -904,6 +962,7 @@ export class WorldSceneQuery {
       hasAlphaOmmCasters: query.hasAlphaOmmShadowCasters,
       coverageMaterials,
       fullMaterials,
+      opticalVolumes,
       ready: epochsConsistent,
       support,
       windQualification:activeWind===null?null:Object.freeze({...activeWind,sourceAttributesReady:query.wpoAuxiliaryReady}),
@@ -941,6 +1000,7 @@ export class WorldSceneQuery {
       hasAlphaOmmCasters: false,
       coverageMaterials: null,
       fullMaterials: null,
+      opticalVolumes: null,
       ready: false,
       support,
       windQualification:null,
@@ -976,6 +1036,8 @@ export class WorldSceneQuery {
     const omm = this.ordinalOmmBuffer;
     const ommHandle = this.ordinalOmmHandle;
     const materials = this.materialPublication;
+    const volumes=this.volumePublication;
+    this.volumePublication=null;this.volumeRequest=null;
     const inlineAlphaBatch = this.inlineAlphaBatch;
     this.inlineAlphaDemand = false;
     this.inlineAlphaBatch = null;
@@ -995,6 +1057,7 @@ export class WorldSceneQuery {
       .then(async () => {
         releaseDemand?.();
         await materials?.owner.retire();
+        if(volumes!==null)this.destroyVolumes(volumes);
         await inlineAlphaBatch?.retire();
         materials?.lease.release();
         if (ommHandle !== null) {

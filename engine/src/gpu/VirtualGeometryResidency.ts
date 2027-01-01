@@ -16,6 +16,7 @@ import {
 } from "./GeometryGroupReadiness.js";
 import { geometryQueryDirectorySegments } from "./GeometryQueryDirectory.js";
 import { geometryQueryCut, type GeometryQueryCut } from "./GeometryQueryCut.js";
+import { readGeometrySolidTopology, type GeometrySolidTopology } from "./GeometrySolidTopology.js";
 import { Signal } from "../core/Signal.js";
 import {
   OEGPACK_V4_PAGE_BYTES,
@@ -1122,6 +1123,24 @@ export class VirtualGeometryResidency {
   pagePinned(pageId: number): boolean {
     return this.#activationRefs.has(pageId);
   }
+  // Product-local immutable physical topology, shared by all its instances.
+  // No work or allocation for assets never demanded by solid optical paths.
+  readonly #solidTopology = new Map<number, Promise<GeometrySolidTopology | null>>();
+  readSolidTopology(assetReference: number): Promise<GeometrySolidTopology | null> {
+    const local = assetReference - this.assetReferenceBegin;
+    if (!this.publicationActive || local < 0) return Promise.resolve(null);
+    let result = this.#solidTopology.get(local);
+    if (result === undefined) {
+      result = readGeometrySolidTopology(this.#descriptor, local,
+        page => this.#source.readPage(page, undefined, 1, "query")).catch(() => {
+          this.#solidTopology.delete(local);
+          return null;
+        });
+      this.#solidTopology.set(local, result);
+    }
+    return result;
+  }
+
   queryPageReady(pageId: number): boolean {
     return this.#pageInfluence.get(pageId)?.queryBytes !== undefined;
   }

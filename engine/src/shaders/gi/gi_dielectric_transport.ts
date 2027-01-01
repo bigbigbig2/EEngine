@@ -6,7 +6,7 @@
  * Dependencies: GI_SECONDARY_BRDF_WGSL (sec_mat, fgi_rand, fgi_basis,
  * prepare_direct_physical, authored_independent_lambda, SurfaceGeometry).
  */
-export const GI_DIELECTRIC_TRANSPORT_WGSL=/* wgsl */ `
+export const GI_DIELECTRIC_DELTA_WGSL=/* wgsl */ `
 struct DielectricEval {value:vec3f,pdf:f32,valid:bool}
 struct DielectricDirection {direction:vec3f,weight:vec3f,pdf:f32,valid:bool,transmitted:bool,changesMedium:bool,delta:bool}
 fn dielectric_zero(l: vec3f, valid: bool) -> DielectricDirection {
@@ -64,6 +64,10 @@ fn dielectric_tint(tail:GiSecondaryMaterial,entering:bool,thin:bool)->vec3f{
   // to a complete solid-medium entry, not every internal Fresnel bounce.
   return select(vec3f(1.0),tail.diffuse.rgb,entering||thin);
 }
+`;
+
+export const GI_DIELECTRIC_TRANSPORT_WGSL=/* wgsl */ `
+${GI_DIELECTRIC_DELTA_WGSL}
 fn dielectric_diffuse(base:GiSecondaryMaterial,geom:SurfaceGeometry,l:vec3f)->vec3f {
   if dot(geom.geometric_normal,l)<=0.0{return vec3f(0.0);}
   var m=sec_mat(base);m.independentKind=0u;m.independentGlossyNormal=geom.shading_normal;

@@ -1269,16 +1269,16 @@ export function compileSceneFrameGraph(
     deferredSurfaceProduct = gbufferNode.write(deferredSurfaceProduct!);
   }
 
-  let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined;
-  if(request.incidentTransport){
-    if(!usesDeferred||deferredSurfaceProduct===undefined)throw new Error("Incident transport requires the actual lit Native receiver product");
+  let incidentMap:ResourceId|undefined,opticalMap:ResourceId|undefined,glassMask:ResourceId|undefined;
+  if(request.incidentTransport||request.glassOptical){
+    if(request.incidentTransport&&(!usesDeferred||deferredSurfaceProduct===undefined))throw new Error("Incident transport requires the actual lit Native receiver product");
     const incident=graph.add("Transport/current directional incident",nativeFrame,(data,resources,context)=>{
       const f=data.bindings,world=f.transport.world,owner=world.incident;
       const mrt=owners.surface.preparedDeferredMrt;
-      if(!owner||!world.query||!mrt)throw new Error("Current directional incident source or receiver is missing");
+      if(!owner||!world.query||(request.incidentTransport&&!mrt))throw new Error("Current directional incident source or receiver is missing");
       const depth=resolveTextureView(resources.get(result.frame.depth));
       const visible=resolveTextureView(resources.get(result.frame.visibilityKey));
-      const output=resolveTextureView(resources.get(incidentMap!));
+      const output=incidentMap!==undefined?resolveTextureView(resources.get(incidentMap)):undefined;
       const sun=f.view.environment.scene.physical_environment;
       const radius=sceneSunTanAngularRadius(f);
       owner.encode({command:context.encoder as GPUCommandContext,snapshot:world.query,lights:world.lights,
@@ -1286,16 +1286,20 @@ export function compileSceneFrameGraph(
         sunDirection:Array.from(sun.sunDirectionWorld),sunCosHalfAngle:1/Math.sqrt(1+radius*radius),
         inverseViewProjection:f.view.gpu_camera_state.view_projection_matrix_inverse,
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt0:mrt.rt0View,rt1:mrt.rt1View,rt2:mrt.rt2View,reflectionLobes:mrt.reflectionLobesView,visibility:visible,representativeMap:output,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined});
+        depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
+        glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
+        glassBounds:glassMask!==undefined?{slots:f.runtime.activeSlots,instances:f.job.prepared.execution.instances,bounds:f.job.prepared.execution.worldBounds,optics:f.runtime.nativeMaterials!.publication.shadowOpticsBuffer!,count:f.runtime.instanceCount,projection:f.view.gpu_camera_state.viewProjectionMatrix,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15))}:undefined});
     });
-    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
+    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,physicalEnvironmentSun])
       if(id!==undefined&&id!==null)incident.read(id);
-    incidentMap=incident.create("Transport/current geometric incident representative",{
+    if(request.incidentTransport)incidentMap=incident.create("Transport/current geometric incident representative",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
-    if(request.exactOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
+    if(request.exactOptical||request.glassOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
+    if(request.glassOptical)glassMask=incident.create("Transport/conservative actual optical tile depth",{
+      kind:"transient_texture",width:Math.ceil(request.internalWidth/8),height:Math.ceil(request.internalHeight/8),format:"depth32float",domain:"tile",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
   }
 
   // Half-res 32-bit Visibility Bitmask AO + Bitmask-GGX consumes builtHzb and upsamples inside Pass 2B.
@@ -1669,7 +1673,7 @@ export function compileSceneFrameGraph(
     }
     return {
           lightingEntries: entries,
-          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap),opticalMap!==undefined?texture(opticalMap):undefined):undefined,
+          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap),request.exactOptical&&opticalMap!==undefined?texture(opticalMap):undefined):undefined,
           primaryVisibility:frame.transport.world.primaryVisibility&&frame.transport.world.query?{owner:frame.transport.world.primaryVisibility,snapshot:frame.transport.world.query}:undefined,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
@@ -2361,6 +2365,16 @@ export function compileSceneFrameGraph(
               : undefined
         });
       });
+  if(request.glassOptical&&opticalMap!==undefined){
+    const priorHdr=finalHdr,priorResponse=reactive;
+    const compose=graph.add("Optical/current actual glass composite",nativeFrame,(data,resources,context)=>{
+      const f=data.bindings;const owner=f.transport.world.incident;if(!owner)throw new Error("Current optical production unavailable");
+      const tex=(id:ResourceId)=>{const a=resources.get(id) as GPUTexture&{gpu_texture?:GPUTexture};return a.gpu_texture??a;};
+      owner.compositeGlass(context.encoder as GPUCommandContext,tex(opticalMap!),tex(priorHdr),tex(priorResponse),resources.get(gpuPreviousExposure) as GPUBuffer);
+    });
+    compose.read(opticalMap);compose.read(gpuPreviousExposure);compose.read(priorHdr);compose.read(priorResponse);
+    finalHdr=compose.write(priorHdr);reactive=compose.write(priorResponse);
+  }
   let reconstructionInput = finalHdr;
   let reconstructionExposure = gpuPreviousExposure;
   let reconstructionPriorExposure = gpuPriorExposure;

@@ -1626,6 +1626,7 @@ export class GpuNativeMaterialScene {
   private get deferredClosureSources():readonly NativeMaterialPublicationSource[] {
     return (this.prepared??this.candidate??this.active)?.sources??[];
   }
+  get hasUnsupportedRefractiveTransport():boolean{return this.deferredClosureSources.some(s=>s.transmissionOnly===true&&s.surfaceSummary?.authoredDeltaGlass!==true);}
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
   /** Constant finite authored lobes allocate no sparse exact scene product.
    * Nonconstant source programs can produce a real zero; the winning pixel

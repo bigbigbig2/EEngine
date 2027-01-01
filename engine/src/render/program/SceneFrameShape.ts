@@ -53,6 +53,7 @@ export type SceneFrameRequest = Readonly<{
   /** Actual directional incoming product requested by the deferred receiver. */
   incidentTransport?:boolean;
   exactOptical?:boolean;
+  glassOptical?:boolean;
   /** Current authored non-neutral froxel extinction side product, internal profile. */
   fogRgbExtinction?:boolean;
   precipitationOcclusion?: boolean;

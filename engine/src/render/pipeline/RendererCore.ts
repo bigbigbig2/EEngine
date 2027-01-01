@@ -3684,7 +3684,17 @@ export class Renderer {
         rawCaster||=transparent&&mesh.castShadow;
       }
       const hasRefraction=(runtime?.refractiveInstanceCount??0)>0||rawRefraction;
-      if(hasRefraction)missing.push("solid/thin optical transmission and focused caustics");
+      if(hasRefraction){
+        if(!native)pending.push("current authored optical material publication");
+        else if(native.hasUnsupportedRefractiveTransport)missing.push("rough or thin optical transmission");
+        else {
+          limited.push("source-authored delta Glass with exact sparse dielectric events; only proven closed convex volumes, camera-vacuum support, unresolved tails, dynamic reconstruction and focused caustics incomplete");
+          const paths=this.worldStates.get(scene)?.incident?.opticalPathEvidence;
+          if(paths&&(paths.overflow||paths.unknown||paths.remaining))pending.push(`current optical path demand: ${paths.overflow} capacity, ${paths.unknown} physical context, ${paths.remaining} live tail`);
+          if(runtime&&(runtime.oitInstanceCount>0||runtime.separateTranslucencyCount>0))missing.push("joint OIT / refractive surface ordering");
+          if(scene.volumetrics.enabled||scene.physical_environment.source==="physical"&&scene.physical_environment.aerialPerspectiveEnabled)missing.push("participating media on exact optical paths");
+        }
+      }
       const facts=sceneLightFacts(scene.lights);
       const hasLitForward=!!(runtime&&native&&runtime.transparentInstanceCount>0&&native.publication.transparentRoutes.some(route=>!route.unlit))||
         rawForward;
@@ -4618,11 +4628,15 @@ export class Renderer {
         (scene.physical_environment.solarEnabled||scene.volumetrics.heightFog.localLighting&&facts.localSourceShadowCasters);
       const primaryVisibilityWanted=material.hasOpaqueLit&&this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&
         (facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources);
-      const incidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
+      const ordinaryIncidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
         runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
+      const glassWanted=runtime.refractiveInstanceCount>0&&!material.hasUnsupportedRefractiveTransport;
+      const incidentWanted=ordinaryIncidentWanted||glassWanted;
+      const endpointVisibilityWanted=facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources||
+        (scene.physical_environment.source==="physical"&&(scene.physical_environment.solarEnabled||(scene.physical_environment.celestial?.moonIntensity??0)>0));
       // Standalone sparse closest-surface transport does not ask for an inline
       // shadow layout merely because its own finite connections use geometry.
-      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||incidentWanted,surface:false,standalone:incidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
+      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||(incidentWanted&&endpointVisibilityWanted),surface:false,standalone:incidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
       let query:WorldSceneQuerySnapshot|null=null;
       if(hasActiveWorldSceneQueryConsumer(demand)){
         const products=this._publications.get(scene)?.products??[];
@@ -4641,7 +4655,7 @@ export class Renderer {
       }
       let primaryReady=!primaryVisibilityWanted;
       if((primaryVisibilityWanted||incidentWanted)&&query){
-        if(query.hasTransparentCasters)throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
+        if(query.hasTransparentCasters&&(primaryVisibilityWanted||endpointVisibilityWanted))throw new Error("EEngine transport unavailable: exact spectral transmission visibility");
         world.primaryVisibility??=new PrimaryVisibilityPass(this.device);
         if(primaryVisibilityWanted)primaryReady=world.primaryVisibility.prepare(query);
       }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}
@@ -4654,7 +4668,7 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",runtime.nativeMaterials!.hasDeferredDeltaDemand);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({
@@ -5621,8 +5635,9 @@ export class Renderer {
         clouds: cloudsEnabled,
         fog: fogEnabled,
         sharedShadowVolume:Boolean(world.physical!==null&&fogFrame?.froxelEnabled&&fogFrame.snapshot.height.shadows&&scene.physical_environment.solarEnabled),
-        incidentTransport:hasResidentSurface&&worldTransport.incident!==null,
-        exactOptical:hasResidentSurface&&worldTransport.incident!==null&&runtime.nativeMaterials!.hasDeferredDeltaDemand,
+        incidentTransport:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasOpaqueLit,
+        glassOptical:hasResidentSurface&&worldTransport.incident!==null&&runtime.refractiveInstanceCount>0&&!runtime.nativeMaterials!.hasUnsupportedRefractiveTransport,
+        exactOptical:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasDeferredDeltaDemand,
         fogRgbExtinction:fogFrame?.rgbExtinction===true,
         precipitationOcclusion: precipitationOcclusionEnabled,
         precipitation: precipitationEnabled,

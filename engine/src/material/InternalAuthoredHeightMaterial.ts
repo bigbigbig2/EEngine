@@ -17,6 +17,8 @@ export function configureAuthoredDeltaGlass(material: StandardMaterial):void {
   const definition=material.appearance_definition??new AppearanceMaterialDefinition(null,[]);
   deltaGlass.add(definition);material.appearance_definition=definition;
 }
+/** True source binding used by both Native material and actual optical volume publication. */
+export function hasAuthoredDeltaGlass(definition:AppearanceMaterialDefinition|undefined):boolean{return definition!==undefined&&deltaGlass.has(definition);}
 export function appendAuthoredDeltaGlassSource(graph:AppearanceGraph,definition:AppearanceMaterialDefinition|undefined):AppearanceGraph {
   if(!definition || !deltaGlass.has(definition)) return graph;
   if(graph.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined) throw new RangeError("Duplicate authored delta Glass");

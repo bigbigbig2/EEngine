@@ -930,6 +930,8 @@ export class ViewGeometryExecution {
   readonly #directRefs: boolean;
   readonly #instanceGeneration: number;
   #worldBounds: GPUBuffer;
+  /** Current shared derived instance bounds, reused by actual optical demand. */
+  get worldBounds():GPUBuffer{return this.#worldBounds;}
   readonly #boundsRevisions = new Map<GeometryTraversalAsset["bounds"], number>();
   #frontierWord = 0;
   #slotBatchWord = 0;

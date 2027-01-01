@@ -9,6 +9,7 @@ import {Mesh} from '../../.test-dist/scene/Mesh.js';
 import {BoxGeometry} from '../../.test-dist/geometry/BoxGeometry.js';
 import {StandardMaterial} from '../../.test-dist/material/StandardMaterial.js';
 import {AppearanceGraphBuilder} from '../../.test-dist/material/AppearanceGraph.js';
+import {configureAuthoredDeltaGlass} from '../../.test-dist/material/InternalAuthoredHeightMaterial.js';
 import {configureAuthoredIndependentClosure} from '../../.test-dist/material/InternalAuthoredSourceGraph.js';
 import {DrawSide} from '../../.test-dist/material/enums.js';
 import {OpaqueDeferredLightingPass} from '../../.test-dist/render/lighting/OpaqueDeferredLightingPass.js';
@@ -16,6 +17,9 @@ import {decodeFloat16} from '../../.test-dist/core/Float16.js';
 import {IncidentTransportPass} from '../../.test-dist/render/transport/IncidentTransportPass.js';
 import {INCIDENT_RECEIVER_DIRECTIONS,INCIDENT_RECEIVER_TILE_SIZE} from '../../.test-dist/shaders/transport/incident_receiver.js';
 import {evaluationImageKernels} from './texture-fixture.mjs';
+import {OPTICAL_PRIMARY_BOUNDS_WGSL,OPTICAL_PRIMARY_BOUNDS_RASTER_WGSL,OPTICAL_PRIMARY_COMPOSITE_WGSL} from '../../.test-dist/shaders/transport/optical_primary_bounds.js';
+import {exactOpticalDemandWgsl,EXACT_OPTICAL_DISPATCH_WGSL} from '../../.test-dist/shaders/transport/exact_optical_events.js';
+import {opticalContinuationWgsl} from '../../.test-dist/shaders/transport/optical_continuation.js';
 async function runEnclosure(mode){
  const repairMode=mode==="repair",mirrorMode=mode==="mirror";if(repairMode)mode="lambert";
  const W=96,H=64,Le=[.25,.5,.75],scene=new Scene(),errors=[],readiness=[];
@@ -167,3 +171,61 @@ export async function runTransportIncidentRepairActualGpu(){return runEnclosure(
 export async function runTransportIncidentIndependentActualGpu(){return runEnclosure("independent");}
 
 export async function runTransportIncidentMirrorActualGpu(){return runEnclosure("mirror");}
+
+/** Real camera candidate -> exact closest -> actual Native Glass -> certified
+ * volume entry/exit -> actual terminal. Independent analytic slab reference
+ * evaluates the *actual drawn discrete branch*, no search for good random frames. */
+export async function runTransportGlassActualGpu(probeDevice){
+ const variants=[['bounds',OPTICAL_PRIMARY_BOUNDS_WGSL],['tile raster',OPTICAL_PRIMARY_BOUNDS_RASTER_WGSL],['composite',OPTICAL_PRIMARY_COMPOSITE_WGSL],['glass demand',exactOpticalDemandWgsl(true,false)],['mixed demand',exactOpticalDemandWgsl(true,true)],['dispatch',EXACT_OPTICAL_DISPATCH_WGSL],...([true,false].map(initial=>[`continuation ${+initial}`,opticalContinuationWgsl(initial,true,true)]))];
+ const compileErrors=[];for(const [label,code] of variants){probeDevice.pushErrorScope('validation');const module=probeDevice.createShaderModule({label,code});const info=await module.getCompilationInfo(),error=await probeDevice.popErrorScope();if(error||info.messages.some(m=>m.type==='error'))compileErrors.push({label,error:error?.message??null,messages:info.messages.filter(m=>m.type==='error').map(m=>({message:m.message,line:m.lineNum,source:code.split('\n')[m.lineNum-1]}))});}
+ if(compileErrors.length)return{pass:false,reason:'actual optical shader preflight failed',compileErrors};
+ const W=96,H=64,Le=[.25,.5,.75],scene=new Scene(),errors=[],readiness=[],eta=1.5;
+ const renderer=new Renderer({enablePhysicalEnvironment:true,enableVsm:false,autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},imageTextureKernels:await evaluationImageKernels()});
+ let device,target,capture=null,armed=false;
+ const proto=IncidentTransportPass.prototype,encode=proto.encode,compose=proto.compositeGlass;
+ const drop=()=>{if(capture){for(const v of Object.values(capture))if(v instanceof GPUBuffer)v.destroy();capture=null;}};
+ try{
+  await renderer.initialize({context:new OffscreenCanvas(W,H).getContext('webgpu')});device=renderer.device;device.addEventListener('uncapturederror',e=>errors.push(e.error.message));renderer.resize(W,H);renderer.fsr3_enabled=false;renderer.bloom_enabled=false;renderer.temporal_jitter_enabled=false;
+  target=device.createTexture({size:[W,H],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
+  scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setCelestial({moonIntensity:0});scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic('all',false);scene.physical_environment.weather.configure({enabled:false});
+  const glass=new StandardMaterial();glass.diffuse_color.set(1,1,1,1);glass.roughness_factor=0;glass.transmission_factor=1;glass.ior_factor=eta;glass.thickness_factor=0;glass.draw_side=DrawSide.Double;configureAuthoredDeltaGlass(glass);
+  scene.add(Mesh.from(new BoxGeometry(1.1,1.1,.1),glass));
+  const terminal=new StandardMaterial();terminal.diffuse_color.set(...Le,1);terminal.is_unlit=true;terminal.draw_side=DrawSide.Double;scene.add(Mesh.from(new BoxGeometry(10,10,10),terminal));
+  const camera=new PerspectiveCamera({aspect:W/H,near:.05,far:16});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
+  proto.encode=function(input){encode.call(this,input);if(!armed)return;drop();const a=this.current;if(!a?.optical||!a.glass)throw Error('Actual glass path owner missing');const c=(src,size,offset=0)=>{const b=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});input.command.gpu_encoder.copyBufferToBuffer(src,offset,b,0,size);return b;};
+   capture={rootCapacity:a.opticalCapacity,pathCapacity:a.pathCapacity,frame:input.frameIndex,geometry:input.snapshot.support,serial:input.snapshot.opticalVolumes?.serial??null,header:c(a.optical.header,16),pathFeedback:c(a.glass.feedback,a.glass.feedback.size),bounds:c(a.glass.bounds,32),rays:c(a.optical.rays,a.opticalCapacity*48),result:c(a.radiance,a.opticalCapacity*16,a.capacity*16)};
+  };
+  proto.compositeGlass=function(cmd,map,hdr,response,exposure){compose.call(this,cmd,map,hdr,response,exposure);if(!capture)return;const c=(texture)=>{const b=device.createBuffer({size:4*256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});cmd.gpu_encoder.copyTextureToBuffer({texture,origin:[W/2-2,H/2-2]},{buffer:b,bytesPerRow:256},[4,4]);return b;};capture.map=c(map);capture.hdr=c(hdr);capture.exposure=device.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});cmd.gpu_encoder.copyBufferToBuffer(exposure,0,capture.exposure,0,4);};
+  const read=async(buffer,Ctor)=>{await buffer.mapAsync(GPUMapMode.READ);const a=new Ctor(buffer.getMappedRange().slice(0));buffer.unmap();return a;};
+  await renderer.prepare(scene);armed=true;
+  const deadline=performance.now()+120000;let frames=0;
+  while(performance.now()<deadline&&frames<14){const prev=renderer.frame_count;renderer.render(view);await new Promise(r=>setTimeout(r,8));if(errors.length)break;if(renderer.frame_count===prev)continue;await device.queue.onSubmittedWorkDone();if(!capture?.map)continue;frames++;
+   const header=Array.from(await read(capture.header,Uint32Array)),feedback=Array.from(await read(capture.pathFeedback,Uint32Array)),bounds=Array.from(await read(capture.bounds,Uint32Array));
+   const statuses=Array.from(await read(capture.result,Float32Array));const counts=[0,0,0,0];for(let i=0;i<Math.min(header[0],capture.rootCapacity);i++){const status=statuses[i*4+3];if(Number.isInteger(status)&&status>=0&&status<=3)counts[status]++;}
+   readiness.push({frame:capture.frame,geometry:capture.geometry,serial:capture.serial,header,feedback,bounds,rootCapacity:capture.rootCapacity,pathCapacity:capture.pathCapacity,counts});
+   const overflow=feedback.filter((_,i)=>i%4===1).reduce((a,b)=>a+b,0);
+   // Qualification is actual geometry/source and capacity readiness, independent
+   // of Monte-Carlo branch value. This is not a beauty-frame search.
+   if(capture.geometry?.scope==='global-exact-assets'&&capture.serial!==null&&header[0]>0&&header[1]===0&&overflow===0&&bounds[5]===0&&bounds[6]===0)break;
+   if(frames>=14)break;drop();await new Promise(r=>setTimeout(r,120));
+  }
+  if(!capture?.map)return{pass:false,reason:'no actual current glass composite',readiness,errors};
+  const root=await read(capture.result,Float32Array),rays=await read(capture.rays,Float32Array),map=await read(capture.map,Uint32Array),pixels=await read(capture.hdr,Uint16Array),exposure=(await read(capture.exposure,Float32Array))[0];
+  const hash=x=>{x>>>=0;x^=x>>>16;x=Math.imul(x,0x7feb352d);x^=x>>>15;x=Math.imul(x,0x846ca68b);x^=x>>>16;return x>>>0;};
+  const matrix=[[.627404,.329283,.043313],[.069097,.919540,.011362],[.016391,.088013,.895595]];
+  const reference=(idx,d)=>{let throughput=1,inside=false,step=0;const branches=[];for(;step<8;step++){
+   const ei=inside?eta:1,et=inside?1:eta,ratio=ei/et,ci=Math.abs(d[2]),st2=ratio*ratio*Math.max(0,1-ci*ci),ct=Math.sqrt(Math.max(0,1-st2)),rs=(ei*ci-et*ct)/(ei*ci+et*ct),rp=(et*ci-ei*ct)/(et*ci+ei*ct),F=st2>=1?1:.5*(rs*rs+rp*rp),r=F,t=(1-F)*ratio*ratio;
+   const mass=r>0&&t>0?Math.max(1,Math.min(65535,Math.round(r/(r+t)*65536))):r>0?65536:0;const random=hash(idx^hash(capture.frame)^hash((step+0x9e3779b9)>>>0))&65535;
+   if(random<mass){throughput*=r/(mass/65536);d=[d[0],d[1],-d[2]];branches.push('R');}
+   else{throughput*=t/((65536-mass)/65536);d=[d[0]*ratio,d[1]*ratio,Math.sign(d[2])*ct];inside=!inside;branches.push('T');}
+   if(!inside)return{rgb:Le.map(x=>x*throughput),branches};
+  }return {rgb:null,branches};};
+  const refs=[];for(let y=0;y<4;y++)for(let x=0;x<4;x++){
+   const idx=map[y*64+x],actual=Array.from(pixels.slice(y*128+x*4,y*128+x*4+3),decodeFloat16),d=Array.from(rays.slice(idx*12+4,idx*12+7)),value=Array.from(root.slice(idx*4,idx*4+4)),expected=d.length===3?reference(idx,d):{rgb:null,branches:[]};
+   const wide=expected.rgb?matrix.map(row=>row.reduce((a,b,i)=>a+b*expected.rgb[i],0)):null;
+   const ok=idx<capture.rootCapacity&&value[3]===2&&expected.rgb&&expected.rgb.every((c,i)=>Math.abs(c-value[i])<.008)&&wide.every((c,i)=>Math.abs(c-actual[i]/exposure)<.01);
+   refs.push({idx,actual,value,d,reference:expected,wide,ok:!!ok});
+  }
+  const last=readiness.at(-1);return{pass:!!last&&errors.length===0&&last.geometry?.scope==='global-exact-assets'&&last.serial!==null&&last.header[1]===0&&last.bounds[6]===0&&refs.every(r=>r.ok),readiness,refs,errors,scope:'actual glass camera candidate, exact two-interface stochastic Fresnel/throughput and true closed volume, constant unlit world; no caustic, dynamic or product claim'};
+ }finally{proto.encode=encode;proto.compositeGlass=compose;drop();target?.destroy();renderer.destroy();}
+}
