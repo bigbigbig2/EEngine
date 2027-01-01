@@ -20,6 +20,8 @@ export interface NativeExecutionTileFrame {
   readonly microDispatch?: NativeMicroDispatchArgs;
   readonly forceCompact?: boolean;
   readonly microAttrChunkCapacity?: number;
+  /** When true, 100% of opaque winners were shaded by HW MRT (0 VisBuffer pixels); skip GPU classify/scatter. */
+  readonly skipEncode?: boolean;
 }
 
 interface TileAllocation {
@@ -220,7 +222,7 @@ export class NativeExecutionTiles {
       throw new Error("Execution Tiles require exactly one encoding");
     }
     const { allocation, bindings, frame } = this.pending;
-    if (bindings) {
+    if (bindings && !frame.skipEncode) {
       if (frame.generationSource) {
         encoder.copyBufferToBuffer(
           frame.generationSource,

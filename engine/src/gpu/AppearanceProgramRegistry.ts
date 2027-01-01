@@ -24,6 +24,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly hasTranslucency?: boolean;
   /** When false, compiles out Slab2/ThinFilm/Aniso/Fuzz/F82 branches from Pass 2B extended path. */
   readonly hasSlab2?: boolean;
+  /** When false, compiles out Airy thin-film interference math from Pass 2B extended path. */
+  readonly hasThinFilm?: boolean;
   /** Private source-closure shader specialization. Ordinary materials pay no authored integration. */
   readonly hasIndependentSourceClosures?: boolean;
   /** Routing only: actual local authored radiometry requires sampled light evaluation. */
@@ -31,6 +33,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly ambientFill?: boolean;
   /** Wave 4.8H-3: Fuses opaque aerial perspective directly into Pass 2B env-gi (skips full-screen ROP blend in EnvironmentResolvePass). */
   readonly inlineAerial?: boolean;
+  /** Wave 4.8H-6B: Fuses precomputed analytic height fog alongside inline aerial directly into Pass 2B env-gi. */
+  readonly inlineAnalyticFog?: boolean;
   readonly debugView?: boolean;
   /**
    * Capture-only (M0 / C0): the env-gi pass also writes each pixel's lighting terms (emit, sun, local incl. folded

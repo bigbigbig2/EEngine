@@ -8,7 +8,8 @@ import {
 import {
   OPAQUE_DEFERRED_RT0_FORMAT,
   OPAQUE_DEFERRED_RT1_FORMAT,
-  OPAQUE_DEFERRED_RT2_FORMAT
+  OPAQUE_DEFERRED_RT2_FORMAT,
+  OPAQUE_DEFERRED_RT3_AUX_FORMAT
 } from "../shaders/deferred_surface_read.js";
 import {
   nativePacketMrtShader,
@@ -84,9 +85,23 @@ export function nativePacketDepthIdPipelineDescriptor(
 
 export function nativePacketMrtPipelineDescriptor(
   shader: NativePacketVisibilityShader,
-  cullMode: GPUCullMode
+  cullMode: GPUCullMode,
+  withRt3Aux = false
 ) {
   const module = { code: shader.source };
+  const targets: GPUColorTargetState[] = [
+    { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
+    { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
+    { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat },
+    ...(withRt3Aux
+      ? [
+          {
+            format: OPAQUE_DEFERRED_RT3_AUX_FORMAT as GPUTextureFormat,
+            ...(shader.hasRt3Aux ? {} : { writeMask: 0 })
+          }
+        ]
+      : [])
+  ];
   return {
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
@@ -94,12 +109,8 @@ export function nativePacketMrtPipelineDescriptor(
       module,
       entryPoint: shader.fragmentEntryPoint,
       ...(shader.fragmentConstants ? { constants: { ...shader.fragmentConstants } } : {}),
-      // Strictly 3 MRT targets (`RT0..RT2`, renderTargetPixelByteCost = 24 B <= 32 B WebGPU Core).
-      targets: [
-        { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
-        { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
-        { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat }
-      ]
+      // 3 MRT targets (`RT0..RT2`, 16 B) or 4 MRT targets (`+RT3_AUX r32uint`, 20 B <= 32 B WebGPU Core, 0 UAV).
+      targets
     },
     primitive: {
       topology: "triangle-list" as GPUPrimitiveTopology,
@@ -201,7 +212,7 @@ export async function prepareNativePacketPipelines(
       if ((mrtClass.sides & (1 << side)) === 0) continue;
       jobs.push(
         graphics.render_pipelines.prepare(
-          nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back")
+          nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back", publication.hasConstExtMrt)
         )
       );
     }

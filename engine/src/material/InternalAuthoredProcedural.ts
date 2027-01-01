@@ -35,19 +35,11 @@ fn ee_source_channel_offset(channel:f32)->vec3f{
  let seed=channel+2.0;
  return vec3f(ee_source_offset(seed,0.0),ee_source_offset(seed,1.0),ee_source_offset(seed,2.0));
 }
-fn ee_source_grad(h0:u32,p:vec3f)->f32{
- let h=h0&15u;let u=select(p.y,p.x,h<8u);let v=select(select(p.z,p.x,h==12u||h==14u),p.y,h<4u);
- return select(u,-u,(h&1u)!=0u)+select(v,-v,(h&2u)!=0u);
-}
 fn ee_source_grad_vec(h0:u32)->vec3f{
- let h=h0&15u;
- let su=select(1.0,-1.0,(h&1u)!=0u);
- let sv=select(1.0,-1.0,(h&2u)!=0u);
- let gx=select(select(0.0,sv,h==12u||h==14u),su,h<8u);
- let gy=select(su,select(0.0,sv,h<4u),h<8u);
- let gz=select(0.0,sv,h>=4u&&h!=12u&&h!=14u);
- return vec3f(gx,gy,gz);
+ let s=(h0&15u)<<1u;
+ return vec3f(f32(i32((0x46552222u>>s)&3u)-1),f32(i32((0x2222550au>>s)&3u)-1),f32(i32((0x190a0a55u>>s)&3u)-1));
 }
+fn ee_source_grad(h0:u32,p:vec3f)->f32{return dot(ee_source_grad_vec(h0),p);}
 fn ee_source_gradient(i:vec3i,p:vec3f,a:vec3i)->f32{return ee_source_grad(ee_source_hash3(i+a),p-vec3f(a));}
 fn ee_source_mix(a:f32,b:f32,t:f32)->f32{return a*(1.0-t)+b*t;}
 fn ee_source_noise3_nowrap(p:vec3f)->f32{
@@ -138,6 +130,10 @@ fn ee_source_noise2_z0_grad_nowrap(p:vec2f)->vec3f{
  let d_y=(cd_v-ab_v)*du.y;
  return 0.982*vec3f(val,mix(ab_g,cd_g,u.y)+vec2f(d_x,d_y));
 }
+fn ee_source_corner_grad_xy_h(h:u32,d:vec3f)->vec3f{
+ let gv=ee_source_grad_vec(h);
+ return vec3f(dot(gv,d),gv.xy);
+}
 fn ee_source_noise3_grad_xy_nowrap(p:vec3f)->vec3f{
  let i=vec3i(floor(p));let q=p-vec3f(i);
  let u=q*q*q*(q*(q*6.0-15.0)+10.0);let one=q-vec3f(1.0);let du=30.0*q.xy*q.xy*one.xy*one.xy;
@@ -146,24 +142,24 @@ fn ee_source_noise3_grad_xy_nowrap(p:vec3f)->vec3f{
  let y0=bitcast<u32>(i.y)+k;let y1=y0+1u;
  let z0=bitcast<u32>(i.z)+k;let z1=z0+1u;
  let c00=(z0^y0)-ee_source_rot(y0,14u);
- let a=ee_source_corner_gradient_h(ee_source_hash_finish(x0,y0,c00),q);
- let b=ee_source_corner_gradient_h(ee_source_hash_finish(x1,y0,c00),vec3f(one.x,q.y,q.z));
+ let a=ee_source_corner_grad_xy_h(ee_source_hash_finish(x0,y0,c00),q);
+ let b=ee_source_corner_grad_xy_h(ee_source_hash_finish(x1,y0,c00),vec3f(one.x,q.y,q.z));
  let ab_v=ee_source_mix(a.x,b.x,u.x);let ab_dx=b.x-a.x;let ab_g=mix(a.yz,b.yz,u.x);
  let c10=(z0^y1)-ee_source_rot(y1,14u);
- let c=ee_source_corner_gradient_h(ee_source_hash_finish(x0,y1,c10),vec3f(q.x,one.y,q.z));
- let d=ee_source_corner_gradient_h(ee_source_hash_finish(x1,y1,c10),vec3f(one.x,one.y,q.z));
+ let c=ee_source_corner_grad_xy_h(ee_source_hash_finish(x0,y1,c10),vec3f(q.x,one.y,q.z));
+ let d=ee_source_corner_grad_xy_h(ee_source_hash_finish(x1,y1,c10),vec3f(one.x,one.y,q.z));
  let cd_v=ee_source_mix(c.x,d.x,u.x);let cd_dx=d.x-c.x;let cd_g=mix(c.yz,d.yz,u.x);
  let abcd_v=ee_source_mix(ab_v,cd_v,u.y);
  let abcd_dx=ee_source_mix(ab_dx,cd_dx,u.y);
  let abcd_dy=cd_v-ab_v;
  let abcd_g=mix(ab_g,cd_g,u.y);
  let c01=(z1^y0)-ee_source_rot(y0,14u);
- let e=ee_source_corner_gradient_h(ee_source_hash_finish(x0,y0,c01),vec3f(q.x,q.y,one.z));
- let f=ee_source_corner_gradient_h(ee_source_hash_finish(x1,y0,c01),vec3f(one.x,q.y,one.z));
+ let e=ee_source_corner_grad_xy_h(ee_source_hash_finish(x0,y0,c01),vec3f(q.x,q.y,one.z));
+ let f=ee_source_corner_grad_xy_h(ee_source_hash_finish(x1,y0,c01),vec3f(one.x,q.y,one.z));
  let ef_v=ee_source_mix(e.x,f.x,u.x);let ef_dx=f.x-e.x;let ef_g=mix(e.yz,f.yz,u.x);
  let c11=(z1^y1)-ee_source_rot(y1,14u);
- let g=ee_source_corner_gradient_h(ee_source_hash_finish(x0,y1,c11),vec3f(q.x,one.y,one.z));
- let h=ee_source_corner_gradient_h(ee_source_hash_finish(x1,y1,c11),one);
+ let g=ee_source_corner_grad_xy_h(ee_source_hash_finish(x0,y1,c11),vec3f(q.x,one.y,one.z));
+ let h=ee_source_corner_grad_xy_h(ee_source_hash_finish(x1,y1,c11),one);
  let gh_v=ee_source_mix(g.x,h.x,u.x);let gh_dx=h.x-g.x;let gh_g=mix(g.yz,h.yz,u.x);
  let efgh_v=ee_source_mix(ef_v,gh_v,u.y);
  let efgh_dx=ee_source_mix(ef_dx,gh_dx,u.y);

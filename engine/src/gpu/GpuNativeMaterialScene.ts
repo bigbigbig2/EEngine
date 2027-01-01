@@ -195,6 +195,211 @@ export function nativeConstantEonByte(source:Pick<NativeSceneMaterialSource,"gra
   return frac===.5?lo+(lo&1):Math.round(v);
 }
 
+/** Exact constant-parameter extended closure packer for Zero-UAV `ConstExtFastMrt` (`RT3_AUX` `r32uint`).
+ *  Returns an 8-word (`2 x vec4u`) template `[Slab1_template, Slab2_template]` matching `deferred_pack_mrt`
+ *  bit-for-bit iff EVERY extended closure output is a compile-time constant/parameter and `coatNormalTS`
+ *  is neutral `[0, 0, 1]`; otherwise `undefined`. */
+export function nativeConstantExtendedClosure(
+  source: Pick<NativeSceneMaterialSource, "graph" | "material">
+): readonly [number, number, number, number, number, number, number, number] | undefined {
+  const { graph, material } = source;
+  if (graph.outputs._eeClosureDistribution !== undefined) return undefined;
+  const standard = standardAppearanceParameters(material);
+  const cache = new Map<number, number | undefined>();
+  const evalConst = (ref: number): number | undefined => {
+    if (cache.has(ref)) return cache.get(ref);
+    const x = graph.instructions[ref]!;
+    let v: number | undefined;
+    if (x.kind === "constant") v = x.value;
+    else if (x.kind === "parameter") {
+      v = material.appearance_inputs.get(x.parameter!)?.[x.channel ?? 0] ?? standard.get(x.parameter!) ?? x.value;
+    } else if (x.range !== undefined && x.range.low === x.range.high) {
+      v = x.range.low;
+    } else if (x.kind === "operation") {
+      const args = x.args.map(evalConst);
+      if (args.every((a) => a !== undefined)) {
+        v = evaluateAppearanceOperation(x.op!, args as number[], x.sourceCurve);
+      } else if (
+        x.op === "multiply" &&
+        args.some((a) => a === 0) &&
+        x.args.every((a) => {
+          const r = graph.instructions[a]!.range;
+          return cache.get(a) !== undefined || (r !== undefined && Number.isFinite(r.low) && Number.isFinite(r.high));
+        })
+      ) {
+        v = 0;
+      }
+    }
+    if (v !== undefined && !Number.isFinite(v)) v = undefined;
+    cache.set(ref, v);
+    return v;
+  };
+  const readScalar = (key: string, fallback: number): number | undefined => {
+    const refs = graph.outputs[key];
+    if (!refs || refs.length === 0) return fallback;
+    return evalConst(refs[0]!);
+  };
+  const readVec3 = (key: string, fallback: readonly [number, number, number]): readonly [number, number, number] | undefined => {
+    const refs = graph.outputs[key];
+    if (!refs || refs.length === 0) return fallback;
+    if (refs.length === 1) {
+      const v = evalConst(refs[0]!);
+      return v === undefined ? undefined : [v, v, v];
+    }
+    const r = evalConst(refs[0]!);
+    const g = evalConst(refs[1]!);
+    const b = evalConst(refs[2]!);
+    return r === undefined || g === undefined || b === undefined ? undefined : [r, g, b];
+  };
+  const coatNormalTS = readVec3("coatNormalTS", [0, 0, 1]);
+  if (
+    coatNormalTS === undefined ||
+    Math.abs(coatNormalTS[0]) > 1e-5 ||
+    Math.abs(coatNormalTS[1]) > 1e-5 ||
+    Math.abs(coatNormalTS[2] - 1) > 1e-5
+  ) {
+    return undefined;
+  }
+  const normalTS = readVec3("normalTS", [0, 0, 1]);
+  const hasBaseNormal = !(
+    normalTS !== undefined &&
+    Math.abs(normalTS[0]) <= 1e-5 &&
+    Math.abs(normalTS[1]) <= 1e-5 &&
+    Math.abs(normalTS[2] - 1) <= 1e-5
+  );
+  const emissive = readVec3("emissive", [0, 0, 0]);
+  const coatWeight = readScalar("coatWeight", 0);
+  const coatIor = readScalar("coatIor", 1.5);
+  const coatTint = readVec3("coatTint", [1, 1, 1]);
+  const coatDarkening = readScalar("coatDarkening", 1.0);
+  const transColor = readVec3("translucencyColor", [0, 0, 0]);
+  const transWeight = readScalar("translucencyWeight", 0);
+  const subThickness = readScalar("subsurfaceThickness", 0.35);
+  const subPower = readScalar("subsurfacePower", 12.0);
+  const tfWeight = readScalar("thinFilmWeight", 0);
+  const tfThicknessNm = readScalar("thinFilmThicknessNm", 0);
+  const tfIor = readScalar("thinFilmIor", 1.3);
+  const f82Tint = readVec3("f82Tint", [1, 1, 1]);
+  const anisoStrength = readScalar("anisotropyStrength", 0);
+  const fuzzWeight = readScalar("fuzzWeight", 0);
+  const fuzzRoughness = readScalar("fuzzRoughness", 0.5);
+  const fuzzColor = readVec3("fuzzColor", [1, 1, 1]);
+  if (
+    emissive === undefined ||
+    coatWeight === undefined ||
+    coatIor === undefined ||
+    coatTint === undefined ||
+    coatDarkening === undefined ||
+    transColor === undefined ||
+    transWeight === undefined ||
+    subThickness === undefined ||
+    subPower === undefined ||
+    tfWeight === undefined ||
+    tfThicknessNm === undefined ||
+    tfIor === undefined ||
+    f82Tint === undefined ||
+    anisoStrength === undefined ||
+    fuzzWeight === undefined ||
+    fuzzRoughness === undefined ||
+    fuzzColor === undefined
+  ) {
+    return undefined;
+  }
+  const cl01 = (v: number): number => Math.max(0, Math.min(1, Math.fround(v)));
+  const roundEvenU8 = (x: number): number => {
+    const v = Math.fround(cl01(x) * 255);
+    const lo = Math.floor(v);
+    const frac = v - lo;
+    return (frac === 0.5 ? lo + (lo & 1) : Math.round(v)) & 255;
+  };
+  const pack4u8 = (a: number, b: number, c: number, d: number): number =>
+    (roundEvenU8(a) | (roundEvenU8(b) << 8) | (roundEvenU8(c) << 16) | (roundEvenU8(d) << 24)) >>> 0;
+  const pack565 = (rgb: readonly [number, number, number]): number => {
+    const r = Math.round(cl01(rgb[0]) * 31) & 31;
+    const g = Math.round(cl01(rgb[1]) * 63) & 63;
+    const b = Math.round(cl01(rgb[2]) * 31) & 31;
+    return (r | (g << 5) | (b << 11)) >>> 0;
+  };
+  const pack9e5 = (rgb: readonly [number, number, number]): number => {
+    const r = Math.max(0, Math.min(65408, Math.fround(rgb[0])));
+    const g = Math.max(0, Math.min(65408, Math.fround(rgb[1])));
+    const b = Math.max(0, Math.min(65408, Math.fround(rgb[2])));
+    const maxC = Math.max(r, g, b);
+    if (!(maxC > 1e-7)) return 0;
+    let expFinal = Math.max(0, Math.min(31, Math.floor(Math.log2(maxC)) + 16));
+    let invScale = Math.pow(2, 24 - expFinal);
+    if (maxC * invScale >= 511.5 && expFinal < 31) {
+      expFinal += 1;
+      invScale *= 0.5;
+    }
+    const rm = Math.min(511, Math.floor(r * invScale + 0.5));
+    const gm = Math.min(511, Math.floor(g * invScale + 0.5));
+    const bm = Math.min(511, Math.floor(b * invScale + 0.5));
+    return (rm | (gm << 9) | (bm << 18) | (expFinal << 27)) >>> 0;
+  };
+
+  const cEmissive: readonly [number, number, number] = [
+    Math.max(0, Math.fround(emissive[0])),
+    Math.max(0, Math.fround(emissive[1])),
+    Math.max(0, Math.fround(emissive[2]))
+  ];
+  const cCoatW = cl01(coatWeight);
+  const cCoatIor = Math.max(1.0, Math.min(2.5, Math.fround(coatIor)));
+  const cCoatDark = cl01(coatDarkening);
+  const cTransW = cl01(transWeight);
+  const cSubThick = cl01(subThickness);
+  const cSubPow = Math.max(0.5, Math.min(64.0, Math.fround(subPower)));
+  const cTfW = cl01(tfWeight);
+  const cTfNm = Math.max(0, Math.min(1200, Math.fround(tfThicknessNm)));
+  const cTfIor = Math.max(1.0, Math.min(2.5, Math.fround(tfIor)));
+  const cAniso = cl01(anisoStrength);
+  const cFuzzW = cl01(fuzzWeight);
+  const cFuzzR = cl01(fuzzRoughness);
+
+  const hasEmissive = cEmissive[0] > 1e-6 || cEmissive[1] > 1e-6 || cEmissive[2] > 1e-6;
+  const hasCoat = cCoatW > 0;
+  const hasTrans = cTransW > 0;
+  const hasThinFilm = cTfW > 0.002 && cTfNm > 0.5;
+  const hasF82 = cl01(f82Tint[0]) < 0.995 || cl01(f82Tint[1]) < 0.995 || cl01(f82Tint[2]) < 0.995;
+  const hasAniso = cAniso > 0.002;
+  const hasFuzz = cFuzzW > 0.002;
+  const hasThinFilmSlab2 = hasThinFilm && !hasTrans && (cTfW < 0.995 || Math.abs(cTfIor - 1.3) > 0.01);
+  const hasSlab2 = hasTrans || hasF82 || hasAniso || hasFuzz || hasThinFilmSlab2;
+  // RT3_AUX (32b) holds either 16b aniso_oct OR 16b coat_oct (plus 8b coat_rough_aa & 1b coat_same_n);
+  // disqualify simultaneous bump-mapped coat + anisotropy (falls back seamlessly to VisBuffer compute).
+  if (hasAniso && hasCoat && hasBaseNormal) {
+    return undefined;
+  }
+
+  let pflags = 0;
+  if (hasEmissive) pflags |= 1;
+  if (hasCoat) pflags |= 2;
+  if (hasTrans) pflags |= 4;
+  if (hasThinFilm) pflags |= 32;
+  if (hasSlab2) pflags |= 64;
+
+  const s1w0 = hasEmissive ? pack9e5(cEmissive) : 0;
+  const s1w1 = pack4u8(cCoatW, 0, cCoatDark, (cCoatIor - 1.0) / 1.5);
+  const s1w2 = ((pflags & 255) << 24) >>> 0;
+  const thinFilmNmU8 = hasThinFilm ? Math.max(1, roundEvenU8(cTfNm / 1200.0)) : 0;
+  const s1w3 = (pack565(coatTint) | (255 << 16) | (thinFilmNmU8 << 24)) >>> 0;
+
+  let s2w0 = 0, s2w1 = 0, s2w2 = 0, s2w3 = 0;
+  if (hasSlab2) {
+    let s2Hi16 = 0;
+    if (hasTrans) {
+      s2Hi16 = roundEvenU8(cSubThick) | (roundEvenU8((cSubPow - 0.5) / 63.5) << 8);
+    } else if (hasThinFilm) {
+      s2Hi16 = roundEvenU8(cTfW) | (roundEvenU8((cTfIor - 1.0) / 1.5) << 8);
+    }
+    s2w0 = pack4u8(f82Tint[0], f82Tint[1], f82Tint[2], cAniso);
+    s2w1 = ((roundEvenU8(cFuzzW) << 16) | (roundEvenU8(cFuzzR) << 24)) >>> 0;
+    s2w2 = (pack565(fuzzColor) | (s2Hi16 << 16)) >>> 0;
+    s2w3 = pack4u8(transColor[0], transColor[1], transColor[2], cTransW);
+  }
+  return [s1w0, s1w1, s1w2, s1w3, s2w0, s2w1, s2w2, s2w3];
+}
+
 /** Capture the actual immutable query inputs once, before any value-equality
  * or snapshot reuse decision. No independent approximation or fallback row. */
 function nativeMaterialLightingRecord(
@@ -2634,6 +2839,20 @@ export class GpuNativeMaterialScene {
       // rather than fragment-UAV `extended-sparse` HW MRT, preserving hardware Early-Z across 100%
       // of Fast HW MRT ([364]) draws and eliminating hidden-surface / 2x2 quad overshading.
       const emitFastMrt = isDeferredMrtCandidate && !needsSlab1 && !eonNeedsCompute;
+      // Zero-UAV ConstExtFastMrt (RT3_AUX r32uint, 20 B <= 32 B Core WebGPU, 100% HW Early-Z):
+      // Qualify opaque extended materials (resident or VT) whose extended closure params are compile-time constants
+      // (neutral coatNormalTS [0,0,1], zero independent/fractionalF90/weather/foliage).
+      const constExtClosure =
+        isDeferredMrtCandidate &&
+        needsSlab1 &&
+        !eonNeedsCompute &&
+        !hasIndependent &&
+        !fractionalF90 &&
+        !this.surfaceWeather &&
+        !foliageOptics
+          ? nativeConstantExtendedClosure(source)
+          : undefined;
+      const emitConstExtMrt = constExtClosure !== undefined;
       const emitExtendedSparseMrt = false;
       void maxFragStorage;
       void extFragStorageNeeded;
@@ -2682,14 +2901,19 @@ export class GpuNativeMaterialScene {
                 fractionalF90: fractionalF90 || (foliageOptics && hasTrans),
                 fractionalF90Tail:(fractionalF90||(foliageOptics&&hasTrans))&&hasEmissive&&(hasCoat||this.surfaceWeather),
                 extendedSlab2: hasSlab2,
-                extendedTileFlags: extTileFlagsHint
+                extendedTileFlags: extTileFlagsHint,
+                ...(constExtClosure ? { constExtClosure } : {})
               }
             : {})
         },
-        ...(emitFastMrt || emitExtendedSparseMrt
+        ...(emitFastMrt || emitConstExtMrt || emitExtendedSparseMrt
           ? {
               mrt: {
-                tier: emitExtendedSparseMrt ? ("extended-sparse" as const) : ("fast" as const),
+                tier: emitExtendedSparseMrt
+                  ? ("extended-sparse" as const)
+                  : emitConstExtMrt
+                    ? ("const-ext" as const)
+                    : ("fast" as const),
                 ...(emitExtendedSparseMrt
                   ? { hasSlab2, tileFlagsHint: extTileFlagsHint }
                   : {}),

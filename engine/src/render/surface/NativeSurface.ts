@@ -62,11 +62,13 @@ import {
   sparseClosureCtrlInitWords,
   sparseClosurePoolMetaWords,
   TILE_CLOSURE_PRE_ALLOC_WGSL,
+  tileClosurePreAllocConstExtWgsl,
   TILE_CLOSURE_WAVE_MICRO_QUEUE_WGSL,
   TILE_CLOSURE_WAVE_PLAN_WGSL,
   TILE_CLOSURE_WAVE_PREPARE_WGSL,
   type SparseTileClosurePoolPlan
 } from "../../gpu/SparseTileClosurePoolAbi.js";
+import { OPAQUE_DEFERRED_RT3_AUX_FORMAT } from "../../shaders/deferred_surface_read.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_POOL_BINDING,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
@@ -197,6 +199,8 @@ export interface NativeSurfaceFrame {
   readonly hasActiveRectAreaLights?: boolean;
   /** Optional Scheme 2B indirect micro-tri dispatch args for 0.00 ms auto-skip when micro_written == 0. */
   readonly microDispatch?: NativeMicroDispatchArgs;
+  /** When true, 100% of opaque winners were shaded by HW MRT (0 VisBuffer pixels); skip compute-3 shading. */
+  readonly skipVisBufferShading?: boolean;
 }
 
 export interface NativeSurfaceDeferredResolveInput {
@@ -248,6 +252,12 @@ export interface NativeSurfaceDeferredResolveInput {
     readonly transmittance: GPUTextureView;
     readonly aerialPerspective: GPUTextureView;
   }>;
+  readonly inlineFog?: Readonly<{
+    readonly fogParams: GPUBuffer;
+    readonly fogFrame: GPUBuffer;
+    readonly inscatterView: GPUTextureView;
+    readonly horizonView: GPUTextureView;
+  }>;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -287,6 +297,7 @@ export interface DeferredGbufSet {
   readonly rt0: GPUTexture;
   readonly rt1: GPUTexture;
   readonly rt2: GPUTexture;
+  readonly rt3Aux: GPUTexture | null;
   readonly closurePool: GPUBuffer | null;
   readonly closurePoolBuffer: GPUBuffer;
   readonly reflectionLobes: GPUTexture | null;
@@ -298,6 +309,7 @@ export interface DeferredGbufSet {
   readonly rt0View: GPUTextureView;
   readonly rt1View: GPUTextureView;
   readonly rt2View: GPUTextureView;
+  readonly rt3AuxView: GPUTextureView | null;
 }
 
 interface OwnedDeferredGbufSlot {
@@ -346,6 +358,7 @@ interface ExtentState {
   /** When false, skip allocating the Sparse Tile Closure Pool (bind 64 B zero dummy). Defaults to true. */
   readonly hasDeferredExtended?: boolean;
   readonly wind?: GlobalWindBindings;
+  readonly skipVisBufferShading?: boolean;
 }
 
 interface ClosureWavePipelines {
@@ -401,6 +414,7 @@ export class NativeSurface {
   private currentHasDeferredCoat = true;
   private currentHasDeferredTranslucency = true;
   private currentHasDeferredSlab2OrFilm = true;
+  private currentHasDeferredThinFilm = true;
   private currentHasAmbientFill = false;
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
@@ -440,6 +454,23 @@ export class NativeSurface {
   private closurePreAllocPromise:
     | Promise<{ readonly pipeline: GPUComputePipeline; readonly layout: GPUBindGroupLayout }>
     | null = null;
+  private readonly closurePreAllocConstExtPipelines = new Map<
+    boolean,
+    {
+      readonly preAlloc: GPUComputePipeline;
+      readonly waveMaterialize: GPUComputePipeline;
+      readonly layout: GPUBindGroupLayout;
+    }
+  >();
+  private readonly closurePreAllocConstExtPromises = new Map<
+    boolean,
+    Promise<{
+      readonly preAlloc: GPUComputePipeline;
+      readonly waveMaterialize: GPUComputePipeline;
+      readonly layout: GPUBindGroupLayout;
+    }>
+  >();
+  private currentLightingMode = 0;
   private closureWavePipelines: ClosureWavePipelines | null = null;
   private closureWavePromise: Promise<ClosureWavePipelines> | null = null;
   private closureWaveMicroPipelines: {
@@ -590,7 +621,7 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2: boolean,
     publishReflectionLobes: boolean,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean}
   ): DeferredGbufSet {
     const mrtUsage =
       GPUTextureUsage.STORAGE_BINDING |
@@ -615,6 +646,15 @@ export class NativeSurface {
       format: OPAQUE_DEFERRED_RT2_FORMAT,
       usage: mrtUsage
     });
+    const rt3Aux =
+      closureProfile.hasConstExtMrt === true
+        ? this.device.createTexture({
+            label: "NativeSurface/SplitMRT RT3_AUX const-ext",
+            size: [width, height],
+            format: OPAQUE_DEFERRED_RT3_AUX_FORMAT,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+          })
+        : null;
     const maxStorageBytes = Math.min(
       Number(this.device.limits.maxBufferSize),
       Number(this.device.limits.maxStorageBufferBindingSize)
@@ -654,6 +694,9 @@ export class NativeSurface {
     this.track(rt0, "texture", width * height * 4);
     this.track(rt1, "texture", width * height * 4);
     this.track(rt2, "texture", width * height * 8);
+    if (rt3Aux !== null) {
+      this.track(rt3Aux, "texture", width * height * 4);
+    }
     const reflectionLobesFormat=sssrLobeFormat(closureProfile.reflectionF90===true);
     const reflectionLobes = publishReflectionLobes
       ? this.device.createTexture({
@@ -683,6 +726,7 @@ export class NativeSurface {
       rt0,
       rt1,
       rt2,
+      rt3Aux,
       closurePool,
       closurePoolBuffer,
       reflectionLobes,
@@ -693,13 +737,17 @@ export class NativeSurface {
       closurePoolPlan: plan,
       rt0View: createNativeTextureView(rt0),
       rt1View: createNativeTextureView(rt1),
-      rt2View: createNativeTextureView(rt2)
+      rt2View: createNativeTextureView(rt2),
+      rt3AuxView: rt3Aux !== null ? createNativeTextureView(rt3Aux) : null
     };
   }
   private releaseDeferredGbufSet(gbuf: DeferredGbufSet): void {
     this.releaseResource(gbuf.rt0);
     this.releaseResource(gbuf.rt1);
     this.releaseResource(gbuf.rt2);
+    if (gbuf.rt3Aux !== null) {
+      this.releaseResource(gbuf.rt3Aux);
+    }
     if (gbuf.reflectionLobes !== null) {
       this.releaseResource(gbuf.reflectionLobes);
     }
@@ -712,7 +760,7 @@ export class NativeSurface {
   }
   private deferredGbufBytes(gbuf: DeferredGbufSet): number {
     const { width, height } = gbuf.rt2;
-    return width * height * OPAQUE_DEFERRED_FAST_STRIDE_BYTES +
+    return width * height * (OPAQUE_DEFERRED_FAST_STRIDE_BYTES + (gbuf.rt3Aux !== null ? 4 : 0)) +
       gbuf.closurePoolPlan.totalBytes + gbuf.closurePoolPlan.ctrlBytes +
       (gbuf.reflectionLobes?.width ?? 0) * height * SSSR_LOBE_BYTES*(gbuf.reflectionLobesFormat===SSSR_LOBE_F90_FORMAT?2:1);
   }
@@ -728,6 +776,9 @@ export class NativeSurface {
     const bytes = this.deferredGbufBytes(stale.gbuf);
     this.retiredDeferredGbufBytes += bytes;
     const resources: (GPUTexture | GPUBuffer)[] = [stale.gbuf.rt0, stale.gbuf.rt1, stale.gbuf.rt2];
+    if (stale.gbuf.rt3Aux !== null) {
+      resources.push(stale.gbuf.rt3Aux);
+    }
     if (stale.gbuf.reflectionLobes !== null) {
       resources.push(stale.gbuf.reflectionLobes);
     }
@@ -760,7 +811,7 @@ export class NativeSurface {
     hasExtended: boolean,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean} = {hasEon:true,hasSlab1:true}
   ): OwnedDeferredGbufSlot {
     const effSlab2 = hasExtended && closureProfile.hasSlab1 && hasSlab2;
     const earlyLobes = hasExtended && publishReflectionLobes;
@@ -774,7 +825,8 @@ export class NativeSurface {
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.slab1Cap > 0) === (hasExtended && closureProfile.hasSlab1) &&
       (this.ownedDeferredGbuf.gbuf.closurePoolPlan.f90TailWordBase>0)===(hasExtended&&closureProfile.hasF90Tail===true)&&
       this.ownedDeferredGbuf.gbuf.reflectionLobesFormat===sssrLobeFormat(closureProfile.reflectionF90===true)&&
-      (this.ownedDeferredGbuf.gbuf.reflectionLobes !== null) === earlyLobes
+      (this.ownedDeferredGbuf.gbuf.reflectionLobes !== null) === earlyLobes &&
+      (this.ownedDeferredGbuf.gbuf.rt3Aux !== null) === (closureProfile.hasConstExtMrt === true)
     ) {
       return this.ownedDeferredGbuf;
     }
@@ -908,7 +960,7 @@ export class NativeSurface {
     frameIndex: number,
     hasSlab2 = true,
     publishReflectionLobes = false,
-    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean} = {hasEon:true,hasSlab1:true}
+    closureProfile: {readonly hasEon: boolean; readonly hasSlab1: boolean; readonly hasF90Tail?:boolean;readonly reflectionF90?:boolean;readonly hasConstExtMrt?:boolean} = {hasEon:true,hasSlab1:true}
   ): { readonly mrt: DeferredGbufSet; readonly needsRt2Clear: boolean } {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot acquire Split MRT after teardown");
@@ -1047,6 +1099,95 @@ export class NativeSurface {
     this.closurePreAllocPromise = promise;
     void promise.catch(() => {
       this.closurePreAllocPromise = null;
+    });
+    return promise;
+  }
+  private prepareClosurePreAllocConstExtPipeline(exactF90: boolean): Promise<{
+    readonly preAlloc: GPUComputePipeline;
+    readonly waveMaterialize: GPUComputePipeline;
+    readonly layout: GPUBindGroupLayout;
+  }> {
+    const cached = this.closurePreAllocConstExtPipelines.get(exactF90);
+    if (cached !== undefined) {
+      return Promise.resolve(cached);
+    }
+    const inflight = this.closurePreAllocConstExtPromises.get(exactF90);
+    if (inflight !== undefined) {
+      return inflight;
+    }
+    const layoutDesc: GPUBindGroupLayoutDescriptor = {
+      label: `NativeSurface/TileClosurePreAllocConstExt layout${exactF90 ? " (f90)" : ""}`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: sssrLobeFormat(exactF90), access: "write-only" } }
+      ]
+    };
+    const code = tileClosurePreAllocConstExtWgsl(exactF90);
+    const queue = PipelineCompilationQueue.forDevice(this.device);
+    const capturedScope = queue.captureScope();
+    const promise = (async () => {
+      if (this.graphics !== undefined) {
+        const layout = this.graphics.pipeline_layouts.obtainBindGroupLayout(layoutDesc);
+        const [preAlloc, waveMaterialize] = await queue.withScope(
+          { ...(capturedScope ?? {}), caller: "NativeSurface" },
+          () =>
+            Promise.all([
+              this.graphics!.compute_pipelines.prepare({
+                label: `NativeSurface/pre_alloc_const_ext_tiles${exactF90 ? "/f90" : ""}`,
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code }, entryPoint: "pre_alloc_extended_tiles" }
+              }),
+              this.graphics!.compute_pipelines.prepare({
+                label: `NativeSurface/materialize_const_ext_wave${exactF90 ? "/f90" : ""}`,
+                layout: { bindGroupLayouts: [layoutDesc] },
+                compute: { module: { code }, entryPoint: "materialize_const_ext_wave" }
+              })
+            ])
+        );
+        const entry = { preAlloc, waveMaterialize, layout };
+        this.closurePreAllocConstExtPipelines.set(exactF90, entry);
+        return entry;
+      }
+      const layout = this.device.createBindGroupLayout(layoutDesc);
+      const module = this.device.createShaderModule({
+        label: "NativeSurface/TileClosurePreAllocConstExt",
+        code
+      });
+      const pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [layout] });
+      const [preAlloc, waveMaterialize] = await Promise.all([
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/pre_alloc_const_ext_tiles",
+              layout: pipelineLayout,
+              compute: { module, entryPoint: "pre_alloc_extended_tiles" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/pre_alloc_const_ext_tiles", caller: "NativeSurface" }
+        ),
+        queue.run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: "NativeSurface/materialize_const_ext_wave",
+              layout: pipelineLayout,
+              compute: { module, entryPoint: "materialize_const_ext_wave" }
+            }),
+          { ...(capturedScope ?? {}), label: "NativeSurface/materialize_const_ext_wave", caller: "NativeSurface" }
+        )
+      ]);
+      const entry = { preAlloc, waveMaterialize, layout };
+      this.closurePreAllocConstExtPipelines.set(exactF90, entry);
+      return entry;
+    })();
+    this.closurePreAllocConstExtPromises.set(exactF90, promise);
+    void promise.catch(() => {
+      this.closurePreAllocConstExtPromises.delete(exactF90);
     });
     return promise;
   }
@@ -1329,6 +1470,9 @@ export class NativeSurface {
         const list: Promise<unknown>[] = [];
         if (hasDeferredExtended) {
           list.push(this.prepareClosurePreAllocPipeline(), this.prepareClosureWavePipelines());
+          if (publication === undefined || publication.hasConstExtMrt) {
+            list.push(this.prepareClosurePreAllocConstExtPipeline(false));
+          }
           if (hasMicroVis) {
             list.push(this.prepareClosureWaveMicroPipelines());
           }
@@ -2111,6 +2255,9 @@ export class NativeSurface {
       if (frame.hasDeferredExtended !== false) {
         await Promise.all([
           this.prepareClosurePreAllocPipeline(),
+          ...(frame.publication.hasConstExtMrt
+            ? [this.prepareClosurePreAllocConstExtPipeline(frame.reflectionF90 === true)]
+            : []),
           this.prepareClosureWavePipelines(),
           ...(hasMicroVis || hasCompactWaveBins ? [this.prepareClosureWaveMicroPipelines()] : [])
         ]);
@@ -2289,6 +2436,7 @@ export class NativeSurface {
       this.currentHasDeferredSlab2OrFilm =
         (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true) ||
         frame.hasDeferredThinFilm === true;
+      this.currentHasDeferredThinFilm = frame.hasDeferredThinFilm ?? true;
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentVbaoParams = frame.vbaoParams;
@@ -2360,6 +2508,7 @@ export class NativeSurface {
       this.shadingViewWords[1] = frame.height;
       this.shadingViewWords[2] = frame.frameIndex;
       this.shadingViewWords[3] = diagnosticCode;
+      this.currentLightingMode = diagnosticCode;
       this.currentFrameIndex = frame.frameIndex;
       this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
       state.routes.forEach((route, index) => {
@@ -2806,7 +2955,8 @@ export class NativeSurface {
           (allocation.deferredGbuf.closurePoolPlan.slab1Cap > 0) === (needDeferredExt && frame.hasDeferredSlab1 !== false) &&
           (allocation.deferredGbuf.closurePoolPlan.f90TailWordBase>0)===(needDeferredExt&&frame.hasDeferredF90Tail===true)&&
           allocation.deferredGbuf.reflectionLobesFormat===sssrLobeFormat(frame.reflectionF90===true)&&
-          (allocation.deferredGbuf.reflectionLobes !== null) === (needDeferredExt && frame.publishReflectionLobes === true)
+          (allocation.deferredGbuf.reflectionLobes !== null) === (needDeferredExt && frame.publishReflectionLobes === true) &&
+          (allocation.deferredGbuf.rt3Aux !== null) === frame.publication.hasConstExtMrt
         : allocation.deferredGbuf === undefined) &&
       (allocation.deferredLocalDirect !== undefined) === needLocalDirect
     ) {
@@ -2849,7 +2999,7 @@ export class NativeSurface {
       if (deferredProfile !== undefined) {
         const needExt = frame.hasDeferredExtended !== false;
         const needSlab2 = needExt && (frame.hasDeferredSlab2 ?? frame.hasDeferredTranslucency ?? true);
-        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false,hasF90Tail:frame.hasDeferredF90Tail===true,reflectionF90:frame.reflectionF90===true}).gbuf;
+        deferredGbuf = this.ensureOwnedDeferredGbuf(frame.width, frame.height, needExt, needSlab2, frame.publishReflectionLobes, {hasEon:frame.hasDeferredEon!==false,hasSlab1:frame.hasDeferredSlab1!==false,hasF90Tail:frame.hasDeferredF90Tail===true,reflectionF90:frame.reflectionF90===true,hasConstExtMrt:frame.publication.hasConstExtMrt}).gbuf;
       }
       deferredLocalDirect = previous?.deferredLocalDirect;
       if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
@@ -3267,7 +3417,8 @@ export class NativeSurface {
         identity,
         background: frame.background,
         reactive: frame.reactive,
-        wind: frame.wind ?? this.graphics?.globalWind.bindings
+        wind: frame.wind ?? this.graphics?.globalWind.bindings,
+        skipVisBufferShading: frame.skipVisBufferShading
       };
     } catch (error) {
       if (previous !== null) {
@@ -3345,29 +3496,64 @@ export class NativeSurface {
         // Visibility is now final, including HW recovery and SW merge. If geometry
         // already preallocated Slabs, only publish EON (leave its wave state intact).
         const preallocSlab=needSlabPrealloc&&plan.slab1Cap>0;
-        if ((preallocSlab||finalEon) && this.closurePreAllocPipeline !== null) {
+        const exactF90 = state.deferredGbuf.reflectionLobesFormat === SSSR_LOBE_F90_FORMAT;
+        const constExtPipe =
+          state.publication.hasConstExtMrt &&
+          state.deferredGbuf.rt3AuxView !== null &&
+          state.publication.constClosureBuffer !== null
+            ? (this.closurePreAllocConstExtPipelines.get(exactF90) ?? null)
+            : null;
+        if (state.publication.hasConstExtMrt && constExtPipe === null) {
+          void this.prepareClosurePreAllocConstExtPipeline(exactF90).catch(() => undefined);
+        }
+        if ((preallocSlab || finalEon) && (constExtPipe !== null || this.closurePreAllocPipeline !== null)) {
           const settingsBuf = this.obtainClosurePreAllocSettingsBuffer();
+          const emissiveDisabled = this.currentLightingMode !== 0 && this.currentLightingMode !== 8;
           this.closurePreAllocWords[0] = state.width;
           this.closurePreAllocWords[1] = state.height;
           this.closurePreAllocWords[2] = plan.tilesX;
-          this.closurePreAllocWords[3] = (plan.tilesY | (finalEon?0x80000000:0) | (preallocSlab?0:0x40000000))>>>0;
+          this.closurePreAllocWords[3] =
+            (plan.tilesY |
+              (finalEon ? 0x80000000 : 0) |
+              (preallocSlab ? 0 : 0x40000000) |
+              (emissiveDisabled ? 0x20000000 : 0)) >>>
+            0;
           this.device.queue.writeBuffer(settingsBuf, 0, this.closurePreAllocWords);
-          const preAllocBg = this.bindGroups.create(this.device, {
-            layout: this.closurePreAllocPipeline.layout,
-            entries: [
-              { binding: 0, resource: { buffer: settingsBuf } },
-              { binding: 1, resource: createNativeTextureView(state.visibility) },
-              { binding: 2, resource: { buffer: state.geometry.instances } },
-              { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
-              { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
-              { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } }
-            ]
-          });
           const preAllocPass = beginNativeComputePass(encoder, 376, {
-            label: "NativeSurface/TileClosurePreAlloc"
+            label: constExtPipe !== null ? "NativeSurface/TileClosurePreAlloc (ConstExt)" : "NativeSurface/TileClosurePreAlloc"
           });
-          preAllocPass.setPipeline(this.closurePreAllocPipeline.pipeline);
-          preAllocPass.setBindGroup(0, preAllocBg);
+          if (constExtPipe !== null) {
+            const preAllocBg = this.bindGroups.create(this.device, {
+              layout: constExtPipe.layout,
+              entries: [
+                { binding: 0, resource: { buffer: settingsBuf } },
+                { binding: 1, resource: createNativeTextureView(state.visibility) },
+                { binding: 2, resource: { buffer: state.geometry.instances } },
+                { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
+                { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
+                { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } },
+                { binding: 6, resource: state.deferredGbuf.rt3AuxView! },
+                { binding: 7, resource: { buffer: state.publication.constClosureBuffer! } },
+                { binding: 8, resource: state.deferredGbuf.reflectionLobesView }
+              ]
+            });
+            preAllocPass.setPipeline(constExtPipe.preAlloc);
+            preAllocPass.setBindGroup(0, preAllocBg);
+          } else {
+            const preAllocBg = this.bindGroups.create(this.device, {
+              layout: this.closurePreAllocPipeline!.layout,
+              entries: [
+                { binding: 0, resource: { buffer: settingsBuf } },
+                { binding: 1, resource: createNativeTextureView(state.visibility) },
+                { binding: 2, resource: { buffer: state.geometry.instances } },
+                { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
+                { binding: 4, resource: { buffer: state.deferredGbuf.closurePool } },
+                { binding: 5, resource: { buffer: state.deferredGbuf.closureCtrl } }
+              ]
+            });
+            preAllocPass.setPipeline(this.closurePreAllocPipeline!.pipeline);
+            preAllocPass.setBindGroup(0, preAllocBg);
+          }
           preAllocPass.dispatchWorkgroups(plan.tilesX, plan.tilesY, 1);
           preAllocPass.end();
         }
@@ -3432,71 +3618,73 @@ export class NativeSurface {
     }
     const perBin = this.graphics?.diagnosticExperiment.nativeSurfaceBinTiming === true && state.routes.length > 1;
     let pass: GPUComputePassEncoder | null = null;
-    if (state.microVisAttr !== undefined && state.bins.queue !== null) {
-      const micro = state.microVisAttr;
-      // Card G.2 Roofline: fuse all chunk interpolate + shade dispatches into ONE single compute pass
-      // (WebGPU guarantees storage buffer synchronization between consecutive dispatches within a pass),
-      // eliminating 15 redundant beginComputePass/end + query drains (~0.34 ms saved on empty chunks!).
-      if (!perBin) {
-        pass = beginNativeComputePass(encoder, 193, {
-          label: "NativeSurface/MicroVisAttr + native winner shading"
-        });
-      }
-      for (let c = 0; c < micro.chunkCount; c++) {
-        if (perBin) {
-          pass?.end();
+    if (!state.skipVisBufferShading) {
+      if (state.microVisAttr !== undefined && state.bins.queue !== null) {
+        const micro = state.microVisAttr;
+        // Card G.2 Roofline: fuse all chunk interpolate + shade dispatches into ONE single compute pass
+        // (WebGPU guarantees storage buffer synchronization between consecutive dispatches within a pass),
+        // eliminating 15 redundant beginComputePass/end + query drains (~0.34 ms saved on empty chunks!).
+        if (!perBin) {
           pass = beginNativeComputePass(encoder, 193, {
-            label: `NativeSurface/MicroVisAttrInterpolate${micro.chunkCount > 1 ? ` chunk ${c}` : ""}`
+            label: "NativeSurface/MicroVisAttr + native winner shading"
           });
         }
-        pass!.setPipeline(micro.pipeline);
-        pass!.setBindGroup(0, micro.chunkGroups[c]!);
-        pass!.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microChunkIndirectOffset(c));
-        if (perBin) {
-          pass!.end();
-          pass = null;
-        }
-
-        for (const [bin, route] of state.routes.entries()) {
-          if (!route.microVisAttr || !route.chunkGroups) continue;
-          if (pass === null || perBin) {
+        for (let c = 0; c < micro.chunkCount; c++) {
+          if (perBin) {
             pass?.end();
             pass = beginNativeComputePass(encoder, 193, {
-              label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}`
+              label: `NativeSurface/MicroVisAttrInterpolate${micro.chunkCount > 1 ? ` chunk ${c}` : ""}`
             });
           }
-          pass.setPipeline(route.pipeline);
-          pass.setBindGroup(0, route.groups[0]!);
-          pass.setBindGroup(1, route.groups[1]!);
-          pass.setBindGroup(2, route.chunkGroups[c]!);
-          pass.setBindGroup(3, route.groups[3]!);
-          pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microBinChunkIndirectOffset(c, bin));
+          pass!.setPipeline(micro.pipeline);
+          pass!.setBindGroup(0, micro.chunkGroups[c]!);
+          pass!.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microChunkIndirectOffset(c));
+          if (perBin) {
+            pass!.end();
+            pass = null;
+          }
+
+          for (const [bin, route] of state.routes.entries()) {
+            if (!route.microVisAttr || !route.chunkGroups) continue;
+            if (pass === null || perBin) {
+              pass?.end();
+              pass = beginNativeComputePass(encoder, 193, {
+                label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}`
+              });
+            }
+            pass.setPipeline(route.pipeline);
+            pass.setBindGroup(0, route.groups[0]!);
+            pass.setBindGroup(1, route.groups[1]!);
+            pass.setBindGroup(2, route.chunkGroups[c]!);
+            pass.setBindGroup(3, route.groups[3]!);
+            pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microBinChunkIndirectOffset(c, bin));
+          }
         }
       }
-    }
-    for (const [bin, route] of state.routes.entries()) {
-      if (route.microVisAttr) continue;
-      if (pass === null || perBin) {
-        pass?.end();
-        pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
+      for (const [bin, route] of state.routes.entries()) {
+        if (route.microVisAttr) continue;
+        if (pass === null || perBin) {
+          pass?.end();
+          pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
+        }
+        pass.setPipeline(route.pipeline);
+        route.groups.forEach((group, index) => pass!.setBindGroup(index, group));
+        if (state.bins.queue !== null) {
+          pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, 0));
+        } else if (this.currentMicroDispatch !== undefined) {
+          pass.dispatchWorkgroupsIndirect(
+            this.currentMicroDispatch.buffer,
+            this.currentMicroDispatch.denseOffset
+          );
+        } else {
+          pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
+        }
       }
-      pass.setPipeline(route.pipeline);
-      route.groups.forEach((group, index) => pass!.setBindGroup(index, group));
-      if (state.bins.queue !== null) {
-        pass.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.indirectOffset(bin, 0));
-      } else if (this.currentMicroDispatch !== undefined) {
-        pass.dispatchWorkgroupsIndirect(
-          this.currentMicroDispatch.buffer,
-          this.currentMicroDispatch.denseOffset
-        );
-      } else {
-        pass.dispatchWorkgroups(Math.ceil(state.width / 8), Math.ceil(state.height / 8));
+      if (pass !== null) {
+        pass.end();
+      } else if (state.microVisAttr === undefined) {
+        beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" }).end();
       }
-    }
-    if (pass !== null) {
-      pass.end();
-    } else if (state.microVisAttr === undefined) {
-      beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" }).end();
     }
     // R0.19: Mirror Wave 0 committed Slab 1/2 counts & wave telemetry into closurePool meta words [10..13].
     if (
@@ -3627,6 +3815,7 @@ export class NativeSurface {
         hasCoat: this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.closurePool !== null && this.currentHasDeferredTranslucency,
         hasSlab2: state.deferredGbuf.closurePool !== null && this.currentHasDeferredSlab2OrFilm,
+        hasThinFilm: state.deferredGbuf.closurePool !== null && this.currentHasDeferredThinFilm,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
         reflectionResolved: resolve?.reflectionResolved,
@@ -3643,6 +3832,10 @@ export class NativeSurface {
         inlineAerial:
           resolve?.inlineAerial !== undefined && !state.routes.some((route) => route.unlit)
             ? resolve.inlineAerial
+            : undefined,
+        inlineFog:
+          resolve?.inlineFog !== undefined && !state.routes.some((route) => route.unlit)
+            ? resolve.inlineFog
             : undefined,
         consumeLocalClosureWaves: state.deferredGbuf.closurePoolPlan.maxWaves > 1
           ? (consume) => this.encodeClosureWaves(encoder, state, consume, 1, true)
@@ -3878,6 +4071,33 @@ export class NativeSurface {
             );
           }
         }
+      }
+
+      const waveExactF90 = gbuf.reflectionLobesFormat === SSSR_LOBE_F90_FORMAT;
+      const waveConstExtPipe =
+        state.publication.hasConstExtMrt &&
+        gbuf.rt3AuxView !== null &&
+        state.publication.constClosureBuffer !== null
+          ? (this.closurePreAllocConstExtPipelines.get(waveExactF90) ?? null)
+          : null;
+      if (waveConstExtPipe !== null) {
+        const waveConstExtBg = this.bindGroups.create(this.device, {
+          layout: waveConstExtPipe.layout,
+          entries: [
+            { binding: 0, resource: { buffer: this.obtainClosurePreAllocSettingsBuffer() } },
+            { binding: 1, resource: createNativeTextureView(state.visibility) },
+            { binding: 2, resource: { buffer: state.geometry.instances } },
+            { binding: 3, resource: { buffer: state.publication.rasterDirectory } },
+            { binding: 4, resource: { buffer: gbuf.closurePool } },
+            { binding: 5, resource: { buffer: gbuf.closureCtrl } },
+            { binding: 6, resource: gbuf.rt3AuxView! },
+            { binding: 7, resource: { buffer: state.publication.constClosureBuffer! } },
+            { binding: 8, resource: gbuf.reflectionLobesView }
+          ]
+        });
+        spillPass.setPipeline(waveConstExtPipe.waveMaterialize);
+        spillPass.setBindGroup(0, waveConstExtBg);
+        spillPass.dispatchWorkgroupsIndirect(waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
       }
 
       consume(spillPass, waveIndirect, SPARSE_CLOSURE_WAVE_TILE_INDIRECT_OFFSET);
@@ -4171,6 +4391,8 @@ export class NativeSurface {
       }
       this.closurePreAllocPipeline = null;
       this.closurePreAllocPromise = null;
+      this.closurePreAllocConstExtPipelines.clear();
+      this.closurePreAllocConstExtPromises.clear();
       this.closureWavePipelines = null;
       this.closureWavePromise = null;
       this.closureWaveMicroPipelines = null;

@@ -338,27 +338,33 @@ struct LtcSample {
   norm: vec2f,
 }
 
-fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
+fn ltc_lut_uv(roughness: f32, no_v: f32) -> vec2f {
   let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
   let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
-  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+  return vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+}
+
+fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
+  let uv = ltc_lut_uv(roughness, no_v);
   let inv_m = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
   let norm = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
   return LtcSample(inv_m, norm);
 }
 
-fn ltc_sample_inv_m_only(roughness: f32, no_v: f32) -> vec4f {
-  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
-  let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
-  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+fn ltc_sample_inv_m_uv(uv: vec2f) -> vec4f {
   return textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
 }
 
-fn ltc_sample_norm_only(roughness: f32, no_v: f32) -> vec2f {
-  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
-  let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
-  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+fn ltc_sample_norm_uv(uv: vec2f) -> vec2f {
   return textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
+}
+
+fn ltc_sample_inv_m_only(roughness: f32, no_v: f32) -> vec4f {
+  return ltc_sample_inv_m_uv(ltc_lut_uv(roughness, no_v));
+}
+
+fn ltc_sample_norm_only(roughness: f32, no_v: f32) -> vec2f {
+  return ltc_sample_norm_uv(ltc_lut_uv(roughness, no_v));
 }
 
 // Single-tap TMU horizon-clipped sphere-cap form factor baked into ltc_ggx_lut layer 1 .z
@@ -433,6 +439,18 @@ fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
     fv
   );
   return LtcSample(inv_m, norm);
+}
+
+fn ltc_lut_uv(roughness: f32, no_v: f32) -> vec2f {
+  return vec2f(roughness, no_v);
+}
+
+fn ltc_sample_inv_m_uv(uv: vec2f) -> vec4f {
+  return ltc_sample_ggx(uv.x, uv.y).inv_m;
+}
+
+fn ltc_sample_norm_uv(uv: vec2f) -> vec2f {
+  return ltc_sample_ggx(uv.x, uv.y).norm;
 }
 
 fn ltc_sample_inv_m_only(roughness: f32, no_v: f32) -> vec4f {
@@ -554,7 +572,8 @@ fn ltc_base_spec_fresnel(ctx: LtcBaseCtx) -> vec3f {
 
 fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32) -> LtcBaseCtx {
   let no_v = clamp(dot(n, v), 0.001, 1.0);
-  let norm = ltc_sample_norm_only(roughness, no_v);
+  let uv = ltc_lut_uv(roughness, no_v);
+  let norm = ltc_sample_norm_uv(uv);
   let ltc_e = max(norm.x + norm.y, 1.0e-4);
   let ltc_ms = vec3f(1.0) + f0 * (1.0 / ltc_e - 1.0);
   let spec_f = (f0 * norm.x + vec3f(f90 * norm.y)) * ltc_ms;
@@ -563,7 +582,7 @@ fn ltc_prepare_base_fast(n: vec3f, v: vec3f, roughness: f32, f0: vec3f, f90: f32
   // Skip Layer-0 inv_m texture fetch completely on matte pixels (saves 50% TMU traffic on concrete/plaster walls).
   var inv_m = vec4f(1.0, 0.0, 0.0, 1.0);
   if (need_spec) {
-    inv_m = ltc_sample_inv_m_only(roughness, no_v);
+    inv_m = ltc_sample_inv_m_uv(uv);
   }
   let b_lo = pack2x16float(vec2f(spec_f.b, 0.0)) & 0xffffu;
   let bits = 0x10000u | select(0u, 0x20000u, need_spec);

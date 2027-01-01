@@ -817,7 +817,7 @@ export class LocalLightWorkGenerator {
         );
         pass.dispatchWorkgroupsIndirect(dispatchBuffer, 0);
         pass.end();
-      });
+      }, false, undefined, true);
     }
     dispatch("count", 0, 1, true);
     scan(state.taskScanCount, state.scans.length);

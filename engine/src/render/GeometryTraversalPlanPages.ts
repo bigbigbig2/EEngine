@@ -120,6 +120,9 @@ export class GeometryTraversalPlanPages {
             groupBound: previous.groupBound + batch.groupBound,
             maxDepth: Math.max(previous.maxDepth, batch.maxDepth),
             visitBound: (previous.visitBound ?? 0) + (batch.visitBound ?? 0),
+            nonRootVisitBound:
+              (previous.nonRootVisitBound ?? previous.visitBound ?? 0) +
+              (batch.nonRootVisitBound ?? batch.visitBound ?? 0),
             maxRoots: Math.max(previous.maxRoots ?? 0, batch.maxRoots ?? 0)
           };
         } else {

@@ -30,6 +30,8 @@ export interface GeometryTraversalBatch {
   readonly maxDepth: number;
   /** Static bound of total hierarchy nodes visited across this batch (offline asset metadata). */
   readonly visitBound?: number;
+  /** Static bound of non-root/extra-root nodes pushed into `wg_queue` across this batch. */
+  readonly nonRootVisitBound?: number;
   /** Max root count per instance across this batch (offline asset metadata). */
   readonly maxRoots?: number;
 }
@@ -38,20 +40,25 @@ export interface GeometryTraversalBatch {
  * R2.05 short-tree zero-overflow proof for `traverse_level1_bvh` (4 local BFS steps, 64 pops/step, 256-slot LDS queue):
  * - Case 1: pure single-root leaf batch (`maxDepth <= 1 && maxRoots <= 1`), where every instance emits 0 children and
  *   0 extra roots (`push_count == 0` unconditionally for any instance count).
- * - Case 2: shallow bounded batch (`maxDepth + (maxRoots > 1 ? 1 : 0) <= 4 && visitBound <= 64`), where every node in
- *   the entire batch pops within one 64-lane step per depth level and all leaves terminate before `step == 3`.
+ * - Case 2: 2-level single-root batch (`maxDepth == 2 && maxRoots <= 1 && nonRootVisitBound <= 192`), where step 0
+ *   pushes only leaves into `wg_queue[256]` and steps 1..3 drain up to `3 * 64 = 192` leaves with 0 further pushes.
+ * - Case 3: shallow bounded batch (`maxDepth + (maxRoots > 1 ? 1 : 0) <= 4 && nonRootVisitBound <= 64`), where all
+ *   pushed nodes in the entire batch fit within one 64-lane pop per step across steps 1..3 with 0 overflow.
  * Any unexpected spill into `tasks.words[0]` is still self-checked by `prepare_select_groups` into `traversal_dropped`.
  */
 export function geometryTraversalBatchNeedsLevel2(
-  batch: Pick<GeometryTraversalBatch, "maxDepth" | "visitBound" | "maxRoots">
+  batch: Pick<GeometryTraversalBatch, "maxDepth" | "visitBound" | "nonRootVisitBound" | "maxRoots">
 ): boolean {
   const maxRoots = batch.maxRoots ?? 2;
   if (batch.maxDepth <= 1 && maxRoots <= 1) {
     return false;
   }
-  const visitBound = batch.visitBound ?? Number.POSITIVE_INFINITY;
+  const nonRootVisits = batch.nonRootVisitBound ?? batch.visitBound ?? Number.POSITIVE_INFINITY;
+  if (batch.maxDepth === 2 && maxRoots <= 1 && nonRootVisits <= 192) {
+    return false;
+  }
   const effectiveDepth = batch.maxDepth + (maxRoots > 1 ? 1 : 0);
-  return !(effectiveDepth <= 4 && visitBound <= 64);
+  return !(effectiveDepth <= 4 && nonRootVisits <= 64);
 }
 export interface GeometryTraversalPlan {
   readonly seeds: Uint32Array<ArrayBuffer>;
@@ -346,6 +353,7 @@ export function geometryTraversalPlan(
     groupBound = 0,
     maxDepth = 0,
     batchVisits = 0,
+    batchNonRootVisits = 0,
     maxRoots = 0,
     totalNodes = 0,
     totalVisits = 0,
@@ -363,6 +371,7 @@ export function geometryTraversalPlan(
         groupBound,
         maxDepth,
         visitBound: batchVisits,
+        nonRootVisitBound: batchNonRootVisits,
         maxRoots
       })
     );
@@ -373,6 +382,7 @@ export function geometryTraversalPlan(
     groupBound = 0;
     maxDepth = 0;
     batchVisits = 0;
+    batchNonRootVisits = 0;
     maxRoots = 0;
   };
   for (const input of instances) {
@@ -395,13 +405,19 @@ export function geometryTraversalPlan(
         upperBound + assetBound > capacity)) {
       finish();
     }
+    let instanceVisits = 0;
     for (let root = 0; root < rootCount; root++) {
       const node = descriptor.rootNodeIds[rootBegin + root]!;
       seeds.push(input.instance, input.geometry, node + hierarchyRelocation, 0);
       count++;
       maxDepth = Math.max(maxDepth, bounds.depths[node]!);
-      batchVisits += bounds.nodes[node]!;
-      totalVisits += bounds.nodes[node]!;
+      const nodeVisits = bounds.nodes[node]!;
+      batchVisits += nodeVisits;
+      instanceVisits += nodeVisits;
+      totalVisits += nodeVisits;
+    }
+    if (instanceVisits > 1) {
+      batchNonRootVisits += instanceVisits - 1;
     }
     maxRoots = Math.max(maxRoots, rootCount);
     // Immutable per asset: residency revisions change neither seeds nor this.

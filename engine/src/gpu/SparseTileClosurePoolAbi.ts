@@ -1539,6 +1539,421 @@ fn pre_alloc_extended_tiles(
 `;
 
 /**
+ * Wave 4.8H-7B Zero-UAV `ConstExtFastMrt` (`RT3_AUX` `r32uint`) TileClosurePreAlloc + POPC Materializer.
+ * Allocates Wave 0 POPC headers + publishes EON exactly like `TILE_CLOSURE_PRE_ALLOC_WGSL`, AND in the
+ * SAME single compute pass directly materializes bit-exact `Slab 1` + `Slab 2` + `reflection_lobes`
+ * for all `ConstExtFastMrt` pixels (`(vis.y & 0x80000000u) != 0u && (rdir.w & 4u) != 0u`).
+ * Also provides `materialize_const_ext_wave` for lossless Wave 1+ multi-wave spill safety at 4K/8K.
+ */
+export function tileClosurePreAllocConstExtWgsl(exactReflectionF90: boolean): string {
+  const lobeFormat = exactReflectionF90 ? "rgba32uint" : "rg32uint";
+  return /* wgsl */ `
+${GPU_FRAME_INSTANCE_WGSL}
+
+struct TileClosurePreAllocSettings {
+  width: u32,
+  height: u32,
+  tiles_x: u32,
+  tiles_y: u32,
+}
+
+@group(0) @binding(0) var<uniform> settings: TileClosurePreAllocSettings;
+@group(0) @binding(1) var visibility: texture_2d<u32>;
+@group(0) @binding(2) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(3) var<storage, read> raster_directory: array<vec4u>;
+@group(0) @binding(4) var<storage, read_write> pool: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> ctrl: array<atomic<u32>>;
+@group(0) @binding(6) var rt3_aux_tex: texture_2d<u32>;
+@group(0) @binding(7) var<storage, read> const_closures: array<vec4u>;
+@group(0) @binding(8) var reflection_lobes_out: texture_storage_2d<${lobeFormat}, write>;
+
+var<workgroup> wg_m1_lo: atomic<u32>;
+var<workgroup> wg_m1_hi: atomic<u32>;
+var<workgroup> wg_m2_lo: atomic<u32>;
+var<workgroup> wg_m2_hi: atomic<u32>;
+var<workgroup> wg_tflags: atomic<u32>;
+var<workgroup> wg_eon: array<u32, 64>;
+var<workgroup> wg_alloc_ok: u32;
+var<workgroup> wg_wave_tile: u32;
+var<workgroup> wg_h0: vec4u;
+var<workgroup> wg_h1: vec4u;
+
+fn prealloc_popc_before(lo: u32, hi: u32, bit: u32) -> u32 {
+  if (bit < 32u) {
+    let mask = select((1u << bit) - 1u, 0u, bit == 0u);
+    return countOneBits(lo & mask);
+  }
+  let sub = bit - 32u;
+  let mask = select((1u << sub) - 1u, 0u, sub == 0u);
+  return countOneBits(lo) + countOneBits(hi & mask);
+}
+
+fn prealloc_mask_has_bit(lo: u32, hi: u32, bit: u32) -> bool {
+  if (bit < 32u) {
+    return (lo & (1u << bit)) != 0u;
+  }
+  return (hi & (1u << (bit - 32u))) != 0u;
+}
+
+fn const_ext_materialize_pixel(
+  pixel: vec2u,
+  mat_slot: u32,
+  bit: u32,
+  h0: vec4u,
+  h1: vec4u,
+  s1_v4_base: u32,
+  s2_v4_base: u32,
+  s1_cap: u32,
+  s2_cap: u32,
+  emissive_enabled: bool
+) {
+  let rec_base = mat_slot * 2u;
+  if (rec_base + 1u >= arrayLength(&const_closures)) {
+    return;
+  }
+  let rec0 = const_closures[rec_base];
+  let rec1 = const_closures[rec_base + 1u];
+  let aux = textureLoad(rt3_aux_tex, vec2i(pixel), 0).x;
+  var pflags = (rec0.z >> 24u) & 255u;
+  if (!emissive_enabled) {
+    pflags &= ~${CLOSURE_PIXEL_FLAG_EMISSIVE}u;
+  }
+  let has_coat = (pflags & ${CLOSURE_PIXEL_FLAG_COAT}u) != 0u;
+  let has_s2 = (pflags & ${CLOSURE_PIXEL_FLAG_SLAB2}u) != 0u;
+  let has_aniso = has_s2 && ((rec1.x >> 24u) != 0u);
+  let coat_same_n = ((aux >> 24u) & 1u) != 0u;
+  if (coat_same_n) {
+    pflags |= ${CLOSURE_PIXEL_FLAG_COAT_BASE_NORMAL}u;
+  }
+  let s1_w0 = select(0u, rec0.x, emissive_enabled);
+  let coat_rough_u8 = (aux >> 16u) & 255u;
+  let s1_w1 = select(rec0.y, (rec0.y & 0xffff00ffu) | (coat_rough_u8 << 8u), has_coat);
+  let coat_oct = select(0u, aux & 0xffffu, has_coat && !coat_same_n && !has_aniso);
+  let s1_w2 = coat_oct | (pflags << 24u);
+  let slab1 = vec4u(s1_w0, s1_w1, s1_w2, rec0.w);
+  let aniso_oct = select(0u, aux & 0xffffu, has_aniso);
+  let slab2 = vec4u(rec1.x, (rec1.y & 0xffff0000u) | aniso_oct, rec1.z, rec1.w);
+  let p1 = prealloc_popc_before(h0.x, h0.y, bit);
+  if (h0.z + p1 < s1_cap) {
+    pool[s1_v4_base + h0.z + p1] = slab1;
+  }
+  if (has_s2 && s2_cap != 0u && prealloc_mask_has_bit(h1.x, h1.y, bit)) {
+    let p2 = prealloc_popc_before(h1.x, h1.y, bit);
+    if (h1.z + p2 < s2_cap) {
+      pool[s2_v4_base + h1.z + p2] = slab2;
+    }
+  }
+  if ((has_coat || has_aniso) && textureDimensions(reflection_lobes_out).x > 1u) {
+    let lobe0 = (slab1.y & 0xffffu) | ((slab1.z & 0xffffu) << 16u);
+    let lobe1 = (slab2.y & 0xffffu) | ((slab2.x >> 24u) << 16u) | (slab1.z & 0xff000000u);
+    textureStore(reflection_lobes_out, vec2i(pixel), vec4u(lobe0, lobe1, 0u, 0u));
+  }
+}
+
+fn prealloc_try_reserve(word_idx: u32, amount: u32, cap: u32) -> u32 {
+  var cur = atomicLoad(&ctrl[word_idx]);
+  if (cur <= cap && amount + 4096u <= cap - cur) {
+    let prev = atomicAdd(&ctrl[word_idx], amount);
+    if (prev <= cap && amount <= cap - prev) {
+      return prev;
+    }
+    atomicSub(&ctrl[word_idx], amount);
+    cur = atomicLoad(&ctrl[word_idx]);
+  }
+  loop {
+    if (cur > cap || amount > cap - cur) {
+      return 0xffffffffu;
+    }
+    let res = atomicCompareExchangeWeak(&ctrl[word_idx], cur, cur + amount);
+    if (res.exchanged) {
+      return cur;
+    }
+    cur = res.old_value;
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn pre_alloc_extended_tiles(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let final_eon = (settings.tiles_y & 0x80000000u) != 0u;
+  let slab_enabled = (settings.tiles_y & 0x40000000u) == 0u;
+  let emissive_enabled = (settings.tiles_y & 0x20000000u) == 0u;
+  let tiles_y = settings.tiles_y & 0x1fffffffu;
+  if (lane == 0u) {
+    wg_alloc_ok = 0u;
+    if (slab_enabled) {
+      atomicStore(&wg_m1_lo, 0u);
+      atomicStore(&wg_m1_hi, 0u);
+      atomicStore(&wg_m2_lo, 0u);
+      atomicStore(&wg_m2_hi, 0u);
+      atomicStore(&wg_tflags, 0u);
+    }
+  }
+  workgroupBarrier();
+
+  let pixel = group.xy * 8u + lid.xy;
+  let meta0 = pool[0u];
+  let meta1 = pool[1u];
+  let tiles_x = meta0.x;
+  let s1_cap = meta1.x;
+  let s2_cap = meta1.z;
+
+  let has_work = tiles_x != 0u && ((slab_enabled && s1_cap != 0u) || final_eon);
+  var eon = 0u;
+  var px_mat_slot = 0xffffffffu;
+  var px_is_const_ext = false;
+  let bit = (lid.y << 3u) | lid.x;
+  if (has_work && pixel.x < settings.width && pixel.y < settings.height) {
+    let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
+    if (!(vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
+      let inst_slot = vis.x;
+      if (inst_slot < arrayLength(&frame_instances)) {
+        let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+        if (mat_slot < arrayLength(&raster_directory)) {
+          let rdir = raster_directory[mat_slot];
+          let rflags = rdir.z;
+          if (final_eon && (rdir.w & 3u) == 3u) {
+            eon = (rdir.w >> 8u) & 255u;
+          }
+          if (slab_enabled && s1_cap != 0u && (rflags & 16u) != 0u) {
+            px_mat_slot = mat_slot;
+            px_is_const_ext = ((vis.y & 0x80000000u) != 0u) && ((rdir.w & 4u) != 0u);
+            if (bit < 32u) {
+              atomicOr(&wg_m1_lo, 1u << bit);
+            } else {
+              atomicOr(&wg_m1_hi, 1u << (bit - 32u));
+            }
+            let tf_hint = max((rflags >> 6u) & 0x17fu, 1u);
+            let want_s2 = ((rflags & 32u) != 0u) && s2_cap != 0u;
+            atomicOr(&wg_tflags, tf_hint | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, want_s2));
+            if (want_s2) {
+              if (bit < 32u) {
+                atomicOr(&wg_m2_lo, 1u << bit);
+              } else {
+                atomicOr(&wg_m2_hi, 1u << (bit - 32u));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (final_eon) {
+    wg_eon[lane] = eon;
+  }
+  workgroupBarrier();
+
+  if (final_eon && lane < 4u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {
+    let base = pool[2u].x;
+    if (base != 0u) {
+      var packed = vec4u(0u);
+      for (var w = 0u; w < 4u; w++) {
+        let i = lane * 16u + w * 4u;
+        packed[w] = wg_eon[i] | (wg_eon[i + 1u] << 8u) | (wg_eon[i + 2u] << 16u) | (wg_eon[i + 3u] << 24u);
+      }
+      if (any(packed != vec4u(0u))) {
+        let tile_idx = group.y * tiles_x + group.x;
+        pool[(base >> 2u) + tile_idx * 4u + lane] = packed;
+      }
+    }
+  }
+  if (slab_enabled && lane == 0u && tiles_x != 0u && group.x < settings.tiles_x && group.y < tiles_y) {
+    let m1_lo = atomicLoad(&wg_m1_lo);
+    let m1_hi = atomicLoad(&wg_m1_hi);
+    if ((m1_lo | m1_hi) != 0u) {
+      let tile_idx = group.y * tiles_x + group.x;
+      let tile_cap = atomicLoad(&ctrl[6u]);
+      if (tile_idx < tile_cap) {
+        let m2_lo = atomicLoad(&wg_m2_lo) & m1_lo;
+        let m2_hi = atomicLoad(&wg_m2_hi) & m1_hi;
+        let c1 = countOneBits(m1_lo) + countOneBits(m1_hi);
+        let c2 = countOneBits(m2_lo) + countOneBits(m2_hi);
+        let has_s2 = c2 != 0u && s2_cap != 0u;
+        let eff_c2 = select(0u, c2, has_s2);
+        let base_tf = max(atomicLoad(&wg_tflags) & select(0x17fu & ~${CLOSURE_TILE_FLAG_SLAB2}u, 0x17fu, has_s2), 1u);
+        let tf = base_tf;
+        let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tile_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
+        atomicStore(&ctrl[st + 1u], m1_lo);
+        atomicStore(&ctrl[st + 2u], m1_hi);
+        atomicStore(&ctrl[st + 3u], select(0u, m2_lo, has_s2));
+        atomicStore(&ctrl[st + 4u], select(0u, m2_hi, has_s2));
+        atomicStore(&ctrl[st + 5u], tf);
+
+        let full_single_slab_wave0 = pool[3u].w == 2u && s2_cap == 0u;
+        let full_dual_slab_wave0 = pool[3u].w == 3u;
+        let sparse_mode = s1_cap < tile_cap * 64u && !full_single_slab_wave0 && !full_dual_slab_wave0;
+        let is_coat_tile = (tf & ${CLOSURE_TILE_FLAG_COAT}u) != 0u;
+        let is_s2_tile = (tf & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u;
+        let s1_low_cap = max(64u, s1_cap - max(64u, s1_cap >> 3u));
+        let s1_s2_cap = max(s1_low_cap, s1_cap - max(64u, s1_cap >> 4u));
+        let eff_s1_cap = select(s1_cap, select(select(s1_low_cap, s1_s2_cap, is_s2_tile), s1_cap, is_coat_tile), sparse_mode);
+
+        var ok = false;
+        var b1 = 0u;
+        var b2 = 0u;
+        if (eff_c2 == 0u || s2_cap >= s1_cap) {
+          b1 = prealloc_try_reserve(0u, c1, eff_s1_cap);
+          if (b1 != 0xffffffffu) {
+            if (eff_c2 != 0u) {
+              b2 = atomicAdd(&ctrl[1u], eff_c2);
+            }
+            ok = true;
+          }
+        } else {
+          b2 = prealloc_try_reserve(1u, eff_c2, s2_cap);
+          if (b2 != 0xffffffffu) {
+            b1 = prealloc_try_reserve(0u, c1, eff_s1_cap);
+            if (b1 != 0xffffffffu) {
+              ok = true;
+            }
+          }
+        }
+        if (ok) {
+          let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+          let h0 = vec4u(m1_lo, m1_hi, b1, tf);
+          let h1 = vec4u(
+            select(0u, m2_lo, has_s2),
+            select(0u, m2_hi, has_s2),
+            select(0u, b2, has_s2),
+            0u
+          );
+          pool[h_v4] = h0;
+          pool[h_v4 + 1u] = h1;
+          wg_h0 = h0;
+          wg_h1 = h1;
+          wg_alloc_ok = 1u;
+          atomicStore(&ctrl[st], 1u);
+          atomicAdd(&ctrl[16u], c1);
+          if (eff_c2 != 0u) {
+            atomicAdd(&ctrl[17u], eff_c2);
+          }
+          atomicMax(&ctrl[15u], 1u);
+          let w_slot = atomicAdd(&ctrl[3u], 1u);
+          if (w_slot < tile_cap) {
+            let wt_base = atomicLoad(&ctrl[7u]);
+            atomicStore(&ctrl[wt_base + w_slot], tile_idx);
+          }
+        } else {
+          atomicStore(&ctrl[st + 5u], tf | ${CLOSURE_TILE_FLAG_PREALLOC_COMPLETE}u);
+          atomicStore(&ctrl[st], 2u);
+          let sp_idx = atomicAdd(&ctrl[2u], 1u);
+          if (sp_idx < tile_cap) {
+            let sp_base = atomicLoad(&ctrl[4u]);
+            atomicStore(&ctrl[sp_base + sp_idx], tile_idx);
+            atomicAdd(&ctrl[18u], 1u);
+            let plan_wg = sp_idx >> 6u;
+            atomicMax(
+              &ctrl[${SPARSE_CLOSURE_CTRL_INDIRECT_WORDS}u],
+              min(plan_wg + 1u, ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u)
+            );
+            atomicMax(
+              &ctrl[${SPARSE_CLOSURE_CTRL_INDIRECT_WORDS + 1}u],
+              (plan_wg >> 8u) + 1u
+            );
+            atomicStore(&ctrl[${SPARSE_CLOSURE_CTRL_INDIRECT_WORDS + 2}u], 1u);
+          }
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+  if (px_is_const_ext && wg_alloc_ok != 0u) {
+    const_ext_materialize_pixel(
+      pixel,
+      px_mat_slot,
+      bit,
+      wg_h0,
+      wg_h1,
+      meta0.w >> 2u,
+      meta1.y >> 2u,
+      s1_cap,
+      s2_cap,
+      emissive_enabled
+    );
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn materialize_const_ext_wave(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let meta0 = pool[0u];
+  let meta1 = pool[1u];
+  let tiles_x = meta0.x;
+  let s1_cap = meta1.x;
+  let s2_cap = meta1.z;
+  if (lane == 0u) {
+    wg_alloc_ok = 0u;
+    if (tiles_x != 0u && s1_cap != 0u) {
+      let linear_wg = group.y * ${SPARSE_CLOSURE_DISPATCH_X_STRIDE}u + group.x;
+      let active_cnt = atomicLoad(&ctrl[3u]);
+      if (linear_wg < active_cnt) {
+        let wt_base = atomicLoad(&ctrl[7u]);
+        let tile_idx = atomicLoad(&ctrl[wt_base + linear_wg]);
+        let h_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + tile_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+        wg_wave_tile = tile_idx;
+        wg_h0 = pool[h_v4];
+        wg_h1 = pool[h_v4 + 1u];
+        wg_alloc_ok = 1u;
+      }
+    }
+  }
+  workgroupBarrier();
+  if (wg_alloc_ok == 0u) {
+    return;
+  }
+  let tile_idx = wg_wave_tile;
+  let h0 = wg_h0;
+  let h1 = wg_h1;
+  let bit = (lid.y << 3u) | lid.x;
+  if (!prealloc_mask_has_bit(h0.x, h0.y, bit)) {
+    return;
+  }
+  let tile_x = tile_idx % tiles_x;
+  let tile_y = tile_idx / tiles_x;
+  let pixel = vec2u(tile_x * 8u + lid.x, tile_y * 8u + lid.y);
+  if (pixel.x >= settings.width || pixel.y >= settings.height) {
+    return;
+  }
+  let vis = textureLoad(visibility, vec2i(pixel), 0).xy;
+  if ((vis.y & 0x80000000u) == 0u || (vis.x == 0xffffffffu && vis.y == 0xffffffffu)) {
+    return;
+  }
+  let inst_slot = vis.x;
+  if (inst_slot >= arrayLength(&frame_instances)) {
+    return;
+  }
+  let mat_slot = hot_instance_material(frame_instances[inst_slot]);
+  if (mat_slot >= arrayLength(&raster_directory)) {
+    return;
+  }
+  let rdir = raster_directory[mat_slot];
+  if ((rdir.w & 4u) == 0u) {
+    return;
+  }
+  let emissive_enabled = (settings.tiles_y & 0x20000000u) == 0u;
+  const_ext_materialize_pixel(
+    pixel,
+    mat_slot,
+    bit,
+    h0,
+    h1,
+    meta0.w >> 2u,
+    meta1.y >> 2u,
+    s1_cap,
+    s2_cap,
+    emissive_enabled
+  );
+}
+`;
+}
+
+/**
  * Same-Frame Count-Prefix Wave Spill Planner (`TILE_CLOSURE_WAVE_PREPARE_WGSL`).
  *
  * All 4 entry points execute cleanly inside ONE fused `GPUComputePassEncoder` with ZERO

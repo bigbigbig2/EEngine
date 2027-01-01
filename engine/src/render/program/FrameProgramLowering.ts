@@ -388,7 +388,7 @@ function compileSceneGraph(
               frame.frameIndex,
               hasSlab2,
               needsFrameLobes(frame, material.hasDeferredCoat, material.hasDeferredIndependent),
-              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,reflectionF90:material.hasReflectionF90Lobes }
+              { hasEon: material.hasDeferredEon, hasSlab1: material.hasDeferredSlab1,hasF90Tail:material.hasDeferredF90Tail,reflectionF90:material.hasReflectionF90Lobes,hasConstExtMrt:material.publication.hasConstExtMrt }
             );
             const [neutralWeatherUniform, neutralWeatherOcc] =
               owners.surface.neutralSurfaceWeatherGpuBuffers;
@@ -532,6 +532,12 @@ function compileSceneGraph(
     const microAttrChunkCapacity = hasMicroVis
       ? microVisAttrChunkCapacityForExtent(request.internalWidth, request.internalHeight)
       : 0;
+    const skipVisBufferShading =
+      scheme2bActive &&
+      usesDeferred &&
+      !nativeMaterials.publication.hasNonMrtOpaque &&
+      !frame.job.prepared.execution.allowSwThisFrame &&
+      (owners.surface.preparedDeferredMrt?.closurePoolPlan.maxWaves ?? 1) <= 1;
     owners.surface.tiles.prepareNow({
       width: request.internalWidth,
       height: request.internalHeight,
@@ -549,7 +555,8 @@ function compileSceneGraph(
           }
         : undefined,
       forceCompact: hasMicroVis,
-      microAttrChunkCapacity
+      microAttrChunkCapacity,
+      skipEncode: skipVisBufferShading
     });
   };
   const executionTilesImported = graph.import_resource(
@@ -1317,7 +1324,13 @@ function compileSceneGraph(
             tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
             denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
           }
-        : undefined
+        : undefined,
+      skipVisBufferShading:
+        scheme2bEnabledFor(frame) &&
+        usesDeferred &&
+        !material.publication.hasNonMrtOpaque &&
+        !frame.job.prepared.execution.allowSwThisFrame &&
+        (owners.surface.preparedDeferredMrt?.closurePoolPlan.maxWaves ?? 1) <= 1
     };
     owners.surface.prepareFrameNow(surfaceFrame);
     return surfaceFrame;
@@ -1865,6 +1878,8 @@ function compileSceneGraph(
     });
   }
 
+  const envInlineNoDebugView =
+    request.debugView === undefined || request.debugView === RenderDebugViewValue.None;
   const envInlineAerialCandidate =
     usesDeferred &&
     plan.stages.includes("environment-resolve") &&
@@ -1875,7 +1890,23 @@ function compileSceneGraph(
     !request.hasImpostors &&
     request.physicalEnvironment === true &&
     request.aerialPerspective !== false &&
-    request.debugView === undefined;
+    envInlineNoDebugView;
+  const envInlineAnalyticFogCandidate =
+    usesDeferred &&
+    plan.stages.includes("environment-resolve") &&
+    !frameHasOit(request) &&
+    !cloudProducts &&
+    request.fog === true &&
+    fogRgbIntegrated === undefined &&
+    fogParamsResource !== undefined &&
+    opticalSkyIrradiance !== undefined &&
+    opticalSkyView !== undefined &&
+    physicalEnvironmentSun !== undefined &&
+    !request.hasGroundCover &&
+    !request.hasImpostors &&
+    request.physicalEnvironment === true &&
+    request.aerialPerspective !== false &&
+    envInlineNoDebugView;
   const deferredLightingReads=()=>[
     deferredGbufToken,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
@@ -1883,7 +1914,10 @@ function compileSceneGraph(
     sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,vsmContentVersion,finalLighting,lightingRanges,
     giField,giVisibility,giMeta,giOctFiltered,giProbeGeom,giEnvDiffuse,giEnvVisibility,
     physicalEnvironmentSun,atmosphereEnvironment,
-    envInlineAerialCandidate ? ensureOpticalAerial() : undefined,
+    (envInlineAerialCandidate || envInlineAnalyticFogCandidate) ? ensureOpticalAerial() : undefined,
+    envInlineAnalyticFogCandidate ? fogParamsResource : undefined,
+    envInlineAnalyticFogCandidate ? opticalSkyIrradiance : undefined,
+    envInlineAnalyticFogCandidate ? opticalSkyView : undefined,
     cloudProducts?.parameters,seedView,identity
   ];
   const declareDeferredLightingReads=(pass:{read(id:ResourceId):unknown})=>{
@@ -1901,6 +1935,50 @@ function compileSceneGraph(
     };
     const entries=nativeLightingEntries(frame,resources,{includeAo:true});
     appendLateResolveLightingEntries(frame,resources,entries,false);
+    let inlineAerial: NativeSurfaceDeferredResolveInput["inlineAerial"];
+    let inlineFog: NativeSurfaceDeferredResolveInput["inlineFog"];
+    if (frame.environment?.atmosphereView != null) {
+      if (envInlineAerialCandidate) {
+        inlineAerial = {
+          transmittance: frame.environment.luts.views.transmittance,
+          aerialPerspective: frame.environment.atmosphereView.aerialPerspective
+        };
+      } else if (envInlineAnalyticFogCandidate) {
+        if (!frame.fog?.enabled) {
+          inlineAerial = {
+            transmittance: frame.environment.luts.views.transmittance,
+            aerialPerspective: frame.environment.atmosphereView.aerialPerspective
+          };
+        } else if (
+          !frame.fog.froxelEnabled &&
+          frame.fog.integratedTransmittanceView == null &&
+          frame.fog.snapshot.height.maxDistance > 0 &&
+          frame.fog.snapshot.height.maxDistance <= 500
+        ) {
+          const fogParamsBuf = resources.get(fogParamsResource!) as GPUBuffer;
+          const fogPre = owners.environmentResolve.encodeFogFramePrecompute(command, {
+            camera: resources.get(cameraBuffer) as GPUBuffer,
+            environment: resources.get(physicalEnvironmentSun!) as GPUBuffer,
+            transmittance: frame.environment.luts.views.transmittance,
+            skyView: resolveTextureView(resources.get(opticalSkyView!)),
+            fogParams: fogParamsBuf,
+            skyIrradiance: resolveTextureView(resources.get(opticalSkyIrradiance!))
+          });
+          if (fogPre !== null) {
+            inlineAerial = {
+              transmittance: frame.environment.luts.views.transmittance,
+              aerialPerspective: frame.environment.atmosphereView.aerialPerspective
+            };
+            inlineFog = {
+              fogParams: fogParamsBuf,
+              fogFrame: fogPre.buffer,
+              inscatterView: fogPre.inscatterView,
+              horizonView: fogPre.horizonView
+            };
+          }
+        }
+      }
+    }
     return {
           lightingEntries: entries,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
@@ -1972,14 +2050,8 @@ function compileSceneGraph(
                   giActive: request.globalIllumination !== undefined,
                   mode: frame.ambientOcclusion.mode
                 },
-          inlineAerial:
-            envInlineAerialCandidate &&
-            frame.environment?.atmosphereView != null
-              ? {
-                  transmittance: frame.environment.luts.views.transmittance,
-                  aerialPerspective: frame.environment.atmosphereView.aerialPerspective
-                }
-              : undefined
+          inlineAerial,
+          inlineFog
         };
   };
   let currentDirectToken:ResourceId|undefined;
@@ -2862,9 +2934,10 @@ function compileSceneGraph(
           })),
           skyOnlyInPlace: envSkyOnlyInPlace,
           inPlaceAerial: envInPlaceAerial,
-          skipOpaqueAerial: envInlineAerialCandidate
-            ? () => owners.surface.lastDeferredAppliedInlineAerial
-            : undefined
+          skipOpaqueAerial:
+            envInlineAerialCandidate || envInlineAnalyticFogCandidate
+              ? () => owners.surface.lastDeferredAppliedInlineAerial
+              : undefined
         });
       });
   let opticalVirtualMotionId: ResourceId | null = null;

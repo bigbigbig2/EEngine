@@ -27,6 +27,10 @@ import {
   DEFERRED_SUN_SHADOW_MASK_BINDING,
   OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
   OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING,
+  OPAQUE_DEFERRED_FOG_FRAME_BINDING,
+  OPAQUE_DEFERRED_FOG_HORIZON_BINDING,
+  OPAQUE_DEFERRED_FOG_INSCATTER_BINDING,
+  OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
   OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING,
@@ -202,6 +206,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const hasCoat = profile.hasCoat !== false;
   const hasTranslucency = profile.hasTranslucency !== false;
   const hasSlab2 = profile.hasSlab2 !== false;
+  const hasThinFilm = profile.hasThinFilm !== false;
   const debugView = profile.debugView === true;
   const lightingTerms = profile.lightingTerms === true && !debugView;
   const inlineAerial =
@@ -211,6 +216,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     !clouds &&
     !debugView &&
     !lightingTerms;
+  const inlineAnalyticFog = inlineAerial && profile.inlineAnalyticFog === true;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -222,8 +228,10 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(hasCoat),
     Number(hasTranslucency),
     Number(hasSlab2),
+    Number(hasThinFilm),
     Number(profile.hasIndependentSourceClosures === true),
     Number(inlineAerial),
+    Number(inlineAnalyticFog),
     Number(debugView),
     Number(lightingTerms)
   ].join("/");
@@ -566,6 +574,10 @@ export class OpaqueDeferredLightingPass {
             this.prepareEnv(
               { ...primaryEnvProfile, ambientOcclusion: "off", inlineAerial: true },
               PipelineCompilationPriority.Material
+            ),
+            this.prepareEnv(
+              { ...primaryEnvProfile, ambientOcclusion: "off", inlineAerial: true, inlineAnalyticFog: true },
+              PipelineCompilationPriority.Material
             )
           );
         }
@@ -573,6 +585,10 @@ export class OpaqueDeferredLightingPass {
         jobs.push(
           this.prepareEnv(
             { ...primaryEnvProfile, inlineAerial: true },
+            PipelineCompilationPriority.Material
+          ),
+          this.prepareEnv(
+            { ...primaryEnvProfile, inlineAerial: true, inlineAnalyticFog: true },
             PipelineCompilationPriority.Material
           )
         );
@@ -671,6 +687,12 @@ export class OpaqueDeferredLightingPass {
             hasAuthoredRect,
             hasPrevRectHdr: runSplitBoth
           },
+          {
+            hasCoat: profile.hasCoat !== false,
+            hasTranslucency: profile.hasTranslucency !== false,
+            hasSlab2: profile.hasSlab2 !== false,
+            hasThinFilm: profile.hasThinFilm !== false
+          },
           PipelineCompilationPriority.Material
         ),
         ...(profile.localShadows ? [this.prepareLocalShadowResolve(PipelineCompilationPriority.Material)] : [])
@@ -690,7 +712,7 @@ export class OpaqueDeferredLightingPass {
                 this.prepareLocalRectFast(
                   {
                     hasShadowedRect,
-                    localContactShadows: true,
+                    localContactShadows: hasShadowedRect,
                     hasInd,
                     hasAuthoredRect,
                     hasScratchHdr: runSplitBoth
@@ -731,6 +753,12 @@ export class OpaqueDeferredLightingPass {
               hasRectAreaLights: hasRect,
               hasAuthoredRect,
               hasPrevRectHdr: runSplitBoth
+            },
+            {
+              hasCoat: profile.hasCoat !== false,
+              hasTranslucency: profile.hasTranslucency !== false,
+              hasSlab2: profile.hasSlab2 !== false,
+              hasThinFilm: profile.hasThinFilm !== false
             },
             PipelineCompilationPriority.Material
           )
@@ -1308,15 +1336,24 @@ export class OpaqueDeferredLightingPass {
     return null;
   }
 
-  private localExtKey(opts: LocalLightExtOptions): string {
-    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}`;
+  private localExtKey(
+    opts: LocalLightExtOptions,
+    spec: Readonly<{ hasCoat: boolean; hasTranslucency: boolean; hasSlab2: boolean; hasThinFilm: boolean }>
+  ): string {
+    return `${Number(opts.localShadows)}/${Number(opts.localContactShadows)}/${Number(opts.hasRectAreaLights)}/${Number(opts.hasAuthoredRect)}/${Number(opts.hasPrevRectHdr)}/${Number(spec.hasCoat)}/${Number(spec.hasTranslucency)}/${Number(spec.hasSlab2)}/${Number(spec.hasThinFilm)}`;
   }
 
   private prepareLocalExt(
     opts: LocalLightExtOptions,
+    spec: Readonly<{ hasCoat: boolean; hasTranslucency: boolean; hasSlab2: boolean; hasThinFilm: boolean }> = {
+      hasCoat: true,
+      hasTranslucency: true,
+      hasSlab2: true,
+      hasThinFilm: true
+    },
     priority = PipelineCompilationPriority.Normal
   ): Promise<void> {
-    const key = this.localExtKey(opts);
+    const key = this.localExtKey(opts, spec);
     const existing = this.localExtPipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
@@ -1361,7 +1398,13 @@ export class OpaqueDeferredLightingPass {
       `Opaque deferred local-ext/${key}`,
       layouts,
       opaqueDeferredLocalLightExtWgsl(opts),
-      priority
+      priority,
+      {
+        HAS_COAT: spec.hasCoat ? 1 : 0,
+        HAS_TRANSLUCENCY: spec.hasTranslucency ? 1 : 0,
+        HAS_SLAB2: spec.hasSlab2 ? 1 : 0,
+        HAS_THIN_FILM: spec.hasThinFilm ? 1 : 0
+      }
     )
       .then((pipeline) => {
         entry.pipeline = pipeline;
@@ -1377,13 +1420,16 @@ export class OpaqueDeferredLightingPass {
     return ready;
   }
 
-  private getReadyLocalExtOrKickAsync(opts: LocalLightExtOptions): LocalPipelineEntry | null {
-    const key = this.localExtKey(opts);
+  private getReadyLocalExtOrKickAsync(
+    opts: LocalLightExtOptions,
+    spec: Readonly<{ hasCoat: boolean; hasTranslucency: boolean; hasSlab2: boolean; hasThinFilm: boolean }>
+  ): LocalPipelineEntry | null {
+    const key = this.localExtKey(opts, spec);
     const existing = this.localExtPipelines.get(key);
     if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    void this.prepareLocalExt(opts, PipelineCompilationPriority.Material).catch(() => undefined);
+    void this.prepareLocalExt(opts, spec, PipelineCompilationPriority.Material).catch(() => undefined);
     return null;
   }
 
@@ -1923,6 +1969,7 @@ export class OpaqueDeferredLightingPass {
       !clouds &&
       profile.debugView !== true &&
       !envTerms;
+    const inlineAnalyticFog = inlineAerial && profile.inlineAnalyticFog === true;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
       texture(5, "float"),
@@ -1940,7 +1987,15 @@ export class OpaqueDeferredLightingPass {
                     binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING,
                     visibility: COMPUTE,
                     texture: { sampleType: "float" as const, viewDimension: "3d" as const }
-                  }
+                  },
+                  ...(inlineAnalyticFog
+                    ? [
+                        texture(OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, "float"),
+                        texture(OPAQUE_DEFERRED_FOG_HORIZON_BINDING, "float"),
+                        uniform(OPAQUE_DEFERRED_FOG_PARAMS_BINDING),
+                        uniform(OPAQUE_DEFERRED_FOG_FRAME_BINDING)
+                      ]
+                    : [])
                 ]
               : [])
           ]
@@ -1959,6 +2014,7 @@ export class OpaqueDeferredLightingPass {
     const allowCoat = profile.hasCoat !== false;
     const allowTranslucency = profile.hasTranslucency !== false;
     const allowSlab2 = profile.hasSlab2 !== false;
+    const allowThinFilm = profile.hasThinFilm !== false;
     const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
     const useSplit = profile.lightingTerms !== true && profile.debugView !== true;
     const g1Layout = this.device.createBindGroupLayout({ entries: envG1 });
@@ -1998,6 +2054,7 @@ export class OpaqueDeferredLightingPass {
         HAS_COAT: allowCoat ? 1 : 0,
         HAS_TRANSLUCENCY: allowTranslucency ? 1 : 0,
         HAS_SLAB2: allowSlab2 ? 1 : 0,
+        HAS_THIN_FILM: allowThinFilm ? 1 : 0,
         ...(profile.reflections !== "off" ? { HAS_COAT_SSSR: hasCoatSssr ? 1 : 0 } : {})
       } as Record<string, GPUPipelineConstantValue>
     };
@@ -2039,16 +2096,18 @@ export class OpaqueDeferredLightingPass {
           : ["base", "base-coat"];
     for (const r of reflFallbacks) {
       for (const hs of [true, false] as const) {
-        for (const [hc, ht] of [
-          [true, true],
-          [true, false],
-          [false, true],
-          [false, false]
-        ] as const) {
-          const candKey = envProfileKey({ ...profile, reflections: r, hasCoat: hc, hasTranslucency: ht, hasSlab2: hs });
-          const cand = this.envPipelines.get(candKey);
-          if (cand !== undefined && cand.pipeline !== undefined) {
-            return cand;
+        for (const htf of [true, false] as const) {
+          for (const [hc, ht] of [
+            [true, true],
+            [true, false],
+            [false, true],
+            [false, false]
+          ] as const) {
+            const candKey = envProfileKey({ ...profile, reflections: r, hasCoat: hc, hasTranslucency: ht, hasSlab2: hs, hasThinFilm: htf });
+            const cand = this.envPipelines.get(candKey);
+            if (cand !== undefined && cand.pipeline !== undefined) {
+              return cand;
+            }
           }
         }
       }
@@ -2358,6 +2417,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasCoat?: boolean;
       readonly hasTranslucency?: boolean;
       readonly hasSlab2?: boolean;
+      readonly hasThinFilm?: boolean;
       readonly hasAmbientFill?: boolean;
       readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
@@ -2373,6 +2433,12 @@ export class OpaqueDeferredLightingPass {
       readonly inlineAerial?: Readonly<{
         readonly transmittance: GPUTextureView;
         readonly aerialPerspective: GPUTextureView;
+      }>;
+      readonly inlineFog?: Readonly<{
+        readonly fogParams: GPUBuffer;
+        readonly fogFrame: GPUBuffer;
+        readonly inscatterView: GPUTextureView;
+        readonly horizonView: GPUTextureView;
       }>;
     }
   ): OpaqueDeferredWaveSpillContext | null {
@@ -2458,7 +2524,7 @@ export class OpaqueDeferredLightingPass {
         useFastDirect && hasRectLights
           ? this.getReadyLocalRectFastOrKickAsync({
               hasShadowedRect,
-              localContactShadows: localProfile.localContactShadows,
+              localContactShadows: hasShadowedRect && localProfile.localContactShadows,
               hasInd: hasIndLocal,
               hasAuthoredRect,
               hasScratchHdr: runSplitBoth
@@ -2482,13 +2548,21 @@ export class OpaqueDeferredLightingPass {
             })
           : null;
       const compiledLocalExt = useFastDirect
-        ? this.getReadyLocalExtOrKickAsync({
-            localShadows: localProfile.localShadows,
-            localContactShadows: localProfile.localContactShadows,
-            hasRectAreaLights: hasRectLights,
-            hasAuthoredRect,
-            hasPrevRectHdr: runSplitBoth
-          })
+        ? this.getReadyLocalExtOrKickAsync(
+            {
+              localShadows: localProfile.localShadows,
+              localContactShadows: localProfile.localContactShadows,
+              hasRectAreaLights: hasRectLights,
+              hasAuthoredRect,
+              hasPrevRectHdr: runSplitBoth
+            },
+            {
+              hasCoat: frame.hasCoat !== false && frame.profile.hasCoat !== false,
+              hasTranslucency: frame.hasTranslucency !== false && frame.profile.hasTranslucency !== false,
+              hasSlab2: frame.hasSlab2 !== false && frame.profile.hasSlab2 !== false,
+              hasThinFilm: frame.hasThinFilm !== false && frame.profile.hasThinFilm !== false
+            }
+          )
         : null;
       const fastReady =
         useFastDirect &&
@@ -2906,6 +2980,7 @@ export class OpaqueDeferredLightingPass {
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const hasSlab2 = debugView || (frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true);
+    const hasThinFilm = debugView || (frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true);
     const giFadeBits =
       frame.giWorldCandidate === true
         ? Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535)))
@@ -2929,6 +3004,7 @@ export class OpaqueDeferredLightingPass {
       !clouds &&
       !debugView &&
       !lightingTerms;
+    const wantInlineAnalyticFog = wantInlineAerial && frame.inlineFog !== undefined;
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       effectiveGi === frame.profile.globalIllumination &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
@@ -2939,8 +3015,10 @@ export class OpaqueDeferredLightingPass {
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
       hasSlab2 === (frame.profile.hasSlab2 !== false) &&
+      hasThinFilm === (frame.profile.hasThinFilm !== false) &&
       (frame.hasIndependentSourceClosures === true) === (frame.profile.hasIndependentSourceClosures === true) &&
       wantInlineAerial === (frame.profile.inlineAerial === true) &&
+      wantInlineAnalyticFog === (frame.profile.inlineAnalyticFog === true) &&
       debugView === (frame.profile.debugView === true) &&
       lightingTerms === (frame.profile.lightingTerms === true)
         ? frame.profile
@@ -2955,9 +3033,11 @@ export class OpaqueDeferredLightingPass {
             hasCoat,
             hasTranslucency,
             hasSlab2,
+            hasThinFilm,
             ambientFill: false,
             hasIndependentSourceClosures: frame.hasIndependentSourceClosures === true,
             inlineAerial: wantInlineAerial,
+            inlineAnalyticFog: wantInlineAnalyticFog,
             debugView,
             lightingTerms
           };
@@ -2966,14 +3046,15 @@ export class OpaqueDeferredLightingPass {
       this.destroyHalfGiTargets();
       this.destroyGiGapStatsBuffer();
     }
-    // Seamless inlineAerial fallback: if the inlineAerial=true PSO is still compiling asynchronously,
+    // Seamless inlineAerial/inlineAnalyticFog fallback: if the inline PSO is still compiling asynchronously,
     // fall back to inlineAerial=false (so EnvironmentResolvePass runs fs_aerial on this frame with 0 glitch).
     let envProfile = envProfileBase;
     if (this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile)) === null) {
       if (wantInlineAerial) {
         const nonAerialProfile: OpaqueDeferredLightingDescriptorProfile = {
           ...envProfileBase,
-          inlineAerial: false
+          inlineAerial: false,
+          inlineAnalyticFog: false
         };
         if (this.getReadyEnvOrKickAsync(nonAerialProfile, envProfileKey(nonAerialProfile)) !== null) {
           envProfile = nonAerialProfile;
@@ -3213,6 +3294,8 @@ export class OpaqueDeferredLightingPass {
     const compiledEnv=this.getReadyEnvOrKickAsync(lateProfile,actualEnvKey);
     if(compiledEnv===null)return null;
     const effectiveInlineAerial = lateProfile.inlineAerial === true && frame.inlineAerial !== undefined;
+    const effectiveInlineAnalyticFog =
+      effectiveInlineAerial && lateProfile.inlineAnalyticFog === true && frame.inlineFog !== undefined;
     if (reflections) {
       const refl = resolved!;
       const paramsBuf = this.ensureParamsBuffer();
@@ -3273,7 +3356,15 @@ export class OpaqueDeferredLightingPass {
       ...(effectiveInlineAerial
         ? [
             { binding: OPAQUE_DEFERRED_AERIAL_TRANSMITTANCE_BINDING, resource: frame.inlineAerial!.transmittance },
-            { binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING, resource: frame.inlineAerial!.aerialPerspective }
+            { binding: OPAQUE_DEFERRED_AERIAL_PERSPECTIVE_BINDING, resource: frame.inlineAerial!.aerialPerspective },
+            ...(effectiveInlineAnalyticFog
+              ? [
+                  { binding: OPAQUE_DEFERRED_FOG_INSCATTER_BINDING, resource: frame.inlineFog!.inscatterView },
+                  { binding: OPAQUE_DEFERRED_FOG_HORIZON_BINDING, resource: frame.inlineFog!.horizonView },
+                  { binding: OPAQUE_DEFERRED_FOG_PARAMS_BINDING, resource: { buffer: frame.inlineFog!.fogParams } },
+                  { binding: OPAQUE_DEFERRED_FOG_FRAME_BINDING, resource: { buffer: frame.inlineFog!.fogFrame } }
+                ]
+              : [])
           ]
         : [])
     ];
@@ -3344,7 +3435,8 @@ export class OpaqueDeferredLightingPass {
     if (lightingTerms) {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
     }
-    this.appliedInlineAerial = effectiveInlineAerial;
+    this.appliedInlineAerial =
+      effectiveInlineAerial && (frame.inlineFog === undefined || effectiveInlineAnalyticFog);
     if (frame.command && (actualEnvKey !== this.committedEnvKey || this.committedEnvGiDemand !== frame.profile.globalIllumination)) {
       frame.command.observeSubmission({
         submitted: () => {

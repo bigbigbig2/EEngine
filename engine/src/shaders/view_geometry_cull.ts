@@ -285,10 +285,17 @@ fn cull_instances(
 ) {
   let visible_index = workgroup.x + workgroup.y * grid.x;
   if (lane == 0u) {
-    let visible_group_count = min(visible_groups.count, cull.flags.z);
-    let ok = visible_index < visible_group_count && visible_index < arrayLength(&visible_groups.items);
-    wg_group_valid = select(0u, 1u, ok);
-    wg_group_id = select(0u, visible_groups.items[visible_index], ok);
+    if ((cull.counts.w & 8u) != 0u) {
+      let shadow_active = ${shadowAware ? "(cull.counts.w & 2u) == 0u || shadow_domain_any_selected()" : "true"};
+      let ok = shadow_active && visible_index < cull.counts.x;
+      wg_group_valid = select(0u, 1u, ok);
+      wg_group_id = visible_index;
+    } else {
+      let visible_group_count = min(visible_groups.count, cull.flags.z);
+      let ok = visible_index < visible_group_count && visible_index < arrayLength(&visible_groups.items);
+      wg_group_valid = select(0u, 1u, ok);
+      wg_group_id = select(0u, visible_groups.items[visible_index], ok);
+    }
   }
   if (workgroupUniformLoad(&wg_group_valid) == 0u) {
     return;

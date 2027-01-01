@@ -77,6 +77,8 @@ export interface NativePacketVisibilityShader {
   readonly fragmentEntryPoint: "native_visibility_fragment";
   readonly immediateSize?: number;
   readonly fragmentConstants?: Readonly<Record<string, GPUPipelineConstantValue>>;
+  /** True when the fragment shader outputs `@location(3) rt3_aux: u32` (`ConstExtFastMrt`). */
+  readonly hasRt3Aux?: boolean;
 }
 export function nativePacketVisibilityShader(
   program: NativeMaterialProgram | null,
@@ -716,6 +718,7 @@ export function nativePacketMrtShader(
   const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false);
   const { program, masked, wind, surfaceWeather, foliageOptics, physicalSun, tier } = mrtClass;
   const isExtendedSparse = tier === "extended-sparse";
+  const isConstExt = tier === "const-ext";
   const usesVt = !!program.virtualTextures;
   const needsColdInstances = wind || foliageOptics;
   const dependencies = new Set(
@@ -725,7 +728,7 @@ export function nativePacketMrtShader(
   );
   const hasBaseNormal = program.outputs.normalTS !== undefined;
   const hasCoatNormal = isExtendedSparse && program.outputs.coatNormalTS !== undefined;
-  const hasAnisotropy = isExtendedSparse && program.outputs.anisotropyStrength !== undefined;
+  const hasAnisotropy = (isExtendedSparse || isConstExt) && program.outputs.anisotropyStrength !== undefined;
   const needsTangent =
     hasBaseNormal || hasCoatNormal || hasAnisotropy || dependencies.has("tangent") || dependencies.has("worldTangent");
   const fields: string[] = [];
@@ -898,7 +901,7 @@ struct NativeMrtVertex {
 struct NativeMrtOutput {
   @location(0) rt0: vec4f,
   @location(1) rt1: vec4f,
-  @location(2) rt2: vec2u,
+  @location(2) rt2: vec2u,${isConstExt ? "\n  @location(3) rt3_aux: u32," : ""}
 }
 @vertex
 fn native_visibility_vertex(
@@ -1093,7 +1096,63 @@ fn native_visibility_fragment(
   let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
   let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | select(0u, 4u, MRT_IS_MASKED);
   ${
-    !isExtendedSparse && !surfaceWeather && !foliageOptics
+    isConstExt
+      ? `let ce_coat_factor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
+  let ce_has_coat = ce_coat_factor > 0.0;
+  let ce_base_coat_r = clamp(${scalar("coatRoughness", "0.0")}, 0.002, 1.0);
+  let ce_coat_alpha = ce_base_coat_r * ce_base_coat_r;
+  let ce_coat_rough_aa = select(
+    clamp(sqrt(sqrt(ce_coat_alpha * ce_coat_alpha + geom_spec_aa_var)), 0.002, 1.0),
+    clamp(sqrt(ce_coat_alpha + geom_spec_aa_var), 0.002, 1.0),
+    revert_m1_spec_aa
+  );
+  let ce_rb2 = raw_roughness_aa * raw_roughness_aa;
+  let ce_rc2 = ce_coat_rough_aa * ce_coat_rough_aa;
+  let ce_eff_roughness = select(
+    raw_roughness_aa,
+    clamp(sqrt(sqrt(ce_rb2 * ce_rb2 + 2.0 * ce_coat_factor * ce_rc2 * ce_rc2)), 0.002, 1.0),
+    ce_has_coat
+  );
+  let ce_emissive = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
+  let ce_has_emissive = any(ce_emissive > vec3f(1.0e-6)) && (view.mrt_params.z == 0u || view.mrt_params.z == 8u);
+  let ce_has_trans = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0) > 0.0;
+  let ce_has_aniso = !revert_m1_openpbr && clamp(${scalar("anisotropyStrength", "0.0")}, 0.0, 1.0) > 0.002;
+  ${
+    needsTangent
+      ? `var ce_aniso_t = vec3f(0.0);
+  if (ce_has_aniso) {
+    let aniso_t0 = native_safe_normal(basis[0] - mapped_normal * dot(mapped_normal, basis[0]), basis[0]);
+    let aniso_rot_rad = ${scalar("anisotropyRotation", "0.0")} * 6.28318530718;
+    ce_aniso_t = native_safe_normal(
+      aniso_t0 * cos(aniso_rot_rad) + cross(mapped_normal, aniso_t0) * sin(aniso_rot_rad),
+      aniso_t0
+    );
+  }`
+      : `let ce_aniso_t = vec3f(0.0);`
+  }
+  let packed = deferred_pack_mrt_const_ext(
+    pixel,
+    base_diffuse,
+    eff_specular_f0,
+    base_f90,
+    ce_eff_roughness,
+    eff_occlusion,
+    mapped_normal,
+    geometric,
+    deferred_seed_meta,
+    receives_shadow,
+    ce_has_trans,
+    ce_has_coat,
+    ce_has_emissive,
+    ce_coat_rough_aa,
+    normal,
+    ce_has_aniso,
+    ce_aniso_t,
+    view.mrt_params.y,
+    select(0u, view.mrt_params.y, (view.mrt_params.w & 1u) != 0u)
+  );
+  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2, packed.rt3_aux);`
+      : !isExtendedSparse && !surfaceWeather && !foliageOptics
       ? `let packed = deferred_pack_mrt_fast(
     pixel,
     base_diffuse,
@@ -1335,6 +1394,7 @@ fn native_visibility_fragment(
     vertexEntryPoint: "native_visibility_vertex",
     fragmentEntryPoint: "native_visibility_fragment",
     ...(useImmediateRoute ? { immediateSize: 16 } : {}),
+    ...(isConstExt ? { hasRt3Aux: true } : {}),
     fragmentConstants: Object.freeze({ MRT_IS_MASKED: masked ? 1 : 0 })
   });
 }

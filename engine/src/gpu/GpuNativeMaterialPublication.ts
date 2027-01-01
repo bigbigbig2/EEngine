@@ -115,11 +115,12 @@ export interface NativeMaterialPublicationSource {
     fractionalF90Tail?:boolean;
     reflectionF90?:boolean;
     independentSource?:boolean;
+    /** Pre-packed 8-word (`2 x vec4u`) Slab1/Slab2 constant template for Zero-UAV `ConstExtFastMrt`. */
+    constExtClosure?: readonly [number, number, number, number, number, number, number, number];
   }>;
-  /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2`, `16 B <= 32 B` Core WebGPU;
-   * `extended-sparse` writes Slab 1/2 lock-free into the 8x8 Sparse Tile Closure Pool with `RT3 = 0 B`). */
+  /** Scheme 2B HW Large-Tri MRT descriptor (strictly `RT0..RT2` or `+RT3_AUX r32uint`, `<= 32 B` Core WebGPU). */
   readonly mrt?: Readonly<{
-    tier: "fast" | "extended-sparse";
+    tier: "fast" | "const-ext" | "extended-sparse";
     reflectionF90?:boolean;
     hasSlab2?: boolean;
     tileFlagsHint?: number;
@@ -253,7 +254,7 @@ export interface NativeRasterClass {
 
 export interface NativeMrtClass {
   readonly sides: number;
-  readonly tier: "fast" | "extended-sparse";
+  readonly tier: "fast" | "const-ext" | "extended-sparse";
   readonly reflectionF90?:boolean;
   readonly masked: boolean;
   readonly wind: boolean;
@@ -280,6 +281,7 @@ export const NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT = 6;
 /** Packed into `NativeRasterDirectoryEntry.valid` (`.w`, keeping bit 0 = 1 so all `valid != 0u` checks stay invariant):
  *  bit 1 = proven constant EON (including mixed extended); bits [8..15] = quantized `diffuseRoughness` byte. */
 export const NATIVE_RASTER_CONSTANT_EON_BIT=2;
+export const NATIVE_RASTER_CONST_EXT_MRT_BIT=4;
 export const NATIVE_RASTER_CONSTANT_EON_SHIFT=8;
 export const NATIVE_MRT_CLASS_SHIFT = 16;
 export const NATIVE_MRT_CLASS_NONE = 0xffff;
@@ -349,6 +351,12 @@ export class GpuNativeMaterialPublication {
   readonly hasVtFeedback: boolean;
   /** True only when there is an actual nonzero directory-owned EON byte. */
   readonly hasConstantDeferredEon: boolean;
+  /** True when at least one opaque material routes through Zero-UAV `ConstExtFastMrt` (`RT3_AUX` `r32uint`). */
+  readonly hasConstExtMrt: boolean;
+  /** True when at least one opaque material still requires VisBuffer compute shading (not covered by Fast/ConstExt HW MRT). */
+  readonly hasNonMrtOpaque: boolean;
+  /** Per-material 32 B (`2 x vec4u`) constant extended closure template table (`null` when `!hasConstExtMrt`). */
+  readonly constClosureBuffer: GPUBuffer | null;
   /** Per-material optics/surface summary (48 B/slot). The Native scene may
    * publish an exact absorption-only row through an ordered frame command;
    * appearance/evaluator constants and programs remain immutable. */
@@ -400,6 +408,8 @@ export class GpuNativeMaterialPublication {
     ];
     const mrtClasses: NativeMrtClass[] = [];
     const rasterEntries: number[][] = [];
+    let hasConstExtMrt = false;
+    let hasNonMrtOpaque = false;
     const checkedDescriptors = new Set<AppearanceProgramDescriptor>();
     const transparentEntries: number[][] = [];
     const transparentRoutes: NativeTransparentRoute[] = [];
@@ -662,8 +672,13 @@ export class GpuNativeMaterialPublication {
           (extTFlags << NATIVE_RASTER_FLAG_EXT_TFLAG_SHIFT) |
           ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
         0;
+      const isConstExtMrt = mrtClass !== NATIVE_MRT_CLASS_NONE && mrt?.tier === "const-ext" && source.raster?.constExtClosure !== undefined;
+      if (isConstExtMrt) hasConstExtMrt = true;
+      if (!source.forward && !source.skipBootstrapTransparent && mrtClass === NATIVE_MRT_CLASS_NONE) {
+        hasNonMrtOpaque = true;
+      }
       const eonByte=source.raster?.constantEonByte;
-      const valid=1 | (eonByte===undefined?0:(NATIVE_RASTER_CONSTANT_EON_BIT|((eonByte&255)<<NATIVE_RASTER_CONSTANT_EON_SHIFT)));
+      const valid=1 | (eonByte===undefined?0:(NATIVE_RASTER_CONSTANT_EON_BIT|((eonByte&255)<<NATIVE_RASTER_CONSTANT_EON_SHIFT))) | (isConstExtMrt ? NATIVE_RASTER_CONST_EXT_MRT_BIT : 0);
       rasterEntries.push([rasterBase, rasterClass, rasterFlags, valid]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
       const coverageBits = new Uint32Array(Float32Array.from(rasterValues.slice(rasterBase)).buffer);
@@ -945,6 +960,28 @@ export class GpuNativeMaterialPublication {
       }
       const totalVtSlots = vtSlotWords.length >>> 2;
       this.hasVtFeedback = totalVtSlots > 0;
+      this.hasConstExtMrt = hasConstExtMrt;
+      this.hasNonMrtOpaque = hasNonMrtOpaque;
+      if (hasConstExtMrt) {
+        const constClosureBytes = Math.max(32, directoryCount * 32);
+        this.constClosureBuffer = device.createBuffer({
+          label: "Native/const-ext closure table",
+          size: constClosureBytes,
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true
+        });
+        buffers.push(this.constClosureBuffer);
+        const mapped = new Uint32Array(this.constClosureBuffer.getMappedRange());
+        for (const source of sources) {
+          const rec = source.raster?.constExtClosure;
+          if (rec) {
+            mapped.set(rec, source.materialSlot * 8);
+          }
+        }
+        this.constClosureBuffer.unmap();
+      } else {
+        this.constClosureBuffer = null;
+      }
       const vtSlotTableOffset = 4 + directoryCount * 2;
       const vtTableWords = Math.max(4, vtSlotTableOffset + vtSlotWords.length);
       this.vtFeedbackTable = device.createBuffer({
@@ -1215,6 +1252,7 @@ export class GpuNativeMaterialPublication {
     this.rasterConstants.destroy();
     this.rasterDirectory.destroy();
     this.vtFeedbackTable.destroy();
+    this.constClosureBuffer?.destroy();
     this.shadowOpticsBuffer?.destroy();
     this.rasterOpticalSourceBuffer?.destroy();
     this.authoredRayProfileBuffer?.destroy();

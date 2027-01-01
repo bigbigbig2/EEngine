@@ -278,6 +278,16 @@ fn knee_untonemap(mapped: vec3f, k_in: f32) -> vec3f {
   return clamp(clean * (m / max(y, 1e-6)), vec3f(0.0), vec3f(FP16_MAX_SAFE));
 }
 
+fn knee_blend_rgb(hist_rgb: vec3f, curr_rgb: vec3f, alpha: f32, k_in: f32) -> vec3f {
+  let k = max(k_in, 1.0);
+  if (max(max3(hist_rgb), max3(curr_rgb)) <= k && all(hist_rgb >= vec3f(0.0)) && all(curr_rgb >= vec3f(0.0))) {
+    return mix(hist_rgb, curr_rgb, alpha);
+  }
+  let hist_k = knee_tonemap(hist_rgb, k);
+  let curr_k = knee_tonemap(curr_rgb, k);
+  return knee_untonemap(mix(hist_k, curr_k, alpha), k);
+}
+
 ${REC2020_GAMUT_PROJECT_WGSL}
 
 fn rgb_to_ycocg(rgb: vec3f) -> vec3f {
@@ -520,37 +530,34 @@ fn sample_history_catmull_rom_5tap(uv: vec2f, delta_pre_exposure: f32) -> vec4f 
   let inv_w = 1.0 / max(wt + wl + wm + wr + wb, 1e-5);
 
   let r_mid = textureSampleLevel(previous_history, linear_clamp, tc12, 0.0);
-  let mid165 = sanitize_hdr(r_mid.rgb * delta_pre_exposure) * 1.65;
-  var raw_cr = vec4f(mid165 * (1.0 / 1.65), clamp(r_mid.a, 0.0, 2.0)) * wm;
+  let c_mid = max(r_mid.rgb, vec3f(0.0));
+  let mid165 = c_mid * 1.65;
+  var raw_rgb = c_mid * wm;
 
-  let r_left = textureSampleLevel(previous_history, linear_clamp, vec2f(tc0.x, tc12.y), 0.0);
-  let c_left = sanitize_hdr(r_left.rgb * delta_pre_exposure);
-  raw_cr += vec4f(c_left, clamp(r_left.a, 0.0, 2.0)) * wl;
+  let c_left = max(textureSampleLevel(previous_history, linear_clamp, vec2f(tc0.x, tc12.y), 0.0).rgb, vec3f(0.0));
+  raw_rgb += c_left * wl;
 
-  let r_right = textureSampleLevel(previous_history, linear_clamp, vec2f(tc3.x, tc12.y), 0.0);
-  let c_right = sanitize_hdr(r_right.rgb * delta_pre_exposure);
-  raw_cr += vec4f(c_right, clamp(r_right.a, 0.0, 2.0)) * wr;
+  let c_right = max(textureSampleLevel(previous_history, linear_clamp, vec2f(tc3.x, tc12.y), 0.0).rgb, vec3f(0.0));
+  raw_rgb += c_right * wr;
 
   let h_min = min(c_left, c_right);
   let h_max = max(c_left, c_right);
   var lo_rgb = min(h_min, mid165 - h_min * 0.65);
   var hi_rgb = max(h_max, mid165 - h_max * 0.65);
 
-  let r_top = textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc0.y), 0.0);
-  let c_top = sanitize_hdr(r_top.rgb * delta_pre_exposure);
-  raw_cr += vec4f(c_top, clamp(r_top.a, 0.0, 2.0)) * wt;
+  let c_top = max(textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc0.y), 0.0).rgb, vec3f(0.0));
+  raw_rgb += c_top * wt;
 
-  let r_bot = textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc3.y), 0.0);
-  let c_bot = sanitize_hdr(r_bot.rgb * delta_pre_exposure);
-  raw_cr += vec4f(c_bot, clamp(r_bot.a, 0.0, 2.0)) * wb;
+  let c_bot = max(textureSampleLevel(previous_history, linear_clamp, vec2f(tc12.x, tc3.y), 0.0).rgb, vec3f(0.0));
+  raw_rgb += c_bot * wb;
 
   let v_min = min(c_top, c_bot);
   let v_max = max(c_top, c_bot);
   lo_rgb = max(min(lo_rgb, min(v_min, mid165 - v_min * 0.65)), vec3f(0.0));
-  hi_rgb = min(max(hi_rgb, max(v_max, mid165 - v_max * 0.65)), vec3f(FP16_MAX_SAFE));
+  hi_rgb = max(hi_rgb, max(v_max, mid165 - v_max * 0.65));
 
-  raw_cr *= inv_w;
-  return vec4f(clamp(raw_cr.rgb, lo_rgb, hi_rgb), clamp(raw_cr.a, 0.0, 2.0));
+  let clamped_rgb = clamp(raw_rgb * inv_w, lo_rgb, hi_rgb);
+  return vec4f(sanitize_hdr(clamped_rgb * delta_pre_exposure), clamp(r_mid.a, 0.0, 2.0));
 }
 `;
 
@@ -1837,6 +1844,17 @@ fn compute_luma_instability_log(prev_hist_u8: vec4f, current_luma: f32) -> Insta
   return InstabilityLogResult(next_hist, flag);
 }
 
+struct BlockRingEvalResult {
+  packed: vec4u,
+  block_shading: f32,
+}
+
+fn ring_get8(a: vec4f, b: vec4f, idx: u32) -> f32 {
+  let lo = select(select(a.z, a.w, idx == 3u), select(a.x, a.y, idx == 1u), idx < 2u);
+  let hi = select(select(b.z, b.w, idx == 7u), select(b.x, b.y, idx == 5u), idx < 6u);
+  return select(hi, lo, idx < 4u);
+}
+
 fn evaluate_block_ring_and_steps(
   curr_log: f32,
   block_raw: f32,
@@ -1846,81 +1864,86 @@ fn evaluate_block_ring_and_steps(
   motion_px: f32,
   prev_valid: bool,
   prev_packed: vec4u
-) -> array<f32, 9> {
-  // Returns [ring0..ring7, block_shading]
-  var out_v: array<f32, 9>;
-  var block_shading = 0.0;
+) -> BlockRingEvalResult {
   if (!prev_valid) {
-    for (var i = 0; i < 8; i++) {
-      out_v[i] = curr_log;
-    }
-    out_v[8] = 0.0;
-    return out_v;
+    let p_init = pack2x16float(vec2f(curr_log, curr_log));
+    return BlockRingEvalResult(vec4u(p_init, p_init, p_init, p_init), 0.0);
   }
   let p0 = unpack2x16float(prev_packed.x);
   let p1 = unpack2x16float(prev_packed.y);
   let p2 = unpack2x16float(prev_packed.z);
   let p3 = unpack2x16float(prev_packed.w);
-  out_v[0] = p0.x; out_v[1] = p0.y;
-  out_v[2] = p1.x; out_v[3] = p1.y;
-  out_v[4] = p2.x; out_v[5] = p2.y;
-  out_v[6] = p3.x; out_v[7] = p3.y;
-
   let slot = params.frame_ring_slot & 7u;
-  out_v[slot] = curr_log;
-
-  // Total-Variation Straightness Invariant over 8-frame chronological ring.
-  let oldest = out_v[(slot + 1u) & 7u];
-  let newest = out_v[slot];
-  let net_ev = newest - oldest;
-  let abs_net_ev = abs(net_ev);
-  let net_sign = sign(net_ev);
-  let min_real_step = max(0.008, abs_net_ev * 0.04);
-  var total_var = 0.0;
-  var max_step = 0.0;
-  var step_same = 0u;
-  var prev_v = oldest;
-  for (var k = 1u; k < 8u; k++) {
-    let cur_v = out_v[(slot + 1u + k) & 7u];
-    let step_d = cur_v - prev_v;
-    let abs_step = abs(step_d);
-    total_var += abs_step;
-    max_step = max(max_step, abs_step);
-    if (sign(step_d) == net_sign && abs_step > min_real_step) {
-      step_same += 1u;
-    }
-    prev_v = cur_v;
-  }
-  let straightness = abs_net_ev / max(total_var, 1e-4);
-  // Integer 4x4 block memory cannot track sub-block geometric motion (<1 px/f stays in same block for 4-16 frames,
-  // turning a moving edge into a fake monotonic ramp); gate TV ramp/step strictly to static geometry (<= 0.02..0.12 px/f).
-  let static_block = 1.0 - smoothstep(0.02, 0.12, motion_px);
-  let ramp_shading = select(
-    0.0,
-    smoothstep(0.08, 0.22, abs_net_ev) * static_block,
-    straightness > 0.78 && step_same >= 5u && abs_net_ev > 0.08 && max_step <= abs_net_ev * 0.38
+  let r_lo = vec4f(
+    select(p0.x, curr_log, slot == 0u),
+    select(p0.y, curr_log, slot == 1u),
+    select(p1.x, curr_log, slot == 2u),
+    select(p1.y, curr_log, slot == 3u)
+  );
+  let r_hi = vec4f(
+    select(p2.x, curr_log, slot == 4u),
+    select(p2.y, curr_log, slot == 5u),
+    select(p3.x, curr_log, slot == 6u),
+    select(p3.y, curr_log, slot == 7u)
+  );
+  let out_packed = vec4u(
+    pack2x16float(r_lo.xy),
+    pack2x16float(r_lo.zw),
+    pack2x16float(r_hi.xy),
+    pack2x16float(r_hi.zw)
   );
 
-  let q_valid = all(q_cnt > vec4f(3.5));
-  let q_ev = log2(max(q_curr_sum, vec4f(1e-4)) / max(q_prev_sum, vec4f(1e-4)));
-  let all_pos = all(q_ev > vec4f(1.0));
-  let all_neg = all(q_ev < vec4f(-1.0));
-  let min_abs_ev = min(min(abs(q_ev.x), abs(q_ev.y)), min(abs(q_ev.z), abs(q_ev.w)));
-  let unan_ev = select(0.0, min_abs_ev, q_valid && (all_pos || all_neg));
-  let step_shading = smoothstep(1.10, 1.60, unan_ev) * static_block;
-
+  var block_shading = 0.0;
   if (params.reserved0 <= 0.5) {
-    // Half-res point prev_raw_luma quantization (±1.5 output px) aliases fast-moving high-contrast stripes/parallax
-    // (> 0.8 px/f) into false block_raw up to 0.93, falsely resetting C_t to 0. Fast-moving surfaces already adapt
-    // via move_cap=3.243 (alpha~0.25), while static/slow surfaces (<= 0.8 px/f, including moving shadows on static
-    // worlds and lighting ramps) keep 100% zero-lag block shading detection.
-    let eff_raw =
-      mix(block_raw, smoothstep(0.48, 0.82, block_raw), smoothstep(0.04, 0.20, motion_px)) *
-      (1.0 - smoothstep(0.80, 2.00, motion_px));
-    block_shading = clamp(max(eff_raw, max(ramp_shading, step_shading)), 0.0, 1.0);
+    var ramp_shading = 0.0;
+    var step_shading = 0.0;
+    // Bit-exact gate: static_block = 1 - smoothstep(0.02, 0.12, motion_px) is strictly 0 for motion_px >= 0.12.
+    if (motion_px < 0.12) {
+      let oldest = ring_get8(r_lo, r_hi, (slot + 1u) & 7u);
+      let net_ev = curr_log - oldest;
+      let abs_net_ev = abs(net_ev);
+      let net_sign = sign(net_ev);
+      let min_real_step = max(0.008, abs_net_ev * 0.04);
+      var total_var = 0.0;
+      var max_step = 0.0;
+      var step_same = 0u;
+      var prev_v = oldest;
+      for (var k = 1u; k < 8u; k++) {
+        let cur_v = ring_get8(r_lo, r_hi, (slot + 1u + k) & 7u);
+        let step_d = cur_v - prev_v;
+        let abs_step = abs(step_d);
+        total_var += abs_step;
+        max_step = max(max_step, abs_step);
+        if (sign(step_d) == net_sign && abs_step > min_real_step) {
+          step_same += 1u;
+        }
+        prev_v = cur_v;
+      }
+      let straightness = abs_net_ev / max(total_var, 1e-4);
+      let static_block = 1.0 - smoothstep(0.02, 0.12, motion_px);
+      ramp_shading = select(
+        0.0,
+        smoothstep(0.08, 0.22, abs_net_ev) * static_block,
+        straightness > 0.78 && step_same >= 5u && abs_net_ev > 0.08 && max_step <= abs_net_ev * 0.38
+      );
+      let q_valid = all(q_cnt > vec4f(3.5));
+      if (q_valid) {
+        let q_ev = log2(max(q_curr_sum, vec4f(1e-4)) / max(q_prev_sum, vec4f(1e-4)));
+        let all_pos = all(q_ev > vec4f(1.0));
+        let all_neg = all(q_ev < vec4f(-1.0));
+        let min_abs_ev = min(min(abs(q_ev.x), abs(q_ev.y)), min(abs(q_ev.z), abs(q_ev.w)));
+        let unan_ev = select(0.0, min_abs_ev, all_pos || all_neg);
+        step_shading = smoothstep(1.10, 1.60, unan_ev) * static_block;
+      }
+    }
+    if (motion_px < 2.0) {
+      let eff_raw =
+        mix(block_raw, smoothstep(0.48, 0.82, block_raw), smoothstep(0.04, 0.20, motion_px)) *
+        (1.0 - smoothstep(0.80, 2.00, motion_px));
+      block_shading = clamp(max(eff_raw, max(ramp_shading, step_shading)), 0.0, 1.0);
+    }
   }
-  out_v[8] = block_shading;
-  return out_v;
+  return BlockRingEvalResult(out_packed, block_shading);
 }
 `;
 
@@ -2095,16 +2118,10 @@ fn main(
       prev_ok,
       prev_packed
     );
-    let block_shading = ring_res[8];
+    let block_shading = ring_res.block_shading;
     let packed_sc = select(0.0, clamp(block_shading, 0.0, 1.0), prev_ok && params.reserved0 <= 0.5);
 
-    let out_packed = vec4u(
-      pack2x16float(vec2f(ring_res[0], ring_res[1])),
-      pack2x16float(vec2f(ring_res[2], ring_res[3])),
-      pack2x16float(vec2f(ring_res[4], ring_res[5])),
-      pack2x16float(vec2f(ring_res[6], ring_res[7]))
-    );
-    textureStore(next_block_memory_out, vec2i(global_id.xy), out_packed);
+    textureStore(next_block_memory_out, vec2i(global_id.xy), ring_res.packed);
 
     // Zero-extra-read 4x4-block Jacobian det(I - dm/dx) packed into shading_change_out.z (16x fewer threads,
     // eliminates 2nd workgroupBarrier() + tile_motion LDS in both Prepare and 1xFused!).
@@ -2310,22 +2327,43 @@ fn main(
     let curr_log = clamp(log2(max(linear_avg, 1e-4)), -14.0, 16.0);
     let inv_half = vec2f(1.0) / max(half_f, vec2f(1.0));
 
+    let block_uv = (vec2f(global_id.xy) + vec2f(0.5)) / vec2f(block_dims);
+    let prev_uv_blk = block_uv - block_motion;
+    let motion_px = length(block_motion * vec2f(params.output_resolution));
+    let prev_ok = params.history_valid != 0u && block_valid && inside_unit_uv(prev_uv_blk);
+
     var q_diff = vec4f(0.0);
     var q_sign = vec4f(0.0);
     var q_curr_sum = vec4f(0.0);
     var q_prev_sum = vec4f(0.0);
     var q_cnt = vec4f(0.0);
 
-    let n_quads = select(4u, 0u, params.resolution.x == 0u);
-    for (var qi = 0u; qi < n_quads; qi++) {
-      let off = vec2i(i32(qi & 1u), i32(qi >> 1u));
-      let qp = q_global_base + off;
-      let q_mask = vec4f(
-        f32(qi == 0u), f32(qi == 1u), f32(qi == 2u), f32(qi == 3u)
-      );
-      if (params.history_valid != 0u && block_valid) {
-        let qp_uv = (vec2f(qp) + vec2f(0.5)) * inv_half;
-        let prev_uv = qp_uv - block_motion - params.jitter_delta_uv;
+    // Bit-exact gate: block_shading eff_raw is multiplied by (1 - smoothstep(0.80, 2.00, motion_px)) == 0
+    // when motion_px >= 2.0, so skip all 20 prev_raw_luma loads & 4x sorted5 networks on fast motion!
+    // When motion_px < 2.0, all 4 quadrants share identical block_motion, so their 4x 5-tap crosses
+    // cover only 12 unique prev_raw_luma texels (-40% loads on static/slow frames!).
+    if (params.history_valid != 0u && block_valid && motion_px < 2.0) {
+      let prev_max = half_i - vec2i(1);
+      let qp0_uv = (vec2f(q_global_base) + vec2f(0.5)) * inv_half;
+      let prev0_uv = qp0_uv - block_motion - params.jitter_delta_uv;
+      let pbase = vec2i(floor(prev0_uv * vec2f(half_dims)));
+      let p_10 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, -1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_20 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, -1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_01 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 0), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_11 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 0), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_21 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 0), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_31 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 0), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_02 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(-1, 1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_12 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_22 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_32 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(2, 1), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_13 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(0, 2), vec2i(0), prev_max), 0).x, 0.000061);
+      let p_23 = max(textureLoad(prev_raw_luma, clamp(pbase + vec2i(1, 2), vec2i(0), prev_max), 0).x, 0.000061);
+
+      let n_quads = select(4u, 0u, params.resolution.x == 0u);
+      for (var qi = 0u; qi < n_quads; qi++) {
+        let off = vec2i(i32(qi & 1u), i32(qi >> 1u));
+        let prev_uv = prev0_uv + vec2f(off) * inv_half;
         if (all(prev_uv >= vec2f(0.0)) && all(prev_uv <= vec2f(1.0))) {
           let lc = q_local_base + off;
           let idx_c = u32(lc.y) * 18u + u32(lc.x);
@@ -2336,17 +2374,19 @@ fn main(
             wg_qluma[idx_c - 18u],
             wg_qluma[idx_c + 18u]
           );
-          let prev_base = vec2i(floor(prev_uv * vec2f(half_dims)));
-          let prev_max = half_i - vec2i(1);
-          let p5 = array<f32, 5>(
-            max(textureLoad(prev_raw_luma, clamp(prev_base, vec2i(0), prev_max), 0).x, 0.000061),
-            max(textureLoad(prev_raw_luma, clamp(prev_base + vec2i(-1, 0), vec2i(0), prev_max), 0).x, 0.000061),
-            max(textureLoad(prev_raw_luma, clamp(prev_base + vec2i(1, 0), vec2i(0), prev_max), 0).x, 0.000061),
-            max(textureLoad(prev_raw_luma, clamp(prev_base + vec2i(0, -1), vec2i(0), prev_max), 0).x, 0.000061),
-            max(textureLoad(prev_raw_luma, clamp(prev_base + vec2i(0, 1), vec2i(0), prev_max), 0).x, 0.000061)
-          );
+          var p5: array<f32, 5>;
+          if (qi == 0u) {
+            p5 = array<f32, 5>(p_11, p_01, p_21, p_10, p_12);
+          } else if (qi == 1u) {
+            p5 = array<f32, 5>(p_21, p_11, p_31, p_20, p_22);
+          } else if (qi == 2u) {
+            p5 = array<f32, 5>(p_12, p_02, p_22, p_11, p_13);
+          } else {
+            p5 = array<f32, 5>(p_22, p_12, p_32, p_21, p_23);
+          }
           let d = tsr_sorted5_diff(c5, p5);
           let sd_val = select(0.0, sign(d), d != 0.0);
+          let q_mask = vec4f(f32(qi == 0u), f32(qi == 1u), f32(qi == 2u), f32(qi == 3u));
           q_diff += q_mask * d;
           q_sign += q_mask * sd_val;
           q_curr_sum += q_mask * (c5[0] * 4.0);
@@ -2360,10 +2400,6 @@ fn main(
     let sign_avg = (q_sign.x + q_sign.y + q_sign.z + q_sign.w) * 0.25;
     let block_raw = clamp(abs(diff_avg * sign_avg), 0.0, 1.0);
 
-    let block_uv = (vec2f(global_id.xy) + vec2f(0.5)) / vec2f(block_dims);
-    let prev_uv_blk = block_uv - block_motion;
-    let motion_px = length(block_motion * vec2f(params.output_resolution));
-    let prev_ok = params.history_valid != 0u && block_valid && inside_unit_uv(prev_uv_blk);
     var prev_packed = vec4u(0u);
     if (prev_ok) {
       let prev_coord = clamp(vec2i(floor(prev_uv_blk * vec2f(block_dims))), vec2i(0), vec2i(block_dims) - vec2i(1));
@@ -2380,16 +2416,10 @@ fn main(
       prev_ok,
       prev_packed
     );
-    let block_shading = ring_res[8];
+    let block_shading = ring_res.block_shading;
     let packed_sc = select(0.0, clamp(block_shading, 0.0, 1.0), prev_ok && params.reserved0 <= 0.5);
 
-    let out_packed = vec4u(
-      pack2x16float(vec2f(ring_res[0], ring_res[1])),
-      pack2x16float(vec2f(ring_res[2], ring_res[3])),
-      pack2x16float(vec2f(ring_res[4], ring_res[5])),
-      pack2x16float(vec2f(ring_res[6], ring_res[7]))
-    );
-    textureStore(next_block_memory_out, vec2i(global_id.xy), out_packed);
+    textureStore(next_block_memory_out, vec2i(global_id.xy), ring_res.packed);
 
     // Zero-extra-read 4x4-block Jacobian det(I - dm/dx) from neighbor wg_bmotion in 8x8 LDS tile.
     let lx = local_id.x;
@@ -3036,7 +3066,7 @@ fn main(
     var unjittered_motion = vec2f(0.0);
     var motion_px = 0.0;
     if (fast_ok) {
-      let curr_id = textureLoad(current_identity, pixel, 0).x;
+      let curr_id = textureLoad(current_identity, own_coord, 0).x;
       let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
       if (is_sky) {
         if (curr_id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u && depth_flat) {
@@ -3145,23 +3175,29 @@ fn main(
                     }
                   }
                 } else {
-                  fast_ok = depth_flat && prev_id_near == curr_id;
-                  if (fast_ok && params.has_previous_depth != 0u) {
-                    let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
-                    let z_tol = max(expected_view_z, 0.05) * 0.035;
-                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
-                      fast_ok = false;
-                    }
-                  }
-                  if (fast_ok && center_facts.z > 0.75) {
-                    let same_cross =
+                  fast_ok = prev_id_near == curr_id;
+                  var same_cross_checked = false;
+                  var same_cross = true;
+                  if (fast_ok && (!depth_flat || center_facts.z > 0.75)) {
+                    same_cross_checked = true;
+                    same_cross =
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(-1, 0)), 0).x == curr_id &&
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(1, 0)), 0).x == curr_id &&
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, -1)), 0).x == curr_id &&
                       textureLoad(current_identity, sf_clamp_render_pixel(pixel + vec2i(0, 1)), 0).x == curr_id;
-                    if (!same_cross) {
-                      extra_reactive = 0.15;
+                    if (!depth_flat && !same_cross) {
+                      fast_ok = false;
                     }
+                  }
+                  if (fast_ok && params.has_previous_depth != 0u) {
+                    let prev_view_z = sf_prev_view_depth(textureLoad(previous_depth, id_round, 0));
+                    let z_tol = max(expected_view_z, 0.05) * select(0.025, 0.035, depth_flat);
+                    if (!(prev_view_z < FP16_MAX_SAFE * 0.5) || abs(prev_view_z - expected_view_z) > z_tol) {
+                      fast_ok = false;
+                    }
+                  }
+                  if (fast_ok && center_facts.z > 0.75 && (!same_cross_checked || !same_cross)) {
+                    extra_reactive = 0.15;
                   }
                 }
               } else {
@@ -3199,9 +3235,18 @@ fn main(
         extra_reactive = max(extra_reactive, vm_opt_react * mix(0.72, 0.96, smoothstep(0.70, 0.95, vm_opt_react)));
         let vm_w_dom = clamp(vm.z, 0.0, 1.0);
         if (vm_w_dom > 0.25) {
-          let v_diff_px = length((vm.xy - (uv - id_prev_uv)) * vec2f(params.output_resolution));
-          if (v_diff_px > 0.15) {
-            fast_ok = false;
+          let v_virt_unjit = vm.xy - params.jitter_delta_uv;
+          let v_diff_px = length((v_virt_unjit - unjittered_motion) * vec2f(params.output_resolution));
+          let cand_uv = uv - v_virt_unjit;
+          if (vm_w_dom >= 0.95 && v_diff_px > 0.15) {
+            if (inside_unit_uv(cand_uv)) {
+              unjittered_motion = v_virt_unjit;
+              motion_px = length(unjittered_motion * vec2f(params.output_resolution));
+            } else {
+              fast_ok = false;
+            }
+          } else {
+            extra_reactive = max(extra_reactive, vm_w_dom * smoothstep(0.15, 0.8, v_diff_px));
           }
         }
       }
@@ -3338,9 +3383,7 @@ fn main(
 
         let edge_karis_w = smoothstep(2.5, 9.0, edge_contrast_ratio);
         let k_blend = mix(k, min(k, 1.0), edge_karis_w);
-        let hist_k = knee_tonemap(ycocg_to_rgb(clipped_history), k_blend);
-        let curr_k = knee_tonemap(ycocg_to_rgb(own_ycocg), k_blend);
-        let raw_resolved = knee_untonemap(mix(hist_k, curr_k, alpha), k_blend);
+        let raw_resolved = knee_blend_rgb(ycocg_to_rgb(clipped_history), ycocg_to_rgb(own_ycocg), alpha, k_blend);
         var resolved_rgb = clamp(raw_resolved, vec3f(0.0), vec3f(FP16_MAX_SAFE));
         if (any(raw_resolved < vec3f(0.0))) {
           resolved_rgb = eengine_rec2020_project_rec709_gamut(raw_resolved);
@@ -3352,20 +3395,18 @@ fn main(
     }
   }
 
-  workgroupBarrier();
+  let ext_cnt = workgroupUniformLoad(&wg_taa_ext_count);
+  if (ext_cnt == 0u) {
+    return;
+  }
   if (local_index == 0u) {
-    let cnt = atomicLoad(&wg_taa_ext_count);
-    if (cnt > 0u) {
-      let base = atomicAdd(&ext_jobs[3u], cnt);
-      wg_taa_ext_base = base;
-      let max_px = max(arrayLength(&ext_jobs), 4u) - 4u;
-      let end_cnt = min(base + cnt, max_px);
-      let wgs = (end_cnt + 63u) >> 6u;
-      atomicMax(&ext_jobs[0u], min(wgs, ${TAA_EXT_DISPATCH_X_STRIDE}u));
-      atomicMax(&ext_jobs[1u], (wgs + ${TAA_EXT_DISPATCH_X_STRIDE - 1}u) / ${TAA_EXT_DISPATCH_X_STRIDE}u);
-    } else {
-      wg_taa_ext_base = 0u;
-    }
+    let base = atomicAdd(&ext_jobs[3u], ext_cnt);
+    wg_taa_ext_base = base;
+    let max_px = max(arrayLength(&ext_jobs), 4u) - 4u;
+    let end_cnt = min(base + ext_cnt, max_px);
+    let wgs = (end_cnt + 63u) >> 6u;
+    atomicMax(&ext_jobs[0u], min(wgs, ${TAA_EXT_DISPATCH_X_STRIDE}u));
+    atomicMax(&ext_jobs[1u], (wgs + ${TAA_EXT_DISPATCH_X_STRIDE - 1}u) / ${TAA_EXT_DISPATCH_X_STRIDE}u);
   }
   workgroupBarrier();
   if (my_ext_slot != 0xffffffffu) {

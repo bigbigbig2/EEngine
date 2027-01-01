@@ -179,15 +179,6 @@ fn prepare_select_groups() {
   atomicAdd(&output.control.group_tasks, group_count);
   selection_dispatch(${wGroups}u, group_count, 8u);
 }
-
-@compute @workgroup_size(1)
-fn finish_groups() {
-  let count = atomicLoad(&output.control.count);
-  if (count > selection.batch.z) {
-    atomicAdd(&output.control.traversal_dropped, count - selection.batch.z);
-    atomicStore(&output.control.count, selection.batch.z);
-  }
-}
 `;
 }
 
@@ -1318,6 +1309,11 @@ fn select_groups(
     let total = packed_count & 2047u;
     ${viewGeometryWideCounterAdd("output", "selected_vertices", "packed_count >> 11u")}
     append_base = atomicAdd(&output.control.count, total);
+    if (append_base + total > selection.batch.z) {
+      let dropped = min(total, append_base + total - selection.batch.z);
+      atomicAdd(&output.control.traversal_dropped, dropped);
+      atomicMin(&output.control.count, selection.batch.z);
+    }
     atomicAdd(&output.control.selected_clusters, total);
     if (selection.batch.w != 0u) {
       let rec = countOneBits(atomicLoad(&group_recovered_mask));

@@ -156,13 +156,11 @@ interface PipelinePack {
   readonly ensureDeepFallback: () => Promise<void>;
   readonly prepareSelectGroups: PreparedComputePipeline;
   readonly selectGroups: PreparedComputePipeline;
-  readonly finishGroups: PreparedComputePipeline;
   readonly prepareRoute: PreparedComputePipeline;
   readonly routeAndBin: PreparedComputePipeline;
   readonly prefixAndFinalize: PreparedComputePipeline;
   readonly scatterHw: PreparedComputePipeline;
   readonly hwCull: PreparedComputePipeline;
-  readonly finalizeHwCull: PreparedComputePipeline;
   readonly swClear: PreparedComputePipeline;
   readonly swRaster: PreparedComputePipeline;
   readonly swPrepareVis32?: PreparedComputePipeline;
@@ -582,10 +580,6 @@ function pipelinePack(
     selectGroupsLayout,
     hzbLayout
   ]);
-  const finishGroups = compute("Geometry/finish_groups", selectionPrepareModule, "finish_groups", [
-    selectGroupsLayout,
-    hzbLayout
-  ]);
 
   const prepareRoute = compute("Geometry/prepare_route_dispatch", routeModule, "prepare_route_dispatch", [
     routePrepLayout,
@@ -600,12 +594,6 @@ function pipelinePack(
   );
   const scatterHw = compute("Geometry/scatter_hw_clusters", routeModule, "scatter_hw_clusters", [routeLayout]);
   const hwCull = compute("Geometry/cull_hw_mrt_triangles", hwCullModule, "cull_hw_mrt_triangles", [hwCullLayout]);
-  const finalizeHwCull = compute(
-    "Geometry/finalize_hw_cull_bins",
-    hwCullModule,
-    "finalize_hw_cull_bins",
-    [hwCullLayout]
-  );
 
   const swClear = compute("Geometry/clear_sw_target", swClearModule, "clear_sw_target", [swClearLayout]);
   const swRaster = compute(
@@ -646,13 +634,11 @@ function pipelinePack(
     traverseLevel2.prepare(),
     prepareSelectGroups.prepare(),
     selectGroups.prepare(),
-    finishGroups.prepare(),
     prepareRoute.prepare(),
     routeAndBin.prepare(),
     prefixAndFinalize.prepare(),
     scatterHw.prepare(),
     hwCull.prepare(),
-    finalizeHwCull.prepare(),
     swClear.prepare(),
     swRaster.prepare(),
     ...(swPrepareVis32 ? [swPrepareVis32.prepare()] : []),
@@ -702,13 +688,11 @@ function pipelinePack(
     ensureDeepFallback,
     prepareSelectGroups,
     selectGroups,
-    finishGroups,
     prepareRoute,
     routeAndBin,
     prefixAndFinalize,
     scatterHw,
     hwCull,
-    finalizeHwCull,
     swClear,
     swRaster,
     swPrepareVis32,
@@ -971,6 +955,9 @@ export class ViewGeometryExecution {
   get hasScheme2BMrtRoutes(): boolean {
     return this.#fastMrtRoutes.length > 0;
   }
+  get allowSwThisFrame(): boolean {
+    return this.#allowSwThisFrame;
+  }
   get mrtClassCount(): number {
     return this.#fastMrtRoutes.length;
   }
@@ -1023,6 +1010,7 @@ export class ViewGeometryExecution {
   #swDirtyTiles?: GPUBuffer;
   #swTargetPaddedPixels = 0;
   #swTargetClearGroups = 0;
+  #allowSwThisFrame = false;
   #swNeedsResizeClear = false;
   #swSurviving?: GPUBuffer;
   #swSurvivingCapacity = 0;
@@ -1109,6 +1097,7 @@ export class ViewGeometryExecution {
   readonly #depthIdBundles: readonly GPURenderBundle[] | null;
   readonly #fastMrtRoutes: readonly MrtRoute[];
   readonly #hasExtendedSparseMrtRoutes: boolean;
+  readonly #hasConstExtMrtRoutes: boolean;
   readonly #rasterDirectory: GPUBuffer;
   readonly #closurePreAllocSettings: GPUBuffer;
   readonly #closurePreAllocWords = new Uint32Array(4);
@@ -1196,13 +1185,11 @@ export class ViewGeometryExecution {
     this.#pack.traverseLevel2.requirePrepared();
     this.#pack.prepareSelectGroups.requirePrepared();
     this.#pack.selectGroups.requirePrepared();
-    this.#pack.finishGroups.requirePrepared();
     this.#pack.prepareRoute.requirePrepared();
     this.#pack.routeAndBin.requirePrepared();
     this.#pack.prefixAndFinalize.requirePrepared();
     this.#pack.scatterHw.requirePrepared();
     this.#pack.hwCull.requirePrepared();
-    this.#pack.finalizeHwCull.requirePrepared();
     this.#pack.swClear.requirePrepared();
     this.#pack.swRaster.requirePrepared();
     this.#pack.swPrepareVis32?.requirePrepared();
@@ -1546,6 +1533,7 @@ export class ViewGeometryExecution {
       this.#depthIdBundles = builtRoutes.depthIdBundles;
       this.#fastMrtRoutes = builtRoutes.fastMrtRoutes;
       this.#hasExtendedSparseMrtRoutes = builtRoutes.fastMrtRoutes.some((r) => r.needsClosurePool);
+      this.#hasConstExtMrtRoutes = publication.hasConstExtMrt;
       this.#rasterDirectory = publication.rasterDirectory;
       this.#closurePreAllocSettings = this.allocate(
         "Geometry/2B TileClosurePreAlloc settings",
@@ -2596,7 +2584,7 @@ export class ViewGeometryExecution {
           bin
         });
         const mrtPipeline = this.graphics.render_pipelines.requirePrepared(
-          nativePacketMrtPipelineDescriptor(mrtShader, cullMode)
+          nativePacketMrtPipelineDescriptor(mrtShader, cullMode, publication.hasConstExtMrt)
         );
         const mrtRoute: MrtRoute = {
           pipeline: mrtPipeline,
@@ -2959,10 +2947,15 @@ export class ViewGeometryExecution {
     const excludedFlags = (frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
     const slotCapacity = this.#visibleSlotsCapacity;
     const windPad = shadowMode ? 0 : Math.max(0, frame.windMaxDisplacement ?? 0);
+    const directSmallGroups =
+      instanceGroups.groupCount > 0 &&
+      instanceGroups.groupCount <= 64 &&
+      !(frame.workGate && isShadowView);
     this.#cullWords[0] = instanceGroups.groupCount;
     this.#cullWords[1] = Math.max(this.scene.highWaterCount, instanceGroups.highWater);
     this.#cullWords[2] = maxGroupsPerDim;
-    this.#cullWords[3] = (shadowMode ? 2 : 0) | (impostorActive ? 4 : 0);
+    this.#cullWords[3] =
+      (shadowMode ? 2 : 0) | (impostorActive ? 4 : 0) | (directSmallGroups ? 8 : 0);
     this.#cullWords[4] = requiredFlags;
     this.#cullWords[5] = excludedFlags;
     this.#cullWords[6] = this.#visibleGroupsCapacity;
@@ -3043,7 +3036,10 @@ export class ViewGeometryExecution {
       const packedViewport = (vpW | (vpH << 16)) >>> 0;
       const enable2b =
         this.role === "opaque" && frame.scheme2b?.enable === true && this.hasScheme2BMrtRoutes;
-      const allowSw = this.role === "opaque" && vpW >= 1 && vpH >= 1;
+      const hasDenseNaniteMesh =
+        this.plan.clusterBound >= 16384 && this.#batches.some((batch) => batch.maxDepth >= 4);
+      const allowSw = this.role === "opaque" && vpW >= 1 && vpH >= 1 && hasDenseNaniteMesh;
+      this.#allowSwThisFrame = allowSw;
       if (allowSw) {
         this.ensureSwTarget(command, vpW, vpH);
       }
@@ -3237,7 +3233,9 @@ export class ViewGeometryExecution {
     this.demand.watchAbort(command);
     this.demand.begin(encoder);
 
-    encoder.clearBuffer(this.#visibleGroups, 0, 4);
+    if (!directSmallGroups) {
+      encoder.clearBuffer(this.#visibleGroups, 0, 4);
+    }
     encoder.clearBuffer(this.#visibleSlots, 0, 4);
     if (impostorActive) {
       encoder.clearBuffer(this.#impostorSlots, 0, 4);
@@ -3254,32 +3252,40 @@ export class ViewGeometryExecution {
         label: passLabel
       });
       if (instanceGroups.groupCount > 0) {
-        const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
-        const gate=frame.workGate&&isShadowView?workGatePipelines.get(device):undefined;
-        if(gate?.pipeline.isPrepared&&frame.workGate){
-          const cache=(this.#workGateBindGroups??=new WeakMap());
-          let group=cache.get(frame.workGate);
-          if(!group){group=device.createBindGroup({layout:gate.layout,entries:[
-            {binding:0,resource:{buffer:this.#cullSettings}},
-            {binding:1,resource:{buffer:frame.workGate}},
-            {binding:2,resource:{buffer:this.#cullDispatch}}
-          ]});cache.set(frame.workGate,group);}
-          pass.setPipeline(gate.pipeline.requirePrepared());pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);
-          pass.setPipeline(this.#pack.cullGroups.requirePrepared());pass.setBindGroup(0,this.#cullGroupBindGroup!);
-          pass.dispatchWorkgroupsIndirect(this.#cullDispatch,16);
-        }else{
-          pass.setPipeline(this.#pack.cullGroups.requirePrepared());
-          pass.setBindGroup(0,this.#cullGroupBindGroup!);
-          pass.dispatchWorkgroups(Math.min(groupWorkgroups,maxGroupsPerDim),Math.ceil(groupWorkgroups/maxGroupsPerDim));
+        if (directSmallGroups) {
+          pass.setPipeline(
+            (isShadowView || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
+          );
+          pass.setBindGroup(0, this.#cullInstanceBindGroup!);
+          pass.dispatchWorkgroups(instanceGroups.groupCount);
+        } else {
+          const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
+          const gate=frame.workGate&&isShadowView?workGatePipelines.get(device):undefined;
+          if(gate?.pipeline.isPrepared&&frame.workGate){
+            const cache=(this.#workGateBindGroups??=new WeakMap());
+            let group=cache.get(frame.workGate);
+            if(!group){group=device.createBindGroup({layout:gate.layout,entries:[
+              {binding:0,resource:{buffer:this.#cullSettings}},
+              {binding:1,resource:{buffer:frame.workGate}},
+              {binding:2,resource:{buffer:this.#cullDispatch}}
+            ]});cache.set(frame.workGate,group);}
+            pass.setPipeline(gate.pipeline.requirePrepared());pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);
+            pass.setPipeline(this.#pack.cullGroups.requirePrepared());pass.setBindGroup(0,this.#cullGroupBindGroup!);
+            pass.dispatchWorkgroupsIndirect(this.#cullDispatch,16);
+          }else{
+            pass.setPipeline(this.#pack.cullGroups.requirePrepared());
+            pass.setBindGroup(0,this.#cullGroupBindGroup!);
+            pass.dispatchWorkgroups(Math.min(groupWorkgroups,maxGroupsPerDim),Math.ceil(groupWorkgroups/maxGroupsPerDim));
+          }
+          pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
+          pass.setBindGroup(0, this.#cullPrepareBindGroup!);
+          pass.dispatchWorkgroups(1);
+          pass.setPipeline(
+            (isShadowView || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
+          );
+          pass.setBindGroup(0, this.#cullInstanceBindGroup!);
+          pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
         }
-        pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
-        pass.setBindGroup(0, this.#cullPrepareBindGroup!);
-        pass.dispatchWorkgroups(1);
-        pass.setPipeline(
-          (isShadowView || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
-        );
-        pass.setBindGroup(0, this.#cullInstanceBindGroup!);
-        pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
       }
       if (revStampCount > 0 && revStampBindGroup !== undefined) {
         const revGroups = Math.ceil(revStampCount / 64);
@@ -3496,7 +3502,9 @@ export class ViewGeometryExecution {
             ? cached.bundles
             : undefined;
         if (!bundles) {
-          const colorFormats: GPUTextureFormat[] = ["rgba8unorm", "rgba8unorm", "rg32uint"];
+          const colorFormats: GPUTextureFormat[] = this.#hasConstExtMrtRoutes
+            ? ["rgba8unorm", "rgba8unorm", "rg32uint", "r32uint"]
+            : ["rgba8unorm", "rgba8unorm", "rg32uint"];
           const bundle = device.createRenderBundleEncoder({
             label: "Geometry/Scheme 2B Fast HW MRT bundle",
             colorFormats,
@@ -3593,7 +3601,7 @@ export class ViewGeometryExecution {
 
         // Compute Pass + Render Pass 2: Main-Viewport SW Micro-Tri Compute Raster (free Early-Z vs HW depth) + Fullscreen SW Merge.
         // Skipped on Recovery (allowSw=false in #routeSettingsRecovery) so Recovery pays 0 extra 16 MiB clear + 0 extra fullscreen merge.
-        if (!recovery && this.#swTarget && this.#swClearGroup && this.#swMergeGroup) {
+        if (!recovery && this.#allowSwThisFrame && this.#swTarget && this.#swClearGroup && this.#swMergeGroup) {
           this.encodeSwRasterAndMerge(encoder, visibility, depth, instanceId);
         }
 
@@ -3643,28 +3651,39 @@ export class ViewGeometryExecution {
           // depth ==, 0 overdraw Early-Z; Extended-Sparse writes lock-free POPC Slab 1/2 into SparseTileClosurePool).
           if (this.#fastMrtRoutes.length > 0) {
             const clearRt2Now = rt2NeedsClear;
+            const fastColorAttachments: GPURenderPassColorAttachment[] = [
+              {
+                view: scheme2b.mrt.rt0View,
+                loadOp: !recovery ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
+              },
+              {
+                view: scheme2b.mrt.rt1View,
+                loadOp: !recovery ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
+              },
+              {
+                view: scheme2b.mrt.rt2View,
+                loadOp: clearRt2Now ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
+              }
+            ];
+            if (this.#hasConstExtMrtRoutes) {
+              if (scheme2b.mrt.rt3AuxView === null) {
+                throw new Error("ConstExtFastMrt requires RT3_AUX view on DeferredGbufSet");
+              }
+              fastColorAttachments.push({
+                view: scheme2b.mrt.rt3AuxView,
+                loadOp: "load",
+                storeOp: "store"
+              });
+            }
             const fastPass = beginNativeRenderPass(encoder, 364, {
               label: "Geometry/Scheme 2B Fast HW MRT",
-              colorAttachments: [
-                {
-                  view: scheme2b.mrt.rt0View,
-                  loadOp: !recovery ? "clear" : "load",
-                  storeOp: "store",
-                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
-                },
-                {
-                  view: scheme2b.mrt.rt1View,
-                  loadOp: !recovery ? "clear" : "load",
-                  storeOp: "store",
-                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
-                },
-                {
-                  view: scheme2b.mrt.rt2View,
-                  loadOp: clearRt2Now ? "clear" : "load",
-                  storeOp: "store",
-                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
-                }
-              ],
+              colorAttachments: fastColorAttachments,
               depthStencilAttachment: { view: depth, depthReadOnly: true }
             });
             encodeFastMrtList(fastPass, this.#fastMrtRoutes, scheme2b, visibility);
@@ -3903,8 +3922,6 @@ export class ViewGeometryExecution {
       pass.setBindGroup(1, hzbGroup);
       pass.setPipeline(this.#pack.selectGroups.requirePrepared());
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.selectGroups);
-      pass.setPipeline(this.#pack.finishGroups.requirePrepared());
-      pass.dispatchWorkgroups(1);
       if (fuseRoute) {
         this.encodeRouteIntoPass(pass, recovery);
       }
@@ -4003,8 +4020,6 @@ export class ViewGeometryExecution {
       pass.setPipeline(this.#pack.hwCull.requirePrepared());
       pass.setBindGroup(0, hwCullGroup);
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.hwCull);
-      pass.setPipeline(this.#pack.finalizeHwCull.requirePrepared());
-      pass.dispatchWorkgroups(1);
     }
   }
 

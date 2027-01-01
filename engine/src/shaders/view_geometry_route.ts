@@ -678,7 +678,12 @@ export function viewGeometryHwCullWgsl(
       hwc_acc += c;
     }
     if (hwc_acc != 0u) {
-      hwc_wg_base = atomicAdd(&bin_control[bin_at + 10u], hwc_acc);
+      let base_t = atomicAdd(&bin_control[bin_at + 10u], hwc_acc);
+      hwc_wg_base = base_t;
+      if (base_t < slice_tris) {
+        let written_t = min(hwc_acc, slice_tris - base_t);
+        atomicAdd(&bin_control[bin_at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET}u], written_t * 3u);
+      }
     } else {
       hwc_wg_base = 0u;
     }
@@ -697,7 +702,12 @@ export function viewGeometryHwCullWgsl(
   if (lane == 0u) {
     let wg_cnt = atomicLoad(&hwc_wg_total);
     if (wg_cnt != 0u) {
-      hwc_wg_base = atomicAdd(&bin_control[bin_at + 10u], wg_cnt);
+      let base_t = atomicAdd(&bin_control[bin_at + 10u], wg_cnt);
+      hwc_wg_base = base_t;
+      if (base_t < slice_tris) {
+        let written_t = min(wg_cnt, slice_tris - base_t);
+        atomicAdd(&bin_control[bin_at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET}u], written_t * 3u);
+      }
     } else {
       hwc_wg_base = 0u;
     }
@@ -905,23 +915,6 @@ fn cull_hw_mrt_triangles(
       hw_indices[idx_base + 1u] = hi | tri1.y;
       hw_indices[idx_base + 2u] = hi | tri1.z;
     }
-  }
-}
-
-@compute @workgroup_size(64)
-fn finalize_hw_cull_bins(@builtin(local_invocation_index) lane: u32) {
-  let enable_2b = (settings.viewport.w & 1u) != 0u;
-  if (!enable_2b || settings.scheme2b.w == 0u || atomicLoad(&bin_control[15u]) == 1u) {
-    return;
-  }
-  let vis_bins = settings.scheme2b.x;
-  let total_bins = settings.capacity.y;
-  let valid = atomicLoad(&bin_control[0u]) == 0u;
-  for (var bin = vis_bins + lane; bin < total_bins; bin += 64u) {
-    let at = ${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + bin * ${VIEW_GEOMETRY_BIN_WORDS}u;
-    let slice_tris = atomicLoad(&bin_control[at + 9u]);
-    let emitted = select(0u, min(atomicLoad(&bin_control[at + 10u]), slice_tris), valid);
-    atomicStore(&bin_control[at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET}u], emitted * 3u);
   }
 }
 `;

@@ -51,6 +51,7 @@ export const OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES = 16;
 export const OPAQUE_DEFERRED_RT0_FORMAT = "rgba8unorm" as const;
 export const OPAQUE_DEFERRED_RT1_FORMAT = "rgba8unorm" as const;
 export const OPAQUE_DEFERRED_RT2_FORMAT = "rg32uint" as const;
+export const OPAQUE_DEFERRED_RT3_AUX_FORMAT = "r32uint" as const;
 
 /** Group 0 non-colliding bindings in Compute Pass 1 `native_surface.ts`. */
 export const OPAQUE_DEFERRED_RT0_BINDING = 3;
@@ -385,6 +386,66 @@ struct DeferredPackedFastMrt {
   rt0: vec4f,
   rt1: vec4f,
   rt2: vec2u,
+}
+
+struct DeferredPackedConstExtMrt {
+  rt0: vec4f,
+  rt1: vec4f,
+  rt2: vec2u,
+  rt3_aux: u32,
+}
+
+fn deferred_pack_mrt_const_ext(
+  pixel: vec2u,
+  diffuse: vec3f,
+  specular_f0: vec3f,
+  base_f90: f32,
+  roughness: f32,
+  occlusion: f32,
+  mapped_normal: vec3f,
+  geometry_normal: vec3f,
+  seed_meta: u32,
+  receives_shadow: bool,
+  has_translucency: bool,
+  has_coat: bool,
+  has_emissive: bool,
+  coat_roughness_aa: f32,
+  coat_normal: vec3f,
+  has_aniso: bool,
+  aniso_tangent: vec3f,
+  frame_index: u32,
+  dither_frame: u32
+) -> DeferredPackedConstExtMrt {
+  let diff_enc = deferred_unorm8_dither_vec3(sqrt(clamp(diffuse, vec3f(0.0), vec3f(1.0))), pixel, dither_frame);
+  let f0_enc = deferred_unorm8_dither_vec3(sqrt(clamp(specular_f0, vec3f(0.0), vec3f(1.0))), pixel, dither_frame + 17u);
+  let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
+  let geom_oct8 = deferred_pack_oct8(geometry_normal);
+  let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
+    frame_tag |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u, receives_shadow) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u, has_translucency) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_COAT}u, has_coat) |
+    ((seed_meta & 7u) << 3u) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u, has_emissive) |
+    (geom_oct8 << 8u);
+  let coat_same_n = !has_coat || dot(coat_normal, mapped_normal) > 0.9999;
+  let coat_rough_u8 = select(
+    0u,
+    u32(round(deferred_encode_roughness(coat_roughness_aa) * 255.0)) & 255u,
+    has_coat
+  );
+  let aux_oct = select(
+    select(0u, deferred_pack_oct8(coat_normal), has_coat && !coat_same_n),
+    deferred_pack_oct8(aniso_tangent),
+    has_aniso
+  );
+  let rt3_aux = (aux_oct & 0xffffu) | (coat_rough_u8 << 16u) | (select(0u, 1u, coat_same_n) << 24u);
+  return DeferredPackedConstExtMrt(
+    vec4f(diff_enc, clamp(occlusion, 0.0, 1.0)),
+    vec4f(f0_enc, deferred_encode_base_roughness(roughness, base_f90)),
+    vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags),
+    rt3_aux
+  );
 }
 
 fn deferred_pack_mrt_fast(

@@ -943,7 +943,7 @@ const ENV_FOG_FRAME_GRID_X = 16;
 const ENV_FOG_FRAME_GRID_Y = 16;
 const ENV_FOG_FRAME_BUFFER_BYTES = 32;
 
-const ENV_FOG_FRAME_STRUCT_WGSL = /* wgsl */ `
+export const ENV_FOG_FRAME_STRUCT_WGSL = /* wgsl */ `
 struct EnvFogFrameData {
   // x = 1.0 when analytic fast fog active, y = eff_start, z = base_exp1, w = 1.0 when fast_h1 valid
   flags_and_h1: vec4f,
@@ -2162,7 +2162,7 @@ export class EnvironmentResolvePass {
       this.fogFrameBuffer = this.device.createBuffer({
         label: "Environment/analytic fog frame header",
         size: ENV_FOG_FRAME_BUFFER_BYTES,
-        usage: GPUBufferUsage.STORAGE
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM
       });
       this.accounting?.trackBuffer(
         this.fogFrameBuffer,
@@ -2196,6 +2196,57 @@ export class EnvironmentResolvePass {
       inscatterView: this.fogInscatterView!,
       horizonView: this.fogHorizonView!
     };
+  }
+
+  /**
+   * Runs the 1-workgroup (16x16) analytic height-fog frame precompute so Pass 2B (`OpaqueDeferredLightingPass`)
+   * can apply analytic height fog + aerial perspective inline before writing HDR, allowing
+   * `EnvironmentResolvePass` to skip the full-screen 1080p hardware-blend pass.
+   */
+  encodeFogFramePrecompute(
+    command: GPUCommandContext,
+    inputs: Readonly<{
+      readonly camera: GPUBuffer;
+      readonly environment: GPUBuffer;
+      readonly transmittance: GPUTextureView;
+      readonly skyView: GPUTextureView;
+      readonly fogParams: GPUBuffer;
+      readonly skyIrradiance: GPUTextureView;
+    }>
+  ): {
+    readonly buffer: GPUBuffer;
+    readonly inscatterView: GPUTextureView;
+    readonly horizonView: GPUTextureView;
+  } | null {
+    const fogPrePipe = this.fogFramePrecomputePipeline();
+    if (!fogPrePipe.isPrepared) {
+      void fogPrePipe.prepare().catch(() => undefined);
+      return null;
+    }
+    const fogFrameRes = this.ensureFogFrameResources();
+    const fogPreGpu = fogPrePipe.requirePrepared();
+    const fogPreGroup = this.groups.create(this.device, {
+      label: "Environment/FogFramePrecompute inline",
+      layout: fogPreGpu.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: inputs.camera } },
+        { binding: 1, resource: { buffer: inputs.environment } },
+        { binding: 2, resource: inputs.transmittance },
+        { binding: 3, resource: inputs.skyView },
+        { binding: 4, resource: this.sampler },
+        { binding: 5, resource: { buffer: inputs.fogParams } },
+        { binding: 6, resource: inputs.skyIrradiance },
+        { binding: 7, resource: { buffer: fogFrameRes.buffer } },
+        { binding: 8, resource: fogFrameRes.inscatterView },
+        { binding: 9, resource: fogFrameRes.horizonView }
+      ]
+    });
+    const prePass = beginNativeComputePass(command, 164, { label: "Environment/FogFramePrecompute" });
+    prePass.setPipeline(fogPreGpu);
+    prePass.setBindGroup(0, fogPreGroup);
+    prePass.dispatchWorkgroups(1, 1, 1);
+    prePass.end();
+    return fogFrameRes;
   }
 
   private fogFramePrecomputePipeline(): PreparedComputePipeline {
@@ -2510,7 +2561,7 @@ export class EnvironmentResolvePass {
           settings.timeSeconds ?? 0
         ]);
         const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
-        const skipAerial = !hasFog && data.skipOpaqueAerial?.() === true;
+        const skipAerial = data.skipOpaqueAerial?.() === true;
         let aerialGpu: GPURenderPipeline | null = null;
         let aerialGroup: GPUBindGroup | null = null;
         if (!skipAerial) {
