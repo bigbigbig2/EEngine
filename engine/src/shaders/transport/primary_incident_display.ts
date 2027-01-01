@@ -1,4 +1,4 @@
-/** Compact output-only physical probe product. The raw 272 B estimator bank
+/** Compact output-only physical probe product. The raw 288 B estimator bank
  * remains the independent history owner. The previous bank is reused as
  * this 112 B product only after all current history reads have finished. */
 export const PRIMARY_INCIDENT_DISPLAY_BYTES=112;

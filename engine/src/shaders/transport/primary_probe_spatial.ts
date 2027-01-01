@@ -16,7 +16,7 @@ import { PRIMARY_PROBE_RECORD_WGSL,PRIMARY_PROBE_MAP_WGSL } from "./primary_inci
  *
  * Uniform 32 B: width, height, actual probe capacity, sequence/history; camera xyz and current frame bits.
  * Bindings: b0 params; b1 current 48 B probes; b2 current adaptive subcells
- * (base*4+sub, index+1); b3 current header; b4 unfiltered 272 B field+four samples;
+ * (base*4+sub, index+1); b3 current header; b4 unfiltered 288 B field+four samples+representative E;
  * b5 distinct filtered output 112 B record+one actual sample. Dispatch indirect actual
  * header[7] extent, ceil(extent/64) workgroups. Output may reuse the
  * previous field bank only *after* every current history read finishes.
@@ -104,10 +104,17 @@ fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->Primar
  var diffuse=vec3f(0.0);var specular=vec3f(0.0);
  var normalBits=0u;
  let valid=ps_probe_valid(r)&&world_field_available(f.field);
+ let fromWorld=valid&&f.field.coeff[8].w<0.0;
  if ps_probe_valid(r){normalBits=deferred_pack_oct8(r.geometric.xyz);}
  let ng=deferred_unpack_oct8(normalBits);
  if valid{
-  diffuse=world_field_irradiance_signed(f.field,ng);
+  // World probes already integrate the positive directional atlas at this
+  // representative oct8 normal. Do not add a second SH diffuse estimate.
+  // The independent local estimator still uses its signed SH control.
+  if fromWorld{
+   diffuse=f.irradiance.rgb;
+   if !(f.irradiance.w>=1.0&&iht_finite(diffuse)){status=2.0;}
+  }else{diffuse=world_field_irradiance_signed(f.field,ng);}
   if !iht_finite(diffuse){diffuse=vec3f(0.0);}
   if p.dims.x!=0u&&p.dims.y!=0u&&r.identity.z<p.dims.x*p.dims.y{
    let pixel=vec2u(r.identity.z%p.dims.x,r.identity.z/p.dims.x);
@@ -162,9 +169,13 @@ fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->Primar
     if !iht_finite(ks){ks=vec3f(0.0);allSamplesKnown=false;}
    }
    let mass=weight/totalMass;
-   let dl=s.weightedLi.xyz*(kd-world_irradiance_kernel_projected(ng,wi))*mass;
+   // Keep the actual cosine of the selected draw for pixel-normal correction.
+   // Only the independent local field needs the SH diffuse control residual.
+   if !fromWorld{
+    let dl=s.weightedLi.xyz*(kd-world_irradiance_kernel_projected(ng,wi))*mass;
+    if iht_finite(dl){diffuse+=dl;}else{allSamplesKnown=false;}
+   }
    let sl=s.weightedLi.xyz*(ks-iht_kernel_projected(projection,wi))*mass;
-   if iht_finite(dl){diffuse+=dl;}else{allSamplesKnown=false;}
    if iht_finite(sl){specular+=sl;}else{allSamplesKnown=false;}
    if selectThis{selected=IncidentAngularSample(s.directionState,vec4f(s.weightedLi.xyz,1.0));selectedSpec=ks;selectedDiffuse=kd;}
   }
