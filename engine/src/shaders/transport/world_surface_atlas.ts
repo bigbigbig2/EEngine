@@ -28,6 +28,16 @@ struct WorldSurfaceRecord {
 }
 struct WorldSurfaceLookup {index:u32,status:u32}
 fn ws_finite(v:vec3f)->bool{return all(abs(v)<=vec3f(3.402823466e38));}
+// Only overlapping measured support of the identical physical primitive and
+// side can share the low-frequency angular representative. Native closure,
+// direct lighting and exact geometry remain owned by each original record.
+fn ws_incident_compatible(a:WorldSurfaceRecord,b:WorldSurfaceRecord)->bool{
+ if a.geometric.w!=1.0||b.geometric.w!=1.0||any(a.identity.xyz!=b.identity.xyz)||
+    !ws_finite(a.positionSupport.xyz)||!ws_finite(b.positionSupport.xyz)||
+    !ws_finite(a.geometric.xyz)||!ws_finite(b.geometric.xyz)||dot(a.geometric.xyz,b.geometric.xyz)<0.99999{return false;}
+ let r=min(a.positionSupport.w,b.positionSupport.w);if !(r>0.0&&r<3.402823466e38){return false;}
+ let d=a.positionSupport.xyz-b.positionSupport.xyz;return dot(d,d)<=r*r;
+}
 fn ws_card_offset(card:u32)->u32{return ${WORLD_SURFACE_HEADER_WORDS}u+card*${WORLD_SURFACE_CARD_WORDS}u;}
 fn ws_axis(card:u32)->u32{return (card%6u)>>1u;}
 fn ws_u(axis:u32)->u32{return (axis+1u)%3u;}
@@ -43,6 +53,19 @@ export function worldSurfaceLookupWgsl(group:number,firstBinding:number):string{
 ${WORLD_SURFACE_RECORD_WGSL}
 @group(${group}) @binding(${firstBinding}) var<storage,read> world_surfaces:array<WorldSurfaceRecord>;
 @group(${group}) @binding(${firstBinding+1}) var<storage,read> world_surface_index:array<u32>;
+fn ws_incident_capacity()->u32{if arrayLength(&world_surface_index)<12u{return 0u;}return world_surface_index[0];}
+fn ws_incident_anchor(index:u32)->u32{
+ let cap=ws_incident_capacity();if cap==0u||index>=cap||index>=arrayLength(&world_surfaces){return index;}
+ let count=min(min(world_surface_index[2],cap),arrayLength(&world_surfaces));if index>=count{return index;}
+ let base=world_surface_index[6]+cap*${WORLD_SURFACE_TRIANGLE_WORDS}u;
+ if base>=arrayLength(&world_surface_index)||cap>arrayLength(&world_surface_index)-base{return index;}
+ let encoded=world_surface_index[base+index];if encoded==0u||encoded>count{return index;}
+ let anchor=encoded-1u;if anchor==index{return index;}
+ // The target has to be a physically current self-anchor, never a second
+ // indirection. Recheck actual current geometry after rigid motion.
+ if world_surface_index[base+anchor]!=encoded||!ws_incident_compatible(world_surfaces[index],world_surfaces[anchor]){return index;}
+ return anchor;
+}
 fn ws_read3(at:u32)->vec3f{return bitcast<vec3f>(vec3u(world_surface_index[at],world_surface_index[at+1u],world_surface_index[at+2u]));}
 fn ws_linear(at:u32)->mat3x3f{return mat3x3f(ws_read3(at),ws_read3(at+4u),ws_read3(at+8u));}
 struct WsCoordinates {inverse:mat3x3f,local:vec3f,ray:vec3f}
@@ -541,6 +564,58 @@ struct WorldSurfaceFact {hit:GiSceneHitFact,texel:vec4u}
 @group(0) @binding(10) var<storage,read_write> compatibility:array<GiSceneMaterial>;
 @group(0) @binding(11) var<storage,read_write> localMat:array<GiSecondaryMaterial>;
 @group(0) @binding(12) var<storage,read> eligibility:array<u32>;
+// Construct only after all actual card geometry and active counts are
+// published. Each lane writes its own mapping, never reads another mapping.
+// Same primitive alone is insufficient: the physical footprint must overlap.
+fn ws_canonical_read3(at:u32)->vec3f{return bitcast<vec3f>(vec3u(atlas[at],atlas[at+1u],atlas[at+2u]));}
+fn ws_canonical_linear(at:u32)->mat3x3f{return mat3x3f(ws_canonical_read3(at),ws_canonical_read3(at+4u),ws_canonical_read3(at+8u));}
+@compute @workgroup_size(64)fn canonical_incident(@builtin(global_invocation_id) id:vec3u){
+ let cap=atlas[0];let count=min(min(atlas[2],cap),arrayLength(&surfaces));let index=id.x;
+ if index>=count||index>=arrayLength(&facts){return;}
+ let base=atlas[6]+cap*${WORLD_SURFACE_TRIANGLE_WORDS}u;
+ if base>=arrayLength(&atlas)||cap>arrayLength(&atlas)-base{return;}
+ atlas[base+index]=index+1u;
+ let r=surfaces[index];let ordinal=r.identity.x;if r.geometric.w!=1.0||ordinal>=atlas[4]||!ws_incident_compatible(r,r){return;}
+ let f=facts[index];let cluster=f.hit.geometry.w;
+ let range=atlas[8]+ordinal*4u;if range+3u>=arrayLength(&atlas){return;}
+ let first=atlas[range];let end=first+atlas[range+1u];
+ if first>=end||end>atlas[11]{return;}
+ var lo=first;var hi=end;let clusters=atlas[9];
+ while lo<hi{let mid=lo+(hi-lo)/2u;if clusters+mid>=arrayLength(&atlas){return;}if atlas[clusters+mid]<cluster{lo=mid+1u;}else{hi=mid;}}
+ if lo>=end||clusters+lo>=arrayLength(&atlas)||atlas[clusters+lo]!=cluster{return;}
+ let task=lo;let transform=atlas[7]+ordinal*${WORLD_SURFACE_TRANSFORM_WORDS}u;
+ if transform+23u>=arrayLength(&atlas){return;}
+ // The actual world-oriented Ng transformed by A^T has the card-face
+ // sign used during capture, also for mirrored object transforms.
+ let localNormal=transpose(ws_canonical_linear(transform))*r.geometric.xyz;
+ if !ws_finite(localNormal)||!(dot(localNormal,localNormal)>0.0){return;}
+ let a=abs(localNormal);var axis=0u;if a.y>a.x{axis=1u;}if a.z>a[axis]{axis=2u;}
+ let face=2u*axis+u32(localNormal[axis]<0.0);let card=task*6u+face;let at=ws_card_offset(card);
+ if at+11u>=arrayLength(&atlas)||atlas[at+3u]!=1u{return;}
+ let dims=vec2u(atlas[at+1u],atlas[at+2u]);if any(dims==vec2u(0u)){return;}
+ let texelBase=atlas[at];let texelCount=dims.x*dims.y;
+ if texelBase>=cap||texelCount>cap-texelBase{return;}
+ // A record already on its canonical face is an independent source.
+ if f.texel.x>=texelBase&&f.texel.x<texelBase+texelCount{return;}
+ let invAt=transform+12u;let inv=ws_canonical_linear(invAt);
+ let translation=bitcast<vec3f>(vec3u(atlas[invAt+3u],atlas[invAt+7u],atlas[invAt+11u]));
+ let local=inv*r.positionSupport.xyz+translation;let low=ws_canonical_read3(at+4u);let high=ws_canonical_read3(at+8u);
+ let u=ws_u(axis);let v=ws_v(axis);let span=vec2f(high[u]-low[u],high[v]-low[v]);if any(span<=vec2f(0.0))||!ws_finite(local){return;}
+ let uv=vec2f(local[u]-low[u],local[v]-low[v])/span;
+ if any(uv<vec2f(-0.00001))||any(uv>vec2f(1.00001)){return;}
+ let cell=vec2i(clamp(floor(uv*vec2f(dims)),vec2f(0.0),vec2f(dims)-1.0));
+ let mapBase=atlas[5]+cap;var best=index;var bestDistance=3.402823466e38;
+ for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
+  let q=cell+vec2i(x,y);if any(q<vec2i(0))||any(q>=vec2i(dims)){continue;}
+  let texel=texelBase+u32(q.y)*dims.x+u32(q.x);if mapBase+texel>=arrayLength(&atlas){continue;}
+  let encoded=atlas[mapBase+texel];if encoded==0u||encoded>count{continue;}
+  let candidate=encoded-1u;let other=surfaces[candidate];
+  if candidate>=arrayLength(&facts)||facts[candidate].texel.x!=texel||facts[candidate].hit.geometry.w!=cluster||!ws_incident_compatible(r,other){continue;}
+  let delta=other.positionSupport.xyz-r.positionSupport.xyz;let distance2=dot(delta,delta);
+  if distance2<bestDistance||(distance2==bestDistance&&candidate<best){best=candidate;bestDistance=distance2;}
+ }}
+ atlas[base+index]=best+1u;
+}
 @compute @workgroup_size(64)fn compact(@builtin(global_invocation_id) id:vec3u){
  let n=min(atlas[2],atlas[0]);if id.x>=n{return;}
  let r=surfaces[id.x];

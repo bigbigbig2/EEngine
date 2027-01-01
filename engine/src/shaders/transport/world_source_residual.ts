@@ -98,8 +98,11 @@ fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
  if h.identity.x!=1u||li[i].w!=1.0||m.energy.w!=1.0||bitcast<u32>(m.glossy.w)!=0u{return;}
  let d=r.directionFar.xyz;let wo=-d;let point=r.originNear.xyz+d*h.surface.x;
  let src=worldSurfaceExactLookup(h.identity.y,point,d,select(-h.attributes.geometric.xyz,h.attributes.geometric.xyz,dot(h.attributes.geometric.xyz,-d)>0.0),h.geometry.w);if src.status!=1u||src.index>=arrayLength(&field){return;}
- if src.index<arrayLength(&lastUse){atomicMax(&lastUse[src.index],p.x);}
- let f=field[src.index];if !world_field_available(f){return;}
+ let sourceCapacity=ws_incident_capacity();let anchor=ws_incident_anchor(src.index);
+ if src.index<sourceCapacity&&arrayLength(&lastUse)>=2u*sourceCapacity{
+  atomicMax(&lastUse[src.index],p.x);atomicMax(&lastUse[sourceCapacity+anchor],p.x);
+ }
+ let f=field[anchor];if !world_field_available(f){return;}
  let n=m.normal.xyz;let nv=max(dot(n,wo),0.0);let spec=environment_dfg_multi_scatter_f90(sample_environment_dfg(dfg,dfgSampler,nv,m.normal.w),m.specular.xyz,m.specular.w);
  let diff=world_field_irradiance(f,n)*m.diffuse.xyz*RECIPROCAL_PI*environment_eon_diffuse_ratio(m.diffuse.xyz,nv,m.diffuse.w)*environment_ibl_diffuse_energy(spec);
  let ng=select(-h.attributes.geometric.xyz,h.attributes.geometric.xyz,dot(h.attributes.geometric.xyz,-d)>0.0);let reflected=incident_hemisphere_transfer(f,ep_material(m,0u),SurfaceGeometry(n,ng,point,wo),transfer,dfgSampler);let glossy=max(reflected.radiance,vec3f(0.0));

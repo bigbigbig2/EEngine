@@ -19,7 +19,7 @@ import {
 
 type Programs=Readonly<{
  init:GPUComputePipeline;cards:GPUComputePipeline;mark:GPUComputePipeline;cardLayout:GPUComputePipeline;depth:GPUComputePipeline;winner:GPUComputePipeline;capture:GPUComputePipeline;
- compact:GPUComputePipeline;activeArgs:GPUComputePipeline;prepare:GPUComputePipeline;gather:GPUComputePipeline;publish:GPUComputePipeline;moveCards:GPUComputePipeline;moveTransforms:GPUComputePipeline;
+ compact:GPUComputePipeline;activeArgs:GPUComputePipeline;canonicalIncident:GPUComputePipeline;prepare:GPUComputePipeline;gather:GPUComputePipeline;publish:GPUComputePipeline;moveCards:GPUComputePipeline;moveTransforms:GPUComputePipeline;
 }>;
 const programCache=new WeakMap<GPUDevice,Map<number,Promise<Programs>>>();
 function programsFor(device:GPUDevice,banks:number):Promise<Programs>{
@@ -33,8 +33,8 @@ function programsFor(device:GPUDevice,banks:number):Promise<Programs>{
   label:"SourceSurface/"+entryPoint,layout:"auto",compute:{module,entryPoint}
  }),"SourceSurface/"+entryPoint,PipelineCompilationPriority.Material);
  p=Promise.all([compile(geometry,"init"),compile(geometry,"cards"),compile(geometry,"mark"),compile(geometry,"allocate_cards"),compile(geometry,"depth"),compile(geometry,"winner"),compile(geometry,"capture"),
-  compile(material,"compact"),compile(material,"active_args"),compile(material,"prepare"),compile(material,"gather"),compile(material,"publish"),compile(motion,"move_cards"),compile(motion,"move_transforms")]).then(([init,cards,mark,cardLayout,depth,winner,capture,compact,activeArgs,prepare,gather,publish,moveCards,moveTransforms])=>
-   Object.freeze({init:init!,cards:cards!,mark:mark!,cardLayout:cardLayout!,depth:depth!,winner:winner!,capture:capture!,compact:compact!,activeArgs:activeArgs!,prepare:prepare!,gather:gather!,publish:publish!,moveCards:moveCards!,moveTransforms:moveTransforms!}));
+  compile(material,"compact"),compile(material,"active_args"),compile(material,"canonical_incident"),compile(material,"prepare"),compile(material,"gather"),compile(material,"publish"),compile(motion,"move_cards"),compile(motion,"move_transforms")]).then(([init,cards,mark,cardLayout,depth,winner,capture,compact,activeArgs,canonicalIncident,prepare,gather,publish,moveCards,moveTransforms])=>
+   Object.freeze({init:init!,cards:cards!,mark:mark!,cardLayout:cardLayout!,depth:depth!,winner:winner!,capture:capture!,compact:compact!,activeArgs:activeArgs!,canonicalIncident:canonicalIncident!,prepare:prepare!,gather:gather!,publish:publish!,moveCards:moveCards!,moveTransforms:moveTransforms!}));
  cache.set(banks,p);void p.catch(()=>cache!.delete(banks));return p;
 }
 
@@ -110,9 +110,9 @@ function sourcePlan(snapshot:WorldSceneQuerySnapshot):SourcePlan{
 
 function align4(n:number){return Math.max(16,Math.ceil(n/4)*4);}
 const bankBytes= WORLD_SURFACE_RECORD_BYTES+GI_SECONDARY_MATERIAL_BYTES+WORLD_SURFACE_FACT_BYTES+
- WORLD_SURFACE_TRIANGLE_WORDS*4+8+8+4;
+ WORLD_SURFACE_TRIANGLE_WORDS*4+8+8+4+4;
 function allocationBytes(cap:number,span:number,ordinals:number,tasks:number,extended:boolean):number{
- const atlas=(WORLD_SURFACE_HEADER_WORDS+tasks*(6*WORLD_SURFACE_CARD_WORDS+1+16)+ordinals*(WORLD_SURFACE_TRANSFORM_WORDS+4)+cap*(2+WORLD_SURFACE_TRIANGLE_WORDS))*4;
+ const atlas=(WORLD_SURFACE_HEADER_WORDS+tasks*(6*WORLD_SURFACE_CARD_WORDS+1+16)+ordinals*(WORLD_SURFACE_TRANSFORM_WORDS+4)+cap*(3+WORLD_SURFACE_TRIANGLE_WORDS))*4;
  return align4(atlas)+align4(cap*WORLD_SURFACE_RECORD_BYTES)+align4(cap*GI_SECONDARY_MATERIAL_BYTES)+align4(cap*WORLD_SURFACE_FACT_BYTES)+
  align4(cap*8)+align4((cap+4)*4)+align4(tasks*16)+align4(Math.max(ordinals,tasks)*4)+
  align4(Math.ceil(cap/span)*WORLD_SURFACE_DISPATCH_BYTES)+
@@ -135,7 +135,7 @@ class SourceAllocation extends GiGpuOwner {
   this.clusterBase=this.ordinalBase+ordinalCount*4;
   this.bvhBase=this.clusterBase+taskCapacity;
   this.mapBase=this.bvhBase+taskCapacity*16;this.triBase=this.mapBase+2*capacity;
-  this.hash=this.allocate("actual card index and retained triangle support",4*(this.triBase+capacity*WORLD_SURFACE_TRIANGLE_WORDS),S);
+  this.hash=this.allocate("actual card index, retained triangle support and incident anchors",4*(this.triBase+capacity*(WORLD_SURFACE_TRIANGLE_WORDS+1)),S);
   this.surfaces=this.allocate("actual source records",capacity*WORLD_SURFACE_RECORD_BYTES,S);
   this.materials=this.allocate("actual Native source closures",capacity*GI_SECONDARY_MATERIAL_BYTES,S);
   this.facts=this.allocate("actual source identity and footprint facts",capacity*WORLD_SURFACE_FACT_BYTES,S);
@@ -242,13 +242,13 @@ export class WorldSurfaceAtlas {
    const limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
    const meta=(WORLD_SURFACE_HEADER_WORDS+taskCount*(6*WORLD_SURFACE_CARD_WORDS+1+16)+plan.ordinalCount*(WORLD_SURFACE_TRANSFORM_WORDS+4))*4;
    const budget=Math.min(this.governor?.transportAvailableBytes??64*1024*1024,64*1024*1024);
-   let cap=Math.max(1,Math.min(131072,Math.floor((limit-meta)/(4*(2+WORLD_SURFACE_TRIANGLE_WORDS))),Math.floor(limit/GI_SECONDARY_MATERIAL_BYTES),
+   let cap=Math.max(1,Math.min(131072,Math.floor((limit-meta)/(4*(3+WORLD_SURFACE_TRIANGLE_WORDS))),Math.floor(limit/GI_SECONDARY_MATERIAL_BYTES),
      Math.floor(limit/WORLD_SURFACE_FACT_BYTES),Math.floor((budget-meta-taskCount*16-Math.max(taskCount,plan.ordinalCount)*4)/bankBytes)));
    if(taskCount===0)cap=1;
    let span=Math.max(1,Math.min(cap,m.materials.secondaryDirectSpanCapacity,32768,Math.floor(limit/GI_SCENE_HIT_BYTES)));
    while(cap>1&&allocationBytes(cap,span,plan.ordinalCount,taskCount,extended)>budget){cap=Math.max(1,Math.floor(cap*0.8));span=Math.min(span,cap);}
    const bytes=allocationBytes(cap,span,plan.ordinalCount,taskCount,extended);
-   if(bytes>budget||meta+cap*(2+WORLD_SURFACE_TRIANGLE_WORDS)*4>limit||taskCount*16>limit||plan.ordinalCount*4>limit||
+   if(bytes>budget||meta+cap*(3+WORLD_SURFACE_TRIANGLE_WORDS)*4>limit||taskCount*16>limit||plan.ordinalCount*4>limit||
       m.materials.secondaryDirectSpanCapacity<1)return false;
    const make=async()=>new SourceAllocation(this.device,this.accounting,cap,span,plan.ordinalCount,taskCount,extended,banks);
    const job=this.governor?this.governor.createTransportOwner(bytes,make):make();
@@ -305,6 +305,7 @@ export class WorldSurfaceAtlas {
    dispatch("actual primitive tie competition",p.winner,group,gx,gy);
    dispatch("publish true world triangle samples",p.capture,group,gx,gy);
    dispatch("actual active world source count",p.activeArgs,[b(0,a.hash),b(5,a.dispatchArgs)],1);
+   indirect("canonical overlapping actual incident anchors",p.canonicalIncident,[b(0,a.hash),b(1,a.surfaces),b(2,a.facts)],0,a.dispatchArgs);
   }else if(plan.motion.length>0){
    const movedTasks:number[]=[];
    for(const ordinal of plan.motion){const begin=plan.plan.ordinalRanges[ordinal*4]!,n=plan.plan.ordinalRanges[ordinal*4+1]!;for(let j=0;j<n;j++)movedTasks.push(begin+j);}

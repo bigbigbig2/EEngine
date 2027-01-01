@@ -35,7 +35,9 @@ fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
 fn pg_finite(v:vec3f)->bool{return all(abs(v)<vec3f(3.402823466e38));}
 fn pg_compatible(cur:Probe,old:Probe)->f32{
- if old.identity.w==0u||old.identity.w!=cur.identity.w||(old.identity.y&0x7fffffffu)!=(cur.identity.y&0x7fffffffu)||dot(old.geometric.xyz,cur.geometric.xyz)<0.98{return -1.0;}
+ if old.identity.w==0u||old.identity.w!=cur.identity.w||old.identity.x!=cur.identity.x||dot(old.geometric.xyz,cur.geometric.xyz)<0.98{return -1.0;}
+ let same=(old.identity.y&0x7fffffffu)==(cur.identity.y&0x7fffffffu);
+ if !same&&p.history.y!=0u{return -1.0;}
  let delta=old.positionRadius.xyz-cur.positionRadius.xyz;
  if !pg_finite(delta){return -1.0;}
  let scale=max(1e-5,max(cur.geometric.w,old.geometric.w));
@@ -43,7 +45,18 @@ fn pg_compatible(cur:Probe,old:Probe)->f32{
  // moving camera alone cannot reuse another occluder or hidden layer.
  if abs(dot(delta,cur.geometric.xyz))>scale*0.5{return -1.0;}
  let r=max(scale,min(cur.positionRadius.w,old.positionRadius.w));
- let d2=dot(delta,delta);if d2>r*r{return -1.0;}return d2;
+ let d2=dot(delta,delta);if d2>r*r{return -1.0;}
+ if !same {
+  // Static, adjacent co-oriented triangles may cross a raster primitive
+  // boundary under jitter; only an actual one-pixel world chord with
+  // matching tangent support is allowed, never a different hidden layer.
+  if d2>scale*scale||d2>cur.positionRadius.w*cur.positionRadius.w||d2>old.positionRadius.w*old.positionRadius.w{return -1.0;}
+  let span=sqrt(d2);let nd=dot(cur.geometric.xyz,old.geometric.xyz);
+  let numerical=max(1e-5,2e-6*max(length(cur.positionRadius.xyz),length(old.positionRadius.xyz)));
+  let width=numerical+(0.015+0.5*sqrt(max(0.0,1.0-nd*nd)))*span;
+  if max(abs(dot(delta,cur.geometric.xyz)),abs(dot(delta,old.geometric.xyz)))>width{return -1.0;}
+ }
+ return d2;
 }
 struct PgChoice {index:u32,distanceSq:f32,hasSample:bool}
 fn pg_previous_tile(cur:Probe,t:vec2i,grid:vec2u,best:ptr<function,PgChoice>)->bool{
@@ -98,6 +111,7 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
  if previous!=0xffffffffu{
   local=previousField[previous];
   let old=previousProbes[previous];
+  if (old.identity.y&0x7fffffffu)!=(r.identity.y&0x7fffffffu){local.field.coeff[1].w=2.0;}
   let displacement=r.positionRadius.xyz-old.positionRadius.xyz;
   let footprint=max(1e-5,max(r.geometric.w,old.geometric.w));
   if dot(displacement,displacement)>footprint*footprint {
@@ -113,7 +127,7 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
   // Lighting/moving geometry still invalidates physical completion; old
   // actual sampled information remains temporally provisional, never a new
   // draw or a world substitute. The same estimator receives fresh draws.
-  if p.history.y!=0u{local.field.coeff[1].w=2.0;local.field.coeff[7].w=1.0;}
+  if p.history.y!=0u{local.field.coeff[1].w=2.0;local.field.coeff[2].w=0.0;local.field.coeff[7].w=1.0;}
  }
  // A raw-bank 24-bit stable seed, exactly representable in f32.
  // Reprojected anchors inherit it; frame number never rerandomizes R2.

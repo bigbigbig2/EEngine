@@ -65,7 +65,7 @@ struct PrimaryProbeTap{
 fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0,false);}
 // Scalar component loads only: no aggregate WorldIncidentField load or SH
 // arithmetic in the geometric support test; display taps are preintegrated.
-fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
+fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32,spacing:f32)->PrimaryProbeTap{
  if index==0u||index>0x3ffffu||index-1u>=pp_count(){return pp_reconstruct_empty();}
  let i=index-1u;
  let key=primary_probe_coeff(i,7u).w;
@@ -86,7 +86,7 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)-
  // limited to the observed probe radius: a tiny sliver cannot suddenly
  // gain a full adjacent tile's spatial support. A broad planar receiver
  // can, however, interpolate across a tile boundary and tile centre.
- let interpolationFootprint=min(radius,5.65685424949*footprint);
+ let interpolationFootprint=min(radius,0.70710678118*spacing*footprint);
  let coverage=radius+interpolationFootprint+0.5*footprint;
  if !(span<coverage){return pp_reconstruct_empty();}
  let height=max(abs(dot(delta,ng)),abs(dot(delta,pn)));
@@ -109,24 +109,30 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)-
  let count=primary_probe_coeff(i,0u).w;
  return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
 }
-fn pp_reconstruct_tile(tile:vec2u,pixel:vec2u,grid:vec2u,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
- ${shared?"":"let entries=textureLoad(current_incident_representative,vec2i(tile),0);"}
- let fine=${shared?"pp_index(tile,1u)":"primary_probe_map_index(entries,1u)"};
- let coarse=${shared?"pp_index(tile,0u)":"primary_probe_map_index(entries,0u)"};
- let f=pp_reconstruct_tap(fine,worldPos,ng,footprint,slot);
- if f.available{return f;}
- let c=pp_reconstruct_tap(coarse,worldPos,ng,footprint,slot);
- if c.available{return c;}
- let rel=clamp(vec2i(pixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
- let sub=u32(rel.x/4+2*(rel.y/4));
- let preferred=pp_reconstruct_tap(${shared?"pp_index(tile,sub+2u)":"primary_probe_map_index(entries,sub+2u)"},worldPos,ng,footprint,slot);
- if preferred.available{return preferred;}
- var best=f;if c.support>best.support{best=c;}
- if preferred.support>best.support{best=preferred;}
+fn pp_reconstruct_index(tile:vec2u,j:u32)->u32{
+ ${shared?"return pp_index(tile,j);":"return primary_probe_map_index(textureLoad(current_incident_representative,vec2i(tile),0),j);"}
+}
+fn pp_slot_tap(tile:vec2u,j:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
+ let spacing=f32(16u>>min(j,2u));
+ return pp_reconstruct_tap(pp_reconstruct_index(tile,j),worldPos,ng,footprint,slot,spacing);
+}
+fn pp_reconstruct_tile(tile:vec2u,preferredChild:u32,level:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
+ // Use the requested actual lattice first. Cross-level fallback is only
+ // admissible after the same real geometry qualification, never because
+ // its angular estimate happens to be brighter or already accumulated.
+ let coarse=pp_slot_tap(tile,0u,worldPos,ng,footprint,slot);
+ if level==0u&&coarse.support>0.0{return coarse;}
+ let fine=pp_slot_tap(tile,1u,worldPos,ng,footprint,slot);
+ if level<=1u&&fine.support>0.0{return fine;}
+ let preferred=pp_slot_tap(tile,preferredChild+2u,worldPos,ng,footprint,slot);
+ if preferred.support>0.0{return preferred;}
+ if level==2u&&fine.support>0.0{return fine;}
+ if coarse.support>0.0{return coarse;}
+ var best=pp_reconstruct_empty();
  for(var j=0u;j<4u;j++){
-  if j==sub{continue;}
-  let tap=pp_reconstruct_tap(${shared?"pp_index(tile,j+2u)":"primary_probe_map_index(entries,j+2u)"},worldPos,ng,footprint,slot);
-  if (tap.available&&!best.available)||(tap.available==best.available&&tap.support>best.support){best=tap;}
+  if j==preferredChild{continue;}
+  let tap=pp_slot_tap(tile,j+2u,worldPos,ng,footprint,slot);
+  if tap.support>best.support{best=tap;}
  }
  return best;
 }
@@ -140,13 +146,22 @@ fn primary_probe_reconstruct(pixel:vec2u,dims:vec2u,worldPos:vec3f,geometricNg:v
   !(abs(dot(geometricNg,geometricNg)-1.0)<0.002){return vec4u(0u);}
  let grid=(dims+7u)/8u;
  if any(textureDimensions(current_incident_representative)!=grid){return vec4u(0u);}
- // Pixel centres mapped to the actual 8x8 tile-centre lattice.
- // Clamping lattice coordinates before floor makes image edges a
- // single genuine tap rather than duplicated samples.
- let x=clamp((vec2f(pixel)+0.5)/8.0-0.5,vec2f(0.0),vec2f(grid-1u));
- let lo=vec2u(floor(x));let hi=min(lo+1u,grid-1u);
+ // Placement's actual hierarchy is 16x16 macro, 8x8 fine, 4x4 child.
+ // Determine level by CURRENT true geometry support, not angular history
+ // availability; a newly revealed compatible probe must retain its debt.
+ let localTile=pixel/8u;
+ let localCoarse=pp_reconstruct_tap(pp_reconstruct_index(localTile,0u),worldPos,geometricNg,pixelFootprint,rawSlotPlusOne,0.0);
+ var level=0u;
+ if !(localCoarse.support>0.0){
+  let localFine=pp_reconstruct_tap(pp_reconstruct_index(localTile,1u),worldPos,geometricNg,pixelFootprint,rawSlotPlusOne,0.0);
+  level=select(2u,1u,localFine.support>0.0);
+ }
+ let spacing=16u>>level;
+ let lattice=(dims+spacing-1u)/spacing;
+ let x=clamp((vec2f(pixel)+0.5)/f32(spacing)-0.5,vec2f(0.0),vec2f(lattice-1u));
+ let lo=vec2u(floor(x));let hi=min(lo+1u,lattice-1u);
  let f=fract(x);
- let tiles=array<vec2u,4>(lo,vec2u(hi.x,lo.y),vec2u(lo.x,hi.y),hi);
+ let cells=array<vec2u,4>(lo,vec2u(hi.x,lo.y),vec2u(lo.x,hi.y),hi);
  let bilinear=vec4f((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y);
  var indices=vec4u(0u);
  var weights=vec4f(0.0);
@@ -154,7 +169,25 @@ fn primary_probe_reconstruct(pixel:vec2u,dims:vec2u,worldPos:vec3f,geometricNg:v
  var largest=0u;
  for(var j=0u;j<4u;j++){
   if !(bilinear[j]>0.0){continue;}
-  let tap=pp_reconstruct_tile(tiles[j],pixel,grid,worldPos,geometricNg,pixelFootprint,rawSlotPlusOne);
+  let cell=cells[j];
+  var tile=cell;var child:u32;
+  if level==0u{
+   // Every macro neighbour's nearest fine tile is within localTile +/-1:
+   // even local index selects left macro, odd selects right macro.
+   // Thus the existing 3x3 shared cache exactly covers all four taps,
+   // including the truncated final macro at an image edge.
+   let first=cell*2u;let last=min(first+1u,grid-1u);
+   tile=clamp(localTile,first,last);
+  }else if level==2u{
+   tile=cell/2u;
+  }
+  if level==2u{
+   child=cell.x%2u+2u*(cell.y%2u);
+  }else{
+   let relative=clamp(vec2i(pixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
+   child=u32(relative.x/4+2*(relative.y/4));
+  }
+  let tap=pp_reconstruct_tile(tile,child,level,worldPos,geometricNg,pixelFootprint,rawSlotPlusOne);
   let w=tap.support*bilinear[j];
   if !(w>0.0){continue;}
   indices[j]=tap.index;weights[j]=w;total+=w;

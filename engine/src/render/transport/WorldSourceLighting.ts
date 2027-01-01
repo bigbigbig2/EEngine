@@ -15,7 +15,7 @@ import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { worldScreenSourceWgsl,WORLD_SCREEN_SOURCE_PRIOR_WGSL } from "../../shaders/transport/world_screen_source.js";
 import {
   WORLD_INCIDENT_FIELD_BYTES, WORLD_SOURCE_DIRECT_BYTES, WORLD_SOURCE_SETTINGS_BYTES,
-  WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
+  WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_REQUEST_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
   WORLD_SOURCE_SHADOW_RESOLVE_WGSL, WORLD_SOURCE_SCREEN_BOUND_WGSL,
   WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL,worldSourceFieldPublishWgsl
 } from "../../shaders/transport/world_source_lighting.js";
@@ -88,11 +88,12 @@ function program(device:GPUDevice,name:string,source:string):Pipeline{
   void promise.then(value=>{entry.value=value;},error=>{entry.error=error;});
   return entry;
 }
-type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline;publishView:Pipeline};
+type Programs={select:Pipeline;request:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline;publishView:Pipeline};
 function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
   const screenSource=program(device,"current raster physical source/"+Number(physical),worldScreenSourceWgsl(physical,false));
   return {
     select:program(device,"actual source angular demand",WORLD_SOURCE_SELECT_WGSL),
+    request:program(device,"actual selected angular anchors",WORLD_SOURCE_REQUEST_WGSL),
     dispatch:program(device,"compact actual work",WORLD_SOURCE_DISPATCH_WGSL),
     direct:program(device,"direct/"+Number(physical)+"/"+Number(csm),worldSourceDirectWgsl(physical,csm)),
     shadow:program(device,"actual selected source visibility",WORLD_SOURCE_SHADOW_RESOLVE_WGSL),
@@ -110,12 +111,12 @@ function allocationSizes(cap:number,slots:number,lights:number):number[]{
   const work=Math.ceil(cap/16);
   return [cap*WORLD_INCIDENT_FIELD_BYTES,cap*WORLD_SOURCE_DIRECT_BYTES,
     work*GI_SCENE_RAY_BYTES,work*GI_SCENE_RAY_BYTES,work*WORLD_DISTANCE_HIT_BYTES,
-    (8+7*work)*4,32,slots*4,lights*4,cap*4].map(align);
+    (8+7*work)*4,32,slots*4,lights*4,cap*8,cap*4].map(align);
 }
 class LightingAllocation extends GiGpuOwner {
   readonly field:GPUBuffer;readonly direct:GPUBuffer;readonly rays:GPUBuffer;readonly shadowRays:GPUBuffer;
   readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
-  readonly slotToOrdinal:GPUBuffer;readonly localLights:GPUBuffer;readonly lastUse:GPUBuffer;
+  readonly slotToOrdinal:GPUBuffer;readonly localLights:GPUBuffer;readonly lastUse:GPUBuffer;readonly priority:GPUBuffer;
   get workCapacity():number{return Math.ceil(this.capacity/16);}
   constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,
     readonly capacity:number,readonly slotCapacity:number,readonly lightCapacity:number){
@@ -134,7 +135,8 @@ class LightingAllocation extends GiGpuOwner {
       this.args=this.allocate("actual compact source/shadow dispatch records",sizes[6]!,S|GPUBufferUsage.INDIRECT);
       this.slotToOrdinal=this.allocate("actual physical slot to compact world ordinal",sizes[7]!,S);
       this.localLights=this.allocate("actual active local light tuples",sizes[8]!,S);
-      this.lastUse=this.allocate("actual most recent source consumer epoch",sizes[9]!,S);
+      this.lastUse=this.allocate("actual source and canonical angular consumer epochs",sizes[9]!,S);
+      this.priority=this.allocate("actual consumed angular anchor demand",sizes[10]!,S);
     }catch(error){void this.retire();throw error;}
   }
 }
@@ -347,8 +349,9 @@ export class WorldSourceLighting{
       command.clearBuffer(a.work,0,32);
       const pp=p.select.value!,select=command.beginComputePass({label:"WorldSourceLighting/actual world source work"},408);
       select.setPipeline(pp);select.setBindGroup(0,this.device.createBindGroup({layout:pp.getBindGroupLayout(0),entries:[
-        b(0,params),b(1,this.atlas.surfaces),b(2,this.atlas.materials),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.rays),b(7,a.lastUse)
+        b(0,params),b(1,this.atlas.surfaces),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.priority),b(7,a.lastUse)
       ]}));select.dispatchWorkgroupsIndirect(this.atlas.dispatchArgs,0);select.end();
+      dispatch("actual prioritized world angular anchors",p.request,[b(0,params),b(1,this.atlas.surfaces),b(3,a.field),b(4,a.work),b(5,a.rays),b(6,a.priority)],Math.ceil(a.workCapacity/64));
       dispatch("compact angular work",p.dispatch,[b(0,a.work),b(1,a.args)],1);
       // Current consumed source-light facts are independent of the much
       // slower indirect angular phase. The same direct owner resolves new
@@ -421,7 +424,7 @@ export class WorldSourceLighting{
     }
     resolveUnknown?.({rays:work.rays,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count,usageEpoch});
     const usageParams=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,0,0,0).buffer,GPUBufferUsage.UNIFORM);
-    dispatch("World source/publish actual angular field",(work.viewField?p.publishView:p.publish),[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams),...(work.viewField?[b(6,work.proposalInverse!)]:[])],408);
+    dispatch("World source/publish actual angular field",(work.viewField?p.publishView:p.publish),[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams),...(work.viewField?[b(6,work.proposalInverse!)]:[]),b(7,this.atlas.surfaces),b(8,this.atlas.hash)],408);
   }
   observe(command:GPUCommandContext):void{this.require().observe(command);this.atlas.observe(command);}
   destroy():void{

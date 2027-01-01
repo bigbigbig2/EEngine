@@ -18,7 +18,7 @@ ${INCIDENT_BRDF_CONSTANTS_WGSL}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${DEFERRED_LOCAL_UNPACK_WGSL}
 struct SourceLightingParams{control:vec4u,sun:vec4f,radius:vec4f}
-struct ScreenNative { g:SurfaceGeometry,m:StandardMaterial,emission:vec3f,ordinal:u32,descriptor:u32,flags:u32,footprint:f32,valid:bool }
+struct ScreenNative { g:SurfaceGeometry,m:StandardMaterial,emission:vec3f,ordinal:u32,descriptor:u32,slot:u32,flags:u32,footprint:f32,valid:bool }
 @group(0) @binding(0) var<uniform> p:SourceLightingParams;
 @group(0) @binding(1) var<storage,read_write> work:array<u32>;
 @group(0) @binding(2) var<storage,read> rays:array<GiSceneRay>;
@@ -63,7 +63,7 @@ fn ss_native(pixel:vec2u,dims:vec4u,inv:mat4x4f,d:vec3f)->ScreenNative{
  if (flags&${OPAQUE_DEFERRED_FLAG_EMISSIVE}u)!=0u{if !s1.valid{return out;}emission=closure_slab1_emissive(s1);}
  if !ss_rgb(emission){return out;}
  out.g=SurfaceGeometry(n.mapped_normal,n.geometry_normal,point,-d);out.m=n.material;out.emission=emission;
- out.ordinal=ordinal;out.descriptor=key.y;out.flags=flags;out.footprint=footprint;out.valid=true;
+ out.ordinal=ordinal;out.descriptor=key.y;out.slot=key.x+1u;out.flags=flags;out.footprint=footprint;out.valid=true;
  return out;
 }
 `;
@@ -170,12 +170,22 @@ struct ScreenProbe{positionRadius:vec4f,geometric:vec4f,identity:vec4u}
 @group(0) @binding(15) var dfgSampler:sampler;
 @group(0) @binding(16) var transfer:texture_2d_array<f32>;
 fn ss_compatible(s:ScreenNative,r:ScreenProbe)->f32{
- if r.identity.w==0u||r.identity.x!=s.ordinal||r.identity.y!=s.descriptor||dot(r.geometric.xyz,s.g.geometric_normal)<0.98{return -1.0;}
+ if r.identity.w==0u||r.identity.w!=s.slot||r.identity.x!=s.ordinal||dot(r.geometric.xyz,s.g.geometric_normal)<0.98{return -1.0;}
+ let same=(r.identity.y&0x7fffffffu)==(s.descriptor&0x7fffffffu);
+ if !same&&view.dimensions.w!=0u{return -1.0;}
  let delta=r.positionRadius.xyz-s.g.position;if !ss_finite(delta){return -1.0;}
  let scale=max(1e-5,max(s.footprint,r.geometric.w));
  if abs(dot(delta,s.g.geometric_normal))>scale*0.5{return -1.0;}
  let d2=dot(delta,delta);let radius=max(scale,r.positionRadius.w);
- return select(d2,-1.0,d2>radius*radius);
+ if d2>radius*radius{return -1.0;}
+ if !same {
+  if d2>scale*scale||d2>r.positionRadius.w*r.positionRadius.w{return -1.0;}
+  let span=sqrt(d2);let nd=dot(r.geometric.xyz,s.g.geometric_normal);
+  let numerical=max(1e-5,2e-6*max(length(r.positionRadius.xyz),length(s.g.position)));
+  let width=numerical+(0.015+0.5*sqrt(max(0.0,1.0-nd*nd)))*span;
+  if max(abs(dot(delta,s.g.geometric_normal)),abs(dot(delta,r.geometric.xyz)))>width{return -1.0;}
+ }
+ return d2;
 }
 fn ss_previous(s:ScreenNative)->u32{
  let q=view.previousVP*vec4f(s.g.position,1.0);if !(q.w>0.0){return 0xffffffffu;}

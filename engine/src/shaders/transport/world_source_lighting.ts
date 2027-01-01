@@ -74,42 +74,78 @@ fn sf_source_ray(r:WorldSurfaceRecord,d:vec3f,t:f32,shadow:bool)->GiSceneRay{
  return GiSceneRay(vec4f(r.positionSupport.xyz,1e-5),vec4f(d,t),vec4u(pack2x16snorm(sf_octa(r.geometric.xyz)),select(9u,11u,t>=1e19)|select(0u,${WORLD_DISTANCE_SHADOW_BIT}u,shadow),bitcast<u32>(r.positionSupport.w),r.identity.x+1u));
 }
 `;
-/** Each actually admitted source sample, not every receiver, owns the next
- * independent angular draw. Brixelizer's 16-phase update keeps the full
- * directional domain supported; it is not a light/geometry contribution cap. */
+/** Actual current source consumption drives a single angular owner per
+ * canonical physical support. Direct source/material identity remains at
+ * the precise record. Budget uses the previous card demand count/16,
+ * not the number of merged representatives, so valid sharing yields more
+ * independent directions per actual angular owner, not lower sampling.
+ */
 export const WORLD_SOURCE_SELECT_WGSL=/* wgsl */`
-${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_SURFACE_RECORD_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${COMMON}
+${GI_SCENE_RAY_WGSL}${WORLD_SURFACE_RECORD_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${COMMON}
 @group(0) @binding(0) var<uniform> p:SourceLightingParams;
 @group(0) @binding(1) var<storage,read> surfaces:array<WorldSurfaceRecord>;
-@group(0) @binding(2) var<storage,read> materials:array<GiSecondaryMaterial>;
 @group(0) @binding(3) var<storage,read> sourceArgs:array<u32>;
 @group(0) @binding(4) var<storage,read_write> field:array<WorldIncidentField>;
 @group(0) @binding(5) var<storage,read_write> work:array<atomic<u32>>;
-@group(0) @binding(6) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(6) var<storage,read_write> priority:array<u32>;
 @group(0) @binding(7) var<storage,read> lastUse:array<u32>;
+fn sf_recent(useEpoch:u32,epoch:u32)->bool{return useEpoch!=0u&&useEpoch<=epoch&&epoch-useEpoch<=32u;}
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=sourceArgs[3]||i>=p.control.x{return;}
- // Changes invalidate the completeness of retained angular information,
- // including currently unrequested sources; the field is not deleted.
+ let i=id.x;let capacity=p.control.x;
+ if i>=sourceArgs[3]||i>=capacity||arrayLength(&lastUse)<capacity*2u{return;}
  if (p.control.w&2u)!=0u{
-  var prior=field[i];if world_field_available(prior){prior.coeff[1].w=2.0;prior.coeff[7].w=1.0;field[i]=prior;}
+  var prior=field[i];if prior.coeff[5].w>0.0{prior.coeff[1].w=2.0;prior.coeff[2].w=0.0;prior.coeff[7].w=1.0;field[i]=prior;}
  }
- // The fixed chart address domain never creates recursive source births.
- // Only actual recent consumers activate the existing deterministic phase.
- // 32 actual submitted epochs gives two opportunities per admitted source;
- // an expired source can be rediscovered by the next real consumer.
- let useEpoch=lastUse[i];let currentEpoch=p.control.y+1u;
- if useEpoch==0u||useEpoch>currentEpoch||currentEpoch-useEpoch>32u||i%16u!=p.control.y%16u{return;}
- let r=surfaces[i];let m=materials[i];let old=field[i];
- if r.geometric.w!=1.0||m.energy.w!=1.0||bitcast<u32>(m.glossy.w)!=0u||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
- let slot=atomicAdd(&work[0],1u);if slot>=u32(p.radius.w){return;}
- atomicStore(&work[8u+slot],i);atomicStore(&work[8u+2u*u32(p.radius.w)+slot],0u);
+ let epoch=p.control.y+1u;
+ if sf_recent(lastUse[i],epoch){atomicAdd(&work[4],1u);}
+ if !sf_recent(lastUse[capacity+i],epoch){return;}
+ let r=surfaces[i];if r.geometric.w!=1.0||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
+ let old=field[i];
+ // Incoming information belongs to geometry, not the anchor's particular
+ // outgoing base material. Consumers retain their actual Native closure.
+ if old.coeff[0].w<=0.0||(p.control.w&2u)!=0u{
+  let at=atomicAdd(&work[2],1u);if at<capacity{priority[at]=i;}
+ }else{
+  let at=atomicAdd(&work[3],1u);if at<capacity{priority[capacity-1u-at]=i;}
+ }
+}
+`;
+/** Same compact budgeted stratification as actual View demand, on real
+ * angular anchors. Every physically used owner has positive support.
+ */
+export const WORLD_SOURCE_REQUEST_WGSL=/* wgsl */`
+${GI_SCENE_RAY_WGSL}${WORLD_SURFACE_RECORD_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${COMMON}
+@group(0) @binding(0) var<uniform> p:SourceLightingParams;
+@group(0) @binding(1) var<storage,read> surfaces:array<WorldSurfaceRecord>;
+@group(0) @binding(3) var<storage,read> field:array<WorldIncidentField>;
+@group(0) @binding(4) var<storage,read_write> work:array<atomic<u32>>;
+@group(0) @binding(5) var<storage,read_write> rays:array<GiSceneRay>;
+@group(0) @binding(6) var<storage,read> priority:array<u32>;
+fn sf_choose_member(j:u32,n:u32,q:u32,seed:u32)->u32{
+ let k=j*(n/q)+u32(floor(f32(j)*f32(n%q)/f32(q)));
+ let offset=min(n-1u,u32(sf_rand(seed)*f32(n)));return (offset+k)%n;
+}
+@compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
+ let lane=id.x;let capacity=p.control.x;
+ let fresh=min(capacity,atomicLoad(&work[2]));let stable=min(capacity-fresh,atomicLoad(&work[3]));
+ let budget=(atomicLoad(&work[4])+15u)/16u;let count=min(min(u32(p.radius.w),budget),fresh+stable);
+ var qFresh=min(fresh,(2u*count+2u)/3u);
+ if stable>0u&&fresh>0u&&count>=2u{qFresh=min(count-1u,max(1u,qFresh));}
+ if count==1u&&fresh>0u&&stable>0u{qFresh=select(1u,0u,p.control.y%3u==2u);}
+ let qStable=min(stable,count-qFresh);qFresh=min(fresh,count-qStable);
+ if lane==0u{atomicStore(&work[0],qFresh+qStable);}
+ if lane>=qFresh+qStable||lane>=u32(p.radius.w){return;}
+ var i:u32;
+ if lane<qFresh{i=priority[sf_choose_member(lane,fresh,qFresh,sf_hash(p.control.y^0x61c88647u))];}
+ else{i=priority[capacity-1u-sf_choose_member(lane-qFresh,stable,qStable,sf_hash(p.control.y^0x9e3779b9u))];}
+ if i>=capacity{return;}let r=surfaces[i];let old=field[i];
+ atomicStore(&work[8u+lane],i);atomicStore(&work[8u+2u*u32(p.radius.w)+lane],0u);
  let seq=u32(min(old.coeff[5].w,16777214.0));let seed=sf_hash(i^sf_hash(r.identity.x)^r.identity.y);
  let u=fract(sf_rand(seed)+f32(seq)*0.7548776662466927);let v=fract(sf_rand(seed^0x9e3779b9u)+f32(seq)*0.5698402909980532);
  let z=select(2.0*u,sqrt(max(0.0,2.0*u-1.0)),u>=0.5);let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;let n=r.geometric.xyz;
  let x=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(n.z)>0.9),n));let y=cross(n,x);
  let d=normalize(x*(radius*cos(phi))+y*(radius*sin(phi))+n*z);
- rays[slot]=sf_source_ray(r,d,1e20,false);
+ rays[lane]=sf_source_ray(r,d,1e20,false);
 }
 `;
 export const WORLD_SOURCE_DISPATCH_WGSL=`
@@ -274,7 +310,7 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  if sourceLight.incident.w==1.0&&any(sourceLight.incident.rgb>vec3f(0.0)){
   let response=prepare_direct_physical(sourceLight.wi.xyz,g,mat);var reflected:ReflectedLight;apply_direct_physical(sourceLight.incident.rgb,response,&reflected);result+=reflected.diffuse+reflected.specular;
  }
- let previous=field[index];var angularSpecularComplete=false;
+ let anchor=ws_incident_anchor(index);let previous=field[anchor];var angularSpecularComplete=false;
  // Explicit Jacobi zero *initial condition*, not a failed query or a final
  // black result. A real pending estimate cannot become a complete bounce.
  if previous.coeff[0].w>0.0{
@@ -295,7 +331,7 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  // query cannot repair angular-history debt; only a missing current direct
  // term needs that residual. Preserve actual known radiance in both cases.
  let hasScattering=any(m.diffuse.xyz>vec3f(0.0))||any(m.specular.xyz>vec3f(0.0))||m.specular.w>0.0;
- let complete=sourceLight.incident.w==1.0&&(!hasScattering||(world_field_known(previous)&&(!any(m.specular.xyz>vec3f(0.0))||angularSpecularComplete)));
+ let complete=sourceLight.incident.w==1.0&&(!hasScattering||(anchor==index&&world_field_known(previous)&&(!any(m.specular.xyz>vec3f(0.0))||angularSpecularComplete)));
  let status=select(select(3.0,2.0,sourceLight.incident.w==1.0),1.0,complete);
  return select(vec4f(0.0),vec4f(result,status),sf_finite(result)&&all(result>=vec3f(0.0)));
 }
@@ -323,7 +359,7 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
  * Multi-scale temporal response follows the independent sample's observed
  * signal, not a display-history clamp or a fixed per-frame whole-scene reset. */
 export function worldSourceFieldPublishWgsl(view=false):string{return /* wgsl */`
-${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
+${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${worldSurfaceLookupWgsl(0,7)}
 @group(0) @binding(0) var<storage,read> work:array<u32>;
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(3) var<storage,read_write> field:array<${view?"ViewIncidentField":"WorldIncidentField"}>;
@@ -335,16 +371,20 @@ ${view?"@group(0) @binding(6) var<storage,read> proposalInverse:array<f32>;":""}
  // Demand belongs to the real source endpoint, not to whether its
  // current direct/incident sample was complete. First-use therefore
  // wakes the fixed chart even when exact residual is still needed.
- let used=work[8u+cap+lane];if used>0u&&used-1u<arrayLength(&lastUse){atomicMax(&lastUse[used-1u],usageParams.x);}
+ let used=work[8u+cap+lane];let sourceCapacity=ws_incident_capacity();
+ if used>0u&&used-1u<sourceCapacity&&arrayLength(&lastUse)>=2u*sourceCapacity{
+  let source=used-1u;let anchor=ws_incident_anchor(source);
+  atomicMax(&lastUse[source],usageParams.x);atomicMax(&lastUse[sourceCapacity+anchor],usageParams.x);
+ }
  let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index]${view?".field":""};
  let attempts=min(old.coeff[5].w+1.0,16777214.0);
- // All actual sampled directions remain in the estimator's denominator.
- // An unresolved sample contributes no *known* term and retains explicit
- // missing support; dividing only by successful directions would brighten
- // scenes when blocked or difficult directions are preferentially unknown.
- // Mixture of uniform hemisphere and cosine-power hemisphere has positive
- // support everywhere and a known actual solid-angle PDF. This reduces
- // diffuse/high-energy variance without conditioning on accepted rays.
+ // Total physical attempts drive the progressive direction sequence;
+ // current geometry/light epoch age drives the estimator. Weight never
+ // depends on the sampled radiance (that would bias rare bright events).
+ let age=min(old.coeff[2].w+1.0,16777214.0);
+ let alpha=1.0/min(age,32.0);
+ // Unknown directions belong to the real distribution with zero KNOWN
+ // radiance, not completed black and not accepted-only renormalization.
  let e=unpack2x16snorm(rays[lane].rules.x);var ng=vec3f(e,1.0-abs(e.x)-abs(e.y));
  if ng.z<0.0{ng=vec3f((vec2f(1.0)-abs(ng.yx))*select(vec2f(-1.0),vec2f(1.0),ng.xy>=vec2f(0.0)),ng.z);}
  ng=normalize(ng);
@@ -354,18 +394,16 @@ ${view?"@group(0) @binding(6) var<storage,read> proposalInverse:array<f32>;":""}
  let valid=pdfValid&&(sampleValue.w==1.0||sampleValue.w==2.0||sampleValue.w==3.0);
  let unresolved=sampleValue.w!=1.0||!pdfValid;
  let c=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722))*inverseDensity,valid);
- let shortMean=mix(old.coeff[2].w,c,select(0.2,1.0,attempts==1.0));let longMean=old.coeff[3].w;
- let variance=mix(old.coeff[4].w,(c-shortMean)*(c-shortMean),select(0.2,1.0,attempts==1.0));
- let different=max(0.0,abs(shortMean-longMean)-sqrt(max(variance,0.0)));
- let adaptive=clamp(different/max(abs(shortMean)+sqrt(max(variance,0.0)),1e-4),0.0,1.0);
- let alpha=clamp(max(1.0/min(attempts,32.0),adaptive*0.5),0.0,1.0);
+ let previousMean=select(old.coeff[3].w,0.0,age==1.0);
+ let mean=mix(previousMean,c,alpha);
+ let variance=max(0.0,mix(select(old.coeff[4].w,0.0,age==1.0),(c-previousMean)*(c-mean),alpha));
  let basis=world_sh(rays[lane].directionFar.xyz);
  for(var j=0u;j<9u;j++){
   let known=select(vec3f(0.0),sampleValue.rgb*(basis[j]*inversePdf),valid);
   old.coeff[j]=vec4f(mix(old.coeff[j].rgb,known,alpha),old.coeff[j].w);
  }
- old.coeff[0].w=min(old.coeff[0].w+select(0.0,1.0,valid),16777214.0);
- old.coeff[2].w=shortMean;old.coeff[3].w=mix(longMean,c,alpha);old.coeff[4].w=variance;old.coeff[5].w=attempts;
+ old.coeff[0].w=min(select(old.coeff[0].w,0.0,age==1.0)+select(0.0,1.0,valid),16777214.0);
+ old.coeff[2].w=age;old.coeff[3].w=mean;old.coeff[4].w=variance;old.coeff[5].w=attempts;
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]${view?".field":""}=old;
