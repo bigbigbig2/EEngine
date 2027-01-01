@@ -6189,15 +6189,6 @@ fn shi_phys_to_ord(physSlot: u32) -> u32 {
   }
   return shi_core_meta[shi_core_cfg.offsets2.x + physSlot];
 }
-// Reverse map in the same immutable generation, never guess a physical slot
-// from a compact query ordinal. Identity 0xffffffff explicitly stays unknown.
-fn shi_ord_to_phys(ord:u32)->u32{
-  if ord>=shi_core_cfg.counts.x{return 0xffffffffu;}
-  let at=shi_core_cfg.offsets2.x+shi_core_cfg.offsets2.y+ord;
-  if at>=arrayLength(&shi_core_meta){return 0xffffffffu;}
-  let slot=shi_core_meta[at];
-  return select(0xffffffffu,slot,slot<shi_core_cfg.offsets2.y&&shi_phys_to_ord(slot)==ord);
-}
 
 fn shi_load_optics(slot: u32) -> GiCwbvh8ShadowOptics {
   let b = shi_core_cfg.offsets1.x + slot * 12u;

@@ -195,15 +195,6 @@ try {
 
       const finalRuntime = await runtimeEvidence(session);
       const actualAngularWork=await session.page.evaluate(async()=>{const r=globalThis.__EENGINE_ECP__?.renderer;try{return {qualification:"separate-post-timing-actual-GPU-snapshot",frame:r.frame_count,actual:await r.globalIlluminationActualAngularWork?.(globalThis.__EENGINE_ECP__?.scene)}}catch(e){return {qualification:"unavailable",error:String(e)}}});
-      const glassGeometryWork=await session.page.evaluate(async()=>{
-        const r=globalThis.__EENGINE_ECP__?.renderer, a=r?._defaultViewState?.solidGlassRefraction?.accelResource;
-        if(!a)return null;const d=r.device, b=d.createBuffer({size:a.buffer.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-        try {const enc=d.createCommandEncoder();enc.copyBufferToBuffer(a.buffer,0,b,0,a.buffer.size);d.queue.submit([enc.finish()]);await b.mapAsync(GPUMapMode.READ);
-          const w=new Uint32Array(b.getMappedRange()),n=w[1],base=34+Math.ceil(w[0]/4)+Math.ceil(n/4),records=[];
-          for(let i=0;i<n;i++){const at=(base+i*6)*4;records.push({root:w[at],checked:w[at+1],overlapCount:w[at+2],ordinal:w[at+3],actualCap:w[at+15]===1});}
-          return {qualification:"separate-post-timing-actual-GPU-geometry-product",instances:w[0],glassInstances:n,motionCount:w[4],motionUnknown:w[5],records};
-        }catch(e){return {error:String(e)}}finally{if(b.mapState==="mapped")b.unmap();b.destroy();}
-      });
       const errors = [...session.consoleErrors, ...fatalErrors];
       const captureFailures = {
         static: validatePerfCapture(staticCap, 16),
@@ -216,7 +207,7 @@ try {
         evidence,
         input,
         initialRuntime,
-        finalRuntime,actualAngularWork,glassGeometryWork,
+        finalRuntime,actualAngularWork,
         route,
         query: q.toString(),
         basePose,
