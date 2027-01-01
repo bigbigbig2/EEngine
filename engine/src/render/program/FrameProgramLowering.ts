@@ -1647,7 +1647,19 @@ function compileSceneGraph(
         const texture=(id:ResourceId):GPUTexture=>{const value=resources.get(id) as GPUTexture&{gpu_texture?:GPUTexture};return value.gpu_texture??value;};
         const mrt=owners.surface.preparedDeferredMrt;
         if(!f.gi||!mrt)return;
-        const lightEntries=nativeLightingEntries(f,resources,{includeAo:false});
+        if(lightRecords===undefined||clusters===undefined||lightingRanges===undefined)return;
+        // Only resources actually consumed by this producer. Do not call the
+        // full surface-lighting helper, which reads environment/AO textures
+        // even though neither participates in a primary direct cosine integral.
+        const lightEntries:GPUBindGroupEntry[]=[
+          {binding:0,resource:{buffer:resources.get(lightRecords) as GPUBuffer}},
+          {binding:1,resource:{buffer:resources.get(clusters.parameters) as GPUBuffer}},
+          {binding:2,resource:{buffer:resources.get(clusters.lookup) as GPUBuffer}},
+          {binding:3,resource:{buffer:resources.get(clusters.data) as GPUBuffer}},
+          {binding:9,resource:{buffer:resources.get(lightingRanges) as GPUBuffer}}
+        ];
+        const atlasEntry=vsmAtlasDepth!==null?{binding:10,resource:resolveTextureView(resources.get(vsmAtlasDepth))}:owners.surface.neutralLightingEntries.find(e=>e.binding===10);
+        if(atlasEntry)lightEntries.push(atlasEntry);
         const visibility=owners.surface.encodeCurrentLocalVisibility(command.gpu_encoder,{lightingEntries:lightEntries,
           hasActiveLocalShadows:Boolean(f.localVsm?.active),hasActiveLocalLightWork:f.view.environment.lights.activeLocalLightIds.length>0||f.view.environment.lights.directionalLights.count>0});
         const physicalSun=f.view.environment.scene.physical_environment;
