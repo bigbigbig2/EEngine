@@ -1379,7 +1379,7 @@ export function giCwbvh8TraceWgsl(
   selectedOrder=false,
   currentAddressHints=false
 ): string {
-  if(selectedOrder&&(sortedOrder||screenCandidate||compactFacts&&(multiWave||!cachedTriangles||specialization?.accountWork!==false)))throw new Error("Invalid selected exact query profile");
+  if(selectedOrder&&(!compactFacts||sortedOrder||screenCandidate||multiWave||!cachedTriangles||specialization?.accountWork!==false))throw new Error("Selected current world events require the certified compact single-wave physical profile");
   if(currentAddressHints&&(!compactFacts||sortedOrder||selectedOrder||multiWave||!cachedTriangles||specialization?.accountWork!==false||specialization?.opticalClosest!==true||specialization?.prefilledFacts===true))throw new Error("Direct current addresses require an actual certified compact primary profile");
   if(screenCandidate&&(!cachedTriangles||sortedOrder))throw new Error("Screen seed requires current cached exact closest-ray profile");
   const withDistance=specialization?.distance??true,withDomain=specialization?.domain??true;
@@ -3433,21 +3433,6 @@ ${input?.load ?? /* wgsl */ `
   ` : ""}
 }
 `;
-}
-
-/** Selected MASK material coverage uses the canonical full attribute decoder. */
-export function giCwbvh8SelectedCoverageAttributesWgsl(bankCount:number,withWpo:boolean):string{
- // One compact coverage hit per selected original ray. Do not decode a
- // rounded stale lane, and never confuse compact material index with the ray.
- return giCwbvh8ResolveAttributesWgsl(bankCount,{
-  bindings:`@group(0) @binding(6) var<storage,read> gi_rays:array<GiSceneRay>;
-@group(0) @binding(8) var<storage,read> gi_selected:array<u32>;`,
-  load:`if id.x>=arrayLength(&gi_hits){return;}
-if arrayLength(&gi_selected)<${GI_SELECTED_EVENT_HEADER_WORDS}u||id.x>=gi_selected[3]||id.x+${GI_SELECTED_EVENT_HEADER_WORDS}u>=arrayLength(&gi_selected){gi_hits[id.x].identity.x=0u;return;}
-let rayIdx=gi_selected[id.x+${GI_SELECTED_EVENT_HEADER_WORDS}u];
-if rayIdx>=arrayLength(&gi_rays){gi_hits[id.x].identity.x=2u;return;}
-var hit=gi_hits[id.x];let ray=gi_rays[rayIdx];`
- },withWpo);
 }
 
 /** Same production packed geometry decoder, converted into a local material
