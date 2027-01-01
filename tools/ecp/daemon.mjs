@@ -552,7 +552,6 @@ async function main() {
           }
           const refPhase = status.sceneRefinement?.phase ?? null;
           const isRefining =
-            status.bootstrapShading === true ||
             (refPhase !== null && refPhase !== "view-settled" && refPhase !== "limited" && refPhase !== "failed" && refPhase !== "cancelled");
           const surfaceOk =
             !waitSurface ||
@@ -563,8 +562,7 @@ async function main() {
           }
           const settledOk =
             !waitSettled ||
-            (!status.bootstrapShading &&
-              (refPhase === null || refPhase === "view-settled" || refPhase === "limited"));
+            (refPhase === null || refPhase === "view-settled" || refPhase === "limited");
           if (surfaceOk && settledOk) {
             if (settledMs === null) {
               settledMs = Date.now() - startAt;

@@ -2059,7 +2059,6 @@ function report(): Record<string, unknown> {
     compressionRatio: st?.compressionRatio ?? 1,
     terrainSplatApplied,
     localLights: mountedLights.length,
-    bootstrapShading: initEv?.bootstrapShading ?? true,
     streaming: initEv?.streaming ?? null,
     pipelines: pipeEv
       ? {

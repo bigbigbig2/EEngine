@@ -332,6 +332,7 @@ export class ExampleLoadingScreen {
       }
       const scene = this.options.scene();
       const refinement = scene ? renderer.sceneRefinementEvidence(scene) : null;
+      const materialCompleted = refinement?.firstCompletedAtMs != null;
       const startup = this.state.complete || this.entered ? null : renderer.initializationEvidence(scene);
       this.state.observe({
         firstCompleted:
@@ -340,9 +341,8 @@ export class ExampleLoadingScreen {
           startup?.firstCompletedAtMs != null,
         fullMaterialCompleted:
           this.state.complete || this.entered
-            ? Boolean(scene && !renderer.sceneUsesBootstrapShading(scene))
-            : startup?.firstFullMaterialCompletedAtMs != null,
-        bootstrap: scene ? renderer.sceneUsesBootstrapShading(scene) : false,
+            ? materialCompleted
+            : materialCompleted || startup?.firstFullMaterialCompletedAtMs != null,
         pipelines: startup?.pipelines,
         textures: this.state.complete || this.entered ? undefined : renderer.texturePreparationEvidence(),
         startup: startup

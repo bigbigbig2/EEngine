@@ -825,7 +825,6 @@ async function start(): Promise<void> {
         !completionPending &&
         (firstUsefulMs === null || fullQualityMs === null || fullMaterialMs === null)
       ) {
-        const bootstrapShading = renderer.sceneUsesBootstrapShading(scene);
         completionPending = true;
         void renderer.device.queue
           .onSubmittedWorkDone()
@@ -836,12 +835,11 @@ async function start(): Promise<void> {
               setPhase("First completed frame / refining");
             }
             const evidence = renderer!.graphics.texture_residency_if_created?.evidence();
-            if (!bootstrapShading && fullMaterialMs === null) {
+            if (fullMaterialMs === null) {
               fullMaterialNavigationMs = performance.now();
               fullMaterialMs = fullMaterialNavigationMs - started;
             }
             if (
-              !bootstrapShading &&
               evidence &&
               (evidence.virtual?.sources
                 ? evidence.virtual.complete && !evidence.virtual.limited

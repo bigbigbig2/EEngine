@@ -243,7 +243,7 @@ async function run({ protocol, shotId, releaseId, mode }) {
     if (mode === "diagnose" || capacity) checkpoint = traceRefinement(renderer, scene, source);
     const workTrace = mode === "timing" || integrated ? traceWork(renderer) : undefined;
     progress.phase = "first-completed-frame";
-    await settle((refinement) => refinement?.firstCompletedAtMs != null && !renderer.sceneUsesBootstrapShading(scene), 180_000);
+    await settle((refinement) => refinement?.firstCompletedAtMs != null, 180_000);
     progress.publication = renderer.sourcePublicationEvidence();
     check(progress.publication.worlds.length > 0 && progress.publication.worlds.every(
       (world) => world.pendingModels === 0 && world.error === null), "Incomplete Scene publication");

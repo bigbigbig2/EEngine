@@ -124,7 +124,7 @@ function quality() {
 }
 
 function observeQuality(active: Renderer | undefined): void {
-  if (!active || fullQualityMs !== null || closing || active.sceneUsesBootstrapShading(scene)) return;
+  if (!active || fullQualityMs !== null || closing || active.sceneRefinementEvidence(scene)?.firstCompletedAtMs == null) return;
   const evidence = active.graphics.texture_residency_if_created?.evidence();
   const texturesReady =
     evidence !== undefined &&

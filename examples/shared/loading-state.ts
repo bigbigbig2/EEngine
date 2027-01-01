@@ -24,7 +24,6 @@ export type LoadingStartupMilestones = {
 export type LoadingObservation = {
   firstCompleted: boolean;
   fullMaterialCompleted: boolean;
-  bootstrap: boolean;
   pipelines?: {
     active: number;
     queued: number;
@@ -293,7 +292,7 @@ export class LoadingState {
         this.stages.set("materials", "done");
       }
       this.current = "refinement";
-      if (value.bootstrap) {
+      if (!value.fullMaterialCompleted) {
         this.detail = "正在准备完整材质";
         this.stages.set("refinement", "active");
       } else if (value.refinement?.phase === "limited") {

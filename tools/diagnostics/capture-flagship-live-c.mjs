@@ -53,7 +53,7 @@ async function waitReady(session, deadlineMs, logPath) {
       if (!renderer || !globalThis.eengineSceneHost) return { ready: false, frame: 0 };
       const { queued, active, failed, compilations } = renderer.pipelinePreparationEvidence();
       const guardedLabels=jobs=>(jobs??[]).filter(j=>j.status==="active"||j.status==="queued").slice(0,24).map(j=>({jobId:j.jobId,label:j.label,caller:j.caller,status:j.status}));
-      const bootstrap = renderer.sceneUsesBootstrapShading(bridge.scene);
+      const materialCompleted = renderer.sceneRefinementEvidence(bridge.scene)?.firstCompletedAtMs != null;
       const transport = renderer.transportAvailability(bridge.scene);
       if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const surface=renderer.inspectSurfaceProducts(),audit=renderer.inspectAuditProducts();
@@ -61,7 +61,7 @@ async function waitReady(session, deadlineMs, logPath) {
       const currentOwner=renderer.defaultView?.scene===bridge.scene&&renderer.defaultView?.camera===bridge.camera;
       const ready =
         rendered>=15&&!!surface&&!!audit&&audit.frameIndex===rendered&&currentOwner &&
-        !bootstrap &&
+        materialCompleted &&
         !queued &&
         !active &&
         transport.complete;
@@ -70,7 +70,7 @@ async function waitReady(session, deadlineMs, logPath) {
       const demoFailure = demo?.failure ?? null;
       const world=renderer.worldStates.get(bridge.scene)?.worldQuery?.currentSnapshot;
       const resources=globalThis.__eeSafetyCounts?{actual:globalThis.__eeSafetyCounts.snapshot(),transport,jsHeap:performance.memory?.usedJSHeapSize,submission:renderer.frameSubmissionEvidence(),memory:renderer.memoryEvidence(),query:world?.query?.lastExactQueryBindingEvidence,arena:world?.query?.lastMultiWaveArenaEvidence,material:world?.fullMaterials?.materials?.lastBindGroupReceipt,coverage:world?.coverageMaterials?.materials?.lastBindGroupReceipt}:null;
-      return { resources,ready, frame: renderer.frame_count, rendered, surface:!!surface, auditFrame:audit?.frameIndex??null,currentOwner, bootstrap, queued, active, failed, compiling:guardedLabels(compilations), transport, ...(gpuErrors.length ? { gpuErrors } : {}), ...(demoFailure ? { demoFailure } : {}) };
+      return { resources,ready, frame: renderer.frame_count, rendered, surface:!!surface, auditFrame:audit?.frameIndex??null,currentOwner, materialCompleted, queued, active, failed, compiling:guardedLabels(compilations), transport, ...(gpuErrors.length ? { gpuErrors } : {}), ...(demoFailure ? { demoFailure } : {}) };
     });
     if(guarded){observations.push({host:hostMemory(),status});writeFileSync(logPath,JSON.stringify({observations},null,2));}
     if (status.resources?.actual?.safetyAbort || session.consoleErrors.length || status.failed || status.gpuErrors?.length || status.demoFailure) {
@@ -200,7 +200,7 @@ try {
               const receipt={event,beforeGlobal,afterGlobal:r.frame_count,beforeView,afterView:count(),advanced:stepped?.advanced??0,error,deviceLost:r.deviceLost,
                  currentOwner,pendingOwner,viewId:r.defaultView?.id??null,sceneId:demo?.sceneId??null,surfaceFrame:surface?.currentFrameIndex??null,resolve:resolve??null,
                  products:!!products,auditFrame:audit?.frameIndex??null,stamp:stamp?{id:stamp.id,event:stamp.event,viewFrame:stamp.viewFrame}:null,
-                 bootstrap:r.sceneUsesBootstrapShading(b.scene),queued:q.queued,active:q.active,activeLabel:q.activeLabel,failed:q.failed,
+                 materialCompleted:r.sceneRefinementEvidence(b.scene)?.firstCompletedAtMs != null,queued:q.queued,active:q.active,activeLabel:q.activeLabel,failed:q.failed,
                  transport,gpuErrors:demo?.gpuErrors??[],demoFailure:demo?.failure??null,
                  worldCommand:world?.command?.id??null,worldReady:world?.ready??null,worldSupport:world?.support??null,
                  deferral:submission?.lastDeferral??null,programCapture:program?.request?.capturePhysicalComposite??null,
@@ -217,7 +217,7 @@ try {
               if(actualAdvance>1)return {ok:false,reason:"multiple actual View samples in one step",observations};
               // A completed View under ready production settings must not
               // be silently discarded just to find a later good image.
-              const admission=receipt.transport.pending.length>0||receipt.bootstrap||receipt.queued>0||receipt.active>0;
+              const admission=receipt.transport.pending.length>0||!receipt.materialCompleted||receipt.queued>0||receipt.active>0;
               if(actualAdvance===1&&!admission)return {ok:false,reason:"ready actual View missing current NativeSurface or physical tap",observations};
               if(performance.now()-started>=deadlineMs)return {ok:false,reason:"actual View product admission timed out",observations};
               await new Promise(res=>setTimeout(res,receipt.active||receipt.queued?100:30));

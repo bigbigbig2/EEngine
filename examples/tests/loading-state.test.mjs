@@ -5,7 +5,6 @@ import { LoadingState } from "../shared/loading-state.ts";
 const frame = (patch = {}) => ({
   firstCompleted: false,
   fullMaterialCompleted: false,
-  bootstrap: false,
   ...patch
 });
 test("parallel operations retain independent stages and reveal requires completed scene work", () => {
@@ -22,9 +21,9 @@ test("parallel operations retain independent stages and reveal requires complete
   state.observe(frame());
   assert.equal(state.current, "frame");
   assert.equal(state.revealed, false, "empty work queues and resolved promises are not a completed frame");
-  state.observe(frame({ firstCompleted: true, bootstrap: true }));
+  state.observe(frame({ firstCompleted: true }));
   assert.equal(state.revealed, true);
-  assert.equal(state.complete, true, "bootstrap first completion releases the startup curtain");
+  assert.equal(state.complete, true, "first completion releases the startup curtain");
   assert.match(state.detail, /完整材质/);
 });
 test("moving views refine again without re-entering the fullscreen loader; limits are not success", () => {
@@ -42,12 +41,13 @@ test("moving views refine again without re-entering the fullscreen loader; limit
   state.observe(
     frame({
       firstCompleted: true,
+      fullMaterialCompleted: true,
       refinement: { ...refinement, epoch: 2, phase: "refining", texturesFull: false }
     })
   );
   assert.equal(state.revealed, true);
   assert.match(state.detail, /纹理/);
-  state.observe(frame({ firstCompleted: true, refinement: { ...refinement, phase: "limited" } }));
+  state.observe(frame({ firstCompleted: true, fullMaterialCompleted: true, refinement: { ...refinement, phase: "limited" } }));
   assert.equal(state.stages.get("refinement"), "active");
   assert.match(state.detail, /容量限制/);
 });
@@ -82,7 +82,7 @@ test("progress follows real work and first completion releases startup without w
   const assets = state.begin("assets", "目录");
   state.finish(assets);
   assert.equal(state.progress, 28);
-  state.observe(frame({ firstCompleted: true, bootstrap: true }));
+  state.observe(frame({ firstCompleted: true }));
   assert.equal(state.progress, 100);
   assert.equal(state.complete, true);
   state.observe(

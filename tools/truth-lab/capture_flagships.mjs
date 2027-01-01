@@ -34,13 +34,13 @@ async function waitReady(page, timeoutMs = 180000) {
       const r = b?.renderer;
       if (!r || !globalThis.eengineSceneHost) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
-      const bootstrap = r.sceneUsesBootstrapShading(b.scene);
+      const materialCompleted = r.sceneRefinementEvidence(b.scene)?.firstCompletedAtMs != null;
       const transport = r.transportAvailability(b.scene);
       if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const demo = globalThis.blenderDemo?.report?.();
       const ready =
         r.frame_count >= 15 &&
-        !bootstrap &&
+        materialCompleted &&
         !queued &&
         !active &&
         transport.complete;

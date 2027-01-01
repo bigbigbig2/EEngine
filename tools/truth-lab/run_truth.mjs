@@ -44,19 +44,19 @@ async function waitSettled(page, { settle = 8, requireTerms = false, timeoutMs =
       const r = b?.renderer;
       if (!r || !window.__TRUTH_READY__) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
-      const bootstrap = r.sceneUsesBootstrapShading(b.scene);
+      const materialCompleted = r.sceneRefinementEvidence(b.scene)?.firstCompletedAtMs != null;
       const transport = r.transportAvailability(b.scene);
       if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const audit = r.inspectAuditProducts?.();
       const hasTerms = Boolean(audit?.surface?.deferredLightingAudit?.lightingTerms);
       const ready =
         r.frame_count >= 8 &&
-        !bootstrap &&
+        materialCompleted &&
         !queued &&
         !active &&
         transport.complete &&
         (!needTerms || hasTerms);
-      return { ready, frame: r.frame_count, failed, deviceLost: r.deviceLost, bootstrap, queued, active, hasTerms, transport };
+      return { ready, frame: r.frame_count, failed, deviceLost: r.deviceLost, materialCompleted, queued, active, hasTerms, transport };
     }, requireTerms);
     if (st.failed || st.deviceLost) throw new Error("Truth-lab waitSettled failed: " + JSON.stringify(st));
     if (st.ready) {
@@ -141,12 +141,12 @@ try {
       const r = b?.renderer;
       if (!r || !window.__TRUTH_READY__) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
-      const bootstrap = r.sceneUsesBootstrapShading(b.scene);
+      const materialCompleted = r.sceneRefinementEvidence(b.scene)?.firstCompletedAtMs != null;
       const transport = r.transportAvailability(b.scene);
       if (transport.missing.length) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const ready =
         r.frame_count >= 8 &&
-        !bootstrap &&
+        materialCompleted &&
         !queued &&
         !active &&
         transport.complete;
@@ -155,7 +155,7 @@ try {
         frame: r.frame_count,
         failed,
         deviceLost: r.deviceLost,
-        bootstrap,
+        materialCompleted,
         queued,
         active,
         transport

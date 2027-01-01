@@ -200,7 +200,7 @@ export async function waitProductionQuiet(session, adapter, { consecutiveFrames 
       const stream = renderer.geometryStreamingEvidence?.(bridge.scene);
       const pipelines = renderer.pipelinePreparationEvidence();
       const streamComplete = !stream || (stream.feedback?.complete !== false && (stream.scheduler?.inFlightReads ?? 0) === 0 && (stream.scheduler?.queuedDemands ?? 0) === 0);
-      return { ready: transport.complete && streamComplete && !pipelines.queued && !pipelines.active && !pipelines.failed && !renderer.sceneUsesBootstrapShading(bridge.scene) && !!renderer.inspectAuditProducts?.() };
+      return { ready: transport.complete && streamComplete && !pipelines.queued && !pipelines.active && !pipelines.failed && renderer.sceneRefinementEvidence(bridge.scene)?.firstCompletedAtMs != null && !!renderer.inspectAuditProducts?.() };
     });
     await adapter.step(session, status.ready ? stepBatch : 2, 0);
     waited += status.ready ? stepBatch : 2;

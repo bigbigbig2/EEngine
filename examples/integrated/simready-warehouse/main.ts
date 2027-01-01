@@ -628,7 +628,6 @@ function report() {
       ? (() => {
           const ie = renderer.initializationEvidence(scene);
           return {
-            bootstrapShading: ie.bootstrapShading,
             firstFullMaterialCompletedAtMs: ie.firstFullMaterialCompletedAtMs,
             streaming: ie.streaming
           };
@@ -1017,7 +1016,7 @@ async function start(): Promise<void> {
 
   const perfCapture = createPerformanceCapture({
     getRenderer: () => renderer,
-    isReady: () => Boolean(renderer && renderer.frame_count > 5 && !renderer.sceneUsesBootstrapShading(scene)),
+    isReady: () => Boolean(renderer && renderer.frame_count > 5 && renderer.sceneRefinementEvidence(scene)?.firstCompletedAtMs != null),
     isDisposed: () => closed,
     hasFailed: () => failedMessage !== null,
     report,

@@ -622,7 +622,7 @@ function report() {
     refinementPhase: refinement?.phase ?? null,
     initEvidence: initEv
       ? {
-          bootstrapShading: initEv.bootstrapShading,
+          firstFullMaterialCompletedAtMs: initEv.firstFullMaterialCompletedAtMs,
           streaming: initEv.streaming
         }
       : null,
@@ -1110,7 +1110,7 @@ async function start(): Promise<void> {
 
   const perfCapture = createPerformanceCapture({
     getRenderer: () => renderer,
-    isReady: () => Boolean(renderer && renderer.frame_count > 5 && !renderer.sceneUsesBootstrapShading(scene)),
+    isReady: () => Boolean(renderer && renderer.frame_count > 5 && renderer.sceneRefinementEvidence(scene)?.firstCompletedAtMs != null),
     isDisposed: () => closed,
     hasFailed: () => failedMessage !== null,
     report,
@@ -1209,67 +1209,6 @@ async function start(): Promise<void> {
         if (opts.impostorSwitchPixels !== undefined) scene.impostorSwitchPixels = opts.impostorSwitchPixels;
         if (opts.minInstancePixels !== undefined) scene.minInstancePixels = opts.minInstancePixels;
         if (renderer && opts.sseThreshold !== undefined) renderer.packed_visibility_sse_threshold = opts.sseThreshold;
-      },
-      readVsmGpuStats: async () => {
-        if (!renderer?.device) return null;
-        const diag = renderer.vsmDiagnostics();
-        if (!diag) return null;
-        const dev = renderer.device;
-        const readU32 = async (buf: GPUBuffer, offset: number, count: number): Promise<number[]> => {
-          const byteLen = Math.max(4, Math.ceil((count * 4) / 4) * 4);
-          const alignedOff = Math.floor(offset / 4) * 4;
-          const staging = dev.createBuffer({
-            size: byteLen,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-          });
-          const enc = dev.createCommandEncoder();
-          enc.copyBufferToBuffer(buf, alignedOff, staging, 0, byteLen);
-          dev.queue.submit([enc.finish()]);
-          await staging.mapAsync(GPUMapMode.READ);
-          const out = Array.from(new Uint32Array(staging.getMappedRange().slice(0)));
-          staging.unmap();
-          staging.destroy();
-          return out;
-        };
-        const [allocHdr, telemetry, rasterWords, admWords] = await Promise.all([
-          readU32(diag.dirtyPages.buffer, 0, 4),
-          readU32(diag.allocationFailure.buffer, 0, 8),
-          readU32(diag.rasterWork.buffer, 0, 20),
-          readU32(diag.admission.buffer, diag.admission.rawFineCountByteOffset, 2)
-        ]);
-        return {
-          dirtyAttempted: allocHdr[0],
-          dirtyWritten: allocHdr[1],
-          dirtyOverflow: allocHdr[2],
-          dirtyGen: allocHdr[3],
-          allocFailureFine: telemetry[0],
-          evictions: telemetry[1],
-          cacheHits: telemetry[2],
-          allocFailureCoarse: telemetry[3],
-          dirtyBacklog: telemetry[7],
-          rawFineCount: admWords[0],
-          admittedFineCount: admWords[1],
-          fineCapacity: diag.admission.fineCapacity,
-          raster: {
-            failure: rasterWords[0],
-            expectedChunks: rasterWords[1],
-            completedChunks: rasterWords[2],
-            dirtyCount: rasterWords[5],
-            sourceCount: rasterWords[6],
-            vertices: rasterWords[7],
-            triangles: rasterWords[8],
-            incidences: rasterWords[9],
-            rejectedTriangles: rasterWords[10],
-            incidenceHigh: rasterWords[11],
-            candidateIncidences: rasterWords[12],
-            staticDirtyPages: rasterWords[14],
-            dynamicOnlyPages: rasterWords[15],
-            staticTriangles: rasterWords[16],
-            dynamicTriangles: rasterWords[17],
-            swIncidences: rasterWords[18],
-            hwIncidences: rasterWords[19]
-          }
-        };
       },
       getDiagnostics: () => ({
         startupTimingsMs: {
