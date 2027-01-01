@@ -29,7 +29,7 @@ const { values } = parseArgs({
     "run-parity": { type: "boolean", default: true },
     "capture-only": { type: "boolean", default: false },
     "core-baseline": {type:"boolean",default:false},
-    "secondary-census":{type:"boolean",default:false}, "transport-motion":{type:"boolean",default:false}, "safety-first":{type:"boolean",default:false}, "guarded":{type:"boolean",default:false},"classroom-right-terms":{type:"boolean",default:false},"lone-monk-causal":{type:"boolean",default:false}
+    "secondary-census":{type:"boolean",default:false}, "transport-motion":{type:"boolean",default:false}, "safety-first":{type:"boolean",default:false}, "guarded":{type:"boolean",default:false},"classroom-right-terms":{type:"boolean",default:false},"lone-monk-causal":{type:"boolean",default:false},"lone-monk-causal-lightweight":{type:"boolean",default:false}
   }
 });
 
@@ -468,9 +468,9 @@ fn material_failure(lane:u32,original:u32,h:u32,m:u32,p:u32){
         writeFileSync(join(outDir,"live_physical_observation.json"),JSON.stringify({protocol:"core-reset-current-c-observation-v1/main-before-motion",qualification:"CURRENT_C_OBSERVED_NOT_FULL_PHYSICAL_EQUIVALENCE",currentInput:metaCheck,referenceQualification,actualState,signal:physSig,physicalStats:{validScalars:valid,invalidScalars:invalid,min,max,mean:sum/valid},displayQualification,outputs:{"live_linear.f32":referenceFile(join(outDir,"live_linear.f32")),"live_canvas.png":referenceFile(join(outDir,"live_canvas.png"))},renderSource:sourceIdentity(REPO_ROOT,["engine","examples"])},null,2)+"\n");
       }
 
-      if(values["lone-monk-causal"]&&id==="lone-monk"){
+      if((values["lone-monk-causal"]||values["lone-monk-causal-lightweight"])&&id==="lone-monk"){
         const {captureLoneMonkCausalTransport}=await import("./lib/lone-monk-causal-transport.mjs");
-        await captureLoneMonkCausalTransport({session,step,pose:sample,captureChannels,outDir,repoRoot:REPO_ROOT});
+        await captureLoneMonkCausalTransport({session,step,pose:sample,captureChannels,outDir,repoRoot:REPO_ROOT,lightweight:values["lone-monk-causal-lightweight"]});
       }
       const observedScalarAo=(c,p)=>{
         const grid=c.meta?.internalResolution;
