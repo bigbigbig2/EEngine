@@ -1,0 +1,2530 @@
+{
+  "schema": "eengine-stage1-observation-index-v1",
+  "qualification": "STAGE_ONE_REVIEW_HANDOFF_NOT_FORMAL_PRODUCT_ACCEPTANCE",
+  "initialHead": "a79ad470aa9a5f05915230c033d0dde5cbedd2e4",
+  "ordinaryTimingRenderHead": "a559565eadfec5c0f870252fde82f87bae517b33",
+  "dynamicCaptureImplementation": "e98b2a45e671d8409ea282e960ae044ac9cad3ba",
+  "reviewRenderHead": "2e178a4f914a41d5310baa89034eaab90499222f",
+  "historicalRed": "Original product C/P/X status and raw failed evidence immutable; no same-quality net win or complete optics declared.",
+  "postObservationSourceDelta": "2e178a4f9: retire absent optical receipt producer's false startup/qualification, remove unused SDF-only dirty stream and risk-expiry-only geometry refresh; shader and actual material/light/transport equations unchanged. Prior performance/dynamic observations remain bound to their exact earlier source, not rerun or reassigned.",
+  "evidence": {
+    "originalOrdinaryGPU": {
+      "path": ".local/validation/truth-lab/stage1-baseline-a79ad470a-20270101/summary.json",
+      "sha256": "f2fbc76b5134742141e94dfed26c90d91dcd33e4d6fbbbfd9184214904a3092d",
+      "bytes": 177840
+    },
+    "fullCascadeRed": {
+      "path": ".local/validation/truth-lab/stage1-candidate-7d0169209-20270101/summary.json",
+      "sha256": "a74a503ab8d31ac7676b3225509f576c5d73648dc09f89fd15d67252ec7591ca",
+      "bytes": 178543
+    },
+    "partialRegionCandidateGPU": {
+      "path": ".local/validation/truth-lab/stage1-final-a559565ea-20270101/summary.json",
+      "sha256": "d1dd0e649523af11601a7d0bbeb1b04285e160d6074f55c6bd770168cc8ee454",
+      "bytes": 214180
+    },
+    "oldMechanism": {
+      "path": ".local/validation/truth-lab/stage1-wrf-mechanism-20270101/oracle.json",
+      "sha256": "5f50b8180e006482f24ed1f09f552fefa773abcd32071d1a784de3e4668028c9",
+      "bytes": 12074
+    },
+    "regionMechanism": {
+      "path": ".local/validation/truth-lab/stage1-wrf-region-mechanism-20270101/oracle.log",
+      "sha256": "a1ea0e8bb82ad3e47b4b04c11b566c503f902befda670a7ab0efcb3f92d24a01",
+      "bytes": 12191
+    },
+    "regionMechanismSource": {
+      "path": ".local/validation/truth-lab/stage1-wrf-region-mechanism-20270101/source.json",
+      "sha256": "687a04e2c41cc050c816d252d88eaa8c0fb94359eb81a201f7d023cf1ed77cf1",
+      "bytes": 250
+    },
+    "dynamicCapture": {
+      "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/manifest.json",
+      "sha256": "c2d8640c9c9126a18a37cb1238d5f2712b2ea02207416c073802a110042d5c26",
+      "bytes": 2225150
+    },
+    "dynamicAnalysis": {
+      "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/dynamic_report.json",
+      "sha256": "c18cea2a656449e712d5e24903eef6f720b2fb78008ae85588c3582b6b86d3dd",
+      "bytes": 82687
+    },
+    "referencePreflightFailure": {
+      "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/build.log",
+      "sha256": "bb08e7bfc33ae0b442a017358bff7d60ca742b9048e0d2cca86135df593ff120",
+      "bytes": 693
+    },
+    "referenceBuild": {
+      "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/build-after-rebuild.log",
+      "sha256": "c2a3d2d08275b20074a7dad2866fa53a46b062a5bdb0f4e004b53bd218808601",
+      "bytes": 114974
+    },
+    "liveCaptureLog": {
+      "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/capture.log",
+      "sha256": "d1458e7b2e344203815d22d8d195ad85adbdae1888d9769a215b90f005696860",
+      "bytes": 158
+    },
+    "liveCapturePortPreflight": {
+      "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/preflight-port-failure.log",
+      "sha256": "11e239afdc68941e06dad2567a24b1d5290fe1a54d0c8be1619d62ae53a45c3a",
+      "bytes": 516
+    },
+    "finalCurrentAtriumDirectoryPreflight": {
+      "path": ".local/validation/truth-lab/stage1-final-current-2e178a4f9-20270101/bench.log",
+      "sha256": "55626ccc8615d727c550562bf09ae46dca7b2794270399c8e2c2dc2ef5ae78ee",
+      "bytes": 652
+    },
+    "finalCurrentAtriumLog": {
+      "path": ".local/validation/truth-lab/stage1-final-current-2e178a4f9-20270101/bench-actual.log",
+      "sha256": "6f6c531fbc49010a7720d78cdb6954105918c9f09a9b47f8a7dac388e2c6f4c5",
+      "bytes": 730
+    },
+    "finalCurrentAtrium": {
+      "path": ".local/validation/truth-lab/stage1-final-current-2e178a4f9-20270101-actual/summary.json",
+      "sha256": "0e750d2ebf75a34fce4c4566fade361c3a111244ff02b1c0a4129414a131227d",
+      "bytes": 965084
+    }
+  },
+  "ordinaryFrames": {
+    "atrium": {
+      "extent": [
+        1920,
+        1080
+      ],
+      "baseline": {
+        "static": {
+          "count": 16,
+          "min": 12.7775,
+          "mean": 14.3016,
+          "p50": 13.4557,
+          "p95": 15.9223,
+          "p99": 15.9223,
+          "max": 15.9223
+        },
+        "motion": {
+          "count": 20,
+          "min": 13.199,
+          "mean": 14.3062,
+          "p50": 13.6723,
+          "p95": 16.323,
+          "p99": 16.506,
+          "max": 16.506
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 13.4367,
+          "mean": 14.8068,
+          "p50": 14.0073,
+          "p95": 16.2877,
+          "p99": 16.2877,
+          "max": 16.2877
+        }
+      },
+      "candidate": {
+        "static": {
+          "count": 16,
+          "min": 16.027,
+          "mean": 17.6969,
+          "p50": 16.9512,
+          "p95": 19.1871,
+          "p99": 19.1871,
+          "max": 19.1871
+        },
+        "motion": {
+          "count": 20,
+          "min": 16.4326,
+          "mean": 18.3259,
+          "p50": 19.1634,
+          "p95": 19.8349,
+          "p99": 19.9545,
+          "max": 19.9545
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 16.3231,
+          "mean": 18.1109,
+          "p50": 18.8782,
+          "p95": 19.3946,
+          "p99": 19.3946,
+          "max": 19.3946
+        },
+        "motionHostWall": {
+          "count": 20,
+          "min": 4.6,
+          "mean": 5.8615,
+          "p50": 5.545,
+          "p95": 7.535,
+          "p99": 9.39,
+          "max": 9.39
+        }
+      },
+      "workLastFrame": {
+        "fullCascades": 0,
+        "partialCascades": 2,
+        "voxels": 1174,
+        "rayColumns": 822
+      },
+      "resourceAccounting": {
+        "allocatedBytes": 323149082,
+        "transientPoolBytes": 136897440,
+        "retiringBytes": 0,
+        "vramGovernor": {
+          "schemaVersion": 1,
+          "budgetBytes": 4294967296,
+          "softWatermarkBytes": 3597035110,
+          "releaseWatermarkBytes": 3237331599,
+          "activePressure": false,
+          "currentBytes": 714377734,
+          "peakBytes": 714770950,
+          "pressureActivations": 0,
+          "reclaimedTextureBytes": 0,
+          "reclaimedBufferBytes": 0,
+          "retiredVgPages": 0,
+          "lastActionFrame": -1,
+          "lastTickActions": []
+        }
+      },
+      "giWorldQueryAndFieldBytes": 47933416,
+      "screenBytes": 14298672
+    },
+    "classroom": {
+      "extent": [
+        1920,
+        1080
+      ],
+      "baseline": {
+        "static": {
+          "count": 16,
+          "min": 19.7509,
+          "mean": 21.9917,
+          "p50": 22.6816,
+          "p95": 23.3881,
+          "p99": 23.3881,
+          "max": 23.3881
+        },
+        "motion": {
+          "count": 20,
+          "min": 20.5914,
+          "mean": 23.0943,
+          "p50": 23.5013,
+          "p95": 24.1435,
+          "p99": 28.5708,
+          "max": 28.5708
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 20.865,
+          "mean": 22.7857,
+          "p50": 22.9151,
+          "p95": 24.0588,
+          "p99": 24.0588,
+          "max": 24.0588
+        }
+      },
+      "candidate": {
+        "static": {
+          "count": 16,
+          "min": 19.8554,
+          "mean": 21.7084,
+          "p50": 21.4897,
+          "p95": 23.6742,
+          "p99": 23.6742,
+          "max": 23.6742
+        },
+        "motion": {
+          "count": 20,
+          "min": 20.5607,
+          "mean": 22.7871,
+          "p50": 23.2925,
+          "p95": 24.0292,
+          "p99": 24.1344,
+          "max": 24.1344
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 20.8946,
+          "mean": 23.004,
+          "p50": 23.4511,
+          "p95": 23.8694,
+          "p99": 23.8694,
+          "max": 23.8694
+        },
+        "motionHostWall": {
+          "count": 20,
+          "min": 4.33,
+          "mean": 5.4833,
+          "p50": 5.065,
+          "p95": 6.945,
+          "p99": 9.445,
+          "max": 9.445
+        }
+      },
+      "workLastFrame": {
+        "fullCascades": 0,
+        "partialCascades": 0,
+        "voxels": 0,
+        "rayColumns": 0
+      },
+      "resourceAccounting": {
+        "allocatedBytes": 538923195,
+        "transientPoolBytes": 173177348,
+        "retiringBytes": 0,
+        "vramGovernor": {
+          "schemaVersion": 1,
+          "budgetBytes": 4294967296,
+          "softWatermarkBytes": 3597035110,
+          "releaseWatermarkBytes": 3237331599,
+          "activePressure": false,
+          "currentBytes": 835202071,
+          "peakBytes": 836066327,
+          "pressureActivations": 0,
+          "reclaimedTextureBytes": 0,
+          "reclaimedBufferBytes": 0,
+          "retiredVgPages": 0,
+          "lastActionFrame": -1,
+          "lastTickActions": []
+        }
+      },
+      "giWorldQueryAndFieldBytes": 69663580,
+      "screenBytes": 14298672
+    },
+    "barcelona": {
+      "extent": [
+        1280,
+        720
+      ],
+      "baseline": {
+        "static": {
+          "count": 16,
+          "min": 13.8418,
+          "mean": 15.5788,
+          "p50": 15.1547,
+          "p95": 17.7787,
+          "p99": 17.7787,
+          "max": 17.7787
+        },
+        "motion": {
+          "count": 20,
+          "min": 13.7384,
+          "mean": 16.1223,
+          "p50": 16.0338,
+          "p95": 19.2127,
+          "p99": 19.6309,
+          "max": 19.6309
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 13.8202,
+          "mean": 15.6555,
+          "p50": 14.5859,
+          "p95": 18.272,
+          "p99": 18.272,
+          "max": 18.272
+        }
+      },
+      "candidate": {
+        "static": {
+          "count": 16,
+          "min": 13.2186,
+          "mean": 15.15,
+          "p50": 14.5557,
+          "p95": 17.3146,
+          "p99": 17.3146,
+          "max": 17.3146
+        },
+        "motion": {
+          "count": 20,
+          "min": 12.4253,
+          "mean": 15.1721,
+          "p50": 15.2848,
+          "p95": 18.3812,
+          "p99": 18.7947,
+          "max": 18.7947
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 13.5475,
+          "mean": 15.3235,
+          "p50": 14.4904,
+          "p95": 16.8041,
+          "p99": 16.8041,
+          "max": 16.8041
+        },
+        "motionHostWall": {
+          "count": 20,
+          "min": 6.06,
+          "mean": 9.2985,
+          "p50": 9.025,
+          "p95": 13.25,
+          "p99": 16.26,
+          "max": 16.26
+        }
+      },
+      "workLastFrame": {
+        "fullCascades": 0,
+        "partialCascades": 0,
+        "voxels": 0,
+        "rayColumns": 0
+      },
+      "resourceAccounting": {
+        "allocatedBytes": 331466396,
+        "transientPoolBytes": 172378260,
+        "retiringBytes": 0,
+        "vramGovernor": {
+          "schemaVersion": 1,
+          "budgetBytes": 4294967296,
+          "softWatermarkBytes": 3597035110,
+          "releaseWatermarkBytes": 3237331599,
+          "activePressure": false,
+          "currentBytes": 561214380,
+          "peakBytes": 646093316,
+          "pressureActivations": 0,
+          "reclaimedTextureBytes": 0,
+          "reclaimedBufferBytes": 0,
+          "retiredVgPages": 0,
+          "lastActionFrame": -1,
+          "lastTickActions": []
+        }
+      },
+      "giWorldQueryAndFieldBytes": 73691012,
+      "screenBytes": 6292976
+    },
+    "lone-monk": {
+      "extent": [
+        1440,
+        1080
+      ],
+      "baseline": {
+        "static": {
+          "count": 16,
+          "min": 11.0658,
+          "mean": 12.6856,
+          "p50": 11.8561,
+          "p95": 14.8372,
+          "p99": 14.8372,
+          "max": 14.8372
+        },
+        "motion": {
+          "count": 20,
+          "min": 12.3613,
+          "mean": 13.725,
+          "p50": 12.9977,
+          "p95": 15.6557,
+          "p99": 15.9327,
+          "max": 15.9327
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 11.9158,
+          "mean": 13.3304,
+          "p50": 12.5686,
+          "p95": 15.0077,
+          "p99": 15.0077,
+          "max": 15.0077
+        }
+      },
+      "candidate": {
+        "static": {
+          "count": 16,
+          "min": 11.3525,
+          "mean": 12.692,
+          "p50": 12.0533,
+          "p95": 14.9402,
+          "p99": 14.9402,
+          "max": 14.9402
+        },
+        "motion": {
+          "count": 20,
+          "min": 12.0235,
+          "mean": 13.7551,
+          "p50": 12.8574,
+          "p95": 15.6652,
+          "p99": 15.7676,
+          "max": 15.7676
+        },
+        "warmReset": {
+          "count": 8,
+          "min": 12.3621,
+          "mean": 13.6137,
+          "p50": 12.9118,
+          "p95": 15.6099,
+          "p99": 15.6099,
+          "max": 15.6099
+        },
+        "motionHostWall": {
+          "count": 20,
+          "min": 4.43,
+          "mean": 6.1612,
+          "p50": 5.975,
+          "p95": 7.58,
+          "p99": 9.355,
+          "max": 9.355
+        }
+      },
+      "workLastFrame": {
+        "fullCascades": 0,
+        "partialCascades": 0,
+        "voxels": 0,
+        "rayColumns": 0
+      },
+      "resourceAccounting": {
+        "allocatedBytes": 429736794,
+        "transientPoolBytes": 161133824,
+        "retiringBytes": 0,
+        "vramGovernor": {
+          "schemaVersion": 1,
+          "budgetBytes": 4294967296,
+          "softWatermarkBytes": 3597035110,
+          "releaseWatermarkBytes": 3237331599,
+          "activePressure": false,
+          "currentBytes": 787042986,
+          "peakBytes": 787631018,
+          "pressureActivations": 0,
+          "reclaimedTextureBytes": 0,
+          "reclaimedBufferBytes": 0,
+          "retiredVgPages": 0,
+          "lastActionFrame": -1,
+          "lastTickActions": []
+        }
+      },
+      "giWorldQueryAndFieldBytes": 177016988,
+      "screenBytes": 10724048
+    }
+  },
+  "finalCurrentAtrium": {
+    "renderSource": {
+      "head": "2e178a4f914a41d5310baa89034eaab90499222f",
+      "dirty": false,
+      "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "untrackedFiles": 0,
+      "paths": [
+        "engine",
+        "examples"
+      ]
+    },
+    "extent": [
+      1920,
+      1080
+    ],
+    "static": {
+      "count": 16,
+      "min": 16.0954,
+      "mean": 17.9408,
+      "p50": 18.8314,
+      "p95": 19.583,
+      "p99": 19.583,
+      "max": 19.583
+    },
+    "motion": {
+      "count": 20,
+      "min": 16.8428,
+      "mean": 18.5956,
+      "p50": 19.4048,
+      "p95": 19.9286,
+      "p99": 19.9884,
+      "max": 19.9884
+    },
+    "warmReset": {
+      "count": 8,
+      "min": 16.1833,
+      "mean": 18.0526,
+      "p50": 17.4106,
+      "p95": 19.5596,
+      "p99": 19.5596,
+      "max": 19.5596
+    },
+    "workLastFrame": {
+      "fullCascades": 0,
+      "partialCascades": 2,
+      "voxels": 1174,
+      "rayColumns": 822
+    },
+    "startup": {
+      "firstCompletedAtMs": 20998.275000095367,
+      "firstFullMaterialCompletedAtMs": 20998.275000095367,
+      "firstFullOpticalCompletedAtMs": null,
+      "lastOpticalReceipt": {
+        "frameIndex": 0,
+        "complete": false,
+        "reasons": [
+          "current optical producer/consumer qualification unavailable",
+          "focused refractive caustics has no current producer"
+        ],
+        "demanded": [
+          "program:local-light-work",
+          "program:vsm",
+          "program:global-illumination",
+          "program:sssr",
+          "program:surface",
+          "program:environment-resolve"
+        ],
+        "produced": [],
+        "consumed": []
+      },
+      "backgroundDrainCompletedAtMs": 28275.400000095367,
+      "clock": "performance.now; durations are CPU wall/queue observation, not GPU timestamps"
+    },
+    "startupPipelineSummary": {
+      "totalEnqueued": 239,
+      "completed": 239,
+      "failed": 0,
+      "unusedCompletedCount": 136,
+      "activeWallUnionMs": 24336.19000005722,
+      "firstNonEmptySubmittedCount": 77
+    },
+    "resourceAccounting": {
+      "allocatedBytes": 323160714,
+      "transientPoolBytes": 136897440,
+      "retiringBytes": 0,
+      "vramGovernor": {
+        "schemaVersion": 1,
+        "budgetBytes": 4294967296,
+        "softWatermarkBytes": 3597035110,
+        "releaseWatermarkBytes": 3237331599,
+        "activePressure": false,
+        "currentBytes": 714389366,
+        "peakBytes": 714782582,
+        "pressureActivations": 0,
+        "reclaimedTextureBytes": 0,
+        "reclaimedBufferBytes": 0,
+        "retiredVgPages": 0,
+        "lastActionFrame": -1,
+        "lastTickActions": []
+      }
+    }
+  },
+  "neutralTruth": {
+    "t1-eave": {
+      "productionComposite": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.49659,
+          0.47746,
+          0.48299
+        ],
+        "engine_mean": [
+          0.50067,
+          0.4782,
+          0.48004
+        ],
+        "cycles_lum": 0.48193,
+        "engine_lum": 0.48311,
+        "ratio_eng_over_cyc": 1.0025,
+        "bias_lum": 0.00119,
+        "rmse": 0.02473,
+        "mae": 0.01384,
+        "p99_abs": 0.08205,
+        "max_abs": 0.23584
+      },
+      "unpairedTermsVariantDisagreement": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.50067,
+          0.4782,
+          0.48004
+        ],
+        "engine_mean": [
+          0.50025,
+          0.47795,
+          0.47986
+        ],
+        "cycles_lum": 0.48311,
+        "engine_lum": 0.48283,
+        "ratio_eng_over_cyc": 0.9994,
+        "bias_lum": -0.00028,
+        "rmse": 0.00249,
+        "mae": 0.00088,
+        "p99_abs": 0.00691,
+        "max_abs": 0.18635
+      },
+      "diagnosticTermsOnly": true,
+      "truthReport": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t1-eave/truth_report.json",
+        "sha256": "3e9c63bce9412f49fed26fd782f49e7438942601243539fee4296f5ca1d95cb3",
+        "bytes": 15868
+      },
+      "engineManifest": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t1-eave/engine_manifest.json",
+        "sha256": "80a0a59e2a3508ac7e0026d8111321025fba8040ec5b0a22841f3ec9c98a162c",
+        "bytes": 17209
+      },
+      "referenceReceipt": {
+        "path": ".local/validation/truth-lab/cycles/t1-eave/cycles_receipt.json",
+        "sha256": "0a16fc5863ed1fe9849ec73030c8f10c511deb6efdf0956f1b8ce8a0eeca660f",
+        "bytes": 1987
+      },
+      "referenceExr": {
+        "path": ".local/validation/truth-lab/cycles/t1-eave/cycles.exr",
+        "sha256": "54a577b7a53e4324dd4e58b7593eb27b666cfc51ec3d2d068e311123b061bf72",
+        "bytes": 4308900
+      }
+    },
+    "t4-local-lights": {
+      "productionComposite": {
+        "pixels": 230400,
+        "cycles_mean": [
+          1.12306,
+          1.01729,
+          0.88906
+        ],
+        "engine_mean": [
+          1.31257,
+          1.16588,
+          1.00145
+        ],
+        "cycles_lum": 1.03052,
+        "engine_lum": 1.1852,
+        "ratio_eng_over_cyc": 1.1501,
+        "bias_lum": 0.15468,
+        "rmse": 0.45099,
+        "mae": 0.33178,
+        "p99_abs": 0.97249,
+        "max_abs": 1.84647
+      },
+      "unpairedTermsVariantDisagreement": {
+        "pixels": 230400,
+        "cycles_mean": [
+          1.31257,
+          1.16588,
+          1.00145
+        ],
+        "engine_mean": [
+          1.22529,
+          1.08861,
+          0.93804
+        ],
+        "cycles_lum": 1.1852,
+        "engine_lum": 1.1068,
+        "ratio_eng_over_cyc": 0.9339,
+        "bias_lum": -0.0784,
+        "rmse": 0.41289,
+        "mae": 0.29155,
+        "p99_abs": 0.96574,
+        "max_abs": 1.94216
+      },
+      "diagnosticTermsOnly": true,
+      "truthReport": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t4-local-lights/truth_report.json",
+        "sha256": "07ef5bc55e9f6c93d79ad79d69fd001d55239b2f4248425402f90d9468edc7e9",
+        "bytes": 16194
+      },
+      "engineManifest": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t4-local-lights/engine_manifest.json",
+        "sha256": "8bf699edda20c3ed3f790344e5c52a64609fa100bb4364634066c598f4a445d1",
+        "bytes": 17379
+      },
+      "referenceReceipt": {
+        "path": ".local/validation/truth-lab/cycles/t4-local-lights/cycles_receipt.json",
+        "sha256": "6f051b742f16b748fc51c76bb3b2be69ed18589dbd10de323865e9bcfafffe6d",
+        "bytes": 4280
+      },
+      "referenceExr": {
+        "path": ".local/validation/truth-lab/cycles/t4-local-lights/cycles.exr",
+        "sha256": "aa60d4997837429381a8474ae6265b978108b86314313d4d2cf9b156efef3aab",
+        "bytes": 11259983
+      }
+    },
+    "t5-reflections": {
+      "productionComposite": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.28987,
+          0.31395,
+          0.35783
+        ],
+        "engine_mean": [
+          0.27725,
+          0.30317,
+          0.34653
+        ],
+        "cycles_lum": 0.312,
+        "engine_lum": 0.30079,
+        "ratio_eng_over_cyc": 0.9641,
+        "bias_lum": -0.01121,
+        "rmse": 0.02716,
+        "mae": 0.01487,
+        "p99_abs": 0.1,
+        "max_abs": 0.45099
+      },
+      "unpairedTermsVariantDisagreement": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.27725,
+          0.30317,
+          0.34653
+        ],
+        "engine_mean": [
+          0.2772,
+          0.30297,
+          0.34632
+        ],
+        "cycles_lum": 0.30079,
+        "engine_lum": 0.30062,
+        "ratio_eng_over_cyc": 0.9994,
+        "bias_lum": -0.00017,
+        "rmse": 0.00374,
+        "mae": 0.00085,
+        "p99_abs": 0.01108,
+        "max_abs": 0.52746
+      },
+      "diagnosticTermsOnly": true,
+      "truthReport": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t5-reflections/truth_report.json",
+        "sha256": "f14eb4089351d1d71bcdf66ef1874fa514368c33c96f870d1c641aa76c5e65e3",
+        "bytes": 16181
+      },
+      "engineManifest": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t5-reflections/engine_manifest.json",
+        "sha256": "d4f41b6ce5290fc06e40689a9a7cd480240b85e081f982e6de26d1391d94191a",
+        "bytes": 17166
+      },
+      "referenceReceipt": {
+        "path": ".local/validation/truth-lab/cycles/t5-reflections/cycles_receipt.json",
+        "sha256": "a0c286c115a9e3d30cc00d0722cc0a947342eddda35a0fb60647fd4435fbc631",
+        "bytes": 4191
+      },
+      "referenceExr": {
+        "path": ".local/validation/truth-lab/cycles/t5-reflections/cycles.exr",
+        "sha256": "7c5bb2bd7787e3781478b9ba2d2602691b756443270ba30be7d9991d4827e673",
+        "bytes": 9700322
+      }
+    },
+    "t6-glass-water": {
+      "productionComposite": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.62334,
+          0.60877,
+          0.61962
+        ],
+        "engine_mean": [
+          0.66108,
+          0.63918,
+          0.64654
+        ],
+        "cycles_lum": 0.61265,
+        "engine_lum": 0.64437,
+        "ratio_eng_over_cyc": 1.0518,
+        "bias_lum": 0.03172,
+        "rmse": 0.12092,
+        "mae": 0.03902,
+        "p99_abs": 0.58394,
+        "max_abs": 0.97983
+      },
+      "unpairedTermsVariantDisagreement": {
+        "pixels": 230400,
+        "cycles_mean": [
+          0.66108,
+          0.63918,
+          0.64654
+        ],
+        "engine_mean": [
+          0.66118,
+          0.63964,
+          0.64645
+        ],
+        "cycles_lum": 0.64437,
+        "engine_lum": 0.64471,
+        "ratio_eng_over_cyc": 1.0005,
+        "bias_lum": 0.00034,
+        "rmse": 0.00246,
+        "mae": 0.00127,
+        "p99_abs": 0.00601,
+        "max_abs": 0.07333
+      },
+      "diagnosticTermsOnly": true,
+      "truthReport": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t6-glass-water/truth_report.json",
+        "sha256": "96571012e80b58c5d1d85e67dd5e7ea649146c186eebfb5636b1bec3a17d2eca",
+        "bytes": 17140
+      },
+      "engineManifest": {
+        "path": ".local/validation/truth-lab/stage1-final-truth-a559565ea-20270101/t6-glass-water/engine_manifest.json",
+        "sha256": "fa7c7be44b594800ba0fd38652dee5a1a6fe1ab7627afb2fbec8b62d15d3f228",
+        "bytes": 17240
+      },
+      "referenceReceipt": {
+        "path": ".local/validation/truth-lab/cycles/t6-glass-water/cycles_receipt.json",
+        "sha256": "4a4bd0b6f61cf766b9031abb38b1897d77c099723d659245aa188e0ab3ff6f06",
+        "bytes": 3826
+      },
+      "referenceExr": {
+        "path": ".local/validation/truth-lab/cycles/t6-glass-water/cycles.exr",
+        "sha256": "2be12692a1d23586e8e1ff00460a1e94582254be2178da4e0235070fb35bee01",
+        "bytes": 5432590
+      }
+    }
+  },
+  "dynamic": {
+    "atrium": {
+      "reference": "same-engine settled native, not Cycles; AOVs sampled at <=960 px width; display PNG actual native output",
+      "manifest": {
+        "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/atrium/manifest.json",
+        "sha256": "d2667aebce8940bf4db8be7d3264760b917a3b2b4db48fe616f3998dfab2bd48",
+        "bytes": 447025
+      },
+      "motion_1x": {
+        "display_srgb": {
+          "rmse": 0.02031,
+          "mae": 0.0092,
+          "p99": 0.08627,
+          "max": 0.75294,
+          "bias": 0.00351,
+          "brightGhostPct": 4.097,
+          "darkLagPct": 2.104,
+          "sharpnessRatio": 0.8962
+        },
+        "post_taa_linear": {
+          "rmse": 0.02836,
+          "mae": 0.00722,
+          "p99": 0.11155,
+          "max": 2.04291,
+          "bias": 0.00203,
+          "brightGhostPct": 1.121,
+          "darkLagPct": 1.069,
+          "sharpnessRatio": 0.9925
+        },
+        "pre_taa_linear": {
+          "rmse": 0.08158,
+          "mae": 0.01112,
+          "p99": 0.15988,
+          "max": 17.59584,
+          "bias": 0.00191,
+          "brightGhostPct": 1.726,
+          "darkLagPct": 1.796,
+          "sharpnessRatio": 1.0532
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.06651,
+          "mae": 0.01716,
+          "p99": 0.37114,
+          "max": 3.09073,
+          "bias": -0.00517,
+          "brightGhostPct": 2.744,
+          "darkLagPct": 5.621,
+          "sharpnessRatio": 0.9605
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.02178,
+          "mae": 0.00622,
+          "p99": 0.13273,
+          "max": 1.32437,
+          "bias": 0.00149,
+          "brightGhostPct": 1.025,
+          "darkLagPct": 1.49,
+          "sharpnessRatio": 0.9584
+        },
+        "sun_shadow": {
+          "rmse": 0.06065,
+          "mae": 0.00739,
+          "p99": 0.16455,
+          "max": 1.0,
+          "bias": -0.00019,
+          "brightGhostPct": 1.477,
+          "darkLagPct": 1.603,
+          "sharpnessRatio": 1.0036
+        }
+      },
+      "whip_f0": {
+        "display_srgb": {
+          "rmse": 0.02198,
+          "mae": 0.01103,
+          "p99": 0.09804,
+          "max": 0.6902,
+          "bias": 0.00627,
+          "brightGhostPct": 4.642,
+          "darkLagPct": 2.0,
+          "sharpnessRatio": 1.2633
+        },
+        "post_taa_linear": {
+          "rmse": 0.03112,
+          "mae": 0.00845,
+          "p99": 0.11787,
+          "max": 4.50139,
+          "bias": 0.0042,
+          "brightGhostPct": 1.516,
+          "darkLagPct": 1.066,
+          "sharpnessRatio": 1.0412
+        },
+        "pre_taa_linear": {
+          "rmse": 0.33108,
+          "mae": 0.01458,
+          "p99": 0.18335,
+          "max": 270.22098,
+          "bias": 0.00467,
+          "brightGhostPct": 2.762,
+          "darkLagPct": 2.218,
+          "sharpnessRatio": 5.6936
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.0843,
+          "mae": 0.02867,
+          "p99": 0.37441,
+          "max": 2.76753,
+          "bias": -0.01452,
+          "brightGhostPct": 3.604,
+          "darkLagPct": 11.288,
+          "sharpnessRatio": 0.8971
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.02231,
+          "mae": 0.00773,
+          "p99": 0.14815,
+          "max": 1.5166,
+          "bias": 0.00352,
+          "brightGhostPct": 1.649,
+          "darkLagPct": 1.489,
+          "sharpnessRatio": 1.0221
+        },
+        "sun_shadow": {
+          "rmse": 0.07841,
+          "mae": 0.01093,
+          "p99": 0.29018,
+          "max": 1.0,
+          "bias": -0.00139,
+          "brightGhostPct": 1.787,
+          "darkLagPct": 2.232,
+          "sharpnessRatio": 1.003
+        }
+      },
+      "whip_f8": {
+        "display_srgb": {
+          "rmse": 0.01564,
+          "mae": 0.00941,
+          "p99": 0.06275,
+          "max": 0.61176,
+          "bias": 0.00707,
+          "brightGhostPct": 3.122,
+          "darkLagPct": 0.818,
+          "sharpnessRatio": 0.9855
+        },
+        "post_taa_linear": {
+          "rmse": 0.01654,
+          "mae": 0.0068,
+          "p99": 0.07145,
+          "max": 2.67153,
+          "bias": 0.00465,
+          "brightGhostPct": 0.778,
+          "darkLagPct": 0.665,
+          "sharpnessRatio": 1.0085
+        },
+        "pre_taa_linear": {
+          "rmse": 0.37233,
+          "mae": 0.01451,
+          "p99": 0.16885,
+          "max": 306.62125,
+          "bias": 0.00575,
+          "brightGhostPct": 2.446,
+          "darkLagPct": 1.909,
+          "sharpnessRatio": 6.4357
+        }
+      },
+      "motion_067x": {
+        "display_srgb": {
+          "rmse": 0.02675,
+          "mae": 0.01441,
+          "p99": 0.11765,
+          "max": 0.8902,
+          "bias": 0.00868,
+          "brightGhostPct": 8.874,
+          "darkLagPct": 2.73,
+          "sharpnessRatio": 0.8549
+        },
+        "post_taa_linear": {
+          "rmse": 0.03384,
+          "mae": 0.01095,
+          "p99": 0.14406,
+          "max": 2.55226,
+          "bias": 0.00505,
+          "brightGhostPct": 1.877,
+          "darkLagPct": 1.469,
+          "sharpnessRatio": 0.931
+        },
+        "pre_taa_linear": {
+          "rmse": 0.08304,
+          "mae": 0.01513,
+          "p99": 0.192,
+          "max": 17.62717,
+          "bias": 0.00491,
+          "brightGhostPct": 2.961,
+          "darkLagPct": 2.372,
+          "sharpnessRatio": 0.9936
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.08516,
+          "mae": 0.03048,
+          "p99": 0.37558,
+          "max": 3.52012,
+          "bias": -0.01884,
+          "brightGhostPct": 2.991,
+          "darkLagPct": 13.318,
+          "sharpnessRatio": 0.2957
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.02873,
+          "mae": 0.01013,
+          "p99": 0.16489,
+          "max": 1.77286,
+          "bias": 0.00452,
+          "brightGhostPct": 3.364,
+          "darkLagPct": 1.987,
+          "sharpnessRatio": 0.926
+        },
+        "sun_shadow": {
+          "rmse": 0.06746,
+          "mae": 0.00877,
+          "p99": 0.23926,
+          "max": 1.0,
+          "bias": -0.00022,
+          "brightGhostPct": 1.574,
+          "darkLagPct": 1.676,
+          "sharpnessRatio": 1.0174
+        }
+      },
+      "obj_motion_1x": {
+        "display_srgb": {
+          "rmse": 0.01365,
+          "mae": 0.00754,
+          "p99": 0.04706,
+          "max": 0.60784,
+          "bias": 0.00533,
+          "brightGhostPct": 1.058,
+          "darkLagPct": 0.558,
+          "sharpnessRatio": 1.0236
+        },
+        "post_taa_linear": {
+          "rmse": 0.01972,
+          "mae": 0.0054,
+          "p99": 0.04917,
+          "max": 11.67069,
+          "bias": 0.00398,
+          "brightGhostPct": 0.478,
+          "darkLagPct": 0.317,
+          "sharpnessRatio": 1.0927
+        },
+        "pre_taa_linear": {
+          "rmse": 0.08063,
+          "mae": 0.01042,
+          "p99": 0.12757,
+          "max": 17.6771,
+          "bias": 0.00355,
+          "brightGhostPct": 1.726,
+          "darkLagPct": 1.203,
+          "sharpnessRatio": 1.056
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.08267,
+          "mae": 0.02601,
+          "p99": 0.36062,
+          "max": 7.98782,
+          "bias": -0.01647,
+          "brightGhostPct": 1.394,
+          "darkLagPct": 11.133,
+          "sharpnessRatio": 0.9123
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.01745,
+          "mae": 0.00567,
+          "p99": 0.09875,
+          "max": 1.56501,
+          "bias": 0.00322,
+          "brightGhostPct": 0.923,
+          "darkLagPct": 0.782,
+          "sharpnessRatio": 1.0564
+        },
+        "sun_shadow": {
+          "rmse": 0.06096,
+          "mae": 0.0075,
+          "p99": 0.17236,
+          "max": 1.0,
+          "bias": -0.00041,
+          "brightGhostPct": 1.439,
+          "darkLagPct": 1.673,
+          "sharpnessRatio": 1.003
+        }
+      },
+      "obj_motion_067x": {
+        "display_srgb": {
+          "rmse": 0.02298,
+          "mae": 0.01208,
+          "p99": 0.09412,
+          "max": 0.61569,
+          "bias": 0.00645,
+          "brightGhostPct": 6.937,
+          "darkLagPct": 2.356,
+          "sharpnessRatio": 0.9758
+        },
+        "post_taa_linear": {
+          "rmse": 0.02589,
+          "mae": 0.00868,
+          "p99": 0.11085,
+          "max": 9.35825,
+          "bias": 0.00439,
+          "brightGhostPct": 1.398,
+          "darkLagPct": 1.144,
+          "sharpnessRatio": 1.055
+        },
+        "pre_taa_linear": {
+          "rmse": 0.08158,
+          "mae": 0.01363,
+          "p99": 0.17487,
+          "max": 17.6833,
+          "bias": 0.00406,
+          "brightGhostPct": 2.647,
+          "darkLagPct": 2.221,
+          "sharpnessRatio": 0.995
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.08523,
+          "mae": 0.03022,
+          "p99": 0.37558,
+          "max": 4.17864,
+          "bias": -0.01958,
+          "brightGhostPct": 2.565,
+          "darkLagPct": 13.405,
+          "sharpnessRatio": 0.2962
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.02403,
+          "mae": 0.00857,
+          "p99": 0.15622,
+          "max": 1.7766,
+          "bias": 0.00389,
+          "brightGhostPct": 2.366,
+          "darkLagPct": 1.632,
+          "sharpnessRatio": 0.9621
+        },
+        "sun_shadow": {
+          "rmse": 0.06746,
+          "mae": 0.00877,
+          "p99": 0.23926,
+          "max": 1.0,
+          "bias": -0.00022,
+          "brightGhostPct": 1.574,
+          "darkLagPct": 1.676,
+          "sharpnessRatio": 1.0174
+        }
+      }
+    },
+    "classroom": {
+      "reference": "same-engine settled native, not Cycles; AOVs sampled at <=960 px width; display PNG actual native output",
+      "manifest": {
+        "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/classroom/manifest.json",
+        "sha256": "99171a997184003a006f8a981aa0cabdf9773fe92a5b853d9d65f0ada72c84ca",
+        "bytes": 646196
+      },
+      "motion_1x": {
+        "display_srgb": {
+          "rmse": 0.03984,
+          "mae": 0.02394,
+          "p99": 0.17255,
+          "max": 0.8,
+          "bias": 0.00905,
+          "brightGhostPct": 18.085,
+          "darkLagPct": 6.48,
+          "sharpnessRatio": 0.9951
+        },
+        "post_taa_linear": {
+          "rmse": 0.19718,
+          "mae": 0.0243,
+          "p99": 0.2931,
+          "max": 26.6545,
+          "bias": 0.00579,
+          "brightGhostPct": 5.347,
+          "darkLagPct": 4.325,
+          "sharpnessRatio": 1.0031
+        },
+        "pre_taa_linear": {
+          "rmse": 0.37404,
+          "mae": 0.03298,
+          "p99": 0.43877,
+          "max": 134.59091,
+          "bias": 0.0033,
+          "brightGhostPct": 7.566,
+          "darkLagPct": 6.305,
+          "sharpnessRatio": 0.9156
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.09106,
+          "mae": 0.00916,
+          "p99": 0.19279,
+          "max": 59.21777,
+          "bias": 0.00308,
+          "brightGhostPct": 4.317,
+          "darkLagPct": 2.125,
+          "sharpnessRatio": 5.3941
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.05958,
+          "mae": 0.01774,
+          "p99": 0.29274,
+          "max": 3.62061,
+          "bias": 0.00419,
+          "brightGhostPct": 6.091,
+          "darkLagPct": 4.642,
+          "sharpnessRatio": 1.1454
+        },
+        "sun_shadow": {
+          "rmse": 0.09487,
+          "mae": 0.02435,
+          "p99": 0.396,
+          "max": 1.0,
+          "bias": -0.00064,
+          "brightGhostPct": 5.85,
+          "darkLagPct": 5.811,
+          "sharpnessRatio": 1.0048
+        }
+      },
+      "whip_f0": {
+        "display_srgb": {
+          "rmse": 0.04136,
+          "mae": 0.02332,
+          "p99": 0.17647,
+          "max": 0.81961,
+          "bias": -0.01284,
+          "brightGhostPct": 4.423,
+          "darkLagPct": 19.18,
+          "sharpnessRatio": 1.1426
+        },
+        "post_taa_linear": {
+          "rmse": 0.2398,
+          "mae": 0.0239,
+          "p99": 0.34469,
+          "max": 34.62389,
+          "bias": -0.00354,
+          "brightGhostPct": 3.392,
+          "darkLagPct": 6.052,
+          "sharpnessRatio": 1.0605
+        },
+        "pre_taa_linear": {
+          "rmse": 0.43179,
+          "mae": 0.03516,
+          "p99": 0.49844,
+          "max": 135.34558,
+          "bias": -0.00682,
+          "brightGhostPct": 5.247,
+          "darkLagPct": 8.572,
+          "sharpnessRatio": 0.9067
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.04803,
+          "mae": 0.01006,
+          "p99": 0.21693,
+          "max": 19.62301,
+          "bias": -0.00713,
+          "brightGhostPct": 1.243,
+          "darkLagPct": 6.623,
+          "sharpnessRatio": 1.8116
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.06648,
+          "mae": 0.01701,
+          "p99": 0.33487,
+          "max": 3.21808,
+          "bias": -0.0034,
+          "brightGhostPct": 3.523,
+          "darkLagPct": 6.753,
+          "sharpnessRatio": 1.0811
+        },
+        "sun_shadow": {
+          "rmse": 0.09879,
+          "mae": 0.02214,
+          "p99": 0.46655,
+          "max": 1.0,
+          "bias": -0.00049,
+          "brightGhostPct": 4.689,
+          "darkLagPct": 4.761,
+          "sharpnessRatio": 1.005
+        }
+      },
+      "whip_f8": {
+        "display_srgb": {
+          "rmse": 0.03492,
+          "mae": 0.01983,
+          "p99": 0.14118,
+          "max": 0.71373,
+          "bias": -0.01383,
+          "brightGhostPct": 2.321,
+          "darkLagPct": 16.886,
+          "sharpnessRatio": 1.0061
+        },
+        "post_taa_linear": {
+          "rmse": 0.10153,
+          "mae": 0.01636,
+          "p99": 0.23413,
+          "max": 25.76433,
+          "bias": -0.00533,
+          "brightGhostPct": 2.474,
+          "darkLagPct": 4.911,
+          "sharpnessRatio": 1.0073
+        },
+        "pre_taa_linear": {
+          "rmse": 0.43418,
+          "mae": 0.03508,
+          "p99": 0.48089,
+          "max": 135.46457,
+          "bias": -0.00733,
+          "brightGhostPct": 5.486,
+          "darkLagPct": 8.579,
+          "sharpnessRatio": 0.9148
+        }
+      },
+      "motion_067x": {
+        "display_srgb": {
+          "rmse": 0.05239,
+          "mae": 0.03224,
+          "p99": 0.2,
+          "max": 0.87843,
+          "bias": -0.00278,
+          "brightGhostPct": 16.648,
+          "darkLagPct": 18.593,
+          "sharpnessRatio": 0.8297
+        },
+        "post_taa_linear": {
+          "rmse": 0.22521,
+          "mae": 0.03064,
+          "p99": 0.3963,
+          "max": 28.65808,
+          "bias": -0.0001,
+          "brightGhostPct": 6.525,
+          "darkLagPct": 7.038,
+          "sharpnessRatio": 0.8501
+        },
+        "pre_taa_linear": {
+          "rmse": 0.61676,
+          "mae": 0.052,
+          "p99": 0.64165,
+          "max": 119.43417,
+          "bias": -0.00314,
+          "brightGhostPct": 8.351,
+          "darkLagPct": 9.715,
+          "sharpnessRatio": 0.8507
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.04238,
+          "mae": 0.01117,
+          "p99": 0.19685,
+          "max": 2.27681,
+          "bias": -0.00128,
+          "brightGhostPct": 3.872,
+          "darkLagPct": 4.913,
+          "sharpnessRatio": 0.3877
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.07837,
+          "mae": 0.02388,
+          "p99": 0.41349,
+          "max": 2.80459,
+          "bias": -0.00029,
+          "brightGhostPct": 7.557,
+          "darkLagPct": 8.018,
+          "sharpnessRatio": 0.7538
+        },
+        "sun_shadow": {
+          "rmse": 0.11366,
+          "mae": 0.02846,
+          "p99": 0.62354,
+          "max": 1.0,
+          "bias": -0.00067,
+          "brightGhostPct": 5.957,
+          "darkLagPct": 6.107,
+          "sharpnessRatio": 0.9881
+        }
+      }
+    },
+    "barcelona": {
+      "reference": "same-engine settled native, not Cycles; AOVs sampled at <=960 px width; display PNG actual native output",
+      "manifest": {
+        "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/barcelona/manifest.json",
+        "sha256": "a87e629dcf6236efb166a9f77ada1636ef49b66b94b332fd2c27273b858b6510",
+        "bytes": 459384
+      },
+      "motion_1x": {
+        "display_srgb": {
+          "rmse": 0.02964,
+          "mae": 0.01289,
+          "p99": 0.16078,
+          "max": 0.87059,
+          "bias": -0.0006,
+          "brightGhostPct": 5.384,
+          "darkLagPct": 6.099,
+          "sharpnessRatio": 1.0688
+        },
+        "post_taa_linear": {
+          "rmse": 0.0167,
+          "mae": 0.0059,
+          "p99": 0.09412,
+          "max": 1.7086,
+          "bias": -0.00044,
+          "brightGhostPct": 0.871,
+          "darkLagPct": 1.317,
+          "sharpnessRatio": 1.0459
+        },
+        "pre_taa_linear": {
+          "rmse": 0.03775,
+          "mae": 0.01098,
+          "p99": 0.23333,
+          "max": 5.15448,
+          "bias": -0.00043,
+          "brightGhostPct": 3.11,
+          "darkLagPct": 3.527,
+          "sharpnessRatio": 0.8437
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.04459,
+          "mae": 0.00829,
+          "p99": 0.43815,
+          "max": 1.26569,
+          "bias": -0.00545,
+          "brightGhostPct": 0.901,
+          "darkLagPct": 3.381,
+          "sharpnessRatio": 0.8863
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.0109,
+          "mae": 0.00499,
+          "p99": 0.05434,
+          "max": 0.22912,
+          "bias": -1e-05,
+          "brightGhostPct": 1.795,
+          "darkLagPct": 1.438,
+          "sharpnessRatio": 0.9806
+        },
+        "sun_shadow": {
+          "rmse": 0.11298,
+          "mae": 0.02404,
+          "p99": 0.67065,
+          "max": 1.0,
+          "bias": -0.00101,
+          "brightGhostPct": 3.976,
+          "darkLagPct": 4.228,
+          "sharpnessRatio": 0.9961
+        }
+      },
+      "whip_f0": {
+        "display_srgb": {
+          "rmse": 0.03563,
+          "mae": 0.01549,
+          "p99": 0.2,
+          "max": 0.82353,
+          "bias": -0.00202,
+          "brightGhostPct": 6.369,
+          "darkLagPct": 8.033,
+          "sharpnessRatio": 1.2232
+        },
+        "post_taa_linear": {
+          "rmse": 0.01944,
+          "mae": 0.007,
+          "p99": 0.11277,
+          "max": 1.7938,
+          "bias": -0.00093,
+          "brightGhostPct": 1.196,
+          "darkLagPct": 1.743,
+          "sharpnessRatio": 1.1624
+        },
+        "pre_taa_linear": {
+          "rmse": 0.0404,
+          "mae": 0.0127,
+          "p99": 0.2565,
+          "max": 5.16335,
+          "bias": -0.00091,
+          "brightGhostPct": 3.604,
+          "darkLagPct": 4.106,
+          "sharpnessRatio": 0.8524
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.05033,
+          "mae": 0.01126,
+          "p99": 0.44174,
+          "max": 1.26569,
+          "bias": -0.00872,
+          "brightGhostPct": 0.961,
+          "darkLagPct": 5.374,
+          "sharpnessRatio": 0.8195
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.01257,
+          "mae": 0.00598,
+          "p99": 0.05943,
+          "max": 0.2422,
+          "bias": -0.00038,
+          "brightGhostPct": 2.168,
+          "darkLagPct": 2.026,
+          "sharpnessRatio": 1.0302
+        },
+        "sun_shadow": {
+          "rmse": 0.11987,
+          "mae": 0.02558,
+          "p99": 0.74512,
+          "max": 1.0,
+          "bias": -0.00132,
+          "brightGhostPct": 3.877,
+          "darkLagPct": 4.247,
+          "sharpnessRatio": 0.9857
+        }
+      },
+      "whip_f8": {
+        "display_srgb": {
+          "rmse": 0.02513,
+          "mae": 0.00979,
+          "p99": 0.13725,
+          "max": 0.84314,
+          "bias": -0.00142,
+          "brightGhostPct": 3.273,
+          "darkLagPct": 4.186,
+          "sharpnessRatio": 1.0444
+        },
+        "post_taa_linear": {
+          "rmse": 0.01312,
+          "mae": 0.00429,
+          "p99": 0.06647,
+          "max": 1.09081,
+          "bias": -0.00058,
+          "brightGhostPct": 0.492,
+          "darkLagPct": 0.753,
+          "sharpnessRatio": 1.0359
+        },
+        "pre_taa_linear": {
+          "rmse": 0.04078,
+          "mae": 0.0124,
+          "p99": 0.25957,
+          "max": 5.12145,
+          "bias": -0.00066,
+          "brightGhostPct": 3.711,
+          "darkLagPct": 4.119,
+          "sharpnessRatio": 0.8619
+        }
+      },
+      "motion_067x": {
+        "display_srgb": {
+          "rmse": 0.03883,
+          "mae": 0.01846,
+          "p99": 0.20784,
+          "max": 0.81961,
+          "bias": -0.0017,
+          "brightGhostPct": 8.474,
+          "darkLagPct": 9.625,
+          "sharpnessRatio": 0.8094
+        },
+        "post_taa_linear": {
+          "rmse": 0.02044,
+          "mae": 0.0082,
+          "p99": 0.11333,
+          "max": 1.93386,
+          "bias": -0.00083,
+          "brightGhostPct": 1.496,
+          "darkLagPct": 2.382,
+          "sharpnessRatio": 0.8217
+        },
+        "pre_taa_linear": {
+          "rmse": 0.03778,
+          "mae": 0.01258,
+          "p99": 0.20853,
+          "max": 5.17601,
+          "bias": -0.00065,
+          "brightGhostPct": 3.702,
+          "darkLagPct": 4.439,
+          "sharpnessRatio": 0.4331
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.05561,
+          "mae": 0.01384,
+          "p99": 0.44819,
+          "max": 1.20588,
+          "bias": -0.01131,
+          "brightGhostPct": 1.17,
+          "darkLagPct": 7.06,
+          "sharpnessRatio": 0.3315
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.01336,
+          "mae": 0.00676,
+          "p99": 0.06379,
+          "max": 0.22464,
+          "bias": -0.00045,
+          "brightGhostPct": 2.483,
+          "darkLagPct": 2.54,
+          "sharpnessRatio": 0.5627
+        },
+        "sun_shadow": {
+          "rmse": 0.10185,
+          "mae": 0.02479,
+          "p99": 0.55977,
+          "max": 1.0,
+          "bias": -0.00034,
+          "brightGhostPct": 4.973,
+          "darkLagPct": 4.751,
+          "sharpnessRatio": 0.5111
+        }
+      }
+    },
+    "lone-monk": {
+      "reference": "same-engine settled native, not Cycles; AOVs sampled at <=960 px width; display PNG actual native output",
+      "manifest": {
+        "path": ".local/validation/truth-lab/stage1-final-dynamic-20270101/lone-monk/manifest.json",
+        "sha256": "838872af7f0c17e89256dbf59f6b0e303a1c0be5d533ec32c6d09ade894d0bde",
+        "bytes": 407138
+      },
+      "motion_1x": {
+        "display_srgb": {
+          "rmse": 0.02882,
+          "mae": 0.01488,
+          "p99": 0.12549,
+          "max": 0.85882,
+          "bias": 0.00176,
+          "brightGhostPct": 7.318,
+          "darkLagPct": 5.302,
+          "sharpnessRatio": 1.0365
+        },
+        "post_taa_linear": {
+          "rmse": 0.03749,
+          "mae": 0.01366,
+          "p99": 0.18978,
+          "max": 3.82253,
+          "bias": 0.00265,
+          "brightGhostPct": 5.854,
+          "darkLagPct": 3.649,
+          "sharpnessRatio": 1.0737
+        },
+        "pre_taa_linear": {
+          "rmse": 0.08103,
+          "mae": 0.02484,
+          "p99": 0.49258,
+          "max": 4.16597,
+          "bias": 0.00166,
+          "brightGhostPct": 7.93,
+          "darkLagPct": 5.891,
+          "sharpnessRatio": 1.0058
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.05785,
+          "mae": 0.00266,
+          "p99": 0.00691,
+          "max": 4.40076,
+          "bias": 0.00064,
+          "brightGhostPct": 0.38,
+          "darkLagPct": 0.223,
+          "sharpnessRatio": 1.1096
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.04936,
+          "mae": 0.01399,
+          "p99": 0.25067,
+          "max": 2.52656,
+          "bias": 0.0021,
+          "brightGhostPct": 6.661,
+          "darkLagPct": 4.059,
+          "sharpnessRatio": 1.0206
+        },
+        "sun_shadow": {
+          "rmse": 0.11011,
+          "mae": 0.01481,
+          "p99": 0.90576,
+          "max": 1.0,
+          "bias": -0.0005,
+          "brightGhostPct": 1.457,
+          "darkLagPct": 1.287,
+          "sharpnessRatio": 0.9989
+        }
+      },
+      "whip_f0": {
+        "display_srgb": {
+          "rmse": 0.03279,
+          "mae": 0.01688,
+          "p99": 0.14902,
+          "max": 0.8549,
+          "bias": -0.00113,
+          "brightGhostPct": 7.261,
+          "darkLagPct": 6.578,
+          "sharpnessRatio": 1.1016
+        },
+        "post_taa_linear": {
+          "rmse": 0.04663,
+          "mae": 0.01623,
+          "p99": 0.24454,
+          "max": 3.7984,
+          "bias": 0.00381,
+          "brightGhostPct": 7.679,
+          "darkLagPct": 3.438,
+          "sharpnessRatio": 1.1291
+        },
+        "pre_taa_linear": {
+          "rmse": 0.09573,
+          "mae": 0.03067,
+          "p99": 0.5971,
+          "max": 4.15821,
+          "bias": 0.0033,
+          "brightGhostPct": 10.121,
+          "darkLagPct": 6.344,
+          "sharpnessRatio": 1.005
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.0638,
+          "mae": 0.00289,
+          "p99": 0.00692,
+          "max": 4.59279,
+          "bias": 0.0007,
+          "brightGhostPct": 0.356,
+          "darkLagPct": 0.203,
+          "sharpnessRatio": 1.2656
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.06085,
+          "mae": 0.01777,
+          "p99": 0.33131,
+          "max": 2.58457,
+          "bias": 0.00376,
+          "brightGhostPct": 8.596,
+          "darkLagPct": 4.249,
+          "sharpnessRatio": 1.0229
+        },
+        "sun_shadow": {
+          "rmse": 0.12182,
+          "mae": 0.01778,
+          "p99": 1.0,
+          "max": 1.0,
+          "bias": -0.00035,
+          "brightGhostPct": 1.647,
+          "darkLagPct": 1.435,
+          "sharpnessRatio": 1.0035
+        }
+      },
+      "whip_f8": {
+        "display_srgb": {
+          "rmse": 0.02267,
+          "mae": 0.01195,
+          "p99": 0.0902,
+          "max": 0.87843,
+          "bias": -0.00131,
+          "brightGhostPct": 3.968,
+          "darkLagPct": 3.241,
+          "sharpnessRatio": 0.9919
+        },
+        "post_taa_linear": {
+          "rmse": 0.03195,
+          "mae": 0.01113,
+          "p99": 0.16303,
+          "max": 2.25101,
+          "bias": 0.00417,
+          "brightGhostPct": 6.203,
+          "darkLagPct": 1.399,
+          "sharpnessRatio": 1.0168
+        },
+        "pre_taa_linear": {
+          "rmse": 0.09487,
+          "mae": 0.02986,
+          "p99": 0.5941,
+          "max": 4.15946,
+          "bias": 0.0037,
+          "brightGhostPct": 10.275,
+          "darkLagPct": 5.907,
+          "sharpnessRatio": 1.0035
+        }
+      },
+      "motion_067x": {
+        "display_srgb": {
+          "rmse": 0.04408,
+          "mae": 0.02417,
+          "p99": 0.18824,
+          "max": 0.90196,
+          "bias": 0.0005,
+          "brightGhostPct": 12.596,
+          "darkLagPct": 11.236,
+          "sharpnessRatio": 0.891
+        },
+        "post_taa_linear": {
+          "rmse": 0.06017,
+          "mae": 0.02224,
+          "p99": 0.32005,
+          "max": 2.41942,
+          "bias": 0.00696,
+          "brightGhostPct": 9.953,
+          "darkLagPct": 4.163,
+          "sharpnessRatio": 0.974
+        },
+        "pre_taa_linear": {
+          "rmse": 0.09519,
+          "mae": 0.0329,
+          "p99": 0.5731,
+          "max": 4.3019,
+          "bias": 0.00666,
+          "brightGhostPct": 11.436,
+          "darkLagPct": 6.16,
+          "sharpnessRatio": 1.0477
+        },
+        "sssr_raw_linear": {
+          "rmse": 0.05522,
+          "mae": 0.00302,
+          "p99": 0.01088,
+          "max": 4.17349,
+          "bias": -3e-05,
+          "brightGhostPct": 0.396,
+          "darkLagPct": 0.294,
+          "sharpnessRatio": 0.4307
+        },
+        "indirect_diffuse_linear": {
+          "rmse": 0.07404,
+          "mae": 0.02271,
+          "p99": 0.40807,
+          "max": 3.41159,
+          "bias": 0.00618,
+          "brightGhostPct": 10.085,
+          "darkLagPct": 4.848,
+          "sharpnessRatio": 1.0545
+        },
+        "sun_shadow": {
+          "rmse": 0.11095,
+          "mae": 0.01498,
+          "p99": 0.91748,
+          "max": 1.0,
+          "bias": 9e-05,
+          "brightGhostPct": 1.388,
+          "darkLagPct": 1.268,
+          "sharpnessRatio": 1.0146
+        }
+      }
+    }
+  },
+  "flagshipIndependent": {
+    "classroom": {
+      "referenceManifest": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/classroom/original/manifest.json",
+        "sha256": "8f5f10d19ca8408303f588e3f7ae9c2902d95201617faf69b3ff9b1522f254c3",
+        "bytes": 130698
+      },
+      "sourceMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/classroom/original/source_meta.json",
+        "sha256": "ebc4cad4389ea77394e704864f9838eb739ff8754821f8f4d2079a1765ab9adc",
+        "bytes": 19185
+      },
+      "canonicalMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/classroom/original/canonical_meta.json",
+        "sha256": "c1c9d338c48b9d5fca1aac0b063f57cc02d2005a2c7e1241f1638db55434afc7",
+        "bytes": 70446
+      },
+      "liveMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/classroom/live_meta.json",
+        "sha256": "688095f250b4d3ebd8c47187e1aef82c36ebe52573241d5bbd93660418b10705",
+        "bytes": 14725
+      },
+      "comparison": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/classroom/report.json",
+        "sha256": "6bbb471d7f7fb7d6274986087d9406b41ba59c38122c8c52d9ddabc3e7e457f4",
+        "bytes": 4308
+      },
+      "referenceProtocol": "eengine-flagship-binding-v1",
+      "sourceIdentity": "5c526ea3f280566e80253673c9955640527cd0f247ea41b1742620b5bc39f7a4",
+      "canonicalIdentity": "77d6398e9123425426117f417522b8773e5b033ba19e81d2ffbe67cdcc16d39c",
+      "sourceDependencies": 48,
+      "canonicalDependencies": 1,
+      "quality": {
+        "samplesPerSeed": 128,
+        "seeds": [
+          0,
+          1
+        ],
+        "maxBounces": 8,
+        "denoise": false,
+        "adaptiveSampling": false,
+        "clamp": [
+          0,
+          0
+        ],
+        "filterGlossy": 0,
+        "caustics": true
+      },
+      "referenceNoise": {
+        "source": {
+          "meanLuminance": 0.336036,
+          "lumRatioS1OverS0": 1.00104,
+          "meanAbsLumDiff": 0.065698,
+          "rmseLum": 0.51544,
+          "p95AbsLumDiff": 0.204451,
+          "relRmsePct": 153.388
+        },
+        "canonical": {
+          "meanLuminance": 0.34527,
+          "lumRatioS1OverS0": 0.999855,
+          "meanAbsLumDiff": 0.038872,
+          "rmseLum": 0.220622,
+          "p95AbsLumDiff": 0.129771,
+          "relRmsePct": 63.898
+        }
+      },
+      "observed": {
+        "status": "MEASURED",
+        "resolution": [
+          1920,
+          1080
+        ],
+        "A_vs_B_conversion": {
+          "linear": {
+            "refMeanLum": 0.336036,
+            "testMeanLum": 0.34527,
+            "lumRatio": 1.02748,
+            "meanAbsLum": 0.092016,
+            "p95AbsLum": 0.34216,
+            "p99AbsLum": 0.688803,
+            "meanAbsRgb": 0.09158,
+            "log2Mae": 0.68621,
+            "log2Rmse": 1.02117,
+            "log2P95": 2.19791,
+            "worstTile16": {
+              "x": 256,
+              "y": 336,
+              "log2Mae": 3.8001
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.26051484922181645,
+            "median": 0.2011663019657135,
+            "p95": 0.6312886089086529,
+            "p99": 0.7822160905599594,
+            "pixelsBelow0_1": 0.21361545138888888,
+            "pixels": 2073600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 6.3431
+        },
+        "B_vs_C_rendering": {
+          "linear": {
+            "refMeanLum": 0.34527,
+            "testMeanLum": 0.490693,
+            "lumRatio": 1.42119,
+            "meanAbsLum": 0.198648,
+            "p95AbsLum": 0.642882,
+            "p99AbsLum": 1.732857,
+            "meanAbsRgb": 0.197601,
+            "log2Mae": 0.94324,
+            "log2Rmse": 1.368,
+            "log2P95": 3.06458,
+            "worstTile16": {
+              "x": 1808,
+              "y": 1072,
+              "log2Mae": 4.8139
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.37865341456864327,
+            "median": 0.3059115409851074,
+            "p95": 0.8132221430540083,
+            "p99": 0.9117679798603059,
+            "pixelsBelow0_1": 0.06585407021604939,
+            "pixels": 2073600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 5.6669
+        },
+        "A_vs_C_endToEnd": {
+          "linear": {
+            "refMeanLum": 0.336036,
+            "testMeanLum": 0.490693,
+            "lumRatio": 1.46024,
+            "meanAbsLum": 0.20906,
+            "p95AbsLum": 0.69303,
+            "p99AbsLum": 1.950692,
+            "meanAbsRgb": 0.20785,
+            "log2Mae": 0.89864,
+            "log2Rmse": 1.30782,
+            "log2P95": 2.68413,
+            "worstTile16": {
+              "x": 1856,
+              "y": 848,
+              "log2Mae": 5.6433
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.3669905068254132,
+            "median": 0.30292461812496185,
+            "p95": 0.7908304303884504,
+            "p99": 0.9298745578527451,
+            "pixelsBelow0_1": 0.06090422453703704,
+            "pixels": 2073600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 5.8262
+        },
+        "noiseFloor": {
+          "A_s0_vs_A_s1": {
+            "refMeanLum": 0.335862,
+            "testMeanLum": 0.336211,
+            "lumRatio": 1.00104,
+            "meanAbsLum": 0.065698,
+            "p95AbsLum": 0.204451,
+            "p99AbsLum": 0.527679,
+            "meanAbsRgb": 0.064519,
+            "log2Mae": 0.34055,
+            "log2Rmse": 0.53299,
+            "log2P95": 1.06927,
+            "worstTile16": {
+              "x": 1856,
+              "y": 1040,
+              "log2Mae": 1.3707
+            }
+          },
+          "B_s0_vs_B_s1": {
+            "refMeanLum": 0.345295,
+            "testMeanLum": 0.345245,
+            "lumRatio": 0.99986,
+            "meanAbsLum": 0.038872,
+            "p95AbsLum": 0.129771,
+            "p99AbsLum": 0.350519,
+            "meanAbsRgb": 0.038658,
+            "log2Mae": 0.2911,
+            "log2Rmse": 0.45835,
+            "log2P95": 0.84733,
+            "worstTile16": {
+              "x": 1856,
+              "y": 1072,
+              "log2Mae": 1.4833
+            }
+          }
+        },
+        "decompositionClosureMaxAbs": 1.52587890625e-05
+      },
+      "sourceMetadata": {
+        "path": ".local/assets/blender-classroom/scene-info.json",
+        "sha256": "f00b1e7d2f1a779f551c5b96f27350833dea2ff8ba01d86bbd43a8ca9d28cfbb",
+        "bytes": 749946
+      },
+      "sourceIssuesCount": 68,
+      "parityLog": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/classroom/compare.log",
+        "sha256": "6bbb471d7f7fb7d6274986087d9406b41ba59c38122c8c52d9ddabc3e7e457f4",
+        "bytes": 4308
+      },
+      "visualTriptych": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/classroom/triptych_A_B_C.png",
+        "sha256": "ad1fd768310fdaa93f6c8f9568559b2ba0b7f11e089dcbbb0189df44c6ce98b6",
+        "bytes": 12160138
+      }
+    },
+    "barcelona": {
+      "referenceManifest": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/barcelona/original/manifest.json",
+        "sha256": "42991e4d3e04e5cff4de012c32b65b60c3bed647c72ba4cd7f1e408078901244",
+        "bytes": 31533
+      },
+      "sourceMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/barcelona/original/source_meta.json",
+        "sha256": "cd6a5feb42bde2b7c0064bea8d100051f7f724f1929baffac138e0152d9bdc2d",
+        "bytes": 7906
+      },
+      "canonicalMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/barcelona/original/canonical_meta.json",
+        "sha256": "14ed2f325d6a2ea3d9b35dec0cf86cb97137d1ed7ff93016e2c47cc8a47a9a54",
+        "bytes": 12209
+      },
+      "liveMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/barcelona/live_meta.json",
+        "sha256": "49ae66689e113f7f86ef46e71e8785eb0965fbb103a3574bb3fa918dfda7d862",
+        "bytes": 7688
+      },
+      "comparison": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/barcelona/report.json",
+        "sha256": "2fe8b35d8c50d8b83712e39b868ef7f5beabf96e5e2e52007a781ddd89e1f36f",
+        "bytes": 4308
+      },
+      "referenceProtocol": "eengine-flagship-binding-v1",
+      "sourceIdentity": "92162db8cabcd03641c53df95554b604b494ba74a76a099c7e06637e9379120a",
+      "canonicalIdentity": "fbcb7feddbe5539a147e7d5443d61ec9ebfeccf3db0843a3674e0cdd55a51748",
+      "sourceDependencies": 14,
+      "canonicalDependencies": 1,
+      "quality": {
+        "samplesPerSeed": 128,
+        "seeds": [
+          0,
+          1
+        ],
+        "maxBounces": 8,
+        "denoise": false,
+        "adaptiveSampling": false,
+        "clamp": [
+          0,
+          0
+        ],
+        "filterGlossy": 0,
+        "caustics": true
+      },
+      "referenceNoise": {
+        "source": {
+          "meanLuminance": 0.153702,
+          "lumRatioS1OverS0": 0.99814,
+          "meanAbsLumDiff": 0.007593,
+          "rmseLum": 0.137661,
+          "p95AbsLumDiff": 0.023289,
+          "relRmsePct": 89.563
+        },
+        "canonical": {
+          "meanLuminance": 0.158201,
+          "lumRatioS1OverS0": 1.00116,
+          "meanAbsLumDiff": 0.009869,
+          "rmseLum": 0.313784,
+          "p95AbsLumDiff": 0.026398,
+          "relRmsePct": 198.345
+        }
+      },
+      "observed": {
+        "status": "MEASURED",
+        "resolution": [
+          1280,
+          720
+        ],
+        "A_vs_B_conversion": {
+          "linear": {
+            "refMeanLum": 0.153702,
+            "testMeanLum": 0.158201,
+            "lumRatio": 1.02927,
+            "meanAbsLum": 0.018472,
+            "p95AbsLum": 0.061232,
+            "p99AbsLum": 0.125745,
+            "meanAbsRgb": 0.018921,
+            "log2Mae": 0.3216,
+            "log2Rmse": 0.55257,
+            "log2P95": 1.11989,
+            "worstTile16": {
+              "x": 848,
+              "y": 160,
+              "log2Mae": 2.2337
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.15589125833086834,
+            "median": 0.13990217447280884,
+            "p95": 0.3607282757759094,
+            "p99": 0.6338902896642685,
+            "pixelsBelow0_1": 0.3797417534722222,
+            "pixels": 921600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 7.0137
+        },
+        "B_vs_C_rendering": {
+          "linear": {
+            "refMeanLum": 0.158201,
+            "testMeanLum": 0.172727,
+            "lumRatio": 1.09182,
+            "meanAbsLum": 0.034648,
+            "p95AbsLum": 0.11084,
+            "p99AbsLum": 0.206212,
+            "meanAbsRgb": 0.033811,
+            "log2Mae": 0.61093,
+            "log2Rmse": 1.00161,
+            "log2P95": 2.00428,
+            "worstTile16": {
+              "x": 816,
+              "y": 272,
+              "log2Mae": 5.7263
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.24775483223563166,
+            "median": 0.23985900729894638,
+            "p95": 0.5973788142204279,
+            "p99": 0.7896226149797442,
+            "pixelsBelow0_1": 0.3069845920138889,
+            "pixels": 921600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 5.8834
+        },
+        "A_vs_C_endToEnd": {
+          "linear": {
+            "refMeanLum": 0.153702,
+            "testMeanLum": 0.172727,
+            "lumRatio": 1.12378,
+            "meanAbsLum": 0.040403,
+            "p95AbsLum": 0.129462,
+            "p99AbsLum": 0.222025,
+            "meanAbsRgb": 0.040162,
+            "log2Mae": 0.70745,
+            "log2Rmse": 1.09819,
+            "log2P95": 2.12956,
+            "worstTile16": {
+              "x": 816,
+              "y": 272,
+              "log2Mae": 6.3478
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.28027204142205975,
+            "median": 0.2868604063987732,
+            "p95": 0.6217779815196991,
+            "p99": 0.8054831165075302,
+            "pixelsBelow0_1": 0.26782877604166666,
+            "pixels": 921600,
+            "channels": 1
+          },
+          "jod_engineDisplay": 5.6979
+        },
+        "noiseFloor": {
+          "A_s0_vs_A_s1": {
+            "refMeanLum": 0.153845,
+            "testMeanLum": 0.153559,
+            "lumRatio": 0.99814,
+            "meanAbsLum": 0.007593,
+            "p95AbsLum": 0.023289,
+            "p99AbsLum": 0.05607,
+            "meanAbsRgb": 0.007559,
+            "log2Mae": 0.15739,
+            "log2Rmse": 0.28683,
+            "log2P95": 0.58048,
+            "worstTile16": {
+              "x": 752,
+              "y": 304,
+              "log2Mae": 0.7447
+            }
+          },
+          "B_s0_vs_B_s1": {
+            "refMeanLum": 0.158109,
+            "testMeanLum": 0.158293,
+            "lumRatio": 1.00116,
+            "meanAbsLum": 0.009869,
+            "p95AbsLum": 0.026398,
+            "p99AbsLum": 0.054793,
+            "meanAbsRgb": 0.009795,
+            "log2Mae": 0.16553,
+            "log2Rmse": 0.30316,
+            "log2P95": 0.59429,
+            "worstTile16": {
+              "x": 528,
+              "y": 304,
+              "log2Mae": 0.8665
+            }
+          }
+        },
+        "decompositionClosureMaxAbs": 1.7657876014709473e-06
+      },
+      "sourceMetadata": {
+        "path": ".local/assets/blender-barcelona/scene-info.json",
+        "sha256": "4812143d6ad3d11589fd011a14c28e6c64e99dd6a35bc634ddd341e839f044a4",
+        "bytes": 7950
+      },
+      "sourceIssuesCount": 2,
+      "parityLog": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/barcelona/compare.log",
+        "sha256": "2fe8b35d8c50d8b83712e39b868ef7f5beabf96e5e2e52007a781ddd89e1f36f",
+        "bytes": 4308
+      },
+      "visualTriptych": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/barcelona/triptych_A_B_C.png",
+        "sha256": "9f0753caf7bcc84919258819f7cd1ad5f297817353ccc15d1ff6ded2470ee2c8",
+        "bytes": 3829616
+      }
+    },
+    "lone-monk": {
+      "referenceManifest": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/lone-monk/original/manifest.json",
+        "sha256": "5b2f9184d3a3576edc2f00247cd192b33cdf524365c28246c086ff6563ec955b",
+        "bytes": 14461
+      },
+      "sourceMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/lone-monk/original/source_meta.json",
+        "sha256": "891f1f0711d8fc8750cd8369afc6ca19bda57ec404f520dd340128f03768b302",
+        "bytes": 3887
+      },
+      "canonicalMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-references-20270101/lone-monk/original/canonical_meta.json",
+        "sha256": "ad5e3197a7a3cbfdbd5d063dae4ecd88809ddef29cfb42977acad423ed6643eb",
+        "bytes": 5718
+      },
+      "liveMeta": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/lone-monk/live_meta.json",
+        "sha256": "fc0f2587f49e1a547dcb2c06a386de13080eec058eaea8c95e0f6e0e1868fbd7",
+        "bytes": 7490
+      },
+      "comparison": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/lone-monk/report.json",
+        "sha256": "bbc0741c67f1fbc505ac93ffc9878768c5be2c9c4e2eaa1c0939165eed8a3d04",
+        "bytes": 4313
+      },
+      "referenceProtocol": "eengine-flagship-binding-v1",
+      "sourceIdentity": "eea2bbfb3f9271050f523c8351fca40f2f559ce84b42b0143e949ecdb4594c3b",
+      "canonicalIdentity": "895e8797bc0f6cd612fa92461631024e82a59395e30d4541585c30771347ffd8",
+      "sourceDependencies": 0,
+      "canonicalDependencies": 0,
+      "quality": {
+        "samplesPerSeed": 128,
+        "seeds": [
+          0,
+          1
+        ],
+        "maxBounces": 8,
+        "denoise": false,
+        "adaptiveSampling": false,
+        "clamp": [
+          0,
+          0
+        ],
+        "filterGlossy": 0,
+        "caustics": true
+      },
+      "referenceNoise": {
+        "source": {
+          "meanLuminance": 0.5059,
+          "lumRatioS1OverS0": 1.000125,
+          "meanAbsLumDiff": 0.042522,
+          "rmseLum": 0.118516,
+          "p95AbsLumDiff": 0.192686,
+          "relRmsePct": 23.427
+        },
+        "canonical": {
+          "meanLuminance": 0.518713,
+          "lumRatioS1OverS0": 0.995445,
+          "meanAbsLumDiff": 0.031181,
+          "rmseLum": 2.847356,
+          "p95AbsLumDiff": 0.131851,
+          "relRmsePct": 548.927
+        }
+      },
+      "observed": {
+        "status": "MEASURED",
+        "resolution": [
+          1440,
+          1080
+        ],
+        "A_vs_B_conversion": {
+          "linear": {
+            "refMeanLum": 0.5059,
+            "testMeanLum": 0.518713,
+            "lumRatio": 1.02533,
+            "meanAbsLum": 0.195974,
+            "p95AbsLum": 0.872968,
+            "p99AbsLum": 4.02008,
+            "meanAbsRgb": 0.198622,
+            "log2Mae": 1.20224,
+            "log2Rmse": 1.70741,
+            "log2P95": 3.7227,
+            "worstTile16": {
+              "x": 656,
+              "y": 912,
+              "log2Mae": 6.3475
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.17237035956981847,
+            "median": 0.12837029993534088,
+            "p95": 0.4858356386423112,
+            "p99": 0.7288287037611008,
+            "pixelsBelow0_1": 0.4229243827160494,
+            "pixels": 1555200,
+            "channels": 1
+          },
+          "jod_engineDisplay": 7.5507
+        },
+        "B_vs_C_rendering": {
+          "linear": {
+            "refMeanLum": 0.518713,
+            "testMeanLum": 2.494582,
+            "lumRatio": 4.80917,
+            "meanAbsLum": 1.989634,
+            "p95AbsLum": 10.6949,
+            "p99AbsLum": 15.892126,
+            "meanAbsRgb": 1.980701,
+            "log2Mae": 4.39372,
+            "log2Rmse": 4.99702,
+            "log2P95": 8.37199,
+            "worstTile16": {
+              "x": 1104,
+              "y": 1072,
+              "log2Mae": 10.0293
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.7549878529038356,
+            "median": 0.8658907115459442,
+            "p95": 0.971179673075676,
+            "p99": 0.9783452159166336,
+            "pixelsBelow0_1": 0.02240676440329218,
+            "pixels": 1555200,
+            "channels": 1
+          },
+          "jod_engineDisplay": 3.9544
+        },
+        "A_vs_C_endToEnd": {
+          "linear": {
+            "refMeanLum": 0.5059,
+            "testMeanLum": 2.494582,
+            "lumRatio": 4.93098,
+            "meanAbsLum": 2.083656,
+            "p95AbsLum": 11.127413,
+            "p99AbsLum": 16.290798,
+            "meanAbsRgb": 2.067286,
+            "log2Mae": 4.66138,
+            "log2Rmse": 5.34045,
+            "log2P95": 8.90916,
+            "worstTile16": {
+              "x": 1104,
+              "y": 1072,
+              "log2Mae": 9.8445
+            }
+          },
+          "flip_engineDisplay": {
+            "mean": 0.7558925218335006,
+            "median": 0.861599862575531,
+            "p95": 0.9723583489656449,
+            "p99": 0.9795156735181808,
+            "pixelsBelow0_1": 0.01887281378600823,
+            "pixels": 1555200,
+            "channels": 1
+          },
+          "jod_engineDisplay": 3.8334
+        },
+        "noiseFloor": {
+          "A_s0_vs_A_s1": {
+            "refMeanLum": 0.505868,
+            "testMeanLum": 0.505931,
+            "lumRatio": 1.00012,
+            "meanAbsLum": 0.042522,
+            "p95AbsLum": 0.192686,
+            "p99AbsLum": 0.477281,
+            "meanAbsRgb": 0.042039,
+            "log2Mae": 1.15799,
+            "log2Rmse": 1.77601,
+            "log2P95": 4.05677,
+            "worstTile16": {
+              "x": 880,
+              "y": 992,
+              "log2Mae": 2.9315
+            }
+          },
+          "B_s0_vs_B_s1": {
+            "refMeanLum": 0.519897,
+            "testMeanLum": 0.517529,
+            "lumRatio": 0.99544,
+            "meanAbsLum": 0.031181,
+            "p95AbsLum": 0.131851,
+            "p99AbsLum": 0.26261,
+            "meanAbsRgb": 0.030769,
+            "log2Mae": 1.20355,
+            "log2Rmse": 1.90554,
+            "log2P95": 4.44561,
+            "worstTile16": {
+              "x": 1296,
+              "y": 288,
+              "log2Mae": 3.1451
+            }
+          }
+        },
+        "decompositionClosureMaxAbs": 0.00010776519775390625
+      },
+      "sourceMetadata": {
+        "path": ".local/assets/blender-lone-monk/scene-info.json",
+        "sha256": "e98d028ffc5daf04731be33a63f02dcdc1555623ebf83a63563d66c876538c1e",
+        "bytes": 10288
+      },
+      "sourceIssuesCount": 1,
+      "parityLog": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/lone-monk/compare.log",
+        "sha256": "bbc0741c67f1fbc505ac93ffc9878768c5be2c9c4e2eaa1c0939165eed8a3d04",
+        "bytes": 4313
+      },
+      "visualTriptych": {
+        "path": ".local/validation/truth-lab/stage1-fresh-flagship-live-20270101/lone-monk/triptych_A_B_C.png",
+        "sha256": "17e73b068da3aa5d9151a791b2bfda6ff5ca300a93b6fa6cb03774e969fd7244",
+        "bytes": 8832306
+      }
+    }
+  },
+  "referenceQualification": "All 3 A/B/C pair metrics measured, 2x128 spp/8 bounces per reference; independent seed noise high, notably rare bright events; baseline observation only, no formal C gate or equal-quality P accepted.",
+  "engineGoal": "Generic WebGPU AAA, high physical and dynamic quality and efficient GPU execution, no resolution or optical contribution omission counted as performance"
+}

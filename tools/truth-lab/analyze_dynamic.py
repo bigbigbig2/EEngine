@@ -415,6 +415,12 @@ def main():
                "qualification": "SAME_ENGINE_MOTION_COMPARISON_NOT_INDEPENDENT_PHYSICAL_TRUTH",
                "source_manifest_status": manifest.get("status", "HISTORICAL_UNBOUND"),
                "diagnostic_resampling": "linear_to_reference_extent_when_different", "scenes": {}}
+    # A missing capture or comparison is unknown, never a numerical zero.
+    # Only JSON's actual observed values are eligible for the printed summary.
+    def shown(values, key, spec):
+        value = values.get(key)
+        return "n/a" if value is None else format(value, spec)
+
     for sid, smeta in manifest["scenes"].items():
         rep = analyze_scene(args.dir, sid, smeta)
         summary["scenes"][sid] = rep
@@ -431,9 +437,9 @@ def main():
             sr = comp.get("sssr_raw_linear", {})
             gi = comp.get("indirect_diffuse_linear", {})
             print(
-                f"  [{tag:15s}] dispRMSE={d.get('rmse',0):.4f} P99={d.get('p99',0):.3f} "
-                f"ghost={d.get('brightGhostPct',0):.2f}% lag={d.get('darkLagPct',0):.2f}% sharp={d.get('sharpnessRatio',0):.3f} | "
-                f"preTAA={pre.get('rmse',0):.4f} postTAA={p.get('rmse',0):.4f} sssr={sr.get('rmse',0):.4f} gi={gi.get('rmse',0):.4f}"
+                f"  [{tag:15s}] dispRMSE={shown(d, 'rmse', '.4f')} P99={shown(d, 'p99', '.3f')} "
+                f"ghost={shown(d, 'brightGhostPct', '.2f')}% lag={shown(d, 'darkLagPct', '.2f')}% sharp={shown(d, 'sharpnessRatio', '.3f')} | "
+                f"preTAA={shown(pre, 'rmse', '.4f')} postTAA={shown(p, 'rmse', '.4f')} sssr={shown(sr, 'rmse', '.4f')} gi={shown(gi, 'rmse', '.4f')}"
             )
         for sh_k, sh_v in rep["shimmer"].items():
             print(f"  [SHIMMER {sh_k}] oscRMSE={sh_v['oscRmse']:.4f} oscP99={sh_v['oscP99']:.3f} >0.05={sh_v['oscGt005Pct']:.2f}% ROIs={sh_v['roiOscP99']}")
@@ -441,10 +447,10 @@ def main():
             m1 = rv.get("motion_1x", {})
             m67 = rv.get("motion_067x", {})
             o1 = rv.get("obj_motion_1x", {})
-            extra = f" | objRot P99={o1.get('p99',0):.3f} ghost={o1.get('brightGhostPct',0):.2f}%" if o1 else ""
+            extra = f" | objRot P99={shown(o1, 'p99', '.3f')} ghost={shown(o1, 'brightGhostPct', '.2f')}%" if o1 else ""
             print(
-                f"  [ROI {rn:16s}] mot1x: RMSE={m1.get('rmse',0):.4f} P99={m1.get('p99',0):.3f} ghost={m1.get('brightGhostPct',0):.2f}% lag={m1.get('darkLagPct',0):.2f}% | "
-                f"mot067x: RMSE={m67.get('rmse',0):.4f} sharp={m67.get('sharpnessRatio',0):.3f}{extra}"
+                f"  [ROI {rn:16s}] mot1x: RMSE={shown(m1, 'rmse', '.4f')} P99={shown(m1, 'p99', '.3f')} ghost={shown(m1, 'brightGhostPct', '.2f')}% lag={shown(m1, 'darkLagPct', '.2f')}% | "
+                f"mot067x: RMSE={shown(m67, 'rmse', '.4f')} sharp={shown(m67, 'sharpnessRatio', '.3f')}{extra}"
             )
 
     out_json = os.path.join(args.dir, "dynamic_report.json")
