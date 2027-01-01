@@ -61,7 +61,6 @@ import { vbaoNoiseIndex, type InlineVbaoParamsInput } from "../../shaders/ao/inl
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
 import {
   frameHasOit,
-  frameHasRefractiveCaustics,
   frameHasRefractiveTransmission,
   frameHasSeparateTranslucency,
   frameTemporalPolicy,
@@ -1472,7 +1471,6 @@ function compileSceneGraph(
     throw new Error("Inline 32-bit VBAO requires the shared UnifiedDepthPyramid (hzb)");
   }
 
-  const hasRefractiveCaustics = frameHasRefractiveCaustics(request);
   const sceneLightingField = request.sceneLightingField ?? true;
   const currentSceneLightingFromGraph = (graphEnabled: boolean): boolean =>
     Boolean(graphEnabled);

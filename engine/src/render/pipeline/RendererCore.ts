@@ -6436,9 +6436,6 @@ export class Renderer {
           sceneHasRefractive && refrTileMaskWords > 0 && refrTileMaskWords <= 4096
             ? new Uint32Array(refrTileMaskWords)
             : null;
-        let rCastMinX = Infinity, rCastMinY = Infinity, rCastMinZ = Infinity;
-        let rCastMaxX = -Infinity, rCastMaxY = -Infinity, rCastMaxZ = -Infinity;
-        let foundRefractiveBounds = false;
         const straightTintBoxes: Array<{
           readonly min: readonly [number, number, number];
           readonly max: readonly [number, number, number];
@@ -6447,7 +6444,6 @@ export class Renderer {
           readonly min: readonly [number, number, number];
           readonly max: readonly [number, number, number];
         }> = [];
-        const opaqueShadowBoxes: Array<readonly [number, number, number, number, number, number]> = [];
         const visRefrScreenBoxes: Array<{
           u0: number;
           u1: number;
@@ -6488,19 +6484,6 @@ export class Renderer {
             }
           }
         };
-        const refractiveItems: Array<{
-          readonly min: readonly [number, number, number];
-          readonly max: readonly [number, number, number];
-          readonly distSq: number;
-          readonly convex: boolean;
-        }> = [];
-        const disableCausticDemandCulling = true;
-        let preCulledCausticCasterCount = 0;
-        const preCulledCausticCasterBoxes: Array<{
-          readonly min: readonly [number, number, number];
-          readonly max: readonly [number, number, number];
-        }> = [];
-
         const secondaryMediumBounds=currentSecondaryMediumBounds(runtime,this._graphics.gpu_scene);
         const projectVisibleRefractiveBox = (
           x0: number,
@@ -6653,10 +6636,6 @@ export class Renderer {
           if (isRefractive) {
             visitedRefractiveMeshes++;
           }
-          const isOpaqueShadow = Boolean(mesh.castShadow && mat && !mat.transparent && !isRefractive);
-          if (sceneHasRefractive && isOpaqueShadow) {
-            opaqueShadowBoxes.push([x0, y0, z0, x1, y1, z1]);
-          }
           if (sceneHasRefractive && isRefractive && inFrustum) {
             const meshConvex = mesh.geometry?.isConvexSolid() === true;
             projectVisibleRefractiveBox(x0, y0, z0, x1, y1, z1, meshConvex);
@@ -6665,12 +6644,10 @@ export class Renderer {
             continue;
           }
           visitedTransparentCasters++;
-          const matThick = Number(mat.thickness_factor ?? 0);
-          const matRough = Number(mat.roughness_factor ?? mat.roughness ?? 0);
           // All shadow-casting transparent/refractive instances are excluded from VSM/LocalVSM depth raster
           // and MUST be included in transparentCasterBounds & localLightsOverlapTransparentCasters so
           // SunShadowPass & MegaLightsV2 CWBVH-8 evaluate both tinted sheet/slab transmission and smooth
-          // solid-glass direct-light umbra occlusion (roughPass == 0) around RefractiveCausticsPass focal spots.
+          // solid-glass direct-light umbra occlusion. Focused refractive caustics have no current producer.
           const dropH = Math.max(0.5, y1 - groundY);
           const sunTMax = Math.min(64.0, dropH / Math.max(sy, 0.08) + 2.0);
           straightTintBoxes.push({
@@ -6692,50 +6669,6 @@ export class Renderer {
             foundTransCaster = true;
           }
 
-          if (sceneHasRefractive && isRefractive) {
-            const causticPad = Math.min(5.0, dropH * 1.15 + 0.5);
-            const nearCamSq =
-              (0.5 * (x0 + x1) - camX) ** 2 +
-              (0.5 * (y0 + y1) - camY) ** 2 +
-              (0.5 * (z0 + z1) - camZ) ** 2;
-            const matTrans = Number(mat.transmission_factor ?? 0);
-            const eligibleSmoothCausticCaster =
-              (matTrans>0);
-            const inCausticCone =
-              inFrustum ||
-              boxInSunCone(
-                x0 - causticPad,
-                y0,
-                z0 - causticPad,
-                x1 + causticPad,
-                y1,
-                z1 + causticPad,
-                sunTMax
-              );
-            if (disableCausticDemandCulling || (inCausticCone && nearCamSq <= 28 * 28)) {
-              if (x0 < rCastMinX) rCastMinX = x0;
-              if (y0 < rCastMinY) rCastMinY = y0;
-              if (z0 < rCastMinZ) rCastMinZ = z0;
-              if (x1 > rCastMaxX) rCastMaxX = x1;
-              if (y1 > rCastMaxY) rCastMaxY = y1;
-              if (z1 > rCastMaxZ) rCastMaxZ = z1;
-              foundRefractiveBounds = true;
-              if (eligibleSmoothCausticCaster) {
-                refractiveItems.push({
-                  min: [x0, y0, z0] as const,
-                  max: [x1, y1, z1] as const,
-                  distSq: nearCamSq,
-                  convex: mesh.geometry?.isConvexSolid() === true
-                });
-              }
-            } else if (eligibleSmoothCausticCaster) {
-              preCulledCausticCasterCount++;
-              preCulledCausticCasterBoxes.push({
-                min: [x0, y0, z0] as const,
-                max: [x1, y1, z1] as const
-              });
-            }
-          }
         }
 
         // Cooked asset releases (attachAssetRelease -> GpuRenderWorld) do not populate scene.instances.instances!
@@ -6766,17 +6699,6 @@ export class Renderer {
                 sunTintBoxes.push(box);
                 foundTransCaster = true;
               }
-            }
-          }
-          if (!foundRefractiveBounds && secondaryMediumBounds.boxes.length > 0) {
-            for (const box of secondaryMediumBounds.boxes) {
-              if (box.min[0] < rCastMinX) rCastMinX = box.min[0];
-              if (box.min[1] < rCastMinY) rCastMinY = box.min[1];
-              if (box.min[2] < rCastMinZ) rCastMinZ = box.min[2];
-              if (box.max[0] > rCastMaxX) rCastMaxX = box.max[0];
-              if (box.max[1] > rCastMaxY) rCastMaxY = box.max[1];
-              if (box.max[2] > rCastMaxZ) rCastMaxZ = box.max[2];
-              foundRefractiveBounds = true;
             }
           }
           const src = secondaryMediumBounds.source;
@@ -6982,29 +6904,6 @@ export class Renderer {
             (secondaryMediumBounds.source?.pending ?? 0) === 0 &&
             (secondaryMediumBounds.source?.uncertified ?? 0) === 0);
         const totalVisibleRefractiveBoxes = refractiveBoxesComplete ? refractiveBoxes.length : 0;
-        refractiveItems.sort((a, b) => a.distSq - b.distSq);
-        const isCasterSunClear = (cMin: readonly [number, number, number], cMax: readonly [number, number, number]): boolean => {
-          if (!sunActive || sy <= 0.05) return false;
-          const tReach = 18.0;
-          const eMinX = Math.min(cMin[0], cMin[0] + sx * tReach) - 0.02;
-          const eMaxX = Math.max(cMax[0], cMax[0] + sx * tReach) + 0.02;
-          const eMinY = cMin[1] + 0.02;
-          const eMaxY = cMax[1] + sy * tReach + 0.02;
-          const eMinZ = Math.min(cMin[2], cMin[2] + sz * tReach) - 0.02;
-          const eMaxZ = Math.max(cMax[2], cMax[2] + sz * tReach) + 0.02;
-          for (let bi = 0; bi < opaqueShadowBoxes.length; bi++) {
-            const ob = opaqueShadowBoxes[bi]!;
-            if (ob[4] <= cMin[1] + 0.02) continue;
-            if (
-              ob[3] >= eMinX && ob[0] <= eMaxX &&
-              ob[4] >= eMinY && ob[1] <= eMaxY &&
-              ob[5] >= eMinZ && ob[2] <= eMaxZ
-            ) {
-              return false;
-            }
-          }
-          return true;
-        };
         return {
           secondaryMediumBounds,
           hasVisibleRefractiveSurface,
@@ -7017,20 +6916,6 @@ export class Renderer {
           refractiveSceneBoundsMax: visMinX <= visMaxX ? ([visMaxX, visMaxY, visMaxZ] as const) : null,
           refractiveBoxes,
           totalVisibleRefractiveBoxes,
-          refractiveCasterBounds: foundRefractiveBounds
-            ? { min: [rCastMinX, rCastMinY, rCastMinZ] as const, max: [rCastMaxX, rCastMaxY, rCastMaxZ] as const }
-            : null,
-          refractiveCasters: (secondaryMediumBounds.boxes.map((box,index)=>{
-            // Same frozen source row/geometry tuple as exact secondary medium
-            // boundary handling. One nominated physical first caster per job;
-            // never merge unrelated identity envelopes into ownership.
-            const source=secondaryMediumBounds.solidSources?.find(s=>s.boxIndex===index);
-            return {min:box.min,max:box.max,singleConvex:false,sunUnoccluded:false,opaqueBlockers:opaqueShadowBoxes,
-              sourceIdentity:source?[source.ordinal,source.material,source.product,source.generation] as const:undefined,causticCastsShadow:source?.castsShadow};
-          }).filter(c=>c.causticCastsShadow!==false)),
-          preCulledCausticCasterCount,
-          unsupportedWorldCausticCasterCount:Math.max(0,(secondaryMediumBounds.source?.solid??0)-secondaryMediumBounds.boxes.length),
-          preCulledCausticCasterBoxes,
           transparentCasterBounds: foundTransCaster
             ? {
                 min: [minX, minY, minZ] as const,

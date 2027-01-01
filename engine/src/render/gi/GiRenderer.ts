@@ -571,11 +571,12 @@ export class GiRenderer {
         const refCam = view?.camera ?? [0, 0, 0];
         const lightSync = this.lightGrid.sync(input.lights, refCam, activeMaterials?.materials.lease.sources);
         const forceRevoxelize = events.clear || g3aStep.requiresFullClear;
-        const revoxelizeNearOnly =
-          !forceRevoxelize &&
-          g3aStep.hasMacroOccluderMotion &&
-          (frame.sampleFrameIndex & 15) === 0 &&
-          (g3aStep.dirtyBoxes.length === 0 || this.worldField.intersectsCascade0(g3aStep.dirtyBoxes));
+        // The shared classifier already publishes the actual old/new swept bounds.
+        // Refresh affected cascades in the same frame, never defer motion to a
+        // camera-near 16-frame heartbeat or keep stale coarser geometry.
+        const dirtyGeometryBounds = g3aStep.hasMacroOccluderMotion
+          ? g3aStep.dirtyBoxes
+          : undefined;
         // Camera cuts, autoExposure switches, and renderScale changes (input.resetHistory) only invalidate
         // screen-space temporal buffers — NEVER the 3D world-space radiance field or its textured albedos!
         const forceBootstrap =
@@ -588,13 +589,13 @@ export class GiRenderer {
 
         const hasSceneChange =
           forceBootstrap ||
-          revoxelizeNearOnly ||
+          dirtyGeometryBounds !== undefined ||
           events.localLights ||
           events.materials ||
           lightSync.changed ||
           (events.geometry && !events.geometryLocal);
 
-        this.worldField.step(command, {
+        const fieldEncoded = this.worldField.step(command, {
           query,
           referenceCamera: refCam,
           referenceForward: view?.forward,
@@ -606,7 +607,7 @@ export class GiRenderer {
           lightCount: this.lightGrid.lightCount,
           frameIndex: frame.sampleFrameIndex,
           forceRevoxelize,
-          revoxelizeNearOnly,
+          dirtyGeometryBounds,
           forceBootstrap,
           hasSceneChange,
           sunCsm: resources.sunCsm,
@@ -623,6 +624,11 @@ export class GiRenderer {
                 }
               : undefined,
         });
+        if (!fieldEncoded) {
+          // A compiled PSO is not a produced world field. Keep the failure visible and
+          // retry the current state rather than qualifying a stale producer.
+          this.worldField.requestFullReset();
+        }
       }
     }
 
@@ -755,7 +761,7 @@ export class GiRenderer {
       profile: this.settings.profile,
       worldReady:
         this.worldField !== null &&
-        this.worldField.ready &&
+        this.worldField.hasPublishedField &&
         wqSnap !== null &&
         wqSnap.ready &&
         wqSnap.inlineQuery !== null &&

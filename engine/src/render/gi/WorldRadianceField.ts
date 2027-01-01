@@ -47,7 +47,8 @@ export interface WrfStepInput {
   readonly lightCount: number;
   readonly frameIndex: number;
   readonly forceRevoxelize: boolean;
-  readonly revoxelizeNearOnly?: boolean;
+  /** Actual geometry/material swept bounds, independent of camera or frame modulo. */
+  readonly dirtyGeometryBounds?: readonly GiDirtyBox[];
   readonly forceBootstrap: boolean;
   /** True whenever lighting, environment, materials, or scene transforms changed this frame. */
   readonly hasSceneChange?: boolean;
@@ -455,6 +456,10 @@ export class WorldRadianceField {
     return !this.stopped && this.shared !== null;
   }
 
+  get hasPublishedField(): boolean {
+    return this.ready && this.voxelizedOnce && this.bootstrapped;
+  }
+
   get steps(): number {
     return this.stepsCount;
   }
@@ -479,16 +484,16 @@ export class WorldRadianceField {
     };
   }
 
-  intersectsCascade0(boxes: readonly GiDirtyBox[]): boolean {
+  private intersectsCascade(cascade: number, boxes: readonly GiDirtyBox[]): boolean {
     if (!this.voxelizedOnce) {
       return true;
     }
-    const orig = this.cascadeOriginVoxel[0]!;
+    const orig = this.cascadeOriginVoxel[cascade]!;
     if (!Number.isFinite(orig[0])) {
       return true;
     }
-    const s = WRF_VOXEL_SIZES[0]!;
-    const margin = 0.5;
+    const s = WRF_VOXEL_SIZES[cascade]!;
+    const margin = 2 * s;
     const cMinX = orig[0] * s - margin;
     const cMinY = orig[1] * s - margin;
     const cMinZ = orig[2] * s - margin;
@@ -642,15 +647,17 @@ export class WorldRadianceField {
           Math.abs(cy - curCenterY) > deadband ||
           Math.abs(cz - curCenterZ) > deadband;
       }
-      if (needShift || (c === 0 && input.revoxelizeNearOnly === true)) {
-        const nx = Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1);
-        const ny = Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1);
-        const nz = Math.round(cz / (snap * s)) * snap - (WRF_DIM_Z >> 1);
+      const geometryDirty = input.dirtyGeometryBounds !== undefined &&
+        (input.dirtyGeometryBounds.length === 0 || this.intersectsCascade(c, input.dirtyGeometryBounds));
+      if (needShift || geometryDirty) {
+        const nx = needShift ? Math.round(cx / (snap * s)) * snap - (WRF_DIM_X >> 1) : prev[0];
+        const ny = needShift ? Math.round(cy / (snap * s)) * snap - (WRF_DIM_Y >> 1) : prev[1];
+        const nz = needShift ? Math.round(cz / (snap * s)) * snap - (WRF_DIM_Z >> 1) : prev[2];
         const dx = hasPrev ? nx - prev[0] : 0;
         const dy = hasPrev ? ny - prev[1] : 0;
         const dz = hasPrev ? nz - prev[2] : 0;
         this.cascadeOriginVoxel[c] = [nx, ny, nz];
-        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !(c === 0 && input.revoxelizeNearOnly), dx, dy, dz });
+        dirtyCascades.push({ c, canShift: hasPrev && !input.forceBootstrap && !geometryDirty, dx, dy, dz });
       }
     }
 
@@ -774,7 +781,7 @@ export class WorldRadianceField {
     }
 
     // Event-driven dirty tracking: full 8-sweep convergence on bootstrap/light/env/material/structural
-    // change; 3-sweep bounce settle after actual cascade shift or periodic near revoxelize; 2-sweep
+    // change; 3-sweep bounce settle after actual cascade shift; 2-sweep
     // albedo refinement when camera translates (>0.08m) or rotates (>6 deg); gentle 16-frame heartbeat
     // when completely converged & idle so settled static scenes do not pay redundant WRF passes.
     const camMoved =
@@ -814,7 +821,7 @@ export class WorldRadianceField {
 
     if (doBootstrap) {
       this.dirtySweeps = 12;
-    } else if (input.hasSceneChange === true && !input.revoxelizeNearOnly) {
+    } else if (input.hasSceneChange === true) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 8);
     } else if (needRevoxelize) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 4);
