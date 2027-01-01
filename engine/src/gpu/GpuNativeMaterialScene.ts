@@ -251,15 +251,6 @@ export function nativeConstantExtendedClosure(
     const b = evalConst(refs[2]!);
     return r === undefined || g === undefined || b === undefined ? undefined : [r, g, b];
   };
-  const coatNormalTS = readVec3("coatNormalTS", [0, 0, 1]);
-  if (
-    coatNormalTS === undefined ||
-    Math.abs(coatNormalTS[0]) > 1e-5 ||
-    Math.abs(coatNormalTS[1]) > 1e-5 ||
-    Math.abs(coatNormalTS[2] - 1) > 1e-5
-  ) {
-    return undefined;
-  }
   const normalTS = readVec3("normalTS", [0, 0, 1]);
   const hasBaseNormal = !(
     normalTS !== undefined &&
@@ -269,41 +260,76 @@ export function nativeConstantExtendedClosure(
   );
   const emissive = readVec3("emissive", [0, 0, 0]);
   const coatWeight = readScalar("coatWeight", 0);
-  const coatIor = readScalar("coatIor", 1.5);
-  const coatTint = readVec3("coatTint", [1, 1, 1]);
-  const coatDarkening = readScalar("coatDarkening", 1.0);
-  const transColor = readVec3("translucencyColor", [0, 0, 0]);
   const transWeight = readScalar("translucencyWeight", 0);
-  const subThickness = readScalar("subsurfaceThickness", 0.35);
-  const subPower = readScalar("subsurfacePower", 12.0);
   const tfWeight = readScalar("thinFilmWeight", 0);
   const tfThicknessNm = readScalar("thinFilmThicknessNm", 0);
-  const tfIor = readScalar("thinFilmIor", 1.3);
   const f82Tint = readVec3("f82Tint", [1, 1, 1]);
   const anisoStrength = readScalar("anisotropyStrength", 0);
   const fuzzWeight = readScalar("fuzzWeight", 0);
-  const fuzzRoughness = readScalar("fuzzRoughness", 0.5);
-  const fuzzColor = readVec3("fuzzColor", [1, 1, 1]);
   if (
     emissive === undefined ||
     coatWeight === undefined ||
-    coatIor === undefined ||
-    coatTint === undefined ||
-    coatDarkening === undefined ||
-    transColor === undefined ||
     transWeight === undefined ||
-    subThickness === undefined ||
-    subPower === undefined ||
     tfWeight === undefined ||
     tfThicknessNm === undefined ||
-    tfIor === undefined ||
     f82Tint === undefined ||
     anisoStrength === undefined ||
-    fuzzWeight === undefined ||
-    fuzzRoughness === undefined ||
-    fuzzColor === undefined
+    fuzzWeight === undefined
   ) {
     return undefined;
+  }
+  const hasCoatCheck = Math.max(0, Math.min(1, Math.fround(coatWeight))) > 0;
+  let coatIor: number | undefined = 1.5;
+  let coatTint: readonly [number, number, number] | undefined = [1, 1, 1];
+  let coatDarkening: number | undefined = 1.0;
+  if (hasCoatCheck) {
+    const coatNormalTS = readVec3("coatNormalTS", [0, 0, 1]);
+    if (
+      coatNormalTS === undefined ||
+      Math.abs(coatNormalTS[0]) > 1e-5 ||
+      Math.abs(coatNormalTS[1]) > 1e-5 ||
+      Math.abs(coatNormalTS[2] - 1) > 1e-5
+    ) {
+      return undefined;
+    }
+    coatIor = readScalar("coatIor", 1.5);
+    coatTint = readVec3("coatTint", [1, 1, 1]);
+    coatDarkening = readScalar("coatDarkening", 1.0);
+    if (coatIor === undefined || coatTint === undefined || coatDarkening === undefined) {
+      return undefined;
+    }
+  }
+  const hasTransCheck = Math.max(0, Math.min(1, Math.fround(transWeight))) > 0;
+  let transColor: readonly [number, number, number] | undefined = [0, 0, 0];
+  let subThickness: number | undefined = 0.35;
+  let subPower: number | undefined = 12.0;
+  if (hasTransCheck) {
+    transColor = readVec3("translucencyColor", [0, 0, 0]);
+    subThickness = readScalar("subsurfaceThickness", 0.35);
+    subPower = readScalar("subsurfacePower", 12.0);
+    if (transColor === undefined || subThickness === undefined || subPower === undefined) {
+      return undefined;
+    }
+  }
+  const hasThinFilmCheck =
+    Math.max(0, Math.min(1, Math.fround(tfWeight))) > 0.002 &&
+    Math.max(0, Math.min(1200, Math.fround(tfThicknessNm))) > 0.5;
+  let tfIor: number | undefined = 1.3;
+  if (hasThinFilmCheck) {
+    tfIor = readScalar("thinFilmIor", 1.3);
+    if (tfIor === undefined) {
+      return undefined;
+    }
+  }
+  const hasFuzzCheck = Math.max(0, Math.min(1, Math.fround(fuzzWeight))) > 0.002;
+  let fuzzRoughness: number | undefined = 0.5;
+  let fuzzColor: readonly [number, number, number] | undefined = [1, 1, 1];
+  if (hasFuzzCheck) {
+    fuzzRoughness = readScalar("fuzzRoughness", 0.5);
+    fuzzColor = readVec3("fuzzColor", [1, 1, 1]);
+    if (fuzzRoughness === undefined || fuzzColor === undefined) {
+      return undefined;
+    }
   }
   const cl01 = (v: number): number => Math.max(0, Math.min(1, Math.fround(v)));
   const roundEvenU8 = (x: number): number => {

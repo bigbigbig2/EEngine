@@ -536,8 +536,7 @@ function compileSceneGraph(
       scheme2bActive &&
       usesDeferred &&
       !nativeMaterials.publication.hasNonMrtOpaque &&
-      !frame.job.prepared.execution.allowSwThisFrame &&
-      (owners.surface.preparedDeferredMrt?.closurePoolPlan.maxWaves ?? 1) <= 1;
+      !frame.job.prepared.execution.allowSwThisFrame;
     owners.surface.tiles.prepareNow({
       width: request.internalWidth,
       height: request.internalHeight,
@@ -1329,8 +1328,7 @@ function compileSceneGraph(
         scheme2bEnabledFor(frame) &&
         usesDeferred &&
         !material.publication.hasNonMrtOpaque &&
-        !frame.job.prepared.execution.allowSwThisFrame &&
-        (owners.surface.preparedDeferredMrt?.closurePoolPlan.maxWaves ?? 1) <= 1
+        !frame.job.prepared.execution.allowSwThisFrame
     };
     owners.surface.prepareFrameNow(surfaceFrame);
     return surfaceFrame;

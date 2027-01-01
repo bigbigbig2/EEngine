@@ -3957,12 +3957,16 @@ export class NativeSurface {
         { binding: 1, resource: { buffer: gbuf.closureCtrl } }
       ]
     });
-    const nonMicroWaveRoutes = state.routes
-      .map((r, bin) => ({ route: r, bin }))
-      .filter(({ route }) => !route.microVisAttr && !route.unlit && route.waveGroup2 !== undefined);
-    const microWaveRoutes = state.routes
-      .map((r, bin) => ({ route: r, bin }))
-      .filter(({ route }) => route.microVisAttr && !route.unlit && route.waveMaterialChunkGroups !== undefined);
+    const nonMicroWaveRoutes = state.skipVisBufferShading
+      ? []
+      : state.routes
+          .map((r, bin) => ({ route: r, bin }))
+          .filter(({ route }) => !route.microVisAttr && !route.unlit && route.waveGroup2 !== undefined);
+    const microWaveRoutes = state.skipVisBufferShading
+      ? []
+      : state.routes
+          .map((r, bin) => ({ route: r, bin }))
+          .filter(({ route }) => route.microVisAttr && !route.unlit && route.waveMaterialChunkGroups !== undefined);
     const waveQueueSettings = state.microVisAttr?.waveQueueSettings ?? state.allocation.waveMicroQueueSettings;
     const useNonMicroBinQueue =
       nonMicroWaveRoutes.length > 0 &&

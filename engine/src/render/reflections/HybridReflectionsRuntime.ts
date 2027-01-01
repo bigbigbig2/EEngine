@@ -187,6 +187,7 @@ interface UnifiedReflPrograms {
   readonly traceHizWrf: CompiledPipe;
   readonly temporalSpatial: CompiledPipe;
   readonly mirrorTracePlain: CompiledPipe;
+  readonly mirrorTraceHot: CompiledPipe;
   readonly mirrorShade: CompiledPipe;
 }
 
@@ -252,12 +253,14 @@ function compileUnifiedPrograms(device: GPUDevice): Promise<UnifiedReflPrograms>
     pending = Promise.all([
       compile("UnifiedRefl/TraceHizWrf", reflUnifiedTraceHizWrfWgsl(), "refl_trace_hiz_wrf"),
       compile("UnifiedRefl/TemporalSpatial", reflUnifiedTemporalSpatialWgsl(), "refl_temporal_spatial"),
-      compile("UnifiedRefl/MirrorTrace", reflUnifiedMirrorTraceWgsl(false), "refl_mirror_trace"),
+      compile("UnifiedRefl/MirrorTrace", reflUnifiedMirrorTraceWgsl(false, false), "refl_mirror_trace"),
+      compile("UnifiedRefl/MirrorTraceHot", reflUnifiedMirrorTraceWgsl(false, true), "refl_mirror_trace"),
       compile("UnifiedRefl/MirrorShade", reflUnifiedMirrorShadeWgsl(), "refl_mirror_shade")
-    ]).then(([traceHizWrf, temporalSpatial, mirrorTracePlain, mirrorShade]) => ({
+    ]).then(([traceHizWrf, temporalSpatial, mirrorTracePlain, mirrorTraceHot, mirrorShade]) => ({
       traceHizWrf,
       temporalSpatial,
       mirrorTracePlain,
+      mirrorTraceHot,
       mirrorShade
     }));
     void pending.catch(() => sharedProgramsCache.delete(device));
@@ -882,9 +885,16 @@ export class HybridReflectionsRuntime {
       if (wantWpo && this.mirrorWpoPipe === null && !this.mirrorWpoPending) {
         void this.prepareOpticalProfile(undefined, { withWpo: true });
       }
-      mirrorPipe = wantWpo && this.mirrorWpoPipe !== null ? this.mirrorWpoPipe : this.programs.mirrorTracePlain;
+      const useHotOnly = !wantWpo && shadowQuery.allTrianglesHot === true;
+      mirrorPipe =
+        wantWpo && this.mirrorWpoPipe !== null
+          ? this.mirrorWpoPipe
+          : useHotOnly
+            ? this.programs.mirrorTraceHot
+            : this.programs.mirrorTracePlain;
       mirrorG1 = shadowQuery.encodeInlineCore8ShadowGroup(pending.command, mirrorPipe.g1!, {
-        smoothNormals: false
+        smoothNormals: false,
+        omitBanks: useHotOnly
       });
     }
     const mirrorActive = mirrorPipe !== null && mirrorG1 !== null;

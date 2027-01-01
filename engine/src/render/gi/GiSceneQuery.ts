@@ -742,6 +742,7 @@ type CoreMetaOverrides = {
   readonly ommWords?: GPUBuffer;
   readonly optics?: GPUBuffer;
   readonly smoothNormals?: boolean;
+  readonly omitBanks?: boolean;
   readonly opticsEpoch?: number;
   readonly ommEpoch?: number;
 };
@@ -3292,15 +3293,23 @@ export class GiSceneQuery extends GiGpuOwner {
       this.device.queue.writeBuffer(config, 0, words);
       snapshot.configs.set(smooth, config);
     }
-    const buffers = shade
-      ? [bank0, snapshot.arena, config]
-      : [this.cwbvh8Nodes, this.cwbvh8Leaves, bank0, snapshot.arena, config];
+    const omitBanks = !shade && override?.omitBanks === true;
+    const entries: GPUBindGroupEntry[] = shade
+      ? [
+          { binding: 0, resource: { buffer: bank0 } },
+          { binding: 1, resource: { buffer: snapshot.arena } },
+          { binding: 2, resource: { buffer: config } }
+        ]
+      : [
+          { binding: 0, resource: { buffer: this.cwbvh8Nodes } },
+          { binding: 1, resource: { buffer: this.cwbvh8Leaves } },
+          ...(omitBanks ? [] : [{ binding: 2, resource: { buffer: bank0 } }]),
+          { binding: 3, resource: { buffer: snapshot.arena } },
+          { binding: 4, resource: { buffer: config } }
+        ];
     const group = this.device.createBindGroup({
       layout,
-      entries: [
-        ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-        ...this.windEntries(command, 11)
-      ]
+      entries: [...entries, ...this.windEntries(command, 11)]
     });
     if (variants === undefined) {
       variants = new Map();
@@ -3308,6 +3317,16 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     variants.set(smooth, group);
     return group;
+  }
+
+  get allTrianglesHot(): boolean {
+    return (
+      this.clusterHeadersEnabled &&
+      this.index !== null &&
+      this.index.primitives > 0 &&
+      this.hotTriangleCacheCapacity >= this.index.primitives &&
+      (this.index.directoryBytes >>> 2) <= 0x00ffffff
+    );
   }
 
   encodeInlineCore8ShadowGroup(command: GPUCommandContext, layout: GPUBindGroupLayout, override?: CoreMetaOverrides): GPUBindGroup | null {

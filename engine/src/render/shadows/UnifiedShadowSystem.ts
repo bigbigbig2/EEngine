@@ -43,6 +43,7 @@ import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/Prepa
 import { estimateTextureBytes, type ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
   SHADOW_ATLAS_CLEAR_WGSL,
+  SHADOW_ATLAS_DEPTH_COPY_WGSL,
   SHADOW_CULL_AND_BIN_WGSL,
   shadowMaskedRasterWgsl,
   shadowOpaqueRasterWgsl,
@@ -97,8 +98,17 @@ interface AtlasTileRect {
   readonly cellSpan: number; // 1 for 256x256, 2 for 512x512
 }
 
+interface AtlasScissorRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
 interface CachedSunCascade {
   valid: boolean;
+  staticValid: boolean;
+  prevDynScissor: AtlasScissorRect | null;
   anchorX: number;
   anchorY: number;
   anchorZ: number;
@@ -110,6 +120,8 @@ interface CachedSunCascade {
 
 interface CachedLocalFace {
   valid: boolean;
+  staticValid: boolean;
+  prevDynScissor: AtlasScissorRect | null;
   transformGen: number;
   sceneRev: number;
   streamRev: number;
@@ -118,6 +130,7 @@ interface CachedLocalFace {
 
 interface DirtyRasterView {
   readonly rect: { readonly ox: number; readonly oy: number; readonly size: number };
+  readonly scissor?: AtlasScissorRect;
   readonly viewProj: ArrayLike<number>;
   readonly viewProjOffset: number;
   readonly posAndRange: readonly [number, number, number, number];
@@ -331,6 +344,103 @@ function boundsIntersectFrustum(
   );
 }
 
+/**
+ * Conservatively projects moving caster AABB(s) into a shadow atlas view rect [ox, ox+size) x [oy, oy+size),
+ * padded by `padTexels` for PCF footprint & depth-bias overhang. Falls back to the full rect whenever any
+ * perspective corner approaches or crosses w <= 1e-4 (caster overlapping the light near plane).
+ */
+function projectBoundsToAtlasScissor(
+  bounds: MovingShadowCasterBounds | null,
+  m: ArrayLike<number>,
+  off: number,
+  rect: { readonly ox: number; readonly oy: number; readonly size: number },
+  padTexels = 12
+): AtlasScissorRect | null {
+  if (bounds === null) {
+    return { x: rect.ox, y: rect.oy, w: rect.size, h: rect.size };
+  }
+  const fullRect: AtlasScissorRect = { x: rect.ox, y: rect.oy, w: rect.size, h: rect.size };
+  const boxes =
+    bounds.boxes !== undefined && bounds.boxes.length > 0
+      ? bounds.boxes
+      : [{ min: bounds.min, max: bounds.max }];
+
+  const m0 = m[off + 0]!, m1 = m[off + 1]!, m3 = m[off + 3]!;
+  const m4 = m[off + 4]!, m5 = m[off + 5]!, m7 = m[off + 7]!;
+  const m8 = m[off + 8]!, m9 = m[off + 9]!, m11 = m[off + 11]!;
+  const m12 = m[off + 12]!, m13 = m[off + 13]!, m15 = m[off + 15]!;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (let bi = 0; bi < boxes.length; bi++) {
+    const b = boxes[bi]!;
+    const xs0 = b.min[0], xs1 = b.max[0];
+    const ys0 = b.min[1], ys1 = b.max[1];
+    const zs0 = b.min[2], zs1 = b.max[2];
+    for (let ix = 0; ix < 2; ix++) {
+      const px = ix === 0 ? xs0 : xs1;
+      for (let iy = 0; iy < 2; iy++) {
+        const py = iy === 0 ? ys0 : ys1;
+        for (let iz = 0; iz < 2; iz++) {
+          const pz = iz === 0 ? zs0 : zs1;
+          const cw = m3 * px + m7 * py + m11 * pz + m15;
+          if (!(cw > 1e-4)) {
+            return fullRect;
+          }
+          const invW = 1.0 / cw;
+          const ndcX = (m0 * px + m4 * py + m8 * pz + m12) * invW;
+          const ndcY = (m1 * px + m5 * py + m9 * pz + m13) * invW;
+          const fx = rect.ox + (ndcX * 0.5 + 0.5) * rect.size;
+          const fy = rect.oy + (0.5 - ndcY * 0.5) * rect.size;
+          if (fx < minX) minX = fx;
+          if (fx > maxX) maxX = fx;
+          if (fy < minY) minY = fy;
+          if (fy > maxY) maxY = fy;
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return null;
+  }
+  const x0 = Math.max(rect.ox, Math.floor(minX) - padTexels);
+  const y0 = Math.max(rect.oy, Math.floor(minY) - padTexels);
+  const x1 = Math.min(rect.ox + rect.size, Math.ceil(maxX) + padTexels);
+  const y1 = Math.min(rect.oy + rect.size, Math.ceil(maxY) + padTexels);
+  if (x1 <= x0 || y1 <= y0) {
+    return null;
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function unionAtlasScissor(
+  a: AtlasScissorRect | null,
+  b: AtlasScissorRect | null,
+  rect: { readonly ox: number; readonly oy: number; readonly size: number }
+): AtlasScissorRect {
+  if (a === null && b === null) {
+    return { x: rect.ox, y: rect.oy, w: rect.size, h: rect.size };
+  }
+  if (a === null) {
+    return b!;
+  }
+  if (b === null) {
+    return a;
+  }
+  const x0 = Math.max(rect.ox, Math.min(a.x, b.x));
+  const y0 = Math.max(rect.oy, Math.min(a.y, b.y));
+  const x1 = Math.min(rect.ox + rect.size, Math.max(a.x + a.w, b.x + b.w));
+  const y1 = Math.min(rect.oy + rect.size, Math.max(a.y + a.h, b.y + b.h));
+  if (x1 <= x0 || y1 <= y0) {
+    return { x: rect.ox, y: rect.oy, w: rect.size, h: rect.size };
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
 export class UnifiedShadowSystem {
   readonly atlasDepth: GPUTexture;
   readonly atlasDepthView: GPUTextureView;
@@ -346,6 +456,8 @@ export class UnifiedShadowSystem {
   private readonly sunConstantsF32 = new Float32Array(this.sunConstantsData);
   private readonly sunCascades: CachedSunCascade[] = SUN_CASCADES.map((c) => ({
     valid: false,
+    staticValid: false,
+    prevDynScissor: null,
     anchorX: 0,
     anchorY: 0,
     anchorZ: 0,
@@ -362,11 +474,17 @@ export class UnifiedShadowSystem {
   private readonly localCellGrid = new Uint8Array(LOCAL_GRID_W * LOCAL_GRID_H);
   private readonly localFaceCache: CachedLocalFace[] = Array.from({ length: LOCAL_VSM_MAX_FACES }, () => ({
     valid: false,
+    staticValid: false,
+    prevDynScissor: null,
     transformGen: -1,
     sceneRev: -1,
     streamRev: -1,
     rect: null
   }));
+  // Lazy static-only shadow depth snapshot (allocated ONLY on scenes with moving casters -> 0 B on static scenes!).
+  private staticAtlasDepth: GPUTexture | null = null;
+  private staticAtlasDepthView: GPUTextureView | null = null;
+  private readonly knownDynamicSlots = new Set<number>();
   private readonly localHeaderBuf: GPUBuffer;
   private readonly localFaceBuf: GPUBuffer;
   private readonly localFaceStaging = new Uint32Array(LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_PROJ_WORDS);
@@ -390,11 +508,14 @@ export class UnifiedShadowSystem {
 
   // Separate ViewGeometryExecution instances for Sun & Local (created lazily, run ONLY when dirty!)
   private readonly sunGeoStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
+  private readonly sunDynGeoStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
   private readonly localGeoStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
+  private readonly localDynGeoStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
   private shadowGeoGen = 0;
 
   // Pipelines
   private clearPipe?: PreparedRenderPipeline;
+  private copyDepthPipe?: PreparedRenderPipeline;
   private prepCullPipe?: PreparedComputePipeline;
   private resetBinsPipe?: PreparedComputePipeline;
   private cullPipe?: PreparedComputePipeline;
@@ -514,10 +635,107 @@ export class UnifiedShadowSystem {
   invalidateAll(): void {
     for (const c of this.sunCascades) {
       c.valid = false;
+      c.staticValid = false;
+      c.prevDynScissor = null;
     }
     for (const f of this.localFaceCache) {
       f.valid = false;
+      f.staticValid = false;
+      f.prevDynScissor = null;
     }
+    this.knownDynamicSlots.clear();
+  }
+
+  private ensureStaticAtlasDepthView(): GPUTextureView {
+    if (this.staticAtlasDepth === null) {
+      this.staticAtlasDepth = this.device.createTexture({
+        label: "UnifiedShadow/4096x4096 static depth snapshot",
+        size: [UNIFIED_SHADOW_ATLAS_SIZE, UNIFIED_SHADOW_ATLAS_SIZE],
+        format: "depth32float",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.handles.push(
+        this.graphics.resource_accounting.created(
+          {
+            kind: "texture",
+            owner: "UnifiedShadowSystem",
+            category: "resident",
+            bytes: estimateTextureBytes({
+              width: UNIFIED_SHADOW_ATLAS_SIZE,
+              height: UNIFIED_SHADOW_ATLAS_SIZE,
+              format: "depth32float"
+            }),
+            label: this.staticAtlasDepth.label
+          },
+          this.staticAtlasDepth
+        )
+      );
+      this.staticAtlasDepthView = this.staticAtlasDepth.createView({ dimension: "2d", aspect: "depth-only" });
+    }
+    return this.staticAtlasDepthView!;
+  }
+
+  private copyDepthRects(
+    command: GPUCommandContext,
+    srcView: GPUTextureView,
+    dstView: GPUTextureView,
+    rects: readonly { readonly ox: number; readonly oy: number; readonly size: number }[]
+  ): void {
+    if (rects.length === 0) {
+      return;
+    }
+    const copyPipe = this.copyDepthPipe!.requirePrepared();
+    const copyBg = this.bindGroups.create(this.device, {
+      label: "UnifiedShadow/copy_depth_g0",
+      layout: copyPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: srcView }]
+    });
+    const pass = beginNativeRenderPass(command, SCOPE_SHADOW_CSM, {
+      label: "UnifiedShadow/static_depth_snapshot",
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: dstView,
+        depthLoadOp: "load",
+        depthStoreOp: "store"
+      }
+    });
+    pass.setPipeline(copyPipe);
+    pass.setBindGroup(0, copyBg);
+    for (const rect of rects) {
+      pass.setViewport(rect.ox, rect.oy, rect.size, rect.size, 0, 1);
+      pass.setScissorRect(rect.ox, rect.oy, rect.size, rect.size);
+      pass.draw(3, 1, 0, 0);
+    }
+    pass.end();
+  }
+
+  /**
+   * Track exact moving caster physical slots so any previously static object that starts moving
+   * immediately invalidates static shadow snapshots (zero ghost shadows), while steady moving
+   * casters reuse the cached static depth snapshot via GPU DMA copy + dynamic-only overlay.
+   */
+  private syncDynamicCasterSet(bounds: MovingShadowCasterBounds | null): boolean {
+    if (bounds === null || bounds.boxes === undefined || bounds.boxes.length === 0) {
+      return false;
+    }
+    let newlyDynamic = false;
+    for (const box of bounds.boxes) {
+      if (!this.knownDynamicSlots.has(box.slot)) {
+        this.knownDynamicSlots.add(box.slot);
+        newlyDynamic = true;
+      }
+    }
+    if (newlyDynamic) {
+      for (const c of this.sunCascades) {
+        c.staticValid = false;
+        c.prevDynScissor = null;
+      }
+      for (const f of this.localFaceCache) {
+        f.staticValid = false;
+        f.prevDynScissor = null;
+      }
+    }
+    return true;
   }
 
   private ensurePipelines(): void {
@@ -532,6 +750,18 @@ export class UnifiedShadowSystem {
       label: "UnifiedShadow/clear",
       layout: "auto",
       vertex: { module: clearMod, entryPoint: "clear_vs" },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
+    });
+    const copyDepthMod = this.device.createShaderModule({
+      label: "UnifiedShadow/copy_depth",
+      code: SHADOW_ATLAS_DEPTH_COPY_WGSL
+    });
+    this.copyDepthPipe = new PreparedRenderPipeline(this.device, {
+      label: "UnifiedShadow/copy_depth",
+      layout: "auto",
+      vertex: { module: copyDepthMod, entryPoint: "copy_vs" },
+      fragment: { module: copyDepthMod, entryPoint: "copy_fs", targets: [] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
     });
@@ -620,6 +850,7 @@ export class UnifiedShadowSystem {
     }
     const jobs: Promise<unknown>[] = [
       this.clearPipe!.prepare(),
+      this.copyDepthPipe!.prepare(),
       this.prepCullPipe!.prepare(),
       this.resetBinsPipe!.prepare(),
       this.cullPipe!.prepare(),
@@ -765,7 +996,17 @@ export class UnifiedShadowSystem {
     const camLY = cam[0] * basis.u[0] + cam[1] * basis.u[1] + cam[2] * basis.u[2];
     const camLZ = cam[0] * basis.s[0] + cam[1] * basis.s[1] + cam[2] * basis.s[2];
 
+    if (inputs.staticSceneVersion !== this.lastSunSceneRev) {
+      this.knownDynamicSlots.clear();
+    }
+    const canUseStaticSplit =
+      inputs.hasMovingInstances &&
+      !inputs.windTicked &&
+      this.syncDynamicCasterSet(inputs.movingCasterBounds);
+
     const dirtyIndices: number[] = [];
+    const dirtyDynamicHit: boolean[] = [];
+    const dirtyStaticNeeded: boolean[] = [];
     for (let ci = 0; ci < SUN_CASCADES.length; ci++) {
       const spec = SUN_CASCADES[ci]!;
       const cache = this.sunCascades[ci]!;
@@ -805,11 +1046,14 @@ export class UnifiedShadowSystem {
       if (inputs.windTicked && ci <= 1) {
         dynamicHit = true;
       }
-      if (snapped || dynamicHit) {
+      const needsErasePrev = !snapped && canUseStaticSplit && cache.staticValid && cache.prevDynScissor !== null;
+      if (snapped || dynamicHit || needsErasePrev) {
         if (snapped) {
           cache.anchorX = Math.round(camLX / texel) * texel;
           cache.anchorY = Math.round(camLY / texel) * texel;
           cache.anchorZ = Math.round(camLZ / 4.0) * 4.0;
+          cache.staticValid = false;
+          cache.prevDynScissor = null;
         }
         cache.orthoInvScale = buildSunCascadeViewProj(
           basis,
@@ -823,6 +1067,8 @@ export class UnifiedShadowSystem {
         cache.texelWorld = texel;
         cache.depthSpan = 2.0 * spec.depthHalf;
         dirtyIndices.push(ci);
+        dirtyDynamicHit.push(dynamicHit || needsErasePrev);
+        dirtyStaticNeeded.push(snapped || !cache.staticValid);
       }
     }
 
@@ -862,58 +1108,218 @@ export class UnifiedShadowSystem {
       return false;
     }
 
-    // Build union orthographic frustum covering ONLY the dirty cascades.
-    let minLX = Infinity;
-    let maxLX = -Infinity;
-    let minLY = Infinity;
-    let maxLY = -Infinity;
-    let maxHalf = 10.0;
-    const dirtyViews: DirtyRasterView[] = [];
-    for (const ci of dirtyIndices) {
+    const buildSunHierarchyView = (indices: readonly number[]): GeometryHierarchyView => {
+      let minLX = Infinity;
+      let maxLX = -Infinity;
+      let minLY = Infinity;
+      let maxLY = -Infinity;
+      for (const ci of indices) {
+        const spec = SUN_CASCADES[ci]!;
+        const cache = this.sunCascades[ci]!;
+        minLX = Math.min(minLX, cache.anchorX - spec.halfExtent);
+        maxLX = Math.max(maxLX, cache.anchorX + spec.halfExtent);
+        minLY = Math.min(minLY, cache.anchorY - spec.halfExtent);
+        maxLY = Math.max(maxLY, cache.anchorY + spec.halfExtent);
+      }
+      return {
+        kind: "orthographic",
+        cameraPosition: cam,
+        viewportHeight: 1536,
+        verticalWorldSize: Math.max(1.0, maxLY - minLY),
+        frustumPlanes: [
+          [basis.r[0], basis.r[1], basis.r[2], -minLX],
+          [-basis.r[0], -basis.r[1], -basis.r[2], maxLX],
+          [basis.u[0], basis.u[1], basis.u[2], -minLY],
+          [-basis.u[0], -basis.u[1], -basis.u[2], maxLY],
+          [0, 0, 0, 1],
+          [0, 0, 0, 1]
+        ]
+      };
+    };
+
+    const makeSunView = (ci: number): DirtyRasterView => {
       const spec = SUN_CASCADES[ci]!;
       const cache = this.sunCascades[ci]!;
-      minLX = Math.min(minLX, cache.anchorX - spec.halfExtent);
-      maxLX = Math.max(maxLX, cache.anchorX + spec.halfExtent);
-      minLY = Math.min(minLY, cache.anchorY - spec.halfExtent);
-      maxLY = Math.max(maxLY, cache.anchorY + spec.halfExtent);
-      maxHalf = Math.max(maxHalf, spec.halfExtent);
-      dirtyViews.push({
+      return {
         rect: { ox: spec.ox, oy: spec.oy, size: spec.size },
         viewProj: cache.viewProj,
         viewProjOffset: 0,
         posAndRange: [cache.orthoInvScale[0], cache.orthoInvScale[1], cache.orthoInvScale[2], 0.0]
-      });
-    }
-
-    const hierarchyView: GeometryHierarchyView = {
-      kind: "orthographic",
-      cameraPosition: cam,
-      viewportHeight: 1536,
-      verticalWorldSize: Math.max(1.0, maxLY - minLY),
-      frustumPlanes: [
-        [basis.r[0], basis.r[1], basis.r[2], -minLX],
-        [-basis.r[0], -basis.r[1], -basis.r[2], maxLX],
-        [basis.u[0], basis.u[1], basis.u[2], -minLY],
-        [-basis.u[0], -basis.u[1], -basis.u[2], maxLY],
-        [0, 0, 0, 1],
-        [0, 0, 0, 1]
-      ]
+      };
     };
 
-    const maskedPending = this.rasterDirtyViews(
-      command,
-      this.sunGeoStates,
-      hierarchyView,
-      dirtyViews,
-      inputs.cameraPosition,
-      inputs.runtime,
-      inputs.scene,
-      inputs.mainExecution,
-      inputs.cameraBuffer,
-      inputs.demandFrameIndex,
-      Math.max(1.0, inputs.sseThreshold),
-      1536
-    );
+    let maskedPending = false;
+    if (canUseStaticSplit) {
+      const staticBakeIndices: number[] = [];
+      const staticBakeViews: DirtyRasterView[] = [];
+      const staticBakeSnapshotRects: { readonly ox: number; readonly oy: number; readonly size: number }[] = [];
+      const dynamicOnlyIndices: number[] = [];
+      const dynamicOverlayIndices: number[] = [];
+      const dynamicOverlayViews: DirtyRasterView[] = [];
+      const fullCombinedIndices: number[] = [];
+      const fullCombinedViews: DirtyRasterView[] = [];
+
+      for (let i = 0; i < dirtyIndices.length; i++) {
+        const ci = dirtyIndices[i]!;
+        const dynHit = dirtyDynamicHit[i]!;
+        const needStatic = dirtyStaticNeeded[i]!;
+        const view = makeSunView(ci);
+        if (dynHit) {
+          if (needStatic) {
+            staticBakeIndices.push(ci);
+            staticBakeViews.push(view);
+            staticBakeSnapshotRects.push(view.rect);
+          } else {
+            dynamicOnlyIndices.push(ci);
+          }
+          dynamicOverlayIndices.push(ci);
+          dynamicOverlayViews.push(view);
+        } else {
+          fullCombinedIndices.push(ci);
+          fullCombinedViews.push(view);
+        }
+      }
+
+      if (fullCombinedViews.length > 0 && staticBakeViews.length === 0) {
+        // Static-only cascades (no moving caster overlap) can be rasterized in a single combined pass.
+        maskedPending =
+          this.rasterDirtyViews(
+            command,
+            this.sunGeoStates,
+            buildSunHierarchyView(fullCombinedIndices),
+            fullCombinedViews,
+            inputs.cameraPosition,
+            inputs.runtime,
+            inputs.scene,
+            inputs.mainExecution,
+            inputs.cameraBuffer,
+            inputs.demandFrameIndex,
+            Math.max(1.0, inputs.sseThreshold),
+            1536
+          ) || maskedPending;
+        if (!maskedPending) {
+          for (const ci of fullCombinedIndices) {
+            this.sunCascades[ci]!.staticValid = false;
+            this.sunCascades[ci]!.prevDynScissor = null;
+          }
+        }
+      } else if (staticBakeViews.length > 0) {
+        // Merge any non-dynamic dirty cascades into the static-only bake (and add them to dynamic overlay too
+        // so any stopped DynamicShadowCaster is never omitted when staticBake runs with excludedFlags |= DynamicShadowCaster).
+        for (let i = 0; i < fullCombinedIndices.length; i++) {
+          staticBakeIndices.push(fullCombinedIndices[i]!);
+          staticBakeViews.push(fullCombinedViews[i]!);
+          staticBakeSnapshotRects.push(fullCombinedViews[i]!.rect);
+          dynamicOverlayIndices.push(fullCombinedIndices[i]!);
+          dynamicOverlayViews.push(fullCombinedViews[i]!);
+        }
+        const staticTexView = this.ensureStaticAtlasDepthView();
+        const staticPending = this.rasterDirtyViews(
+          command,
+          this.sunGeoStates,
+          buildSunHierarchyView(staticBakeIndices),
+          staticBakeViews,
+          inputs.cameraPosition,
+          inputs.runtime,
+          inputs.scene,
+          inputs.mainExecution,
+          inputs.cameraBuffer,
+          inputs.demandFrameIndex,
+          Math.max(1.0, inputs.sseThreshold),
+          1536,
+          { excludedExtraFlags: GPU_INSTANCE_FLAGS.DynamicShadowCaster }
+        );
+        maskedPending = maskedPending || staticPending;
+        this.copyDepthRects(command, this.atlasDepthView, staticTexView, staticBakeSnapshotRects);
+        if (!staticPending) {
+          for (const ci of staticBakeIndices) {
+            this.sunCascades[ci]!.staticValid = true;
+          }
+        }
+      }
+
+      if (dynamicOverlayViews.length > 0) {
+        const dynamicOnlySet = new Set(dynamicOnlyIndices);
+        const restoreStaticMask = dynamicOverlayIndices.map((ci) => dynamicOnlySet.has(ci));
+        const hasRestore = dynamicOnlyIndices.length > 0;
+        const scissoredDynamicViews: DirtyRasterView[] = [];
+        const nextDynScissors: (AtlasScissorRect | null)[] = [];
+        for (let i = 0; i < dynamicOverlayIndices.length; i++) {
+          const ci = dynamicOverlayIndices[i]!;
+          const view = dynamicOverlayViews[i]!;
+          const cache = this.sunCascades[ci]!;
+          const currScissor = projectBoundsToAtlasScissor(
+            inputs.movingCasterBounds,
+            cache.viewProj,
+            0,
+            view.rect,
+            12
+          );
+          nextDynScissors.push(currScissor);
+          if (restoreStaticMask[i]) {
+            const tight =
+              cache.prevDynScissor !== null
+                ? unionAtlasScissor(cache.prevDynScissor, currScissor, view.rect)
+                : { x: view.rect.ox, y: view.rect.oy, w: view.rect.size, h: view.rect.size };
+            scissoredDynamicViews.push({ ...view, scissor: tight });
+          } else {
+            scissoredDynamicViews.push(view);
+          }
+        }
+        const dynPending = this.rasterDirtyViews(
+          command,
+          this.sunDynGeoStates,
+          buildSunHierarchyView(dynamicOverlayIndices),
+          scissoredDynamicViews,
+          inputs.cameraPosition,
+          inputs.runtime,
+          inputs.scene,
+          inputs.mainExecution,
+          inputs.cameraBuffer,
+          inputs.demandFrameIndex,
+          Math.max(1.0, inputs.sseThreshold),
+          1536,
+          {
+            requiredExtraFlags: GPU_INSTANCE_FLAGS.DynamicShadowCaster,
+            skipClear: true,
+            ...(hasRestore
+              ? {
+                  restoreFromStaticView: this.ensureStaticAtlasDepthView(),
+                  restoreStaticMask
+                }
+              : {})
+          }
+        );
+        if (!dynPending) {
+          for (let i = 0; i < dynamicOverlayIndices.length; i++) {
+            this.sunCascades[dynamicOverlayIndices[i]!]!.prevDynScissor = nextDynScissors[i] ?? null;
+          }
+        }
+        maskedPending = maskedPending || dynPending;
+      }
+    } else {
+      const dirtyViews = dirtyIndices.map(makeSunView);
+      maskedPending = this.rasterDirtyViews(
+        command,
+        this.sunGeoStates,
+        buildSunHierarchyView(dirtyIndices),
+        dirtyViews,
+        inputs.cameraPosition,
+        inputs.runtime,
+        inputs.scene,
+        inputs.mainExecution,
+        inputs.cameraBuffer,
+        inputs.demandFrameIndex,
+        Math.max(1.0, inputs.sseThreshold),
+        1536
+      );
+      if (!maskedPending) {
+        for (const ci of dirtyIndices) {
+          this.sunCascades[ci]!.staticValid = false;
+          this.sunCascades[ci]!.prevDynScissor = null;
+        }
+      }
+    }
 
     if (!maskedPending) {
       this.lastSunDir = [basis.s[0], basis.s[1], basis.s[2]];
@@ -950,6 +1356,8 @@ export class UnifiedShadowSystem {
         this.freeLocalTile(cache.rect);
         cache.rect = null;
         cache.valid = false;
+        cache.staticValid = false;
+        cache.prevDynScissor = null;
       }
     }
 
@@ -964,9 +1372,16 @@ export class UnifiedShadowSystem {
       }
     }
 
+    const canUseStaticSplit =
+      inputs.hasMovingInstances &&
+      !inputs.windTicked &&
+      this.syncDynamicCasterSet(inputs.movingCasterBounds);
+
     const invAtlas = 1.0 / UNIFIED_SHADOW_ATLAS_SIZE;
     const dirtyFaces: number[] = [];
     const dirtyViews: DirtyRasterView[] = [];
+    const dirtyStaticNeeded: boolean[] = [];
+    const dirtyDynamicHit: boolean[] = [];
 
     for (let fi = 0; fi < faceCount; fi++) {
       const base = fi * LOCAL_VSM_FACE_PROJ_WORDS;
@@ -980,6 +1395,8 @@ export class UnifiedShadowSystem {
         }
         cache.rect = this.allocateLocalTile(wantLarge) ?? this.allocateLocalTile(false);
         cache.valid = false;
+        cache.staticValid = false;
+        cache.prevDynScissor = null;
       }
       const rect = cache.rect;
       // Copy 20 words (mat4 viewProj + vec4 lightPosRange) into staging and write atlasRectUv into words 20..23!
@@ -1020,16 +1437,23 @@ export class UnifiedShadowSystem {
       const localStreamDirty =
         cache.streamRev !== inputs.streamingContentRevision &&
         (cache.streamRev < 0 || (inputs.demandFrameIndex & 63) === 0);
-      const dirty =
+      const staticDirty =
         inputs.forceRefresh ||
         !cache.valid ||
         cache.transformGen !== transformGen ||
         cache.sceneRev !== inputs.staticSceneVersion ||
-        localStreamDirty ||
-        dynamicHit;
+        localStreamDirty;
+      const needsErasePrev = !staticDirty && canUseStaticSplit && cache.staticValid && cache.prevDynScissor !== null;
+      const dirty = staticDirty || dynamicHit || needsErasePrev;
 
       if (dirty && dirtyViews.length < UNIFIED_SHADOW_MAX_VIEWS) {
+        if (staticDirty) {
+          cache.staticValid = false;
+          cache.prevDynScissor = null;
+        }
         dirtyFaces.push(fi);
+        dirtyStaticNeeded.push(staticDirty || !cache.staticValid);
+        dirtyDynamicHit.push(dynamicHit || needsErasePrev);
         dirtyViews.push({
           rect: { ox: rect.ox, oy: rect.oy, size: rect.size },
           viewProj: this.localFaceStagingF32,
@@ -1076,54 +1500,211 @@ export class UnifiedShadowSystem {
       return false;
     }
 
-    // Union AABB frustum around dirty local lights only.
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-    for (const dv of dirtyViews) {
-      const [lx, ly, lz, r] = dv.posAndRange;
-      minX = Math.min(minX, lx - r);
-      minY = Math.min(minY, ly - r);
-      minZ = Math.min(minZ, lz - r);
-      maxX = Math.max(maxX, lx + r);
-      maxY = Math.max(maxY, ly + r);
-      maxZ = Math.max(maxZ, lz + r);
-    }
-    const pad = 1.0;
-    const fovY = Math.min(Math.PI - 0.05, Math.max(0.05, 2.0 * Math.atan(Math.max(0.05, inputs.tanHalfFovY))));
-    const hierarchyView: GeometryHierarchyView = {
-      kind: "perspective",
-      cameraPosition: inputs.cameraPosition,
-      verticalFovRadians: fovY,
-      viewportHeight: Math.max(1, inputs.height),
-      nearPlane: 0.1,
-      frustumPlanes: [
-        [1, 0, 0, -(minX - pad)],
-        [-1, 0, 0, maxX + pad],
-        [0, 1, 0, -(minY - pad)],
-        [0, -1, 0, maxY + pad],
-        [0, 0, 1, -(minZ - pad)],
-        [0, 0, -1, maxZ + pad]
-      ]
+    const buildLocalHierarchyView = (views: readonly DirtyRasterView[]): GeometryHierarchyView => {
+      let minX = Infinity;
+      let minY = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let maxZ = -Infinity;
+      for (const dv of views) {
+        const [lx, ly, lz, r] = dv.posAndRange;
+        minX = Math.min(minX, lx - r);
+        minY = Math.min(minY, ly - r);
+        minZ = Math.min(minZ, lz - r);
+        maxX = Math.max(maxX, lx + r);
+        maxY = Math.max(maxY, ly + r);
+        maxZ = Math.max(maxZ, lz + r);
+      }
+      const pad = 1.0;
+      const fovY = Math.min(Math.PI - 0.05, Math.max(0.05, 2.0 * Math.atan(Math.max(0.05, inputs.tanHalfFovY))));
+      return {
+        kind: "perspective",
+        cameraPosition: inputs.cameraPosition,
+        verticalFovRadians: fovY,
+        viewportHeight: Math.max(1, inputs.height),
+        nearPlane: 0.1,
+        frustumPlanes: [
+          [1, 0, 0, -(minX - pad)],
+          [-1, 0, 0, maxX + pad],
+          [0, 1, 0, -(minY - pad)],
+          [0, -1, 0, maxY + pad],
+          [0, 0, 1, -(minZ - pad)],
+          [0, 0, -1, maxZ + pad]
+        ]
+      };
     };
 
-    const maskedPending = this.rasterDirtyViews(
-      command,
-      this.localGeoStates,
-      hierarchyView,
-      dirtyViews,
-      inputs.cameraPosition,
-      inputs.runtime,
-      inputs.scene,
-      inputs.mainExecution,
-      inputs.cameraBuffer,
-      inputs.demandFrameIndex,
-      Math.max(1.0, inputs.sseThreshold),
-      Math.max(1, inputs.width)
-    );
+    let maskedPending = false;
+    if (canUseStaticSplit) {
+      const staticBakeFaces: number[] = [];
+      const staticBakeViews: DirtyRasterView[] = [];
+      const dynamicOnlyFaces: number[] = [];
+      const dynamicOverlayFaces: number[] = [];
+      const dynamicOverlayViews: DirtyRasterView[] = [];
+      const fullCombinedFaces: number[] = [];
+      const fullCombinedViews: DirtyRasterView[] = [];
+
+      for (let i = 0; i < dirtyViews.length; i++) {
+        const fi = dirtyFaces[i]!;
+        const dv = dirtyViews[i]!;
+        const dynHit = dirtyDynamicHit[i]!;
+        const needStatic = dirtyStaticNeeded[i]!;
+        if (dynHit) {
+          if (needStatic) {
+            staticBakeFaces.push(fi);
+            staticBakeViews.push(dv);
+          } else {
+            dynamicOnlyFaces.push(fi);
+          }
+          dynamicOverlayFaces.push(fi);
+          dynamicOverlayViews.push(dv);
+        } else {
+          fullCombinedFaces.push(fi);
+          fullCombinedViews.push(dv);
+        }
+      }
+
+      if (fullCombinedViews.length > 0 && staticBakeViews.length === 0) {
+        maskedPending =
+          this.rasterDirtyViews(
+            command,
+            this.localGeoStates,
+            buildLocalHierarchyView(fullCombinedViews),
+            fullCombinedViews,
+            inputs.cameraPosition,
+            inputs.runtime,
+            inputs.scene,
+            inputs.mainExecution,
+            inputs.cameraBuffer,
+            inputs.demandFrameIndex,
+            Math.max(1.0, inputs.sseThreshold),
+            Math.max(1, inputs.width)
+          ) || maskedPending;
+        if (!maskedPending) {
+          for (const fi of fullCombinedFaces) {
+            this.localFaceCache[fi]!.staticValid = false;
+            this.localFaceCache[fi]!.prevDynScissor = null;
+          }
+        }
+      } else if (staticBakeViews.length > 0) {
+        for (let i = 0; i < fullCombinedFaces.length; i++) {
+          staticBakeFaces.push(fullCombinedFaces[i]!);
+          staticBakeViews.push(fullCombinedViews[i]!);
+          dynamicOverlayFaces.push(fullCombinedFaces[i]!);
+          dynamicOverlayViews.push(fullCombinedViews[i]!);
+        }
+        const staticTexView = this.ensureStaticAtlasDepthView();
+        const staticPending = this.rasterDirtyViews(
+          command,
+          this.localGeoStates,
+          buildLocalHierarchyView(staticBakeViews),
+          staticBakeViews,
+          inputs.cameraPosition,
+          inputs.runtime,
+          inputs.scene,
+          inputs.mainExecution,
+          inputs.cameraBuffer,
+          inputs.demandFrameIndex,
+          Math.max(1.0, inputs.sseThreshold),
+          Math.max(1, inputs.width),
+          { excludedExtraFlags: GPU_INSTANCE_FLAGS.DynamicShadowCaster }
+        );
+        maskedPending = maskedPending || staticPending;
+        this.copyDepthRects(
+          command,
+          this.atlasDepthView,
+          staticTexView,
+          staticBakeViews.map((dv) => dv.rect)
+        );
+        if (!staticPending) {
+          for (const fi of staticBakeFaces) {
+            this.localFaceCache[fi]!.staticValid = true;
+          }
+        }
+      }
+
+      if (dynamicOverlayViews.length > 0) {
+        const dynamicOnlySet = new Set(dynamicOnlyFaces);
+        const restoreStaticMask = dynamicOverlayFaces.map((fi) => dynamicOnlySet.has(fi));
+        const hasRestore = dynamicOnlyFaces.length > 0;
+        const scissoredDynamicViews: DirtyRasterView[] = [];
+        const nextDynScissors: (AtlasScissorRect | null)[] = [];
+        for (let i = 0; i < dynamicOverlayFaces.length; i++) {
+          const fi = dynamicOverlayFaces[i]!;
+          const dv = dynamicOverlayViews[i]!;
+          const cache = this.localFaceCache[fi]!;
+          const currScissor = projectBoundsToAtlasScissor(
+            inputs.movingCasterBounds,
+            dv.viewProj,
+            dv.viewProjOffset,
+            dv.rect,
+            12
+          );
+          nextDynScissors.push(currScissor);
+          if (restoreStaticMask[i]) {
+            const tight =
+              cache.prevDynScissor !== null
+                ? unionAtlasScissor(cache.prevDynScissor, currScissor, dv.rect)
+                : { x: dv.rect.ox, y: dv.rect.oy, w: dv.rect.size, h: dv.rect.size };
+            scissoredDynamicViews.push({ ...dv, scissor: tight });
+          } else {
+            scissoredDynamicViews.push(dv);
+          }
+        }
+        const dynPending = this.rasterDirtyViews(
+          command,
+          this.localDynGeoStates,
+          buildLocalHierarchyView(dynamicOverlayViews),
+          scissoredDynamicViews,
+          inputs.cameraPosition,
+          inputs.runtime,
+          inputs.scene,
+          inputs.mainExecution,
+          inputs.cameraBuffer,
+          inputs.demandFrameIndex,
+          Math.max(1.0, inputs.sseThreshold),
+          Math.max(1, inputs.width),
+          {
+            requiredExtraFlags: GPU_INSTANCE_FLAGS.DynamicShadowCaster,
+            skipClear: true,
+            ...(hasRestore
+              ? {
+                  restoreFromStaticView: this.ensureStaticAtlasDepthView(),
+                  restoreStaticMask
+                }
+              : {})
+          }
+        );
+        if (!dynPending) {
+          for (let i = 0; i < dynamicOverlayFaces.length; i++) {
+            this.localFaceCache[dynamicOverlayFaces[i]!]!.prevDynScissor = nextDynScissors[i] ?? null;
+          }
+        }
+        maskedPending = maskedPending || dynPending;
+      }
+    } else {
+      maskedPending = this.rasterDirtyViews(
+        command,
+        this.localGeoStates,
+        buildLocalHierarchyView(dirtyViews),
+        dirtyViews,
+        inputs.cameraPosition,
+        inputs.runtime,
+        inputs.scene,
+        inputs.mainExecution,
+        inputs.cameraBuffer,
+        inputs.demandFrameIndex,
+        Math.max(1.0, inputs.sseThreshold),
+        Math.max(1, inputs.width)
+      );
+      if (!maskedPending) {
+        for (const fi of dirtyFaces) {
+          this.localFaceCache[fi]!.staticValid = false;
+          this.localFaceCache[fi]!.prevDynScissor = null;
+        }
+      }
+    }
 
     if (!maskedPending) {
       for (const fi of dirtyFaces) {
@@ -1150,7 +1731,14 @@ export class UnifiedShadowSystem {
     cameraBuffer: GPUBuffer,
     demandFrameIndex: number,
     sse: number,
-    viewportWidth: number
+    viewportWidth: number,
+    options?: Readonly<{
+      requiredExtraFlags?: number;
+      excludedExtraFlags?: number;
+      skipClear?: boolean;
+      restoreFromStaticView?: GPUTextureView;
+      restoreStaticMask?: readonly boolean[];
+    }>
   ): boolean {
     const viewCount = Math.min(dirtyViews.length, UNIFIED_SHADOW_MAX_VIEWS);
     if (viewCount === 0) {
@@ -1257,8 +1845,12 @@ export class UnifiedShadowSystem {
       generation: gen,
       feedbackFrame: demandFrameIndex,
       previousHzb: null,
-      requiredFlags: GPU_INSTANCE_FLAGS.CastsShadow,
-      excludedFlags: GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow,
+      requiredFlags: (GPU_INSTANCE_FLAGS.CastsShadow | (options?.requiredExtraFlags ?? 0)) >>> 0,
+      excludedFlags:
+        (GPU_INSTANCE_FLAGS.Transparent |
+          GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
+          (options?.excludedExtraFlags ?? 0)) >>>
+        0,
       demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY | GEOMETRY_PAGE_DEMAND_FLAG_SHADOW,
       coneEnabled: false
     });
@@ -1499,7 +2091,19 @@ export class UnifiedShadowSystem {
     const [backG0, backG1] = makeOpaqueGroups(backPipe, "back");
     const [noneG0, noneG1] = makeOpaqueGroups(nonePipe, "none");
 
-    let cleared = false;
+    let cleared = options?.skipClear === true;
+    let restored = false;
+    const restoreView = options?.restoreFromStaticView;
+    const restoreMask = options?.restoreStaticMask;
+    const copyPipe = restoreView !== undefined ? this.copyDepthPipe!.requirePrepared() : null;
+    const copyBg =
+      restoreView !== undefined && copyPipe !== null
+        ? this.bindGroups.create(this.device, {
+            label: "UnifiedShadow/restore_static_depth_g0",
+            layout: copyPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: restoreView }]
+          })
+        : null;
     geoExec.selectBatches(command, () => {
       const cullPass = beginNativeComputePass(command, SCOPE_SHADOW_CSM, {
         label: "UnifiedShadow/cull_and_bin"
@@ -1530,11 +2134,21 @@ export class UnifiedShadowSystem {
         }
       });
       for (let vi = 0; vi < viewCount; vi++) {
-        const rect = dirtyViews[vi]!.rect;
+        const dv = dirtyViews[vi]!;
+        const rect = dv.rect;
+        const sc = dv.scissor;
         renderPass.setViewport(rect.ox, rect.oy, rect.size, rect.size, 0, 1);
-        renderPass.setScissorRect(rect.ox, rect.oy, rect.size, rect.size);
+        if (sc !== undefined) {
+          renderPass.setScissorRect(sc.x, sc.y, sc.w, sc.h);
+        } else {
+          renderPass.setScissorRect(rect.ox, rect.oy, rect.size, rect.size);
+        }
         if (!cleared) {
           renderPass.setPipeline(clearPipe);
+          renderPass.draw(3, 1, 0, 0);
+        } else if (!restored && copyPipe !== null && copyBg !== null && (restoreMask === undefined || restoreMask[vi] === true)) {
+          renderPass.setPipeline(copyPipe);
+          renderPass.setBindGroup(0, copyBg);
           renderPass.draw(3, 1, 0, 0);
         }
         const slotBase = vi * UNIFIED_SHADOW_BINS_PER_VIEW;
@@ -1565,13 +2179,14 @@ export class UnifiedShadowSystem {
       }
       renderPass.end();
       cleared = true;
+      restored = true;
     });
 
     return maskedPending;
   }
 
   releaseForRuntime(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
-    for (const map of [this.sunGeoStates, this.localGeoStates]) {
+    for (const map of [this.sunGeoStates, this.sunDynGeoStates, this.localGeoStates, this.localDynGeoStates]) {
       for (const [cam, state] of map) {
         if (state.execution.runtime.instanceHandle !== runtime.instanceHandle) {
           continue;
@@ -1588,7 +2203,7 @@ export class UnifiedShadowSystem {
       return;
     }
     this.destroyed = true;
-    for (const map of [this.sunGeoStates, this.localGeoStates]) {
+    for (const map of [this.sunGeoStates, this.sunDynGeoStates, this.localGeoStates, this.localDynGeoStates]) {
       for (const state of map.values()) {
         state.execution.destroy();
       }
@@ -1603,6 +2218,9 @@ export class UnifiedShadowSystem {
     }
     this.handles.length = 0;
     this.atlasDepth.destroy();
+    this.staticAtlasDepth?.destroy();
+    this.staticAtlasDepth = null;
+    this.staticAtlasDepthView = null;
     this.sunConstantsBuffer.destroy();
     this.localHeaderBuf.destroy();
     this.localFaceBuf.destroy();

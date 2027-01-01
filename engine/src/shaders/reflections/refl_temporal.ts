@@ -190,6 +190,9 @@ fn refl_temporal_spatial(
       let rad_lim = select(1, 2, do_spatial && c_rough >= 0.16);
       let k_rough_scale = smoothstep(0.06, 0.16, c_rough);
       let k_decay = select(0.48, 0.22, c_rough >= 0.18);
+      let w_k1 = exp(-k_decay) * k_rough_scale;
+      let w_k2 = exp(-2.0 * k_decay) * k_rough_scale;
+      let w_k4 = exp(-4.0 * k_decay) * k_rough_scale;
       let karis_strength = select(0.0, smoothstep(0.10, 0.20, c_rough) * 0.45, do_spatial);
       let c_lum = sssr_luma(c_rgb, 1.0);
       let c_w0 = select(1.0 / (1.0 + c_lum * karis_strength), 0.0, c_cb_skip);
@@ -247,8 +250,8 @@ fn refl_temporal_spatial(
             let w_r = 1.0 / (1.0 + abs(nr - c_rough) * 10.0);
             let w_z = 1.0 / (1.0 + rel_z * 40.0);
             let w_n = nd * nd * nd * nd;
-            let d2 = f32(ox * ox + oy * oy);
-            let w_k = exp(-d2 * k_decay) * k_rough_scale;
+            let d2_i = ox * ox + oy * oy;
+            let w_k = select(select(w_k4, w_k2, d2_i == 2), w_k1, d2_i == 1);
             let w_karis = 1.0 / (1.0 + sssr_luma(nrgb, 1.0) * karis_strength);
             let w = w_k * w_r * w_z * w_n * w_karis;
             filt_sum += nrgb * w;

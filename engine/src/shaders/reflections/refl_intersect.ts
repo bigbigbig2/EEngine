@@ -601,13 +601,13 @@ struct ReflMirrorHit {
  * Decoupled from SunCSM / WRF / Sky IBL / GGX so peak VGPRs stay low and TU117 occupancy stays high.
  * Storage buffer count: 2 (Group 0: mirror_queue + mirror_hits) + 4 (Group 1 Core8) = 6 (<= 8 WebGPU Core).
  */
-export function reflUnifiedMirrorTraceWgsl(withWpo = false): string {
+export function reflUnifiedMirrorTraceWgsl(withWpo = false, hotOnly = false): string {
   return /* wgsl */ `
 ${SSSR_FRAME_WGSL}
 ${SSSR_MATH_WGSL}
 ${REFL_RAW_AUX_CODEC_WGSL}
 ${REFL_MIRROR_HIT_STRUCT_WGSL}
-${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 12.0)}
+${giCwbvh8OpaqueMirrorCore8InlineWgsl(64, 1, 12, withWpo, 12.0, hotOnly)}
 
 // Group 0: Mirror queue, indirect count (uniform), G-Buffer, hit output
 @group(0) @binding(0) var<uniform> frame: SssrFrame;
@@ -767,38 +767,53 @@ ${REFL_MIRROR_HIT_STRUCT_WGSL}
 
 ${wrfSurfaceLookupHelpersWgsl("wrf_occ", "wrf_total")}
 
-fn mirror_wrf_sample_direct(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
+fn mirror_wrf_sample_total_and_direct(vIdx: u32, occ: u32, outDir: vec3f) -> mat2x3f {
   let fx = select(1u, 0u, outDir.x >= 0.0);
   let fy = select(3u, 2u, outDir.y >= 0.0);
   let fz = select(5u, 4u, outDir.z >= 0.0);
   let wRaw = outDir * outDir;
   let base = vIdx * 6u;
-  var sum = vec3f(0.0);
+  var totSum = vec3f(0.0);
+  var dirSum = vec3f(0.0);
   var wSum = 0.0;
   if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(wrf_direct[base + fx]) * wRaw.x;
+    totSum += wrf_unpack_rgb9e5(wrf_total[base + fx]) * wRaw.x;
+    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fx]) * wRaw.x;
     wSum += wRaw.x;
   }
   if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(wrf_direct[base + fy]) * wRaw.y;
+    totSum += wrf_unpack_rgb9e5(wrf_total[base + fy]) * wRaw.y;
+    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fy]) * wRaw.y;
     wSum += wRaw.y;
   }
   if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(wrf_direct[base + fz]) * wRaw.z;
+    totSum += wrf_unpack_rgb9e5(wrf_total[base + fz]) * wRaw.z;
+    dirSum += wrf_unpack_rgb9e5(wrf_direct[base + fz]) * wRaw.z;
     wSum += wRaw.z;
   }
   if (wSum > 1.0e-5) {
-    return sum / wSum;
+    let invW = 1.0 / wSum;
+    let tot = totSum * invW;
+    let dir = dirSum * invW;
+    return mat2x3f(max(tot - dir, vec3f(0.0)), dir);
   }
-  var anySum = vec3f(0.0);
+  var anyTot = vec3f(0.0);
+  var anyDir = vec3f(0.0);
   var anyCount = 0.0;
   for (var f = 0u; f < 6u; f++) {
     if ((occ & (1u << f)) != 0u) {
-      anySum += wrf_unpack_rgb9e5(wrf_direct[base + f]);
+      anyTot += wrf_unpack_rgb9e5(wrf_total[base + f]);
+      anyDir += wrf_unpack_rgb9e5(wrf_direct[base + f]);
       anyCount += 1.0;
     }
   }
-  return select(vec3f(0.0), anySum / max(anyCount, 1.0), anyCount > 0.0);
+  if (anyCount > 0.0) {
+    let invC = 1.0 / anyCount;
+    let tot = anyTot * invC;
+    let dir = anyDir * invC;
+    return mat2x3f(max(tot - dir, vec3f(0.0)), dir);
+  }
+  return mat2x3f(vec3f(0.0), vec3f(0.0));
 }
 
 fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3f {
@@ -816,10 +831,7 @@ fn mirror_wrf_lookup_bounce_and_direct(worldPos: vec3f, normal: vec3f) -> mat2x3
         let uz = u32(vi.z);
         if (wrf_is_solid_fast(c, ux, uy, uz)) {
           let vIdx = wrf_voxel_index(c, ux, uy, uz);
-          let occ = wrf_occ[vIdx];
-          let tot = wrf_sample_voxel_dir(vIdx, occ, normal);
-          let dir = mirror_wrf_sample_direct(vIdx, occ, normal);
-          return mat2x3f(max(tot - dir, vec3f(0.0)), dir);
+          return mirror_wrf_sample_total_and_direct(vIdx, wrf_occ[vIdx], normal);
         }
       }
     }

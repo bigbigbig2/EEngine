@@ -54,6 +54,26 @@ fn clear_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
 }
 `;
 
+export const SHADOW_ATLAS_DEPTH_COPY_WGSL = /* wgsl */ `
+@group(0) @binding(0) var src_depth: texture_depth_2d;
+
+@vertex
+fn copy_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+  var pos = vec2f(-1.0, -1.0);
+  if (vid == 1u) {
+    pos = vec2f(3.0, -1.0);
+  } else if (vid == 2u) {
+    pos = vec2f(-1.0, 3.0);
+  }
+  return vec4f(pos, 0.0, 1.0);
+}
+
+@fragment
+fn copy_fs(@builtin(position) pos: vec4f) -> @builtin(frag_depth) f32 {
+  return textureLoad(src_depth, vec2i(pos.xy), 0);
+}
+`;
+
 export const SHADOW_CULL_AND_BIN_WGSL = /* wgsl */ `
 ${WIND_FIELD_UNIFORM_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}

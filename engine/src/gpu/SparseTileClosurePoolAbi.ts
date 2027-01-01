@@ -806,6 +806,8 @@ var<workgroup> wg_cl_base2: u32;
 var<workgroup> wg_cl_ok1: u32;
 var<workgroup> wg_cl_ok2: u32;
 var<workgroup> wg_cl_tile_idx: u32;
+var<workgroup> wg_cl_prealloc_h0: vec4u;
+var<workgroup> wg_cl_prealloc_h1: vec4u;
 var<workgroup> wg_cl_eon_base:u32;
 var<workgroup> wg_cl_eon_bytes:array<u32,64>;
 
@@ -976,15 +978,26 @@ fn closure_pool_emit_workgroup(
     let tile_cap = atomicLoad(&deferred_closure_ctrl[6u]);
     let in_tile_bounds = m0.x != 0u && t0_idx < tile_cap;
     let st0 = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + t0_idx * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
-    let prev_clear = !in_tile_bounds || !is_uniform_tile || (
-      closure_pool_load_v4(${SPARSE_CLOSURE_POOL_META_V4}u + t0_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u).w == 0u &&
-      atomicLoad(&deferred_closure_ctrl[st0]) == 0u
-    );
+    var h0_init = vec4u(0u);
+    var h1_init = vec4u(0u);
+    var st0_val = 0u;
+    if (in_tile_bounds && is_uniform_tile) {
+      let h0_v4 = ${SPARSE_CLOSURE_POOL_META_V4}u + t0_idx * ${SPARSE_CLOSURE_TILE_HEADER_V4}u;
+      h0_init = closure_pool_load_v4(h0_v4);
+      st0_val = atomicLoad(&deferred_closure_ctrl[st0]);
+      if (h0_init.w != 0u && st0_val == 1u) {
+        h1_init = closure_pool_load_v4(h0_v4 + 1u);
+      }
+    }
+    let prev_clear = !in_tile_bounds || !is_uniform_tile || (h0_init.w == 0u && st0_val == 0u);
     let eff_u = is_uniform_tile && in_tile_bounds && prev_clear;
+    let eff_prealloc_u = is_uniform_tile && in_tile_bounds && !prev_clear && h0_init.w != 0u && st0_val == 1u;
     wg_cl_eon_base=0u;
     if(eon_final_owner && m0.x!=0u){wg_cl_eon_base=atomicLoad(&deferred_closure_pool[8u]);}
-    wg_cl_tiles_x = (m0.x & 0x3fffffffu) | select(0u, 0x80000000u, eff_u) | select(0u,0x40000000u,wg_cl_eon_base!=0u);
+    wg_cl_tiles_x = (m0.x & 0x1fffffffu) | select(0u, 0x80000000u, eff_u) | select(0u,0x40000000u,wg_cl_eon_base!=0u) | select(0u, 0x20000000u, eff_prealloc_u);
     wg_cl_tile_idx = t0_idx;
+    wg_cl_prealloc_h0 = h0_init;
+    wg_cl_prealloc_h1 = h1_init;
     wg_cl_meta0 = m0;
     wg_cl_meta1 = closure_pool_load_v4(1u);
     atomicStore(&wg_cl_m1_lo, 0u);
@@ -998,7 +1011,7 @@ fn closure_pool_emit_workgroup(
     wg_cl_ok2 = 0u;
   }
   let packed_tx = workgroupUniformLoad(&wg_cl_tiles_x);
-  let tiles_x = packed_tx & 0x3fffffffu;
+  let tiles_x = packed_tx & 0x1fffffffu;
   let uniform_meta1 = workgroupUniformLoad(&wg_cl_meta1);
   if((packed_tx & 0x40000000u)!=0u) {
     // Full/partial single-bin tiles have 64 unique row-major queue lanes,
@@ -1020,6 +1033,7 @@ fn closure_pool_emit_workgroup(
     return;
   }
   let eff_uniform = (packed_tx & 0x80000000u) != 0u;
+  let eff_prealloc_uniform = (packed_tx & 0x20000000u) != 0u;
   let meta0 = wg_cl_meta0;
   let meta1 = uniform_meta1;
   let s1_v4_base = meta0.w >> 2u;
@@ -1031,6 +1045,43 @@ fn closure_pool_emit_workgroup(
   let eff_s2 = emit_s1 && has_slab2 && s2_cap != 0u;
   let tile_bit = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
   let tile_idx = (pixel.y >> 3u) * tiles_x + (pixel.x >> 3u);
+
+  // Uniform pre-allocated Wave 0 tile fast path: lane 0 already loaded h0/h1 once into LDS
+  // (eliminates 64x redundant global atomicLoad tile-header traffic -> 640 -> 10 atomics/tile!).
+  // Keep zero non-uniform early returns before the subsequent uniform workgroupBarrier() path.
+  if (eff_prealloc_uniform) {
+    if (has_slab1) {
+      let h0 = wg_cl_prealloc_h0;
+      let h1 = wg_cl_prealloc_h1;
+      let has_bit1 = closure_mask_has_bit(h0.x, h0.y, tile_bit);
+      let has_s2_tile = s2_cap != 0u && (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u;
+      let has_bit2 = has_s2_tile && closure_mask_has_bit(h1.x, h1.y, tile_bit);
+      if (has_bit1 && (!eff_s2 || has_bit2)) {
+        let idx1 = h0.z + closure_popc_before(h0.x, h0.y, tile_bit);
+        if (idx1 < s1_cap) {
+          closure_pool_store_v4(s1_v4_base + idx1, select(slab1, vec4u(0u), is_neutral_clear));
+          if !is_neutral_clear{closure_pool_store_f90_tail(idx1,f90_tail);}
+        }
+        if (has_bit2) {
+          let idx2 = h1.z + closure_popc_before(h1.x, h1.y, tile_bit);
+          if (idx2 < s2_cap) {
+            closure_pool_store_v4(s2_v4_base + idx2, select(vec4u(0u), slab2, eff_s2));
+          }
+        }
+      } else if (!is_neutral_clear) {
+        let b1_lo = select(0u, 1u << tile_bit, tile_bit < 32u);
+        let b1_hi = select(0u, 1u << (tile_bit - 32u), tile_bit >= 32u);
+        let old_s2 = (h0.w & ${CLOSURE_TILE_FLAG_SLAB2}u) != 0u && s2_cap != 0u;
+        let m1_lo = h0.x | b1_lo;
+        let m1_hi = h0.y | b1_hi;
+        let m2_lo = select(0u, h1.x, old_s2) | select(0u, b1_lo, eff_s2);
+        let m2_hi = select(0u, h1.y, old_s2) | select(0u, b1_hi, eff_s2);
+        let tf = (h0.w | tile_flags | select(0u, ${CLOSURE_TILE_FLAG_SLAB2}u, eff_s2 || old_s2)) & 0xffu;
+        closure_pool_enqueue_spill_tile(tile_idx, m1_lo, m1_hi, m2_lo, m2_hi, tf);
+      }
+    }
+    return;
+  }
 
   if (eff_uniform) {
     if (emit_s1) {

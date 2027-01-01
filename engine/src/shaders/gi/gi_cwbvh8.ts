@@ -7499,7 +7499,8 @@ export function giCwbvh8OpaqueMirrorCore8InlineWgsl(
   groupIndex = 1,
   stackDepth = 12,
   withWpo = false,
-  coneClusterLodMinT = 10.0
+  coneClusterLodMinT = 10.0,
+  hotOnly = false
 ): string {
   const effectiveStackDepth = Math.max(4, Math.min(24, Math.floor(stackDepth)));
   const coneMinTExpr = coneClusterLodMinT.toFixed(3);
@@ -7523,11 +7524,17 @@ struct GiCore8MetaConfig {
 
 @group(${groupIndex}) @binding(0) var<storage, read> shi_cwbvh8_nodes: array<GiCwbvh8Node>;
 @group(${groupIndex}) @binding(1) var<storage, read> shi_cwbvh8_leaves: array<GiCwbvh8Leaf>;
-${giSplitResidentBanksWgsl(groupIndex, 2, 14, 1, "shi_core_v5")}
+${hotOnly ? "" : giSplitResidentBanksWgsl(groupIndex, 2, 14, 1, "shi_core_v5")}
 @group(${groupIndex}) @binding(3) var<storage, read> shi_core_meta: array<u32>;
 @group(${groupIndex}) @binding(4) var<uniform> shi_core_cfg: GiCore8MetaConfig;
 
-fn shi_core_meta_word(word: u32) -> u32 {
+fn shi_core_meta_base() -> u32 {
+  return shi_core_cfg.offsets1.z + shi_core_cfg.limits.z;
+}
+${
+  hotOnly
+    ? ""
+    : `fn shi_core_meta_word(word: u32) -> u32 {
   return shi_core_meta[word];
 }
 fn shi_core_meta_len() -> u32 {
@@ -7540,15 +7547,13 @@ ${giV5ClusterDecodeHelpersWgsl(
   "shi_core_meta_word",
   "shi_core_meta_len"
 )}
-fn shi_core_meta_base() -> u32 {
-  return shi_core_cfg.offsets1.z + shi_core_cfg.limits.z;
-}
 fn shi_core_load_cluster_tri(clusterIdx: u32, origLane: u32) -> shi_core_v5_ClusterTri {
   if (clusterIdx >= shi_core_cfg.offsets1.w) {
     var invalid: shi_core_v5_ClusterTri;
     return invalid;
   }
   return shi_core_v5_load_cluster_tri(shi_core_cfg.offsets1.z, shi_core_meta_base(), clusterIdx, origLane);
+}`
 }
 
 ${withWpo ? /* wgsl */ `
@@ -7639,21 +7644,23 @@ fn mrr_tlas_ascend(lid: u32) -> bool {
 fn mrr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin: f32, tMax: f32) -> f32 {
   let pvec = cross(rd, e2);
   let det = dot(e1, pvec);
-  if (abs(det) <= 1.0e-12) {
+  let ad = abs(det);
+  if (ad <= 1.0e-12) {
     return -1.0;
   }
-  let invDet = 1.0 / det;
+  let sgn = select(1.0, -1.0, det < 0.0);
+  let eps = ad * 1.0e-5;
   let tvec = ro - v0;
-  let u = dot(tvec, pvec) * invDet;
-  if (u < -1.0e-5 || u > 1.0 + 1.0e-5) {
+  let u = dot(tvec, pvec) * sgn;
+  if (u < -eps || u > ad + eps) {
     return -1.0;
   }
   let qvec = cross(tvec, e1);
-  let v = dot(rd, qvec) * invDet;
-  if (v < -1.0e-5 || u + v > 1.0 + 1.0e-5) {
+  let v = dot(rd, qvec) * sgn;
+  if (v < -eps || u + v > ad + eps) {
     return -1.0;
   }
-  let t = dot(e2, qvec) * invDet;
+  let t = (dot(e2, qvec) * sgn) / ad;
   return select(-1.0, t, t >= tMin && t <= tMax);
 }
 
@@ -7851,8 +7858,9 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         continue;
       }
       let isHot = (hw1 & 0x20000000u) != 0u;
+      ${hotOnly ? "if (!isHot) { continue; }" : ""}
       var tAt = 0u;
-      if (isHot) {
+      if (${hotOnly ? "true" : "isHot"}) {
         let hotRel = shi_core_meta[hdrAt + 3u];
         let fTri = leaf.firstTri;
         let sLane =
@@ -7868,7 +7876,13 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         if (origLane >= cTriCnt) {
           continue;
         }
-        var v0: vec3f;
+        ${
+          hotOnly
+            ? `let v0 = vec3f(bitcast<f32>(shi_core_meta[tAt]), bitcast<f32>(shi_core_meta[tAt + 1u]), bitcast<f32>(shi_core_meta[tAt + 2u]));
+        let p1 = vec3f(bitcast<f32>(shi_core_meta[tAt + 3u]), bitcast<f32>(shi_core_meta[tAt + 4u]), bitcast<f32>(shi_core_meta[tAt + 5u]));
+        let p2 = vec3f(bitcast<f32>(shi_core_meta[tAt + 6u]), bitcast<f32>(shi_core_meta[tAt + 7u]), bitcast<f32>(shi_core_meta[tAt + 8u]));
+        tAt += 9u;`
+            : `var v0: vec3f;
         var p1: vec3f;
         var p2: vec3f;
         if (isHot) {
@@ -7884,6 +7898,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
           v0 = coldTri.v0;
           p1 = coldTri.v1;
           p2 = coldTri.v2;
+        }`
         }
         let e1 = p1 - v0;
         let e2 = p2 - v0;
@@ -7951,24 +7966,21 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       let negZ = adjStep.z < 0.0;
       var hitPacked = 0u;
       var nearChildT = 3.0e38;
-      let curFar = bestT;
+      var curFar = bestT;
+      let qxAll = shi_cwbvh8_nodes[curNode].q_x;
+      let qyAll = shi_cwbvh8_nodes[curNode].q_y;
+      let qzAll = shi_cwbvh8_nodes[curNode].q_z;
       for (var half = 0u; half < 2u; half++) {
         let mw = select(base_meta.w, base_meta.z, half == 0u);
         if (mw == 0u) {
           continue;
         }
-        var rxLo: u32; var rxHi: u32;
-        var ryLo: u32; var ryHi: u32;
-        var rzLo: u32; var rzHi: u32;
-        if (half == 0u) {
-          rxLo = shi_cwbvh8_nodes[curNode].q_x.x; rxHi = shi_cwbvh8_nodes[curNode].q_x.z;
-          ryLo = shi_cwbvh8_nodes[curNode].q_y.x; ryHi = shi_cwbvh8_nodes[curNode].q_y.z;
-          rzLo = shi_cwbvh8_nodes[curNode].q_z.x; rzHi = shi_cwbvh8_nodes[curNode].q_z.z;
-        } else {
-          rxLo = shi_cwbvh8_nodes[curNode].q_x.y; rxHi = shi_cwbvh8_nodes[curNode].q_x.w;
-          ryLo = shi_cwbvh8_nodes[curNode].q_y.y; ryHi = shi_cwbvh8_nodes[curNode].q_y.w;
-          rzLo = shi_cwbvh8_nodes[curNode].q_z.y; rzHi = shi_cwbvh8_nodes[curNode].q_z.w;
-        }
+        let rxLo = select(qxAll.y, qxAll.x, half == 0u);
+        let rxHi = select(qxAll.w, qxAll.z, half == 0u);
+        let ryLo = select(qyAll.y, qyAll.x, half == 0u);
+        let ryHi = select(qyAll.w, qyAll.z, half == 0u);
+        let rzLo = select(qzAll.y, qzAll.x, half == 0u);
+        let rzHi = select(qzAll.w, qzAll.z, half == 0u);
         let qxNear = select(rxLo, rxHi, negX);
         let qxFar  = select(rxHi, rxLo, negX);
         let qyNear = select(ryLo, ryHi, negY);
@@ -7976,54 +7988,50 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         let qzNear = select(rzLo, rzHi, negZ);
         let qzFar  = select(rzHi, rzLo, negZ);
         var remSlots = mw;
-        var sh = 0u;
         while (remSlots != 0u) {
-          let slotMeta = remSlots & 0xffu;
-          if (slotMeta != 0u) {
-            let tx0 = fma(f32((qxNear >> sh) & 0xffu), adjStep.x, adjO.x);
-            let tx1 = fma(f32((qxFar >> sh) & 0xffu), adjStep.x, adjO.x);
-            let ty0 = fma(f32((qyNear >> sh) & 0xffu), adjStep.y, adjO.y);
-            let ty1 = fma(f32((qyFar >> sh) & 0xffu), adjStep.y, adjO.y);
-            let tz0 = fma(f32((qzNear >> sh) & 0xffu), adjStep.z, adjO.z);
-            let tz1 = fma(f32((qzFar >> sh) & 0xffu), adjStep.z, adjO.z);
-            var tn = max(bMinT, max(tx0, max(ty0, tz0)));
-            var tf = min(curFar, min(tx1, min(ty1, tz1))) * 1.00000024;
-            ${withWpo ? /* wgsl */ `
-            if (wpoActive) {
-              let qlo = vec3f(f32((rxLo >> sh) & 255u), f32((ryLo >> sh) & 255u), f32((rzLo >> sh) & 255u));
-              let qhi = vec3f(f32((rxHi >> sh) & 255u), f32((ryHi >> sh) & 255u), f32((rzHi >> sh) & 255u));
-              let span = world_wpo_box_span(wpoOrigin + wpoStep * qlo, wpoOrigin + wpoStep * qhi, wpoInstance, rayOrigin, rayDir, vec2f(bMinT, curFar));
-              tn = span.x; tf = span.y;
-            }` : ""}
-            if (tn <= tf) {
-              let off = slotMeta & 0x1fu;
-              if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
-                hitPacked |= (1u << off);
-                if (tn < nearChildT) {
-                  nearChildT = tn;
-                  hitPacked = (hitPacked & 0x0000ffffu) | (off << 16u);
-                }
-              } else {
-                ${coneClusterLodMinT > 0 ? /* wgsl */ `
-                if (tn >= ${coneMinTExpr} && (tf - tn) <= tn * 0.45) {
-                  let lodT = max(tMin, 0.5 * (tn + tf));
-                  if (lodT < bestT) {
-                    let localAxis = select(select(2u, 1u, ty0 >= tx0 && ty0 >= tz0), 0u, tx0 >= ty0 && tx0 >= tz0);
-                    let localNeg = select(0u, 1u, localDir[localAxis] > 0.0);
-                    bestT = lodT;
-                    bestOrd = curOrd;
-                    bestTri = 0x80000008u | (localAxis << 1u) | localNeg;
-                    remSlots >>= 8u;
-                    sh += 8u;
-                    continue;
-                  }
-                }` : ""}
-                hitPacked |= (1u << (off + 8u));
+          let sh = countTrailingZeros(remSlots) & ~7u;
+          let slotMeta = (remSlots >> sh) & 0xffu;
+          remSlots &= ~(0xffu << sh);
+          let tx0 = fma(f32((qxNear >> sh) & 0xffu), adjStep.x, adjO.x);
+          let tx1 = fma(f32((qxFar >> sh) & 0xffu), adjStep.x, adjO.x);
+          let ty0 = fma(f32((qyNear >> sh) & 0xffu), adjStep.y, adjO.y);
+          let ty1 = fma(f32((qyFar >> sh) & 0xffu), adjStep.y, adjO.y);
+          let tz0 = fma(f32((qzNear >> sh) & 0xffu), adjStep.z, adjO.z);
+          let tz1 = fma(f32((qzFar >> sh) & 0xffu), adjStep.z, adjO.z);
+          var tn = max(bMinT, max(tx0, max(ty0, tz0)));
+          var tf = min(curFar, min(tx1, min(ty1, tz1))) * 1.00000024;
+          ${withWpo ? /* wgsl */ `
+          if (wpoActive) {
+            let qlo = vec3f(f32((rxLo >> sh) & 255u), f32((ryLo >> sh) & 255u), f32((rzLo >> sh) & 255u));
+            let qhi = vec3f(f32((rxHi >> sh) & 255u), f32((ryHi >> sh) & 255u), f32((rzHi >> sh) & 255u));
+            let span = world_wpo_box_span(wpoOrigin + wpoStep * qlo, wpoOrigin + wpoStep * qhi, wpoInstance, rayOrigin, rayDir, vec2f(bMinT, curFar));
+            tn = span.x; tf = span.y;
+          }` : ""}
+          if (tn <= tf) {
+            let off = slotMeta & 0x1fu;
+            if ((slotMeta & ${GI_CWBVH8_META_INTERNAL_BIT}u) != 0u) {
+              hitPacked |= (1u << off);
+              if (tn < nearChildT) {
+                nearChildT = tn;
+                hitPacked = (hitPacked & 0x0000ffffu) | (off << 16u);
               }
+            } else {
+              ${coneClusterLodMinT > 0 ? /* wgsl */ `
+              if (tn >= ${coneMinTExpr} && (tf - tn) <= tn * 0.45) {
+                let lodT = max(tMin, 0.5 * (tn + tf));
+                if (lodT < bestT) {
+                  let localAxis = select(select(2u, 1u, ty0 >= tx0 && ty0 >= tz0), 0u, tx0 >= ty0 && tx0 >= tz0);
+                  let localNeg = select(0u, 1u, localDir[localAxis] > 0.0);
+                  bestT = lodT;
+                  curFar = lodT;
+                  bestOrd = curOrd;
+                  bestTri = 0x80000008u | (localAxis << 1u) | localNeg;
+                  continue;
+                }
+              }` : ""}
+              hitPacked |= (1u << (off + 8u));
             }
           }
-          remSlots >>= 8u;
-          sh += 8u;
         }
       }
       let hitLeafMask = (hitPacked >> 8u) & 0xffu;
