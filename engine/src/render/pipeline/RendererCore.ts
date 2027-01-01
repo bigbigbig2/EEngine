@@ -3706,7 +3706,10 @@ export class Renderer {
         // An actual executable estimator is not the complete requested
         // physical product. Report its concrete support rather than treating
         // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("one-bounce incident with Lambert/EON and ordinary finite GGX; arbitrary spatial support, narrow/delta and extended closures, multibounce still incomplete");
+        limited.push("one-bounce incident with Lambert/EON and ordinary finite GGX; narrow/delta and extended closures, dynamic convergence and multibounce still incomplete");
+        const demand=this.worldStates.get(scene)?.incident?.demandEvidence;
+        if(demand?.overflowPixels)pending.push(`current geometric incident capacity: ${demand.overflowPixels} unresolved receiver pixels`);
+        if(demand?.nativeContextUnknown)pending.push(`current incident Native context: ${demand.nativeContextUnknown} unresolved pixels`);
         if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
         if(scene.physical_environment.weather.snapshot().enabled)missing.push("incident source cloud-modulated direct radiance");
         if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
@@ -4641,7 +4644,7 @@ export class Renderer {
       }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}
       let incidentReady=!incidentWanted;
       if(incidentWanted&&query){
-        world.incident??=new IncidentTransportPass(this.device,this._graphics.resource_accounting,this._graphics.vram_governor,world.primaryVisibility!);
+        world.incident??=new IncidentTransportPass(this.device,this._graphics.resource_accounting,this._graphics.vram_governor,world.primaryVisibility!,()=>{if(!this._destroyed&&!this._deviceLost)this._frameCoordinator.onFrameAvailable.send0();});
         // World owner owns one scratch sized for largest actual View. Each
         // graph consumes its directional result before the next reuse.
         const width=Math.max(...group.observations.map(o=>o.state.width));

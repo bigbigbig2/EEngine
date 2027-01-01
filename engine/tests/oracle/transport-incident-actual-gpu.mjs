@@ -15,6 +15,7 @@ import {IncidentTransportPass} from '../../.test-dist/render/transport/IncidentT
 import {INCIDENT_RECEIVER_DIRECTIONS,INCIDENT_RECEIVER_TILE_SIZE} from '../../.test-dist/shaders/transport/incident_receiver.js';
 import {evaluationImageKernels} from './texture-fixture.mjs';
 async function runEnclosure(mode){
+ const repairMode=mode==="repair";if(repairMode)mode="lambert";
  const W=96,H=64,Le=[.25,.5,.75],scene=new Scene(),errors=[],readiness=[];
  const renderer=new Renderer({enablePhysicalEnvironment:true,enableVsm:false,autoExposure:false,fixedExposure:1,globalIllumination:{enabled:true},ambientOcclusion:{enabled:false},screenSpaceReflections:{enabled:false},imageTextureKernels:await evaluationImageKernels()});
  let device,target,capture=null,armed=false;
@@ -26,17 +27,22 @@ async function runEnclosure(mode){
   scene.physical_environment.setSource('physical');scene.physical_environment.setSolarEnabled(false);scene.physical_environment.setSkyLuminanceScale(0);scene.physical_environment.setLightingDiagnostic("all",false);scene.physical_environment.weather.configure({enabled:false});
   const receiverMat=new StandardMaterial();receiverMat.diffuse_color.set(.8,.8,.8,1);receiverMat.roughness_factor=mode==="glossy"?.45:1;receiverMat.specular_factor=mode==="glossy"?1:0;receiverMat.metallic_factor=mode==="glossy"?1:0;receiverMat.diffuse_roughness_factor=mode==="eon"?.65:0;
   scene.add(Mesh.from(new BoxGeometry(1.1,1.1,.1),receiverMat));
+  if(repairMode){for(const [x,y] of [[-.92,.47],[-.84,-.45],[.83,.46],[.94,-.38]]){const small=Mesh.from(new BoxGeometry(.13,.13,.04),receiverMat);small.position.set(x,y,0);small.updateMatrices();scene.add(small);}}
   const terminal=new StandardMaterial();terminal.diffuse_color.set(...Le,1);terminal.is_unlit=true;terminal.draw_side=DrawSide.Double;
   scene.add(Mesh.from(new BoxGeometry(10,10,10),terminal));
   const camera=new PerspectiveCamera({aspect:W/H,near:.05,far:16});camera.position.set(0,0,3);camera.lookAt({x:0,y:0,z:0});camera.update();const view=renderer.createView({scene,camera,target,fixedExposure:1,temporal:false});
   proto.encode=function(input){encode.call(this,input);if(!armed)return;drop();const arena=this.current,tiles=Math.ceil(input.width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(input.height/INCIDENT_RECEIVER_TILE_SIZE),lanes=tiles*INCIDENT_RECEIVER_DIRECTIONS;
    if((input.width!==W||input.height!==H)||!arena)throw new Error('Actual incident domain unavailable');
    const c=(src,size)=>{const dst=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});input.command.gpu_encoder.copyBufferToBuffer(src,0,dst,0,size);return dst;};
-   capture={rays:c(arena.rays,lanes*48),representatives:c(arena.receiver,tiles*64),received:c(arena.radiance,lanes*16),proposalPdf:c(arena.proposalPdf,lanes*4),summary:c(arena.summary,tiles*16),tiles,lanes,geometry:input.snapshot.support,serial:input.snapshot.generation?.serial??null};
+   capture={rays:c(arena.rays,lanes*48),representatives:c(arena.receiver,tiles*64),received:c(arena.radiance,lanes*16),proposalPdf:c(arena.proposalPdf,lanes*4),summary:c(arena.summary,tiles*16),demand:c(arena.receiverDemand,32),allSummary:repairMode?c(arena.summary,arena.summary.size):null,capacity:arena.capacity/INCIDENT_RECEIVER_DIRECTIONS,actualFrameIndex:input.frameIndex,tiles,lanes,geometry:input.snapshot.support,serial:input.snapshot.generation?.serial??null};
   };
   envProto.encode=function(encoder,frame){const result=envEncode.call(this,encoder,frame);if(capture&&frame.incidentSamples&&result){
    const origin=[W/2-2,H/2-2],copy=texture=>{const dst=device.createBuffer({size:4*256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});encoder.copyTextureToBuffer({texture,origin},{buffer:dst,bytesPerRow:256},[4,4]);return dst;};
    capture.hdr=copy(frame.hdr);capture.representativeMap=copy(frame.incidentSamples.representativeMap);capture.rt0=copy(frame.deferredGbuf.rt0);capture.rt1=copy(frame.deferredGbuf.rt1);capture.preExposure=frame.preExposure??1;
+   if(repairMode){const row=Math.ceil(W*4/256)*256,rt2row=Math.ceil(W*8/256)*256;capture.mapRow=row;capture.rt2Row=rt2row;
+    const copyFull=(texture,bytesPerRow)=>{const buf=device.createBuffer({size:bytesPerRow*H,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});encoder.copyTextureToBuffer({texture},{buffer:buf,bytesPerRow},[W,H]);return buf;};
+    capture.fullMap=copyFull(frame.incidentSamples.representativeMap,row);capture.fullRt2=copyFull(frame.deferredGbuf.rt2,rt2row);
+   }
   }return result;};
   await renderer.prepare(scene);armed=true;
   const tx=Math.ceil(W/INCIDENT_RECEIVER_TILE_SIZE),ty=Math.ceil(H/INCIDENT_RECEIVER_TILE_SIZE),centerTiles=[(ty/2-1)*tx+tx/2-1,(ty/2-1)*tx+tx/2,ty/2*tx+tx/2-1,ty/2*tx+tx/2];
@@ -48,7 +54,14 @@ async function runEnclosure(mode){
    await capture.received.mapAsync(GPUMapMode.READ);const current=new Float32Array(capture.received.getMappedRange());
    const statuses=centerTiles.flatMap(tile=>Array.from({length:INCIDENT_RECEIVER_DIRECTIONS},(_,d)=>current[(tile*INCIDENT_RECEIVER_DIRECTIONS+d)*4+3]));capture.received.unmap();
    await capture.proposalPdf.mapAsync(GPUMapMode.READ);const pdfs=new Float32Array(capture.proposalPdf.getMappedRange());const known=centerTiles.flatMap(tile=>Array.from({length:INCIDENT_RECEIVER_DIRECTIONS},(_,d)=>pdfs[tile*INCIDENT_RECEIVER_DIRECTIONS+d]<0));capture.proposalPdf.unmap();readiness[readiness.length-1].statuses=statuses.map((status,i)=>known[i]?"outside-geometry":status);
-   if(statuses.every((x,i)=>x===1||known[i]))break;
+   await capture.demand.mapAsync(GPUMapMode.READ);const demand=Array.from(new Uint32Array(capture.demand.getMappedRange()));capture.demand.unmap();readiness[readiness.length-1].demand=demand;readiness[readiness.length-1].capacity=capture.capacity;
+   let allRepairSamples=true;
+   if(repairMode&&demand[2]===0&&demand[3]===0&&capture.fullMap&&capture.allSummary){
+    await capture.fullMap.mapAsync(GPUMapMode.READ);await capture.allSummary.mapAsync(GPUMapMode.READ);const currentMap=new Uint32Array(capture.fullMap.getMappedRange()),currentSums=new Float32Array(capture.allSummary.getMappedRange());let pendingCount=0;
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){const id=currentMap[y*capture.mapRow/4+x];if(id===0xffffffff||(id>0&&(id>capture.capacity||currentSums[(id-1)*4+3]!==4)))pendingCount++;}
+    capture.fullMap.unmap();capture.allSummary.unmap();allRepairSamples=pendingCount===0;readiness[readiness.length-1].pendingReceiverSamples=pendingCount;
+   }
+   if(statuses.every((x,i)=>x===1||known[i])&&(!repairMode||(demand[2]===0&&demand[3]===0&&allRepairSamples)))break;
    if(frames>=12)break;drop();await new Promise(r=>setTimeout(r,150));
   }
   if(!capture)return{pass:false,reason:'actual representative source did not complete geometry precondition',readiness,errors};
@@ -104,11 +117,20 @@ async function runEnclosure(mode){
    expectedHdr.push(color2020(rgb));
   }
   const materialConsumer=authoredDomain&&hdrPixels.length===16&&expectedHdr.length===16&&hdrPixels.every((p,at)=>expectedHdr[at].every((v,i)=>Math.abs(p[i]/capture.preExposure-v)<(mode==="glossy"?.015:mode==="eon"?.008:.004)));
-  const pass=materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&(mode==="glossy"||r.constantError<.003));
-  return{mode,pass,rows,readiness,errors,materialConsumer,hdrPixels,mapValues,expectedHdr,rt0Pixels,rt1Pixels,preExposure:capture.preExposure,scope:'actual production closest geometry+Native terminal Le+sampled receiver integration, one constant source scene; no ordinary performance or full-quality claim'};
+  let repair=null;
+  if(repairMode&&capture.fullMap&&capture.fullRt2){
+   await capture.fullMap.mapAsync(GPUMapMode.READ);await capture.fullRt2.mapAsync(GPUMapMode.READ);const map=new Uint32Array(capture.fullMap.getMappedRange()),rt2=new Uint32Array(capture.fullRt2.getMappedRange());let native=0,mapped=0,uncovered=0,invalid=0;const used=new Set();
+   for(let y=0;y<H;y++)for(let x=0;x<W;x++){const flag=rt2[y*capture.rt2Row/4+x*2+1],id=map[y*capture.mapRow/4+x];if(((flag&1)!==0||(flag&5)===4)&&(flag>>>25)===(capture.actualFrameIndex&127)){native++;if(!id||id===0xffffffff){uncovered++;}else if(id>capture.capacity){invalid++;}else{mapped++;used.add(id);}}}
+   capture.fullMap.unmap();capture.fullRt2.unmap();const header=readiness.at(-1).demand,grew=readiness.some(r=>r.demand[2]>0)&&readiness.at(-1).capacity>readiness[0].capacity;
+   repair={native,mapped,uncovered,invalid,usedRepresentatives:used.size,header,grew,overflowSeen:readiness.some(r=>r.demand[2]>0),pass:native>0&&mapped===native&&uncovered===0&&invalid===0&&header[0]>0&&header[2]===0&&header[3]===0&&readiness.at(-1).pendingReceiverSamples===0&&grew};
+  }
+  const pass=(!repairMode||repair?.pass===true)&&materialConsumer&&errors.length===0&&rows.every(r=>r.valid===1&&r.sourceOkay&&r.actual[3]===INCIDENT_RECEIVER_DIRECTIONS&&r.error<.003&&(mode==="glossy"||r.constantError<.003));
+  return{mode,repair,pass,rows,readiness,errors,materialConsumer,hdrPixels,mapValues,expectedHdr,rt0Pixels,rt1Pixels,preExposure:capture.preExposure,scope:'actual production closest geometry+Native terminal Le+sampled receiver integration, one constant source scene; no ordinary performance or full-quality claim'};
  }finally{proto.encode=encode;envProto.encode=envEncode;drop();target?.destroy();renderer.destroy();}
 }
 
 export async function runTransportIncidentActualGpu(){return runEnclosure("lambert");}
 export async function runTransportIncidentEonActualGpu(){return runEnclosure("eon");}
 export async function runTransportIncidentGlossyActualGpu(){return runEnclosure("glossy");}
+
+export async function runTransportIncidentRepairActualGpu(){return runEnclosure("repair");}

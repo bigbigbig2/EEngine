@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {incidentReceiverGenerateWgsl,incidentReceiverReduceWgsl,incidentReceiverReconstructWgsl} from "../../.test-dist/shaders/transport/incident_receiver.js";
+import {incidentReceiverBaseWgsl,incidentReceiverAssignWgsl,incidentReceiverGenerateWgsl,incidentReceiverReduceWgsl} from "../../.test-dist/shaders/transport/incident_receiver.js";
 import {incidentEndpointWgsl} from "../../.test-dist/shaders/transport/incident_endpoint.js";
 import {primaryVisibilityTraceWgsl,PRIMARY_VISIBILITY_ALPHA_RESOLVE_WGSL,endpointVisibilityTraceWgsl,ENDPOINT_VISIBILITY_ALPHA_RESOLVE_WGSL} from "../../.test-dist/shaders/transport/primary_visibility_resolve.js";
 import {opaqueDeferredLocalLightWgsl,opaqueDeferredEnvironmentWgsl} from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -10,9 +10,10 @@ import {opaqueDeferredLocalLightWgsl,opaqueDeferredEnvironmentWgsl} from "../../
 export async function runTransportIncidentGpu(device){
   const profile={physicalSun:true,sunShadows:true,localLights:true,localShadows:true,hasRectAreaLights:true,ambientOcclusion:"off",primaryVisibility:true,incidentTransport:true,hasIndependentSourceClosures:true};
   const variants=[
+    ["receiver base",incidentReceiverBaseWgsl()],
+    ["receiver assign",incidentReceiverAssignWgsl()],
     ["receiver generate",incidentReceiverGenerateWgsl()],
     ["receiver reduce",incidentReceiverReduceWgsl()],
-    ["receiver reconstruct",incidentReceiverReconstructWgsl()],
     ...[false,true].flatMap(ext=>[false,true].map(physical=>[`endpoint ${Number(ext)}/${Number(physical)}`,incidentEndpointWgsl(ext,physical)])),
     ...[false,true].flatMap(alpha=>[false,true].flatMap(wpo=>[false,true].map(partial=>[`visibility ${+alpha}/${+wpo}/${+partial}`,primaryVisibilityTraceWgsl(alpha,wpo,partial)]))),
     ...[false,true].flatMap(alpha=>[false,true].flatMap(wpo=>[false,true].map(partial=>[`endpoint visibility ${+alpha}/${+wpo}/${+partial}`,endpointVisibilityTraceWgsl(alpha,wpo,partial)]))),
@@ -43,10 +44,10 @@ export async function runTransportIncidentGpu(device){
   for(let i=0;i<2;i++){rec.set([0,0,0,1/Math.PI,0,1,0,1,0,1,0,1],i*16);}
   const received=new Float32Array(8*4);
   for(let i=0;i<8;i++)received.set([2,3,5,i===7?0:1],i*4);
-  const b0=buffer(params,GPUBufferUsage.UNIFORM),b4=buffer(rays,GPUBufferUsage.STORAGE),b5=buffer(rec,GPUBufferUsage.STORAGE),b6=buffer(received,GPUBufferUsage.STORAGE),b7=buffer(new Float32Array(8),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC),b8=buffer(new Float32Array(8).fill(.5/Math.PI),GPUBufferUsage.STORAGE);
+  const b0=buffer(params,GPUBufferUsage.UNIFORM),b4=buffer(rays,GPUBufferUsage.STORAGE),b5=buffer(rec,GPUBufferUsage.STORAGE),b6=buffer(received,GPUBufferUsage.STORAGE),b7=buffer(new Float32Array(8),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC),b8=buffer(new Float32Array(8).fill(.5/Math.PI),GPUBufferUsage.STORAGE),b9=buffer(new Uint32Array(8),GPUBufferUsage.STORAGE);
   const staging=device.createBuffer({size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});own.push(staging);
   try{
-    const bg=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[[0,b0],[4,b4],[5,b5],[6,b6],[7,b7],[8,b8]].map(([binding,buffer])=>({binding,resource:{buffer}}))});
+    const bg=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[[0,b0],[4,b4],[5,b5],[6,b6],[7,b7],[8,b8],[9,b9]].map(([binding,buffer])=>({binding,resource:{buffer}}))});
     const enc=device.createCommandEncoder();const pass=enc.beginComputePass();pass.setPipeline(pipe);pass.setBindGroup(0,bg);pass.dispatchWorkgroups(1);pass.end();enc.copyBufferToBuffer(b7,0,staging,0,32);device.queue.submit([enc.finish()]);
     await staging.mapAsync(GPUMapMode.READ);const result=Array.from(new Float32Array(staging.getMappedRange()));staging.unmap();
     for(let i=0;i<3;i++)assert.ok(Math.abs(result[i]-[2,3,5][i]*Math.PI)<1e-4,`real irradiance ${i}: ${result[i]}`);

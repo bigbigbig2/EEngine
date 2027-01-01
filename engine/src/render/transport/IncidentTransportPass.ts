@@ -8,17 +8,20 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import type { PrimaryVisibilityPass } from "./PrimaryVisibilityPass.js";
 import { GiExactTrace } from "../gi/GiExactTrace.js";
+import { GpuGeometryDemandReadbackRingV1 } from "../../gpu/GeometryDemandReadbackRing.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GI_SECONDARY_MATERIAL_BYTES } from "../../shaders/gi/gi_secondary_material.js";
 import { giSourceHeightHitBytes } from "../../shaders/gi/gi_source_height_context.js";
-import { INCIDENT_RECEIVER_TILE_SIZE, INCIDENT_RECEIVER_DIRECTIONS, INCIDENT_RECEIVER_SETTINGS_BYTES, INCIDENT_RECEIVER_TILE_BYTES, INCIDENT_RECEIVER_RESULT_BYTES, incidentReceiverGenerateWgsl, incidentReceiverReduceWgsl, incidentReceiverReconstructWgsl } from "../../shaders/transport/incident_receiver.js";
+import { INCIDENT_RECEIVER_TILE_SIZE, INCIDENT_RECEIVER_DIRECTIONS, INCIDENT_RECEIVER_SETTINGS_BYTES, INCIDENT_RECEIVER_TILE_BYTES, INCIDENT_RECEIVER_RESULT_BYTES, incidentReceiverBaseWgsl,incidentReceiverAssignWgsl,incidentReceiverGenerateWgsl, incidentReceiverReduceWgsl } from "../../shaders/transport/incident_receiver.js";
 import { INCIDENT_ENDPOINT_PARAMS_BYTES, INCIDENT_ENDPOINT_STATE_BYTES, incidentEndpointWgsl } from "../../shaders/transport/incident_endpoint.js";
 
 interface IncidentPipelines {
+  base:GPUComputePipeline;
+  assign:GPUComputePipeline;
   generate:GPUComputePipeline;
   reduce:GPUComputePipeline;
-  reconstruct:GPUComputePipeline;
+  finalize:GPUComputePipeline;
   endpoint:GPUComputePipeline;
 }
 const programs=new WeakMap<GPUDevice,Map<string,Promise<IncidentPipelines>>>();
@@ -31,13 +34,33 @@ function pipelines(device:GPUDevice,extended:boolean,physical:boolean):Promise<I
     ()=>device.createComputePipelineAsync({label,layout:"auto",compute:{module:device.createShaderModule({label,code}),entryPoint}}),
     label,PipelineCompilationPriority.Material);
   const result=Promise.all([
-    compile("Incident/primary physical directions",incidentReceiverGenerateWgsl(),"generate"),
+    compile("Incident/base actual geometric representatives",incidentReceiverBaseWgsl(),"base"),
+    compile("Incident/repair only unsupported geometric receivers",incidentReceiverAssignWgsl(),"assign"),
+    compile("Incident/actual physical directions",incidentReceiverGenerateWgsl(),"generate"),
     compile("Incident/directional integral reduction",incidentReceiverReduceWgsl(),"reduce"),
-    compile("Incident/select actual geometric receiver",incidentReceiverReconstructWgsl(),"reconstruct"),
+    compile("Incident/actual source dispatch",INCIDENT_DISPATCH_WGSL),
     compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical))
-  ]).then(([generate,reduce,reconstruct,endpoint])=>({generate,reduce,reconstruct,endpoint}));
+  ]).then(([base,assign,generate,reduce,finalize,endpoint])=>({base,assign,generate,reduce,finalize,endpoint}));
   variants.set(key,result);void result.catch(()=>{if(variants!.get(key)===result)variants!.delete(key);});return result;
 }
+// One actual GPU-generated dispatch record per physical reusable span.
+// Triplets: 32-lane Native/MASK, 64-lane Core8/endpoint, one-workgroup gate.
+const INCIDENT_DISPATCH_BYTES=48;
+const INCIDENT_DEMAND_BYTES=32;
+const INCIDENT_DISPATCH_WGSL=/* wgsl */`
+struct Parameters {inverseVP:mat4x4f,dimensions:vec4u,rayMax:f32,repBase:u32,repCapacity:u32,span:u32}
+@group(0) @binding(0) var<uniform> p:Parameters;
+@group(0) @binding(1) var<storage,read> demand:array<u32>;
+@group(0) @binding(2) var<storage,read_write> dispatch:array<vec4u>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i*3u+2u>=arrayLength(&dispatch){return;}
+ let base=p.dimensions.w*((p.dimensions.y+${INCIDENT_RECEIVER_TILE_SIZE-1}u)/${INCIDENT_RECEIVER_TILE_SIZE}u);
+ let count=min(base+demand[0],p.repCapacity)*${INCIDENT_RECEIVER_DIRECTIONS}u;
+ let start=i*p.span;let n=min(p.span,count-min(start,count));
+ dispatch[i*3u]=vec4u((n+31u)/32u,1u,1u,n);
+ dispatch[i*3u+1u]=vec4u((n+63u)/64u,1u,1u,n);
+ dispatch[i*3u+2u]=vec4u(select(0u,1u,n>0u),1u,1u,n);
+}`;
 function laneCount(width:number,height:number):number{
   return Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE)*INCIDENT_RECEIVER_DIRECTIONS;
 }
@@ -58,6 +81,8 @@ class IncidentScratch extends GiGpuOwner {
   readonly state:GPUBuffer;
   readonly radiance:GPUBuffer;
   readonly proposalPdf:GPUBuffer;
+  readonly receiverDemand:GPUBuffer;
+  readonly dispatchArgs:GPUBuffer;
   readonly receiverParameters:GPUBuffer;
   readonly endpointParameters:GPUBuffer;
   readonly localTuples:GPUBuffer;
@@ -65,13 +90,13 @@ class IncidentScratch extends GiGpuOwner {
     return capacity*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES+4)+capacity/INCIDENT_RECEIVER_DIRECTIONS*(INCIDENT_RECEIVER_TILE_BYTES+16)+
       (span<capacity?span*(GI_SCENE_RAY_BYTES+INCIDENT_RECEIVER_RESULT_BYTES):0)+
       span*(GI_SCENE_RAY_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
-      giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_RECEIVER_SETTINGS_BYTES+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4);
+      giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_RECEIVER_SETTINGS_BYTES+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4)+INCIDENT_DEMAND_BYTES+Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES;
   }
   constructor(device:GPUDevice,readonly capacity:number,readonly span:number,readonly lightCapacity:number,readonly extended:boolean,readonly sourceHeight:boolean,readonly trace:GiExactTrace,accounting:ResourceAccounting){
     super(device,"Transport/directional incident",IncidentScratch.bytes(capacity,span,lightCapacity,extended,sourceHeight),accounting);
     const s=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
     this.rays=this.allocate("actual receiver rays",capacity*GI_SCENE_RAY_BYTES,s);
-    this.receiver=this.allocate("real representative point per tile",capacity/INCIDENT_RECEIVER_DIRECTIONS*INCIDENT_RECEIVER_TILE_BYTES,s);
+    this.receiver=this.allocate("actual base and needed repair representatives",capacity/INCIDENT_RECEIVER_DIRECTIONS*INCIDENT_RECEIVER_TILE_BYTES,s);
     this.summary=this.allocate("reduced directional integral",capacity/INCIDENT_RECEIVER_DIRECTIONS*16,s);
     // Only actual closest surface queries require expanded hit attributes. Finite source visibility uses the common Core8 owner.
     this.hits=this.allocate("closest hit and later finite visibility",giSourceHeightHitBytes(span,sourceHeight),s);
@@ -81,6 +106,8 @@ class IncidentScratch extends GiGpuOwner {
     this.state=this.allocate("outgoing contribution and visibility demand",span*INCIDENT_ENDPOINT_STATE_BYTES,s);
     this.radiance=this.allocate("directional incoming radiance samples",capacity*INCIDENT_RECEIVER_RESULT_BYTES,s);
     this.proposalPdf=this.allocate("actual directional proposal densities",capacity*4,s);
+    this.receiverDemand=this.allocate("actual geometric representative demand",INCIDENT_DEMAND_BYTES,s);
+    this.dispatchArgs=this.allocate("actual demand dispatch by physical span",Math.ceil(capacity/span)*INCIDENT_DISPATCH_BYTES,s|GPUBufferUsage.INDIRECT);
     this.localRays=span===capacity?this.rays:this.allocate("active trace span",span*GI_SCENE_RAY_BYTES,s);
     this.localRadiance=span===capacity?this.radiance:this.allocate("active source span radiance",span*INCIDENT_RECEIVER_RESULT_BYTES,s);
     this.receiverParameters=this.allocate("receiver parameters",INCIDENT_RECEIVER_SETTINGS_BYTES,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
@@ -130,7 +157,36 @@ export class IncidentTransportPass {
   private stopped=false;
   private readyPrograms:IncidentPipelines|null=null;
   private readyKey="";
-  constructor(private readonly device:GPUDevice,private readonly accounting:ResourceAccounting,private readonly governor:GpuVramGovernor,private readonly visibility:PrimaryVisibilityPass){}
+  private demandCapacity=0;
+  private demandSequence=0;
+  private demandRing:GpuGeometryDemandReadbackRingV1|null=null;
+  private readonly demandInputs=new Map<number,Readonly<{base:number;capacity:number}>>();
+  private lastDemand:Readonly<{requestedRepresentatives:number;residentRepresentatives:number;overflowRepresentatives:number;overflowPixels:number;nativeContextUnknown:number;maximumExtraPerTile:number;repairedPixels:number}>|null=null;
+  constructor(private readonly device:GPUDevice,private readonly accounting:ResourceAccounting,private readonly governor:GpuVramGovernor,private readonly visibility:PrimaryVisibilityPass,private readonly wakeup?:()=>void){}
+  get demandEvidence(){return this.lastDemand;}
+  private observeDemand(command:GPUCommandContext,scratch:IncidentScratch,base:number):void{
+    // The readback is asynchronously fenced in the existing command. A full
+    // slot does not collapse the physical domain; this view still writes its
+    // exact current demand and unknown map entries on the GPU.
+    const ring=this.demandRing??=new GpuGeometryDemandReadbackRingV1({device:this.device,bytesPerSlot:INCIDENT_DEMAND_BYTES});
+    const serial=++this.demandSequence,slot=ring.encode(command.gpu_encoder,scratch.receiverDemand,serial,INCIDENT_DEMAND_BYTES);
+    if(slot===undefined)return;
+    this.demandInputs.set(serial,{base,capacity:scratch.capacity/INCIDENT_RECEIVER_DIRECTIONS});
+    command.observeSubmission({submitted:fence=>{
+      if(this.stopped){ring.cancel(slot);this.demandInputs.delete(serial);return;}
+      ring.commit(slot);
+      void fence.then(()=>this.stopped?[]:ring.poll(serial+1)).then(rows=>{
+        if(this.stopped)return;
+        for(const row of rows){const input=this.demandInputs.get(row.frameIndex);this.demandInputs.delete(row.frameIndex);
+          try{if(!input)continue;const h=new Uint32Array(row.bytes),required=input.base+h[0]!;
+            this.lastDemand=Object.freeze({requestedRepresentatives:h[0]!+h[1]!,residentRepresentatives:h[1]!+Math.min(h[0]!,Math.max(0,input.capacity-input.base)),overflowRepresentatives:h[2]!,overflowPixels:h[3]!,nativeContextUnknown:h[4]!,maximumExtraPerTile:h[5]!,repairedPixels:h[6]!-h[3]!});
+            const next=required*INCIDENT_RECEIVER_DIRECTIONS;
+            if(next>this.demandCapacity){this.demandCapacity=next;if(next>scratch.capacity)this.wakeup?.();}
+          }finally{ring.release(row.slotIndex);}
+        }
+      },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
+    },aborted:()=>{ring.cancel(slot);this.demandInputs.delete(serial);},failed:()=>{ring.cancel(slot);this.demandInputs.delete(serial);}});
+  }
   get pendingWork():Promise<void>|null{return this.pending;}
 
   prepare(snapshot:WorldSceneQuerySnapshot,width:number,height:number,localCount:number,physical:boolean):boolean{
@@ -142,22 +198,27 @@ export class IncidentTransportPass {
     const zeroAlpha=query.hasQualifiedZeroAlphaGeometry(snapshot.command);
     const heightContext=materials.hasSourceHeight;
     if(heightContext&&!query.sourceHeightContextReady){void query.prepareSourceHeightContext();return false;}
-    const count=laneCount(width,height),extended=materials.secondaryExtended;
+    const baseCount=laneCount(width,height),extended=materials.secondaryExtended;
+    const maximumCapacity=Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)/(GI_SCENE_RAY_BYTES*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS;
+    if(baseCount>maximumCapacity)throw new RangeError("Current geometric representative base exceeds WebGPU binding domain");
+    const count=Math.min(maximumCapacity,Math.max(baseCount,this.demandCapacity));
     const availableSpan=Math.min(materials.secondaryDirectSpanCapacity,materials.coverageDirectSpanCapacity,
       Math.floor(this.device.limits.maxStorageBufferBindingSize/Math.max(GI_SECONDARY_MATERIAL_BYTES*(extended?2:1),giSourceHeightHitBytes(1,heightContext))));
     if(availableSpan<INCIDENT_RECEIVER_DIRECTIONS)throw new RangeError("Device cannot admit even one complete physical directional tile");
     const key=`${Number(extended)}/${Number(physical)}`;
     const scratch=this.current;
-    if(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.capacity>=count&&scratch.span<=availableSpan&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms)return true;
-    if(this.pending)return false;
+    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.capacity>=baseCount&&scratch.span<=availableSpan&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms);
+    if(availableCurrent&&scratch!.capacity>=count)return true;
+    if(this.pending)return availableCurrent;
     const capacity=Math.max(count,scratch?.capacity??0),lights=Math.max(localCount,scratch?.lightCapacity??0,4);
     let span=Math.floor(Math.min(capacity,availableSpan)/INCIDENT_RECEIVER_DIRECTIONS)*INCIDENT_RECEIVER_DIRECTIONS;
     const quote=(n:number)=>IncidentScratch.bytes(capacity,n,lights,extended,heightContext)+GiExactTrace.allocationBytes(n,zeroAlpha);
-    // Capacity governs only the physical batch width. Every tile remains in
-    // the sampling domain, including at higher resolution and smaller memory.
+    // Classification counts the complete actual receiver domain even if
+    // storage is temporarily insufficient. GPU feedback requests its real
+    // capacity; no unsupported pixel can consume unrelated representative Li.
     while(span>INCIDENT_RECEIVER_DIRECTIONS&&quote(span)>this.governor.transportAvailableBytes)
       span=Math.max(INCIDENT_RECEIVER_DIRECTIONS,Math.floor(span/(2*INCIDENT_RECEIVER_DIRECTIONS))*INCIDENT_RECEIVER_DIRECTIONS);
-    if(quote(span)>this.governor.transportAvailableBytes)return false;
+    if(quote(span)>this.governor.transportAvailableBytes)return availableCurrent;
     const job=this.governor.createTransportOwner(quote(span),async()=>{
       const built=await pipelines(this.device,extended,physical);
       const trace=await GiExactTrace.create(this.device,span,this.accounting,zeroAlpha);
@@ -167,8 +228,8 @@ export class IncidentTransportPass {
         const old=this.current;this.current=next;this.readyPrograms=built;this.readyKey=key;
         if(old)void old.retire();
     });
-    this.pending=job;void job.then(()=>{this.pending=null;},error=>{this.failure=error;this.pending=null;});
-    return false;
+    this.pending=job;void job.then(()=>{this.pending=null;this.wakeup?.();},error=>{this.failure=error;this.pending=null;this.wakeup?.();});
+    return availableCurrent;
   }
 
   encode(input:IncidentTransportInput):void{
@@ -176,8 +237,8 @@ export class IncidentTransportPass {
     const scratch=this.current,psos=this.readyPrograms,query=snapshot.query,full=snapshot.fullMaterials;
     if(!scratch?.valid||!psos||!query||!full||snapshot.command!==command||!snapshot.standaloneReady||!snapshot.epochsConsistent||!full.materials.secondaryExact)
       throw new Error("Current real incident producer unavailable");
-    const materials=full.materials,count=laneCount(width,height),tiles=Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE);
-    if(count>scratch.capacity||input.lights.activeLocalLightIds.length>scratch.lightCapacity||scratch.extended!==materials.secondaryExtended||scratch.sourceHeight!==materials.hasSourceHeight)
+    const materials=full.materials,count=scratch.capacity,tiles=Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)*Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE);
+    if(laneCount(width,height)>scratch.capacity||input.lights.activeLocalLightIds.length>scratch.lightCapacity||scratch.extended!==materials.secondaryExtended||scratch.sourceHeight!==materials.hasSourceHeight)
       throw new Error("Current incident sample/material domain changed after preparation");
     const physical=input.physical;
     if(physical&&!input.environment?.ibl)throw new Error("Incident requires actual directional sky source");
@@ -186,7 +247,7 @@ export class IncidentTransportPass {
     const commandSeed=input.frameIndex>>>0;
     scratch.observe(command);
     const rp=new ArrayBuffer(INCIDENT_RECEIVER_SETTINGS_BYTES),rf=new Float32Array(rp),ru=new Uint32Array(rp);
-    rf.set(input.inverseViewProjection,0);ru.set([width,height,commandSeed,Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)],16);rf[20]=1e20;
+    rf.set(input.inverseViewProjection,0);ru.set([width,height,commandSeed,Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE)],16);rf[20]=1e20;ru[22]=scratch.capacity/INCIDENT_RECEIVER_DIRECTIONS;ru[23]=scratch.span;
     command.writeBuffer(scratch.receiverParameters,0,rp,0,rp.byteLength);
     const ep=new ArrayBuffer(INCIDENT_ENDPOINT_PARAMS_BYTES),ef=new Float32Array(ep),eu=new Uint32Array(ep);
     eu.set([count,input.lights.activeLocalLightIds.length,commandSeed,Number(input.solarEnabled&&physical)],0);
@@ -200,30 +261,39 @@ export class IncidentTransportPass {
       const pass=command.beginComputePass({label},400);
       pass.setPipeline(pipeline);pass.setBindGroup(0,this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries}));pass.dispatchWorkgroups(x,y);pass.end();
     };
-    dispatch("Incident/actual receiver directions",psos.generate,[...common,b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf)],Math.ceil(tiles/64));
+    command.clearBuffer(scratch.receiverDemand);
+    dispatch("Incident/base actual receivers",psos.base,[...common,b(5,scratch.receiver),b(8,scratch.receiverDemand)],Math.ceil(tiles/64));
+    dispatch("Incident/repair only actual unsupported receivers",psos.assign,[...common,b(5,scratch.receiver),t(7,input.representativeMap),b(8,scratch.receiverDemand)],Math.ceil(width/INCIDENT_RECEIVER_TILE_SIZE),Math.ceil(height/INCIDENT_RECEIVER_TILE_SIZE));
+    this.observeDemand(command,scratch,tiles);
+    dispatch("Incident/actual batch dispatch",psos.finalize,[b(0,scratch.receiverParameters),b(1,scratch.receiverDemand),b(2,scratch.dispatchArgs)],Math.ceil(count/scratch.span));
+    dispatch("Incident/actual receiver directions",psos.generate,[b(0,scratch.receiverParameters),t(2,input.depth),b(4,scratch.rays),b(5,scratch.receiver),t(6,input.rt1),b(7,scratch.proposalPdf),b(8,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
     const feedback=full.acquireVtQueryFeedback(command);
     for(let first=0;first<count;first+=scratch.span){
-    const n=Math.min(scratch.span,count-first);
+    const n=Math.min(scratch.span,count-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
     eu[0]=n;eu[2]=(commandSeed+first)>>>0;command.writeBuffer(scratch.endpointParameters,0,ep,0,ep.byteLength);
     if(scratch.localRays!==scratch.rays)command.copyBufferToBuffer(scratch.rays,first*GI_SCENE_RAY_BYTES,scratch.localRays,0,n*GI_SCENE_RAY_BYTES);
-    scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,"Incident geometry",undefined,0,0,materials.hasSourceHeight,feedback);
+    scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,"Incident geometry",scratch.dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:scratch.dispatchArgs,offset:argsOffset+32});
     command.clearBuffer(scratch.compatibility,0,n*GI_SCENE_MATERIAL_BYTES);
     command.clearBuffer(scratch.material,0,n*materials.secondaryRecordBytes);
-    materials.encode(command,scratch.hits,scratch.compatibility,false,feedback,n,undefined,undefined,0,400,"Incident",undefined,0,0,undefined,0,materials.hasSourceHeight,scratch.material);
-    dispatch("Incident/source BRDF, one sampled light",psos.endpoint,[b(0,scratch.endpointParameters),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,input.lights.buffer_data),b(5,scratch.localTuples),b(6,scratch.visibilityRays),b(7,scratch.state),t(8,envAtlas),t(9,sky.sampler),...(physical?[b(10,input.environment!.parameters)]:[])],Math.ceil(n/64));
+    materials.encode(command,scratch.hits,scratch.compatibility,false,feedback,n,undefined,scratch.dispatchArgs,argsOffset,400,"Incident",undefined,0,0,scratch.dispatchArgs,argsOffset+32,materials.hasSourceHeight,scratch.material);
+    // Alpha replay's bounded partition still scans its admitted span; stale
+    // un-dispatched endpoint states must never create a real visibility ray.
+    if(query.hasAlphaTestedShadowCasters)command.clearBuffer(scratch.state,0,n*INCIDENT_ENDPOINT_STATE_BYTES);
+    const endpointPass=command.beginComputePass({label:"Incident/source BRDF, one sampled light"},400);
+    endpointPass.setPipeline(psos.endpoint);endpointPass.setBindGroup(0,this.device.createBindGroup({layout:psos.endpoint.getBindGroupLayout(0),entries:[b(0,scratch.endpointParameters),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,input.lights.buffer_data),b(5,scratch.localTuples),b(6,scratch.visibilityRays),b(7,scratch.state),t(8,envAtlas),t(9,sky.sampler),...(physical?[b(10,input.environment!.parameters)]:[])]}));endpointPass.dispatchWorkgroupsIndirect(scratch.dispatchArgs,argsOffset+16);endpointPass.end();
     // Reuse the exact same finite-segment visibility/Alpha service as the
     // primary direct-light estimator. No second closest hit/attribute solve.
-    if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n))
+    if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n,{buffer:scratch.dispatchArgs,offset:argsOffset+16}))
       throw new Error("Incident selected source visibility is not physically available");
     if(scratch.localRadiance!==scratch.radiance)command.copyBufferToBuffer(scratch.localRadiance,0,scratch.radiance,first*INCIDENT_RECEIVER_RESULT_BYTES,n*INCIDENT_RECEIVER_RESULT_BYTES);
     }
-    dispatch("Incident/reduce directional integral once per receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary),b(8,scratch.proposalPdf)],Math.ceil(tiles/64));
-    dispatch("Incident/select current actual representative",psos.reconstruct,[...common,b(5,scratch.receiver),b(6,scratch.summary),t(7,input.representativeMap)],Math.ceil(width/8),Math.ceil(height/8));
-    command.diagnostics?.hostFact("transport.incidentRequestedDirections",count);
+    dispatch("Incident/reduce directional integral once per actual receiver",psos.reduce,[b(0,scratch.receiverParameters),b(4,scratch.rays),b(5,scratch.receiver),b(6,scratch.radiance),b(7,scratch.summary),b(8,scratch.proposalPdf),b(9,scratch.receiverDemand)],Math.ceil(count/INCIDENT_RECEIVER_DIRECTIONS/64));
+    command.diagnostics?.hostFact("transport.incidentAllocatedDirections",count);
+    if(this.lastDemand){command.diagnostics?.hostFact("transport.incidentPreviousRequestedRepresentatives",this.lastDemand.requestedRepresentatives);command.diagnostics?.hostFact("transport.incidentPreviousOverflowPixels",this.lastDemand.overflowPixels);}
   }
   product(representativeMap:GPUTexture):IncidentDirectionalProduct{
     const current=this.current;if(!current?.valid)throw new Error("Current directional incident product unavailable");
     return {representativeMap,rays:current.rays,receiver:current.receiver,received:current.radiance,summary:current.summary,proposalPdf:current.proposalPdf};
   }
-  retire():void{this.stopped=true;if(this.current){void this.current.retire();this.current=null;}this.readyPrograms=null;}
+  retire():void{this.stopped=true;const current=this.current,ring=this.demandRing;this.current=null;this.demandRing=null;this.demandInputs.clear();if(current)void current.retire().then(()=>ring?.destroy());else ring?.destroy();this.readyPrograms=null;}
 }

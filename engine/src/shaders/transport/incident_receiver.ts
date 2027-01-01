@@ -9,11 +9,13 @@ export const INCIDENT_RECEIVER_TILE_BYTES = 64;
 export const INCIDENT_RECEIVER_LANE_BYTES = INCIDENT_RECEIVER_TILE_BYTES; // actual receiver metadata is per tile
 export const INCIDENT_RECEIVER_RESULT_BYTES = 16;
 export const INCIDENT_RECEIVER_PDF_BYTES = 4;
+export const INCIDENT_RECEIVER_HEADER_BYTES = 32;
 
-/** A single actual visible receiver per 16x16 tile and four current-frame
+/** One fixed base receiver per 16x16 tile plus real uncovered geometric domains,
+ * each with four current-frame
  * stratified directions. No previous HDR, no field, no recursive source birth.
  *
- * Each tile receiver is 64 bytes: point/pdf normalization, geometric normal/projected support radius,
+ * Each representative receiver is 64 bytes: point/pdf normalization, geometric normal/projected support radius,
  * shading normal/valid, raw current visibility key/receiver pixel.
  * Received radiance is vec4f: RGB incident radiance, a=1 resolved; anything
  * else is unresolved for an active lane. A known black sample has a=1.
@@ -34,8 +36,8 @@ struct IncidentReceiverSettings {
   inverseViewProjection: mat4x4f,
   dimensions: vec4u, // width, height, actual Native frame index, tile width
   rayMax: f32, // conservative world trace maximum; never an arbitrary GI distance clip
-  tileBase: u32, // first global tile in this storage-aligned generation batch
-  tileCount: u32, // local batch tile count; zero means all remaining tiles
+  repBase: u32, // first global representative in this storage-aligned generation batch
+  repCount: u32, // batch representative capacity; zero means all bound rays
   padding: u32,
 }
 
@@ -125,19 +127,64 @@ fn ir_direction(n: vec3f, seed: u32, stratum: u32, strata: u32) -> vec3f {
 }
 `;
 
-/** Dispatch ceil(batchTileCount/64),1,1. Bind the local batch slices of the
- * global ray/lane buffers. Each invocation selects one receiver,
- * writes exactly four rays, and writes inactive records if no valid Native
- * receiver is found. */
+/** Header words, reset once before base/assign:
+ * extraDemand, validBase, overflowRepCount, overflowPixels,
+ * invalidCurrentNativeContext, maxExtrasPerTile, initiallyUnsupported, reserved.
+ * The base namespace always reserves exactly ceil(width/16)*ceil(height/16)
+ * slots even when the actual Native receiver is absent. */
+export function incidentReceiverBaseWgsl(): string {
+  return /* wgsl */ `
+${INCIDENT_RECEIVER_COMMON_WGSL}
+@group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
+@group(0) @binding(8) var<storage, read_write> header: array<atomic<u32>, 8>;
+
+@compute @workgroup_size(64)
+fn base(@builtin(global_invocation_id) id: vec3u) {
+  let tileWidth = settings.dimensions.w;
+  let tileHeight = (settings.dimensions.y + IR_TILE - 1u) / IR_TILE;
+  let globalTile = id.x;
+  if tileWidth == 0u || globalTile >= tileWidth * tileHeight || globalTile >= arrayLength(&receiverLanes) { return; }
+  let tile = vec2u(globalTile % tileWidth, globalTile / tileWidth);
+  let origin = tile * IR_TILE;
+  let end = min(origin + vec2u(IR_TILE), settings.dimensions.xy);
+  let center = (origin + end) / 2u;
+  var rep = ir_receiver(center);
+  if rep.shadingValid.w == 0.0 {
+    // Fixed finite coverage search at actual visible pixels, not an averaged
+    // point or normal that may be on the wrong side of the scene geometry.
+    var bestDist = 3.402823466e38;
+    for (var y = 0u; y < 4u; y++) {
+      for (var x = 0u; x < 4u; x++) {
+        let p = min(origin + vec2u(x * 4u + 2u, y * 4u + 2u), end - vec2u(1u));
+        let candidate = ir_receiver(p);
+        let d = vec2f(p) - vec2f(center);
+        let d2 = dot(d, d);
+        if candidate.shadingValid.w > 0.0 && d2 < bestDist {
+          rep = candidate;
+          bestDist = d2;
+        }
+      }
+    }
+  }
+  receiverLanes[globalTile] = rep;
+  if rep.shadingValid.w == 1.0 { atomicAdd(&header[1], 1u); }
+}
+`;
+}
+
+/** Dispatch ceil(batchRepCapacity/64),1,1. b5 contains the full representative
+ * domain and b4/b7 contain the batch's aligned ray/PDF slices. The true
+ * stored range is baseSlots + extraDemand, bounded only by actual allocation.
+ * Dispatch across capacity always zeros inactive tail rays and PDFs. */
 export function incidentReceiverGenerateWgsl(): string {
   return /* wgsl */ `
 ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(4) var<storage, read_write> receiverRays: array<GiSceneRay>;
-@group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
-
+@group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
 
 @group(0) @binding(6) var receiverRT1: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> proposalPdf: array<f32>;
+@group(0) @binding(8) var<storage, read> header: array<u32, 8>;
 
 const PI: f32 = IR_PI;
 const EPSILON: f32 = 1.0e-20;
@@ -187,39 +234,21 @@ fn ir_vndf_pdf(n: vec3f, v: vec3f, wi: vec3f, alpha: f32) -> f32 {
 }
 @compute @workgroup_size(64)
 fn generate(@builtin(global_invocation_id) id: vec3u) {
-  let tileWidth = settings.dimensions.w;
-  let tileHeight = (settings.dimensions.y + IR_TILE - 1u) / IR_TILE;
-  let globalTile = settings.tileBase + id.x;
-  if tileWidth == 0u || globalTile >= tileWidth * tileHeight || (settings.tileCount != 0u && id.x >= settings.tileCount) { return; }
+  let baseSlots = settings.dimensions.w * ((settings.dimensions.y + IR_TILE - 1u) / IR_TILE);
+  if settings.repCount != 0u && id.x >= settings.repCount { return; }
+  let globalRep = settings.repBase + id.x;
   let baseLane = id.x * IR_DIRECTIONS;
-  if baseLane + IR_DIRECTIONS > arrayLength(&receiverRays) || baseLane + IR_DIRECTIONS > arrayLength(&proposalPdf) || id.x >= arrayLength(&receiverLanes) { return; }
-  let tile = vec2u(globalTile % tileWidth, globalTile / tileWidth);
-  let origin = tile * IR_TILE;
-  let end = min(origin + vec2u(IR_TILE), settings.dimensions.xy);
-  let center = (origin + end) / 2u;
-  var rep = ir_receiver(center);
-  if rep.shadingValid.w == 0.0 {
-    // Fixed finite coverage search at actual visible pixels, not an averaged
-    // point or normal that may be on the wrong side of the scene geometry.
-    var bestDist = 3.402823466e38;
-    for (var y = 0u; y < 4u; y++) {
-      for (var x = 0u; x < 4u; x++) {
-        let p = min(origin + vec2u(x * 4u + 2u, y * 4u + 2u), end - vec2u(1u));
-        let candidate = ir_receiver(p);
-        let d = vec2f(p) - vec2f(center);
-        let d2 = dot(d, d);
-        if candidate.shadingValid.w > 0.0 && d2 < bestDist {
-          rep = candidate;
-          bestDist = d2;
-        }
-      }
-    }
-  }
-  let seed = ir_hash(globalTile ^ ir_hash(settings.dimensions.z));
+  if baseLane + IR_DIRECTIONS > arrayLength(&receiverRays) || baseLane + IR_DIRECTIONS > arrayLength(&proposalPdf) { return; }
+  let stored = min(arrayLength(&receiverLanes), baseSlots + header[0]);
+  var rep: IncidentReceiverLane;
+  if globalRep < stored { rep = receiverLanes[globalRep]; }
   let valid = rep.shadingValid.w == 1.0 && settings.rayMax > 0.0 && settings.rayMax <= 3.402823466e38;
-  var source: IncidentReceiverLane;
-  if valid { source = rep; }
-  receiverLanes[id.x] = source;
+  // Keep the proven base seed unchanged. Appended representatives use their
+  // actual pixel address rather than nondeterministic cross-workgroup append
+  // order, so a different allocator order cannot select different samples.
+  let seedIdentity = select((rep.identityPixel.w * settings.dimensions.x + rep.identityPixel.z) ^ 0xb5297a4du,
+    globalRep, globalRep < baseSlots);
+  let seed = ir_hash(seedIdentity ^ ir_hash(settings.dimensions.z));
   var mixed = false;
   var alpha = 1.0;
   var wo = vec3f(0.0);
@@ -284,7 +313,8 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
 
 /** One actual incident integral per representative. Directional samples and
  * radiance remain available independently for later actual BRDF consumers.
- * Dispatch ceil(tileCount/64), over full frame ray, receiver and result buffers.
+ * Dispatch ceil(repCapacity/64), over full frame ray, receiver and result buffers;
+ * only the true stored representatives are reduced.
  */
 export function incidentReceiverReduceWgsl(): string {
   return /* wgsl */ `
@@ -294,11 +324,13 @@ ${INCIDENT_RECEIVER_COMMON_WGSL}
 @group(0) @binding(6) var<storage, read> received: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> summaries: array<vec4f>;
 @group(0) @binding(8) var<storage, read> proposalPdf: array<f32>;
+@group(0) @binding(9) var<storage, read> header: array<u32, 8>;
 
 @compute @workgroup_size(64)
 fn reduce(@builtin(global_invocation_id) id: vec3u) {
-  let tileCount = settings.dimensions.w * ((settings.dimensions.y + IR_TILE - 1u) / IR_TILE);
-  if id.x >= tileCount || id.x >= arrayLength(&summaries) { return; }
+  let baseSlots = settings.dimensions.w * ((settings.dimensions.y + IR_TILE - 1u) / IR_TILE);
+  let stored = min(arrayLength(&receiverLanes), baseSlots + header[0]);
+  if id.x >= stored || id.x >= arrayLength(&summaries) { return; }
   let laneBase = id.x * IR_DIRECTIONS;
   if id.x >= arrayLength(&receiverLanes) || laneBase + IR_DIRECTIONS > arrayLength(&receiverRays) || laneBase + IR_DIRECTIONS > arrayLength(&received) || laneBase + IR_DIRECTIONS > arrayLength(&proposalPdf) {
     summaries[id.x] = vec4f(0.0, 0.0, 0.0, -1.0);
@@ -338,22 +370,39 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-/** Full-resolution geometric representative mapping, NOT outgoing or
- * irradiance interpolation. Select one actual same-surface representative
- * solely by geometry support; its four physical incident samples are shared
- * by downstream material consumers at the actual receiving normal/BRDF.
+/** Assign real current geometric support. Every pixel first picks the
+ * unchanged four-neighbor base representative by the actual support weight.
+ * Only pixels with NO base support enter a finite, workgroup-local greedy
+ * partition. Their true seed is appended once and covers only pixels that
+ * satisfy the same geometric support function. No fixed per-tile cap.
  *
- * R32UINT: 0 = non-Native primary; 0xffffffff = current Native receiver has
- * no supported fully resolved representative; other value = tile index + 1.
- * The representative is selected without looking at radiance or sample
- * completion. A selected unresolved representative remains unresolved.
+ * R32UINT map: 0 non-Native, 0xffffffff true context failure or overflow,
+ * otherwise actual representative index+1 (geometry assignment ONLY).
+ * Native consumers validate actual summary/PDF/Li before using this mapping.
+ *
+ * LDS: 256*32 B packed actual geometry + 64*4 B pending masks +
+ * two atomic u32 live-lane words + seed/slot/status + 64 B true seed <8.6 KiB.
+ * Dispatch ceil(width/16),ceil(height/16),1; 64 threads each own four pixels.
  */
-export function incidentReceiverReconstructWgsl(): string {
+export function incidentReceiverAssignWgsl(): string {
   return /* wgsl */ `
 ${INCIDENT_RECEIVER_COMMON_WGSL}
-@group(0) @binding(5) var<storage, read> receiverLanes: array<IncidentReceiverLane>;
-@group(0) @binding(6) var<storage, read> summaries: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> receiverLanes: array<IncidentReceiverLane>;
 @group(0) @binding(7) var receiverMap: texture_storage_2d<r32uint, write>;
+@group(0) @binding(8) var<storage, read_write> header: array<atomic<u32>, 8>;
+
+const IR_UNKNOWN: u32 = 0xffffffffu;
+struct PendingGeometry {
+  pointSupport: vec4f,
+  normalInstance: vec4u, // exact original f32 geometric normal bits + current instance
+}
+var<workgroup> pendingGeometry: array<PendingGeometry, 256>;
+var<workgroup> pendingMask: array<u32, 64>;
+var<workgroup> activeLanes: array<atomic<u32>, 2>;
+var<workgroup> seedIndex: u32;
+var<workgroup> seedMap: u32;
+var<workgroup> seedValid: u32;
+var<workgroup> seedReceiver: IncidentReceiverLane;
 
 fn ir_support(a: IncidentReceiverLane, b: IncidentReceiverLane) -> f32 {
   if b.shadingValid.w != 1.0 || a.identityPixel.x != b.identityPixel.x { return 0.0; }
@@ -377,22 +426,15 @@ fn ir_support(a: IncidentReceiverLane, b: IncidentReceiverLane) -> f32 {
     max(0.0, 1.0 - planeDistance / planeTolerance);
 }
 
-@compute @workgroup_size(8, 8)
-fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
-  if any(id.xy >= settings.dimensions.xy) { return; }
-  let current = ir_receiver(id.xy);
-  if current.shadingValid.w != 1.0 {
-    let depth = textureLoad(receiverDepth, vec2i(id.xy), 0);
-    let flags = textureLoad(receiverRT2, vec2i(id.xy), 0).y;
-    let actualNative = depth > 0.0 && depth <= 1.0 && deferred_is_valid_pixel(flags, settings.dimensions.z);
-    textureStore(receiverMap, vec2i(id.xy), vec4u(select(0u, 0xffffffffu, actualNative), 0u, 0u, 0u));
-    return;
-  }
-  let tileWidth = settings.dimensions.w;
-  let tileHeight = (settings.dimensions.y + IR_TILE - 1u) / IR_TILE;
-  let tileCoord = (vec2f(id.xy) + vec2f(0.5)) / f32(IR_TILE) - vec2f(0.5);
+
+fn ir_local_pixel(index: u32) -> vec2u {
+  return vec2u(index % IR_TILE, index / IR_TILE);
+}
+
+fn ir_base_support(current: IncidentReceiverLane, pixel: vec2u, tileWidth: u32, tileHeight: u32) -> u32 {
+  let tileCoord = (vec2f(pixel) + vec2f(0.5)) / f32(IR_TILE) - vec2f(0.5);
   let tileBase = vec2i(floor(tileCoord));
-  var representative = 0xffffffffu;
+  var representative = IR_UNKNOWN;
   var bestWeight = 0.0;
   for (var y = 0; y < 2; y++) {
     for (var x = 0; x < 2; x++) {
@@ -401,22 +443,128 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3u) {
       let tileIndex = u32(t.y) * tileWidth + u32(t.x);
       if tileIndex >= arrayLength(&receiverLanes) { continue; }
       let weight = ir_support(current, receiverLanes[tileIndex]);
-      // Stable traversal/tie order. No energy, visibility or sample completion
-      // may influence choice of representative (even if another is resolved).
-      if weight > bestWeight {
-        bestWeight = weight;
-        representative = tileIndex;
+      // The previously proven fixed base selection and tie order, unchanged.
+      if weight > bestWeight { bestWeight = weight; representative = tileIndex; }
+    }
+  }
+  return representative;
+}
+
+fn ir_pack_pending(current: IncidentReceiverLane) -> PendingGeometry {
+  return PendingGeometry(vec4f(current.pointPdf.xyz, current.geometricSupport.w),
+    vec4u(bitcast<vec3u>(current.geometricSupport.xyz), current.identityPixel.x));
+}
+fn ir_unpack_pending(p: PendingGeometry, pixel: vec2u) -> IncidentReceiverLane {
+  var current: IncidentReceiverLane;
+  current.pointPdf = vec4f(p.pointSupport.xyz, IR_PDF_NORMALIZATION);
+  current.geometricSupport = vec4f(bitcast<vec3f>(p.normalInstance.xyz), p.pointSupport.w);
+  current.shadingValid.w = 1.0;
+  current.identityPixel = vec4u(p.normalInstance.w, 0u, pixel);
+  return current;
+}
+
+@compute @workgroup_size(64)
+fn assign(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) tid: u32) {
+  let tileWidth = settings.dimensions.w;
+  let tileHeight = (settings.dimensions.y + IR_TILE - 1u) / IR_TILE;
+  let baseSlots = tileWidth * tileHeight;
+  let tileOrigin = group.xy * IR_TILE;
+  if tid < 2u { atomicStore(&activeLanes[tid], 0u); }
+  workgroupBarrier();
+  var remaining = 0u;
+  // Each invocation owns four consecutive pixels. A mapped normal never
+  // expands this geometric work domain: shared L(w) is independent of Ns.
+  for (var bit = 0u; bit < 4u; bit++) {
+    let localIndex = tid * 4u + bit;
+    let pixel = tileOrigin + ir_local_pixel(localIndex);
+    if any(pixel >= settings.dimensions.xy) { continue; }
+    let current = ir_receiver(pixel);
+    if current.shadingValid.w != 1.0 {
+      let depth = textureLoad(receiverDepth, vec2i(pixel), 0);
+      let flags = textureLoad(receiverRT2, vec2i(pixel), 0).y;
+      let actualNative = depth > 0.0 && depth <= 1.0 && deferred_is_valid_pixel(flags, settings.dimensions.z);
+      if actualNative { atomicAdd(&header[4], 1u); }
+      textureStore(receiverMap, vec2i(pixel), vec4u(select(0u, IR_UNKNOWN, actualNative), 0u, 0u, 0u));
+      continue;
+    }
+    let base = ir_base_support(current, pixel, tileWidth, tileHeight);
+    if base != IR_UNKNOWN {
+      textureStore(receiverMap, vec2i(pixel), vec4u(base + 1u, 0u, 0u, 0u));
+    } else {
+      pendingGeometry[localIndex] = ir_pack_pending(current);
+      remaining |= 1u << bit;
+    }
+  }
+  pendingMask[tid] = remaining;
+  let laneWord = tid / 32u;
+  let laneBit = 1u << (tid % 32u);
+  if remaining != 0u {
+    atomicOr(&activeLanes[laneWord], laneBit);
+    atomicAdd(&header[6], countOneBits(remaining));
+  }
+  workgroupBarrier();
+  var tileExtra = 0u;
+
+  loop {
+    if tid == 0u {
+      seedIndex = IR_UNKNOWN;
+      let low = atomicLoad(&activeLanes[0]);
+      let high = atomicLoad(&activeLanes[1]);
+      if low != 0u || high != 0u {
+        // Greedy deterministic first actual uncovered pixel in this workgroup.
+        // Every iteration must remove at least this one seed; no fixed cap.
+        var owner: u32;
+        if low != 0u { owner = firstTrailingBit(low); }
+        else { owner = 32u + firstTrailingBit(high); }
+        let first = firstTrailingBit(pendingMask[owner]);
+        seedIndex = owner * 4u + first;
+        let pixel = tileOrigin + ir_local_pixel(seedIndex);
+        seedReceiver = ir_receiver(pixel);
+        seedMap = IR_UNKNOWN;
+        seedValid = 0u;
+        if seedReceiver.shadingValid.w == 1.0 {
+          seedValid = 1u;
+          tileExtra++;
+          // Count the exact domain even when storage is exhausted. The
+          // geometric grouping and pixel membership must not change on OOM.
+          let index = baseSlots + atomicAdd(&header[0], 1u);
+          if index < arrayLength(&receiverLanes) {
+            receiverLanes[index] = seedReceiver;
+            seedMap = index + 1u;
+          } else {
+            atomicAdd(&header[2], 1u);
+          }
+        } else {
+          atomicAdd(&header[4], 1u);
+        }
       }
     }
-  }
-  var mapped = 0xffffffffu;
-  if representative != 0xffffffffu && representative < arrayLength(&summaries) {
-    let summary = summaries[representative];
-    if summary.w == f32(IR_DIRECTIONS) && ir_finite3(summary.xyz) && all(summary.xyz >= vec3f(0.0)) {
-      mapped = representative + 1u;
+    // Uniform seed state and barrier: all threads exit together and can
+    // safely read the same complete actual source snapshot.
+    let seed = workgroupUniformLoad(&seedIndex);
+    if seed == IR_UNKNOWN { break; }
+    if remaining != 0u {
+      var overflowed = 0u;
+      for (var bit = 0u; bit < 4u; bit++) {
+        let bitMask = 1u << bit;
+        if (remaining & bitMask) == 0u { continue; }
+        let localIndex = tid * 4u + bit;
+        let pixel = tileOrigin + ir_local_pixel(localIndex);
+        let current = ir_unpack_pending(pendingGeometry[localIndex], pixel);
+        let accepts = localIndex == seed || (seedValid == 1u && ir_support(current, seedReceiver) > 0.0);
+        if accepts {
+          textureStore(receiverMap, vec2i(pixel), vec4u(seedMap, 0u, 0u, 0u));
+          remaining &= ~bitMask;
+          if seedValid == 1u && seedMap == IR_UNKNOWN { overflowed++; }
+        }
+      }
+      if overflowed > 0u { atomicAdd(&header[3], overflowed); }
+      pendingMask[tid] = remaining;
+      if remaining == 0u { atomicAnd(&activeLanes[laneWord], ~laneBit); }
     }
+    workgroupBarrier();
   }
-  textureStore(receiverMap, vec2i(id.xy), vec4u(mapped, 0u, 0u, 0u));
+  if tid == 0u { atomicMax(&header[5], tileExtra); }
 }
 `;
 }

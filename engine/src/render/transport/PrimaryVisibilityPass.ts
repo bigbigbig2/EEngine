@@ -107,14 +107,14 @@ export class PrimaryVisibilityPass {
   }
 
   encodeEndpoint(command:GPUCommandContext,snapshot:WorldSceneQuerySnapshot,
-    rays:GPUBuffer,states:GPUBuffer,result:GPUBuffer,count:number):boolean {
+    rays:GPUBuffer,states:GPUBuffer,result:GPUBuffer,count:number,actualDispatch?:Readonly<{buffer:GPUBuffer;offset:number}>):boolean {
     if(!this.validDomain(count,[[rays,48],[states,32],[result,16]]))return false;
     const base:GPUBindGroupEntry[]=[
       {binding:0,resource:{buffer:result,size:count*16}},
       {binding:1,resource:{buffer:states,size:count*32}},
       {binding:2,resource:{buffer:rays,size:count*48}}
     ];
-    return this.encodeDomain(command,snapshot,count,base,result,states);
+    return this.encodeDomain(command,snapshot,count,base,result,states,actualDispatch);
   }
 
   private validDomain(count:number,buffers:readonly (readonly [GPUBuffer,number])[]):boolean{
@@ -123,7 +123,7 @@ export class PrimaryVisibilityPass {
   }
 
   private encodeDomain(command:GPUCommandContext,snapshot:WorldSceneQuerySnapshot,domain:number,
-    base:GPUBindGroupEntry[],result:GPUBuffer,states?:GPUBuffer):boolean{
+    base:GPUBindGroupEntry[],result:GPUBuffer,states?:GPUBuffer,actualDispatch?:Readonly<{buffer:GPUBuffer;offset:number}>):boolean{
     const endpoint=states!==undefined;
     if(snapshot.command!==command||command.closed||!this.prepareDomain(snapshot,endpoint))return false;
     const query=snapshot.inlineQuery!;
@@ -139,7 +139,7 @@ export class PrimaryVisibilityPass {
       if(z>limit)return false;
       const pass=command.gpu_encoder.beginComputePass({label});
       pass.setPipeline(trace.pipeline!);pass.setBindGroup(0,local);pass.setBindGroup(1,world);
-      pass.dispatchWorkgroups(x,y,z);pass.end();
+      if(actualDispatch){pass.dispatchWorkgroupsIndirect(actualDispatch.buffer,actualDispatch.offset);}else{pass.dispatchWorkgroups(x,y,z);}pass.end();
       return true;
     }
     const source=query.resolveInlineShadowAlpha(command,Math.min(domain,ALPHA_WANTED));
