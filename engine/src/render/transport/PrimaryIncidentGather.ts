@@ -35,11 +35,11 @@ function bufferSizes(base:number,capacity:number):number[]{
  const phase=Math.ceil(capacity/PARTITION);
  return [capacity*PROBE_BYTES,base*16,capacity*WORLD_INCIDENT_FIELD_BYTES,HEADER_BYTES,
   capacity*PROBE_BYTES,base*16,capacity*WORLD_INCIDENT_FIELD_BYTES,HEADER_BYTES,
-  phase*GI_SCENE_RAY_BYTES,phase*WORLD_DISTANCE_HIT_BYTES,(8+7*phase)*4,32];
+  phase*GI_SCENE_RAY_BYTES,phase*WORLD_DISTANCE_HIT_BYTES,(8+7*phase)*4,32,16];
 }
 class ViewAllocation extends GiGpuOwner{
  readonly histories:readonly [HistoryBuffers,HistoryBuffers];
- readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
+ readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;
  readonly base:number;readonly phaseCapacity:number;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly width:number,readonly height:number,readonly capacity:number){
   const base=Math.ceil(width/TILE)*Math.ceil(height/TILE),sizes=bufferSizes(base,capacity);
@@ -51,20 +51,24 @@ class ViewAllocation extends GiGpuOwner{
     probes:this.allocate(name+" actual compatible surface probes",capacity*PROBE_BYTES,S),
     subcells:this.allocate(name+" adaptive source placement",base*16,S),
     field:this.allocate(name+" actual current incident SH",capacity*WORLD_INCIDENT_FIELD_BYTES,S),
-    header:this.allocate(name+" real placement extent and overflow",HEADER_BYTES,S|GPUBufferUsage.INDIRECT)
+    header:this.allocate(name+" real placement extent and overflow",HEADER_BYTES,S)
    });
    this.histories=[history("A"),history("B")];
    this.rays=this.allocate("actual compact uncovered probe connections",this.phaseCapacity*GI_SCENE_RAY_BYTES,S);
    this.hits=this.allocate("actual shared query candidates",this.phaseCapacity*WORLD_DISTANCE_HIT_BYTES,S);
    this.work=this.allocate("actual uncovered angular work and radiance", (8+7*this.phaseCapacity)*4,S);
    this.args=this.allocate("actual uncovered angular dispatch",32,S|GPUBufferUsage.INDIRECT);
+   // Separate indirect record: world_gather reads atomic RW header[7] and
+   // WebGPU prohibits a buffer being writable storage and indirect input
+   // within the same compute pass, even if the bytes are disjoint.
+   this.extent=this.allocate("actual placement indirect extent",16,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT);
   }catch(error){void this.retire();throw error;}
  }
 }
 
 export type PrimaryIncidentGatherInput=WorldSourceLightingInput & {readonly representativeMap:GPUTextureView;readonly cameraCut?:boolean};
 export interface PrimaryIncidentConnectionWork{
- readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;
+ readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;
  readonly count:number;readonly field:GPUBuffer;readonly params:GPUBuffer;
 }
 
@@ -193,8 +197,8 @@ export class PrimaryIncidentGather{
   command.clearBuffer(cur.header);command.clearBuffer(a.work,0,32);
   const tileX=Math.ceil(width/TILE),tileY=Math.ceil(height/TILE);
   dispatch("actual base and adaptive physical probes",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header)],tileX,tileY);
-  dispatch("actual compact placement extent",p.extent,[b(0,vp),b(5,cur.probes),b(7,cur.header)],1);
-  const extent={buffer:cur.header,offset:16};
+  dispatch("actual compact placement extent",p.extent,[b(0,vp),b(5,cur.probes),b(7,cur.header),b(11,a.extent)],1);
+  const extent={buffer:a.extent,offset:0};
   dispatch("world field source support at actual probes",p.gather,[b(0,vp),b(5,cur.probes),b(7,cur.header),b(9,source.surfaces),b(10,source.hash)],0,1,extent);
   const h=new ArrayBuffer(96),hf=new Float32Array(h),hu=new Uint32Array(h);
   if(history)hf.set(previous!.vp,0);
@@ -230,8 +234,3 @@ export class PrimaryIncidentGather{
  }
  async retire():Promise<void>{const task=this.pending;this.destroy();await task?.catch(()=>undefined);await this.retired;}
 }
-
-
-
-
-

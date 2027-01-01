@@ -235,7 +235,14 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
   let spec=world_field_specular(previous,reflect(d,n),m.normal.w)*e;
   result+=diffuse+spec;
  }
- return select(vec4f(0.0),vec4f(result,select(2.0,1.0,sourceLight.incident.w==1.0)),sf_finite(result)&&all(result>=vec3f(0.0)));
+ // Distinguish a genuinely resolved source connection from an angular
+ // estimate still acquiring higher orders. A second exact geometry/material
+ // query cannot repair angular-history debt; only a missing current direct
+ // term needs that residual. Preserve actual known radiance in both cases.
+ let hasScattering=any(m.diffuse.xyz>vec3f(0.0))||any(m.specular.xyz>vec3f(0.0))||m.specular.w>0.0;
+ let complete=sourceLight.incident.w==1.0&&(!hasScattering||world_field_known(previous));
+ let status=select(select(3.0,2.0,sourceLight.incident.w==1.0),1.0,complete);
+ return select(vec4f(0.0),vec4f(result,status),sf_finite(result)&&all(result>=vec3f(0.0)));
 }
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}sf_store(lane,vec4f(0.0));let h=hits[lane];let r=rays[lane];let direction=r.directionFar.xyz;
@@ -262,7 +269,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
 @group(0) @binding(3) var<storage,read_write> field:array<WorldIncidentField>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let lane=id.x;if lane>=work[0]{return;}let index=work[8u+lane];let cap=(arrayLength(&work)-8u)/7u;let at=8u+3u*cap+lane*4u;let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));var old=field[index];
- let attempts=min(old.coeff[5].w+1.0,16777214.0);let valid=sampleValue.w==1.0||sampleValue.w==2.0;
+ let attempts=min(old.coeff[5].w+1.0,16777214.0);let valid=sampleValue.w==1.0||sampleValue.w==2.0||sampleValue.w==3.0;
  let unresolved=sampleValue.w!=1.0;
  // All actual sampled directions remain in the estimator's denominator.
  // An unresolved sample contributes no *known* term and retains explicit

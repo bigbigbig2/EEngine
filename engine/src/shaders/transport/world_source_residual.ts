@@ -17,7 +17,12 @@ ${GI_SCENE_RAY_WGSL}${DEFERRED_OCT_CODEC_WGSL}
 @group(0) @binding(4) var<storage,read_write> indices:array<u32>;
 @group(0) @binding(5) var<storage,read_write> header:array<atomic<u32>>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[0]{return;}let status=bitcast<f32>(work[p.w+lane*4u+3u]);if status==1.0{return;}
+ let lane=id.x;if lane>=work[0]{return;}let status=bitcast<f32>(work[p.w+lane*4u+3u]);
+ // status2 already has real source geometry, Native material and current
+ // direct illumination. Higher angular debt is owned by the shared field;
+ // do not repeat exact geometry and lighting to obtain the same partial term.
+ // status0 or status3 still requires the real precise endpoint/visibility.
+ if status==1.0||status==2.0{return;}
  let dst=atomicAdd(&header[0],1u);if dst>=p.y{atomicAdd(&header[1],1u);return;}
  let r=sourceRays[lane];let n=deferred_oct_decode(unpack2x16snorm(r.rules.x));
  let magnitude=max(max(abs(r.originNear.x),abs(r.originNear.y)),abs(r.originNear.z));let bias=max(1e-5,magnitude*4.76837158203125e-7);

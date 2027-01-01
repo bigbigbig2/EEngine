@@ -5,7 +5,7 @@ export const PRIMARY_PROBE_BYTES=64;
 export const PRIMARY_PROBE_TILE_SIZE=8;
 export const PRIMARY_PROBE_ADAPTIVE_SIZE=4;
 export const PRIMARY_PROBE_HEADER_BYTES=32;
-export const PRIMARY_PROBE_DISPATCH_OFFSET=16;
+export const PRIMARY_PROBE_DISPATCH_OFFSET=0;
 export const PRIMARY_PROBE_RECORD_WGSL=/* wgsl */`
 struct PrimaryProbeRecord {
  positionRadius:vec4f, // xyz current true raster position; w measured spatial support
@@ -32,6 +32,7 @@ struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 @group(0) @binding(6) var<storage,read_write> subcellMap:array<u32>;
 @group(0) @binding(7) var<storage,read_write> header:array<atomic<u32>>;
 @group(0) @binding(8) var out:texture_storage_2d<rgba32uint,write>;
+@group(0) @binding(11) var<storage,read_write> extentArgs:vec4u;
 
 fn pg_grid()->vec2u{return (p.dimensions.xy+7u)/8u;}
 fn pg_base_count()->u32{let g=pg_grid();return g.x*g.y;}
@@ -152,7 +153,9 @@ fn pg_score(i:u32,center2:vec2i)->u32{
 }
 @compute @workgroup_size(1) fn dispatch_args(){
  let extent=min(pg_capacity(),pg_base_count()+atomicLoad(&header[3]));
- atomicStore(&header[4],(extent+63u)/64u);atomicStore(&header[5],1u);atomicStore(&header[6],1u);atomicStore(&header[7],extent);
+ let groups=(extent+63u)/64u;
+ atomicStore(&header[4],groups);atomicStore(&header[5],1u);atomicStore(&header[6],1u);atomicStore(&header[7],extent);
+ extentArgs=vec4u(groups,1u,1u,extent);
 }
 @compute @workgroup_size(64) fn world_gather(@builtin(global_invocation_id) id:vec3u){
  let index=id.x;if index>=atomicLoad(&header[7]){return;}
