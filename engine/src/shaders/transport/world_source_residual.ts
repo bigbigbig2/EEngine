@@ -84,7 +84,7 @@ fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(2) var<storage,read> hits:array<GiSceneHit>;
 @group(0) @binding(3) var<storage,read> materials:array<GiSecondaryMaterial>;
-@group(0) @binding(4) var<storage,read> field:array<WorldIncidentField>;
+@group(0) @binding(4) var<storage,read> field:array<ViewIncidentField>;
 @group(0) @binding(5) var<storage,read_write> li:array<vec4f>;
 @group(0) @binding(8) var<storage,read_write> lastUse:array<atomic<u32>>;
 @group(0) @binding(9) var dfg:texture_2d<f32>;
@@ -102,7 +102,7 @@ fn saturate(x:f32)->f32{return clamp(x,0.0,1.0);}
  if src.index<sourceCapacity&&arrayLength(&lastUse)>=2u*sourceCapacity{
   atomicMax(&lastUse[src.index],p.x);atomicMax(&lastUse[sourceCapacity+anchor],p.x);
  }
- let f=field[anchor];if !world_field_available(f){return;}
+ let f=field[anchor].field;if !world_field_available(f){return;}
  let n=m.normal.xyz;let nv=max(dot(n,wo),0.0);let spec=environment_dfg_multi_scatter_f90(sample_environment_dfg(dfg,dfgSampler,nv,m.normal.w),m.specular.xyz,m.specular.w);
  let diff=world_field_irradiance(f,n)*m.diffuse.xyz*RECIPROCAL_PI*environment_eon_diffuse_ratio(m.diffuse.xyz,nv,m.diffuse.w)*environment_ibl_diffuse_energy(spec);
  let ng=select(-h.attributes.geometric.xyz,h.attributes.geometric.xyz,dot(h.attributes.geometric.xyz,-d)>0.0);let reflected=incident_hemisphere_transfer(f,ep_material(m,0u),SurfaceGeometry(n,ng,point,wo),transfer,dfgSampler);let glossy=max(reflected.radiance,vec3f(0.0));
