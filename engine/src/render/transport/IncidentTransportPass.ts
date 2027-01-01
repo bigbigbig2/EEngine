@@ -20,13 +20,14 @@ import { SHADOW_COMPARISON_SAMPLER_DESCRIPTOR } from "../../gpu/GPUSamplerCache.
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { INCIDENT_ENDPOINT_PARAMS_BYTES, INCIDENT_ENDPOINT_STATE_BYTES, incidentEndpointWgsl } from "../../shaders/transport/incident_endpoint.js";
 
-import { WorldSourceLighting, type WorldSourceUnknownWork } from "./WorldSourceLighting.js";
+import { WorldProbeTransport, type WorldProbeWork } from "./WorldProbeTransport.js";
 import type { PrimaryIncidentGather } from "./PrimaryIncidentGather.js";
-import { WORLD_SOURCE_RESIDUAL_COMPACT_WGSL,WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL,WORLD_SOURCE_RESIDUAL_SCATTER_WGSL,WORLD_SOURCE_EXACT_TERMINAL_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_COMPACT_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_GATHER_WGSL,WORLD_SOURCE_SHADOW_RESIDUAL_SCATTER_WGSL } from "../../shaders/transport/world_source_residual.js";
+import { WORLD_PROBE_SPAN_WGSL,WORLD_PROBE_SCATTER_WGSL,WORLD_PROBE_LOCAL_TRACE_WGSL } from "../../shaders/transport/incident_directional_field.js";
+import { WORLD_PROBE_TERMINAL_WGSL } from "../../shaders/transport/world_probe_terminal.js";
 interface IncidentPipelines {
   endpoint:GPUComputePipeline;
   endpointSun?:GPUComputePipeline;
-  residual?:Readonly<{compact:GPUComputePipeline;dispatch:GPUComputePipeline;scatter:GPUComputePipeline;terminal:GPUComputePipeline;shadowCompact:GPUComputePipeline;shadowGather:GPUComputePipeline;shadowScatter:GPUComputePipeline}>;
+  directions?:Readonly<{dispatch:GPUComputePipeline;scatter:GPUComputePipeline;terminal:GPUComputePipeline;local:GPUComputePipeline}>;
   optical?:Readonly<{demand:GPUComputePipeline;dispatch:GPUComputePipeline;weight:GPUComputePipeline}>;
   endpointNoShadow?:GPUComputePipeline;
   glass?:Readonly<{bounds:GPUComputePipeline;raster:GPURenderPipeline;initial:GPUComputePipeline;next:GPUComputePipeline;composite:GPURenderPipeline}>;
@@ -46,11 +47,11 @@ function pipelines(device:GPUDevice,extended:boolean,physical:boolean,mirror:boo
   const result=Promise.all([
     compile("Incident/actual source material and sampled light",incidentEndpointWgsl(extended,physical)),
     ordinary&&physical&&csm?compile("Incident/ordinary actual shared Sun visibility",incidentEndpointWgsl(extended,true,true)):Promise.resolve(undefined),
-    ordinary?Promise.all([compile("World source/necessary precise residual",WORLD_SOURCE_RESIDUAL_COMPACT_WGSL),compile("World source/actual residual dispatch",WORLD_SOURCE_RESIDUAL_DISPATCH_WGSL),compile("World source/publish true unresolved residual",WORLD_SOURCE_RESIDUAL_SCATTER_WGSL),compile("Optical/shared terminal incident field",WORLD_SOURCE_EXACT_TERMINAL_WGSL),compile("World source/necessary precise shadow residual",WORLD_SOURCE_SHADOW_RESIDUAL_COMPACT_WGSL),compile("World source/finite visibility state",WORLD_SOURCE_SHADOW_RESIDUAL_GATHER_WGSL),compile("World source/publish actual finite visibility",WORLD_SOURCE_SHADOW_RESIDUAL_SCATTER_WGSL)]).then(([compact,dispatch,scatter,terminal,shadowCompact,shadowGather,shadowScatter])=>({compact,dispatch,scatter,terminal,shadowCompact,shadowGather,shadowScatter})):Promise.resolve(undefined),
+    ordinary?Promise.all([compile("World probes/actual compact span dispatch",WORLD_PROBE_SPAN_WGSL),compile("World probes/actual angular result scatter",WORLD_PROBE_SCATTER_WGSL),compile("Optical/shared world directional terminal",WORLD_PROBE_TERMINAL_WGSL),compile("World probes/canonical uncovered local query",WORLD_PROBE_LOCAL_TRACE_WGSL)]).then(([dispatch,scatter,terminal,local])=>({dispatch,scatter,terminal,local})):Promise.resolve(undefined),
     mirror||glass?Promise.all([compile("Optical/current actual demand",exactOpticalDemandWgsl(glass,mirror)),compile("Optical/actual dispatch",EXACT_OPTICAL_DISPATCH_WGSL),compile("Optical/qualified actual incident weight",EXACT_MIRROR_WEIGHT_WGSL)]).then(([demand,dispatch,weight])=>({demand,dispatch,weight})):Promise.resolve(undefined),
     shadow?Promise.resolve(undefined):compile("Incident/actual endpoint without shadow demand",ENDPOINT_NO_SHADOW_WGSL),
     glass?Promise.all([compile("Optical/conservative actual source bounds",OPTICAL_PRIMARY_BOUNDS_WGSL,"classify"),raster("Optical/conservative tile demand",OPTICAL_PRIMARY_BOUNDS_RASTER_WGSL),compile("Optical/actual first interface",opticalContinuationWgsl(true,extended,true)),compile("Optical/actual continuation",opticalContinuationWgsl(false,extended,true)),raster("Optical/current physical glass composite",OPTICAL_PRIMARY_COMPOSITE_WGSL,true)]).then(([bounds,raster,initial,next,composite])=>({bounds,raster,initial,next,composite})):Promise.resolve(undefined)
-  ]).then(([endpoint,endpointSun,residual,optical,endpointNoShadow,glass])=>({endpoint,endpointSun,residual,optical,endpointNoShadow,glass}));
+  ]).then(([endpoint,endpointSun,directions,optical,endpointNoShadow,glass])=>({endpoint,endpointSun,directions,optical,endpointNoShadow,glass}));
   variants.set(key,result);void result.catch(()=>{if(variants!.get(key)===result)variants!.delete(key);});return result;
 }
 const OPTICAL_MAX_EVENTS=8;
@@ -78,7 +79,7 @@ const OPTICAL_RESULT_BYTES=16;
 const INCIDENT_DISPATCH_BYTES=48;
 class IncidentScratch extends GiGpuOwner {
   readonly radiance:GPUBuffer|null;
-  readonly residual:Readonly<{capacity:number;rays:GPUBuffer;indices:GPUBuffer;args:GPUBuffer;header:GPUBuffer}>|null;
+  readonly directions:Readonly<{capacity:number;args:GPUBuffer}>|null;
   readonly localRays:GPUBuffer;
   readonly localRadiance:GPUBuffer;
   readonly hits:GPUBuffer;
@@ -91,16 +92,16 @@ class IncidentScratch extends GiGpuOwner {
   readonly optical:Readonly<{rays:GPUBuffer;weights:GPUBuffer;header:GPUBuffer;args:GPUBuffer;params:GPUBuffer;weightParams:GPUBuffer}>|null;
   readonly glass:Readonly<{bounds:GPUBuffer;boundsParams:GPUBuffer;emptyVolume:GPUBuffer;params:GPUBuffer;dispatchParams:GPUBuffer;feedback:GPUBuffer;path:readonly {rays:GPUBuffer;states:GPUBuffer;header:GPUBuffer;args:GPUBuffer}[]}>|null;
 
-  static bytes(span:number,lights:number,extended:boolean,sourceHeight:boolean,optical:number,glassCount:number,pathCapacity:number,residual:number):number{
-    return (residual>0?residual*(GI_SCENE_RAY_BYTES+4)+16+Math.ceil(residual/span)*INCIDENT_DISPATCH_BYTES:0)+optical*(GI_SCENE_RAY_BYTES+32)+span*(GI_SCENE_RAY_BYTES*2+OPTICAL_RESULT_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
+  static bytes(span:number,lights:number,extended:boolean,sourceHeight:boolean,optical:number,glassCount:number,pathCapacity:number,directions:number):number{
+    return (directions>0?Math.ceil(directions/span)*INCIDENT_DISPATCH_BYTES:0)+optical*(GI_SCENE_RAY_BYTES+32)+span*(GI_SCENE_RAY_BYTES*2+OPTICAL_RESULT_BYTES+GI_SCENE_MATERIAL_BYTES+GI_SECONDARY_MATERIAL_BYTES*(extended?2:1)+INCIDENT_ENDPOINT_STATE_BYTES)+
       giSourceHeightHitBytes(span,sourceHeight)+INCIDENT_ENDPOINT_PARAMS_BYTES+Math.max(16,lights*4)+EXACT_OPTICAL_SETTINGS_BYTES+EXACT_OPTICAL_HEADER_BYTES+16+Math.ceil(optical/span)*EXACT_OPTICAL_SPAN_DISPATCH_BYTES+
       (glassCount>0?OPTICAL_BOUNDS_HEADER_BYTES+glassCount*OPTICAL_BOUNDS_RECORD_BYTES+OPTICAL_BOUNDS_PARAMS_BYTES+16+OPTICAL_CONTINUATION_SETTINGS_BYTES+EXACT_OPTICAL_SETTINGS_BYTES+OPTICAL_PATH_FEEDBACK_BYTES+2*(pathCapacity*(GI_SCENE_RAY_BYTES+OPTICAL_CONTINUATION_STATE_BYTES)+16+Math.ceil(pathCapacity/span)*EXACT_OPTICAL_SPAN_DISPATCH_BYTES):0);
   }
-  constructor(device:GPUDevice,readonly span:number,readonly lightCapacity:number,readonly extended:boolean,readonly sourceHeight:boolean,readonly opticalCapacity:number,readonly glassCount:number,readonly pathCapacity:number,readonly residualCapacity:number,readonly mirror:boolean,readonly shadow:boolean,readonly trace:GiExactTrace,accounting:ResourceAccounting){
-    super(device,"Transport/necessary high-frequency optical events",IncidentScratch.bytes(span,lightCapacity,extended,sourceHeight,opticalCapacity,glassCount,pathCapacity,residualCapacity),accounting);
+  constructor(device:GPUDevice,readonly span:number,readonly lightCapacity:number,readonly extended:boolean,readonly sourceHeight:boolean,readonly opticalCapacity:number,readonly glassCount:number,readonly pathCapacity:number,readonly directionCapacity:number,readonly mirror:boolean,readonly shadow:boolean,readonly trace:GiExactTrace,accounting:ResourceAccounting){
+    super(device,"Transport/necessary high-frequency optical events",IncidentScratch.bytes(span,lightCapacity,extended,sourceHeight,opticalCapacity,glassCount,pathCapacity,directionCapacity),accounting);
     const s=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
     this.radiance=opticalCapacity>0?this.allocate("actual optical radiance",opticalCapacity*OPTICAL_RESULT_BYTES,s):null;
-    this.residual=residualCapacity>0?Object.freeze({capacity:residualCapacity,rays:this.allocate("actual unresolved world-source rays",residualCapacity*GI_SCENE_RAY_BYTES,s),indices:this.allocate("actual unresolved source lane indices",residualCapacity*4,s),header:this.allocate("actual unresolved source count",16,s),args:this.allocate("actual source residual dispatch",Math.ceil(residualCapacity/span)*INCIDENT_DISPATCH_BYTES,s|GPUBufferUsage.INDIRECT)}):null;
+    this.directions=directionCapacity>0?Object.freeze({capacity:directionCapacity,args:this.allocate("actual angular span dispatch",Math.ceil(directionCapacity/span)*INCIDENT_DISPATCH_BYTES,s|GPUBufferUsage.INDIRECT)}):null;
     // Only actual closest surface queries require expanded hit attributes. Finite source visibility uses the common Core8 owner.
     this.hits=this.allocate("closest hit and later finite visibility",giSourceHeightHitBytes(span,sourceHeight),s);
     this.compatibility=this.allocate("native material routing",span*GI_SCENE_MATERIAL_BYTES,s);
@@ -189,7 +190,7 @@ export class IncidentTransportPass {
   private readyPrograms:IncidentPipelines|null=null;
   private readyKey="";
 
-  private readonly source:WorldSourceLighting;
+  private readonly source:WorldProbeTransport;
   private currentField:GPUBuffer|null=null;
   private demandSequence=0;
   private opticalDemandCapacity=0;
@@ -200,7 +201,7 @@ export class IncidentTransportPass {
   private lastOptical:Readonly<{requested:number;overflow:number;unknown:number}>|null=null;
   constructor(private readonly device:GPUDevice,private readonly accounting:ResourceAccounting,private readonly governor:GpuVramGovernor,private readonly visibility:PrimaryVisibilityPass,private readonly wakeup?:()=>void){
     this.sunCompareSampler=device.createSampler(SHADOW_COMPARISON_SAMPLER_DESCRIPTOR);
-    this.source=new WorldSourceLighting(device,accounting,governor,wakeup);
+    this.source=new WorldProbeTransport(device,accounting,governor,wakeup);
   }
   get opticalDemandEvidence(){return this.lastOptical;}
   get opticalPathEvidence(){return this.lastPath;}
@@ -238,11 +239,10 @@ export class IncidentTransportPass {
     if(this.failure)throw this.failure;
     const query=snapshot.query,materials=snapshot.fullMaterials?.materials,glass=glassCount>0;
     if(!query||!snapshot.standaloneReady||!snapshot.epochsConsistent||!materials?.secondaryExact)return false;
-    // The source field never requests precise endpoint visibility/geometry
-    // just to produce the ordinary low-frequency transport product.
-    const sourceReady=!ordinary||this.source.prepare(snapshot,physical,csm,localCount);
+    // The scene world probe product owns a bounded actual angular update; views never duplicate it.
+    const sourceReady=!ordinary||this.source.prepare(snapshot);
     if(!sourceReady)return false;
-    const residualCapacity=ordinary?Math.max(Math.ceil(this.source.capacity/16),primaryPhaseCapacity):0;
+    const directionCapacity=ordinary?Math.max(this.source.rayCapacity,primaryPhaseCapacity):0;
     if(!mirror&&!glass&&!ordinary){
       if(this.current){void this.current.retire();this.current=null;this.readyPrograms=null;}
       return sourceReady;
@@ -261,14 +261,14 @@ export class IncidentTransportPass {
     if(availableSpan<1)throw new RangeError("Device cannot admit one actual optical event");
     const key=`${Number(extended)}/${Number(physical)}/${Number(mirror)}/${Number(glass)}/${Number(shadow)}/${Number(ordinary)}/${Number(csm)}`;
     const scratch=this.current;
-    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.span<=availableSpan&&scratch.residualCapacity>=residualCapacity&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms&&(mirror===scratch.mirror)&&(glass===(scratch.glassCount>0))&&shadow===scratch.shadow);
-    if(availableCurrent&&scratch!.opticalCapacity>=opticalCapacity&&scratch!.glassCount>=glassCount&&scratch!.pathCapacity>=pathCapacity&&scratch!.residualCapacity>=residualCapacity)return sourceReady;
+    const availableCurrent=!!(scratch?.valid&&(!scratch.trace.zeroAlphaOnly||zeroAlpha)&&scratch.span<=availableSpan&&scratch.directionCapacity>=directionCapacity&&scratch.lightCapacity>=localCount&&scratch.extended===extended&&scratch.sourceHeight===heightContext&&this.readyKey===key&&this.readyPrograms&&(mirror===scratch.mirror)&&(glass===(scratch.glassCount>0))&&shadow===scratch.shadow);
+    if(availableCurrent&&scratch!.opticalCapacity>=opticalCapacity&&scratch!.glassCount>=glassCount&&scratch!.pathCapacity>=pathCapacity&&scratch!.directionCapacity>=directionCapacity)return sourceReady;
     if(this.pending)return sourceReady&&availableCurrent;
     const lights=Math.max(localCount,scratch?.lightCapacity??0,4);
     const optical=mirror||glass?Math.max(opticalCapacity,scratch?.opticalCapacity??0):0;
     const paths=glass?Math.max(pathCapacity,scratch?.pathCapacity??0):0;
-    let span=Math.max(1,Math.min(Math.max(optical,paths,residualCapacity),availableSpan));
-    const quote=(n:number)=>IncidentScratch.bytes(n,lights,extended,heightContext,optical,glassCount,paths,residualCapacity)+GiExactTrace.allocationBytes(n,zeroAlpha);
+    let span=Math.max(1,Math.min(Math.max(optical,paths,directionCapacity),availableSpan));
+    const quote=(n:number)=>IncidentScratch.bytes(n,lights,extended,heightContext,optical,glassCount,paths,directionCapacity)+GiExactTrace.allocationBytes(n,zeroAlpha);
     while(span>1&&quote(span)>this.governor.transportAvailableBytes)span=Math.max(1,Math.floor(span/2));
     if(quote(span)>this.governor.transportAvailableBytes)return sourceReady&&availableCurrent;
     const job=this.governor.createTransportOwner(quote(span),async()=>{
@@ -276,7 +276,7 @@ export class IncidentTransportPass {
       const trace=await GiExactTrace.create(this.device,span,this.accounting,zeroAlpha);
       if(this.stopped){void trace.retire();return;}
       let next:IncidentScratch;
-      try{next=new IncidentScratch(this.device,span,lights,extended,heightContext,optical,glassCount,paths,residualCapacity,mirror,shadow,trace,this.accounting);}catch(error){void trace.retire();throw error;}
+      try{next=new IncidentScratch(this.device,span,lights,extended,heightContext,optical,glassCount,paths,directionCapacity,mirror,shadow,trace,this.accounting);}catch(error){void trace.retire();throw error;}
       const old=this.current;this.current=next;this.readyPrograms=built;this.readyKey=key;
       if(old)void old.retire();
     });
@@ -316,6 +316,12 @@ export class IncidentTransportPass {
     const n=Math.min(scratch.span,rayCount-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
     eu[0]=n;eu[2]=(commandSeed+first+radianceBase)>>>0;eu[12]=(argsOffset+16)/4+3;command.writeBuffer(scratch.endpointParameters,0,ep,0,ep.byteLength);
     if(scratch.localRays!==rays)command.copyBufferToBuffer(rays,first*GI_SCENE_RAY_BYTES,scratch.localRays,0,n*GI_SCENE_RAY_BYTES);
+    if(label==="World probe uncovered local"&&psos.directions){
+      const local=psos.directions.local,params=command.allocateTransientBufferAndLoad(Uint32Array.of((argsOffset+16)/4+3,0,0,0).buffer,GPUBufferUsage.UNIFORM);
+      const pass=command.beginComputePass({label:"World probes/canonical uncovered physical ray"},408);
+      pass.setPipeline(local);pass.setBindGroup(0,this.device.createBindGroup({layout:local.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,dispatchArgs)]}));
+      pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
+    }
     scratch.trace.trace(command,query,materials,scratch.localRays,scratch.hits,n,undefined,label+" geometry",dispatchArgs,argsOffset,argsOffset+16,materials.hasSourceHeight,feedback,true,{buffer:dispatchArgs,offset:argsOffset+32});
     command.clearBuffer(scratch.compatibility,0,n*GI_SCENE_MATERIAL_BYTES);
       command.clearBuffer(scratch.material,0,n*materials.secondaryRecordBytes);
@@ -323,7 +329,7 @@ export class IncidentTransportPass {
     // Alpha replay's bounded partition still scans its admitted span; stale
     // un-dispatched endpoint states must never create a real visibility ray.
     const endpointPass=command.beginComputePass({label:label+"/source BRDF, one sampled light"},410);
-    const actualSun=label==="World source residual"&&input.sunShadow&&psos.endpointSun;const endpoint=actualSun?actualSun:psos.endpoint;
+    const actualSun=label.startsWith("World probe")&&input.sunShadow&&psos.endpointSun;const endpoint=actualSun?actualSun:psos.endpoint;
     endpointPass.setPipeline(endpoint);endpointPass.setBindGroup(0,this.device.createBindGroup({layout:endpoint.getBindGroupLayout(0),entries:[b(0,scratch.endpointParameters),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,input.lights.buffer_data),b(5,scratch.localTuples),b(6,scratch.visibilityRays),b(7,scratch.state),t(8,envAtlas),t(9,sky.sampler),...(physical?[b(10,input.environment!.parameters)]:[]),b(11,dispatchArgs),...(actualSun?[b(12,input.sunShadow!.constants),t(13,input.sunShadow!.atlas),t(14,this.sunCompareSampler)]:[])]}));endpointPass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);endpointPass.end();
     // Reuse the exact same finite-segment visibility/Alpha service as the
     // primary direct-light estimator. No second closest hit/attribute solve.
@@ -333,9 +339,9 @@ export class IncidentTransportPass {
     }
     // Exact hit material stays exact. Only the same actual low-frequency
     // incident product already made by the world owner is reused.
-    if(input.representativeMap&&psos.residual){
-      const terminal=psos.residual.terminal,params=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,n,0,0).buffer,GPUBufferUsage.UNIFORM);
-      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(4,this.source.field),b(5,scratch.localRadiance),b(6,this.source.surfaces),b(7,this.source.hash),b(8,this.source.usage),t(9,sky.views.dfg),t(10,sky.sampler),t(11,this.source.transferView)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
+    if(input.representativeMap&&psos.directions){
+      const terminal=psos.directions.terminal,params=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,n,0,0).buffer,GPUBufferUsage.UNIFORM);
+      const pass=command.beginComputePass({label:label+"/shared physical terminal incident"},410);pass.setPipeline(terminal);pass.setBindGroup(0,this.device.createBindGroup({layout:terminal.getBindGroupLayout(0),entries:[b(0,params),b(1,scratch.localRays),b(2,scratch.hits),b(3,scratch.material),b(5,scratch.localRadiance),b(6,this.source.spatial),b(7,this.source.states),b(8,this.source.field),t(9,sky.views.dfg),t(10,sky.sampler),t(11,this.source.transferView)]}));pass.dispatchWorkgroupsIndirect(dispatchArgs,argsOffset+16);pass.end();
     }
     if(consume)consume(first,n,argsOffset);
     else if(radiance&&scratch.localRadiance!==radiance)command.copyBufferToBuffer(scratch.localRadiance,0,radiance,(radianceBase+first)*OPTICAL_RESULT_BYTES,n*OPTICAL_RESULT_BYTES);
@@ -343,43 +349,24 @@ export class IncidentTransportPass {
     if(input.representativeMap){
       if(!input.rt0||!input.rt1||!input.rt2||!input.closurePool)throw new Error("Actual current Native source product is unavailable");
       const sourceInput={...input,rt0:input.rt0,rt1:input.rt1,rt2:input.rt2,closurePool:input.closurePool};
-      const residual=scratch.residual,program=psos.residual;
-      if(!residual||!program)throw new Error("Actual source residual support unavailable");
-      const resolveUnknown=(work:WorldSourceUnknownWork)=>{
-          if(work.count>residual.capacity)throw new Error("Actual source partition exceeds precise residual capacity");
-          command.clearBuffer(residual.header);
-          const params=command.allocateTransientBufferAndLoad(Uint32Array.of(work.count,residual.capacity,scratch.span,work.updatesWordOffset).buffer,GPUBufferUsage.UNIFORM);
-          const preciseRays=residual.capacity<=scratch.span?scratch.localRays:residual.rays;
-          const compact=command.beginComputePass({label:"World source/compact necessary precise residual"},408);
-          compact.setPipeline(program.compact);compact.setBindGroup(0,this.device.createBindGroup({layout:program.compact.getBindGroupLayout(0),entries:[b(0,params),b(1,work.work),b(2,work.rays),b(3,preciseRays),b(4,residual.indices),b(5,residual.header)]}));compact.dispatchWorkgroupsIndirect(work.args,0);compact.end();
-          dispatch("World source/necessary precise dispatch",program.dispatch,[b(0,params),b(1,residual.header),b(2,residual.args),b(3,preciseRays)],Math.ceil(residual.capacity/scratch.span));
-          resolve(preciseRays,residual.capacity,residual.args,0,"World source residual",(first,n,argsOffset)=>{
-            const scatterParams=command.allocateTransientBufferAndLoad(Uint32Array.of(first,n,work.updatesWordOffset,(argsOffset+16)/4+3).buffer,GPUBufferUsage.UNIFORM);
-            const pass=command.beginComputePass({label:"World source/publish actual residual"},408);pass.setPipeline(program.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.scatter.getBindGroupLayout(0),entries:[b(0,scatterParams),b(1,work.work),b(2,residual.indices),b(3,scratch.localRadiance),b(4,scratch.hits),b(5,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
-          },work.usageEpoch);
+      const directions=scratch.directions,program=psos.directions;
+      if(!directions||!program)throw new Error("Actual bounded angular work unavailable");
+      const resolveDirection=(work:WorldProbeWork)=>{
+        if(work.count>directions.capacity)throw new Error("Actual angular work exceeds admitted span capacity");
+        const params=command.allocateTransientBufferAndLoad(Uint32Array.of(work.count,scratch.span,0,0).buffer,GPUBufferUsage.UNIFORM);
+        dispatch("World probes/actual angular span dispatch",program.dispatch,[b(0,params),b(1,work.work),b(2,directions.args),b(3,work.rays)],Math.ceil(work.count/scratch.span));
+        resolve(work.rays,work.count,directions.args,0,work.viewField?"World probe uncovered local":"World probe scene", (first,n,argsOffset)=>{
+          const sp=command.allocateTransientBufferAndLoad(Uint32Array.of(first,n,8+3*work.count,(argsOffset+16)/4+3).buffer,GPUBufferUsage.UNIFORM);
+          const pass=command.beginComputePass({label:"World probes/publish actual angular endpoint"},408);
+          pass.setPipeline(program.scatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.scatter.getBindGroupLayout(0),entries:[b(0,sp),b(1,work.work),b(2,scratch.localRadiance),b(3,scratch.hits),b(4,directions.args)]}));
+          pass.dispatchWorkgroupsIndirect(directions.args,argsOffset+16);pass.end();
+        });
+        if(work.viewField)this.source.publishLocal(command,work);
       };
-      const product=this.source.encode({...sourceInput,screenHistory:input.primaryGather?.screenHistory(input,this.source),textureRevision:input.physicalEpoch.textureRevision,
-        resolveShadowUnknown:scratch.shadow?work=>{
-          if(work.count>residual.capacity)throw new Error("Actual source visibility partition exceeds residual capacity");
-          command.clearBuffer(residual.header);
-          const params=command.allocateTransientBufferAndLoad(Uint32Array.of(work.count,residual.capacity,scratch.span,0).buffer,GPUBufferUsage.UNIFORM);
-          const shadowRays=residual.capacity<=scratch.span?scratch.visibilityRays:residual.rays;
-          const compact=command.beginComputePass({label:"World source/compact unresolved selected light visibility"},408);
-          compact.setPipeline(program.shadowCompact);compact.setBindGroup(0,this.device.createBindGroup({layout:program.shadowCompact.getBindGroupLayout(0),entries:[b(0,params),b(1,work.work),b(2,work.rays),b(3,shadowRays),b(4,residual.indices),b(5,residual.header),b(6,work.direct)]}));compact.dispatchWorkgroupsIndirect(work.args,16);compact.end();
-          dispatch("World source/actual unresolved visibility dispatch",program.dispatch,[b(0,params),b(1,residual.header),b(2,residual.args),b(3,shadowRays)],Math.ceil(residual.capacity/scratch.span));
-          for(let first=0;first<residual.capacity;first+=scratch.span){
-            const n=Math.min(scratch.span,residual.capacity-first),argsOffset=(first/scratch.span)*INCIDENT_DISPATCH_BYTES;
-            if(shadowRays!==scratch.visibilityRays)command.copyBufferToBuffer(shadowRays,first*GI_SCENE_RAY_BYTES,scratch.visibilityRays,0,n*GI_SCENE_RAY_BYTES);
-            const sp=command.allocateTransientBufferAndLoad(Uint32Array.of(first,n,(argsOffset+16)/4+3,0).buffer,GPUBufferUsage.UNIFORM);
-            let pass=command.beginComputePass({label:"World source/actual finite visibility state"},408);pass.setPipeline(program.shadowGather);pass.setBindGroup(0,this.device.createBindGroup({layout:program.shadowGather.getBindGroupLayout(0),entries:[b(0,sp),b(1,residual.indices),b(2,work.direct),b(3,scratch.state),b(4,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
-            if(!this.visibility.encodeEndpoint(command,snapshot,scratch.visibilityRays,scratch.state,scratch.localRadiance,n,{buffer:residual.args,offset:argsOffset+16}))throw new Error("Actual world source selected visibility residual unavailable");
-            pass=command.beginComputePass({label:"World source/publish actual selected visibility"},408);pass.setPipeline(program.shadowScatter);pass.setBindGroup(0,this.device.createBindGroup({layout:program.shadowScatter.getBindGroupLayout(0),entries:[b(0,sp),b(1,residual.indices),b(2,work.direct),b(3,scratch.localRadiance),b(4,residual.args)]}));pass.dispatchWorkgroupsIndirect(residual.args,argsOffset+16);pass.end();
-          }
-        }:undefined,
-        resolveUnknown});
-      if(!product)throw new Error("Actual world-source incident product unavailable");
+      const product=this.source.encode(sourceInput,resolveDirection);
+      if(!product)throw new Error("Actual world directional probe product unavailable");
       if(!input.primaryGather)throw new Error("Current View primary incident owner unavailable");
-      const gathered=input.primaryGather.encode({...sourceInput,representativeMap:input.representativeMap},this.source,resolveUnknown);
+      const gathered=input.primaryGather.encode({...sourceInput,representativeMap:input.representativeMap},this.source,resolveDirection);
       if(!gathered)throw new Error("Actual geometry-adaptive primary incident gather unavailable");
       this.currentField=gathered.field;
     }

@@ -61,8 +61,8 @@ export interface WorldSceneQueryDemand {
   readonly materials: "none" | "coverage" | "full";
   /** Exact secondary source interface/lobe evaluation, when actually consumed. */
   readonly sourceOptics?: boolean;
-  /** Actual off-screen source surface capture from eligible retained exact triangles. */
-  readonly sourceSurface?: boolean;
+  /** Actual world probe geometry occupancy from eligible retained exact triangles. */
+  readonly surfaceVoxelization?: boolean;
   /** Resource envelope for exact retained pages and explicit missing geometry. */
   readonly maxQueryBytes?: number;
 }
@@ -153,7 +153,7 @@ export interface WorldSceneQuerySnapshot {
 }
 
 export function hasActiveWorldSceneQueryConsumer(demand: WorldSceneQueryDemand): boolean {
-  return demand.visibility || demand.surface || demand.standalone || demand.sourceSurface === true;
+  return demand.visibility || demand.surface || demand.standalone || demand.surfaceVoxelization === true;
 }
 
 /** Combine the actual observers of one scene before any query work is encoded.
@@ -163,7 +163,7 @@ export function hasActiveWorldSceneQueryConsumer(demand: WorldSceneQueryDemand):
 export function mergeWorldSceneQueryDemands(
   demands: readonly WorldSceneQueryDemand[]
 ): WorldSceneQueryDemand {
-  let visibility = false, surface = false, standalone = false, sourceOptics = false, sourceSurface = false;
+  let visibility = false, surface = false, standalone = false, sourceOptics = false, surfaceVoxelization = false;
   let materials: WorldSceneQueryDemand["materials"] = "none";
   let maxQueryBytes = 0;
   for (const demand of demands) {
@@ -172,14 +172,14 @@ export function mergeWorldSceneQueryDemands(
     surface ||= demand.surface;
     standalone ||= demand.standalone;
     sourceOptics ||= demand.sourceOptics === true;
-    sourceSurface ||= demand.sourceSurface === true;
+    surfaceVoxelization ||= demand.surfaceVoxelization === true;
     if (demand.materials === "full" || (materials === "none" && demand.materials === "coverage")) {
       materials = demand.materials;
     }
     maxQueryBytes = Math.max(maxQueryBytes, demand.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES);
   }
-  if (sourceOptics || sourceSurface) materials = "full";
-  return Object.freeze({ visibility, surface, standalone, materials, sourceOptics, sourceSurface, maxQueryBytes });
+  if (sourceOptics) materials = "full";
+  return Object.freeze({ visibility, surface, standalone, materials, sourceOptics, surfaceVoxelization, maxQueryBytes });
 }
 
 /**
@@ -844,7 +844,7 @@ export class WorldSceneQuery {
       products: input.products,
       window: { center: input.priorityCenter, half: input.priorityHalfExtent ?? WORLD_SCENE_QUERY_HALF_EXTENT },
       trailingTransactions: input.trailingTransactions,
-      sourceSurface: demand.sourceSurface === true,
+      surfaceVoxelization: demand.surfaceVoxelization === true,
       maxQueryBytes: demand.maxQueryBytes ?? WORLD_QUERY_DEFAULT_BYTES
     });
 

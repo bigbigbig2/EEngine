@@ -161,7 +161,7 @@ fn incident_hemisphere_transfer(f:WorldIncidentField,m:StandardMaterial,g:Surfac
   m.anisotropyStrength>0.001||m.coatFactor>0.0||m.thinFilmWeight>0.0||m.fuzzWeight>0.0||m.translucencyWeight>0.0||
   !iht_finite(m.specularF0)||any(m.specularF0<vec3f(0.0))||any(m.specularF0>vec3f(1.0))||
   !(m.roughness>=${INCIDENT_HEMISPHERE_TRANSFER_ROUGHNESS_MIN}&&m.roughness<=1.0)||!(f.coeff[0].w>0.0){return out;}
- let aligned=length(ng-n)<=1e-4;
+ let aligned=length(ng-n)<=1e-4&&f.coeff[8].w>=0.0;
  if !(dot(ng,wo)>0.0){return out;}
  let nvRaw=dot(n,wo);
  if !(nvRaw>=${INCIDENT_HEMISPHERE_TRANSFER_NOV_MIN}&&nvRaw<=1.00001){return out;}

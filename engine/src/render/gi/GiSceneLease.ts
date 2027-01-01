@@ -44,16 +44,17 @@ export interface GiSceneGeometrySupport {
   readonly scope: "global-exact-assets" | "partial-exact-assets";
 }
 
-// Match the actual geometry domain captured by WorldSurfaceAtlas. The source
-// consumer requires only authored opaque rigid leaf triangles; it does not
-// turn an unsupported optical surface into a valid approximate source.
-const SOURCE_SURFACE_EXCLUDED = GPU_INSTANCE_FLAGS.GeometryPending | GPU_INSTANCE_FLAGS.AlphaTested |
-  GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
-export function sourceSurfaceEligible(flags:number):boolean {
+// Real retained rigid triangles populate the world visibility occupancy.
+// MASK and transparent leaves are represented as unknown occupancy rather
+// than fabricated opaque/empty geometry; deforming/unrepresented support
+// is conservatively handled by its separate actual world bounds.
+const SOURCE_SURFACE_EXCLUDED = GPU_INSTANCE_FLAGS.GeometryPending |
+  GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
+export function surfaceVoxelizationEligible(flags:number):boolean {
   const required=GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.VirtualGeometry;
   return (flags&required)===required && (flags&SOURCE_SURFACE_EXCLUDED)===0;
 }
-interface SourceSurfaceIntent {
+interface VoxelSurfaceIntent {
   readonly flags: Uint8Array;
   readonly masks: readonly (readonly boolean[])[];
   readonly products: readonly VirtualGeometryResidency[];
@@ -77,7 +78,7 @@ interface Pending {
   readonly unmatchedInstanceCount:number;
   streaming?: GeometryPageStreamingRuntimeV1;
   readonly requested: boolean[];
-  readonly sourceIntent: SourceSurfaceIntent | null;
+  readonly sourceIntent: VoxelSurfaceIntent | null;
   building: boolean;
   abandoned: boolean;
   budgetBlocked?:boolean;
@@ -254,7 +255,7 @@ export class GiSceneLease {
   private feedbackSeenSerial=0;
   private readonly feedbackSeenGroups=new Set<string>();
   private renderedFeedbackRevision=0;
-  private sourceIntent:SourceSurfaceIntent|null=null;
+  private sourceIntent:VoxelSurfaceIntent|null=null;
   private sourceWanted=false;
   private sourceProgressPending=false;
   private readonly retiring = new Set<Promise<void>>();
@@ -316,7 +317,7 @@ export class GiSceneLease {
     readonly trailingTransactions: boolean;
     /** Admitted GPU byte budget for GiSceneQuery metadata + BVH + optional triangle cache. */
     readonly maxQueryBytes?: number;
-    readonly sourceSurface?: boolean;
+    readonly surfaceVoxelization?: boolean;
   }): void {
     if (this.stopped) {
       return;
@@ -339,7 +340,7 @@ export class GiSceneLease {
     if (!this.scene.queryBindingsReadable(command)) {
       return;
     }
-    const sourceWanted=input.sourceSurface===true;
+    const sourceWanted=input.surfaceVoxelization===true;
     const sourceChanged=sourceWanted!==this.sourceWanted;
     if(sourceChanged){
       this.sourceWanted=sourceWanted;
@@ -555,19 +556,19 @@ export class GiSceneLease {
 
   }
 
-  private releaseSourceIntent(intent:SourceSurfaceIntent|null):void {
+  private releaseSourceIntent(intent:VoxelSurfaceIntent|null):void {
     if(intent===null)return;
     intent.streaming?.withdrawQueryConsumer(intent);
     if(this.sourceIntent===intent)this.sourceIntent=null;
   }
 
-  private sourceMembershipChanged(intent:SourceSurfaceIntent,source:GeometryQueryInstanceSnapshot,command:GPUCommandContext):boolean {
+  private sourceMembershipChanged(intent:VoxelSurfaceIntent,source:GeometryQueryInstanceSnapshot,command:GPUCommandContext):boolean {
     if(intent.flags.length!==source.count)return true;
     const ordinals=source.deltaFor(command)?.ordinals;
     if(ordinals!==null&&ordinals!==undefined){
-      return ordinals.some(ordinal=>Boolean(intent.flags[ordinal])!==sourceSurfaceEligible(source.instanceFlags[ordinal]!));
+      return ordinals.some(ordinal=>Boolean(intent.flags[ordinal])!==surfaceVoxelizationEligible(source.instanceFlags[ordinal]!));
     }
-    return source.instanceFlags.some((flags,ordinal)=>Boolean(intent.flags[ordinal])!==sourceSurfaceEligible(flags));
+    return source.instanceFlags.some((flags,ordinal)=>Boolean(intent.flags[ordinal])!==surfaceVoxelizationEligible(flags));
   }
 
   // Poll only the per-Product committed content revisions, not all requested
@@ -658,8 +659,8 @@ export class GiSceneLease {
     source.encode(command);
     const availableIndexBytes = Math.max(0, queryBytes - estimateTopReserveBytes(source.count));
     const requiredMasks = input.products.map(product=>Array.from({length:geometryQueryIndex(product.descriptor).assetCount},()=>false));
-    const sourceMasks=input.sourceSurface===true?requiredMasks.map(mask=>mask.map(()=>false)):null;
-    const sourceFlags=sourceMasks===null?null:Uint8Array.from(source.instanceFlags,flags=>Number(sourceSurfaceEligible(flags)));
+    const sourceMasks=input.surfaceVoxelization===true?requiredMasks.map(mask=>mask.map(()=>false)):null;
+    const sourceFlags=sourceMasks===null?null:Uint8Array.from(source.instanceFlags,flags=>Number(surfaceVoxelizationEligible(flags)));
     const productMap=new Map(input.products.map((product,index)=>[product.productTableSlot,index]));
     let unmatchedInstanceCount=0;
     for(let ordinal=0;ordinal<source.count;ordinal++){

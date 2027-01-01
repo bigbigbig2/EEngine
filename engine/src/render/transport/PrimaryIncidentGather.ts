@@ -1,13 +1,12 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GpuVramGovernor } from "../../gpu/GpuVramGovernor.js";
-import type { WorldSourceLighting, WorldSourceLightingInput, WorldSourceUnknownWork, ScreenIncidentHistory } from "./WorldSourceLighting.js";
+import type { WorldProbeTransport,WorldProbeLightingInput,WorldProbeWork } from "./WorldProbeTransport.js";
 import { GpuGeometryDemandReadbackRingV1 } from "../../gpu/GeometryDemandReadbackRing.js";
 import { PipelineCompilationQueue, PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
-import { WORLD_DISTANCE_HIT_BYTES } from "./WorldDistanceField.js";
-import { VIEW_INCIDENT_FIELD_BYTES,WORLD_SOURCE_SETTINGS_BYTES,WORLD_SOURCE_DISPATCH_WGSL } from "../../shaders/transport/world_source_lighting.js";
+import { VIEW_INCIDENT_FIELD_BYTES,WORLD_PROBE_DISPATCH_WGSL } from "../../shaders/transport/incident_directional_field.js";
 import { PRIMARY_INCIDENT_GATHER_WGSL,PRIMARY_PROBE_BYTES } from "../../shaders/transport/primary_incident_gather.js";
 import { PRIMARY_PROBE_FIELD_WGSL } from "../../shaders/transport/primary_probe_field.js";
 import { PRIMARY_PROBE_SPATIAL_WGSL } from "../../shaders/transport/primary_probe_spatial.js";
@@ -19,17 +18,17 @@ const MACRO=16;
 const PHASE_FINE_PARTITION=8;
 const PROBE_MAX_ADAPTIVE=4;
 
-type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
+type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;world:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
 const programCache=new WeakMap<GPUDevice,Promise<Programs>>();
 function obtainPrograms(device:GPUDevice):Promise<Programs>{
  const existing=programCache.get(device);if(existing)return existing;
  const q=PipelineCompilationQueue.forDevice(device);
  const placement=device.createShaderModule({label:"PrimaryIncident/physical placement",code:PRIMARY_INCIDENT_GATHER_WGSL});
  const field=device.createShaderModule({label:"PrimaryIncident/physical current/history field",code:PRIMARY_PROBE_FIELD_WGSL});
- const args=device.createShaderModule({label:"PrimaryIncident/actual angular dispatch",code:WORLD_SOURCE_DISPATCH_WGSL});
+ const args=device.createShaderModule({label:"PrimaryIncident/actual angular dispatch",code:WORLD_PROBE_DISPATCH_WGSL});
  const spatial=device.createShaderModule({label:"PrimaryIncident/physical compatible angular reconstruction",code:PRIMARY_PROBE_SPATIAL_WGSL});
  const compile=(module:GPUShaderModule,entryPoint:string)=>q.run(()=>device.createComputePipelineAsync({label:"PrimaryIncident/"+entryPoint,layout:"auto",compute:{module,entryPoint}}),"PrimaryIncident/"+entryPoint,PipelineCompilationPriority.Normal);
- const p=Promise.all([compile(placement,"place"),compile(placement,"dispatch_args"),compile(field,"initialize"),compile(field,"request"),compile(args,"main"),compile(spatial,"main")]).then(([place,extent,initialize,request,dispatch,spatial])=>({place:place!,extent:extent!,initialize:initialize!,request:request!,dispatch:dispatch!,spatial:spatial!}));
+ const p=Promise.all([compile(placement,"place"),compile(placement,"dispatch_args"),compile(field,"gather_world"),compile(field,"initialize"),compile(field,"request"),compile(args,"main"),compile(spatial,"main")]).then(([place,extent,world,initialize,request,dispatch,spatial])=>({place:place!,extent:extent!,world:world!,initialize:initialize!,request:request!,dispatch:dispatch!,spatial:spatial!}));
  programCache.set(device,p);void p.catch(()=>programCache.delete(device));return p;
 }
 
@@ -38,11 +37,11 @@ function bufferSizes(base:number,capacity:number):number[]{
  const phase=Math.ceil(base/PHASE_FINE_PARTITION);
  return [capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
   capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
-  phase*GI_SCENE_RAY_BYTES,phase*WORLD_DISTANCE_HIT_BYTES,(8+7*phase)*4,32,16,phase*4,capacity*4];
+  phase*GI_SCENE_RAY_BYTES,(8+7*phase)*4,32,16,phase*4,capacity*4];
 }
 class ViewAllocation extends GiGpuOwner{
  readonly histories:readonly [HistoryBuffers,HistoryBuffers];
- readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;readonly priority:GPUBuffer;
+ readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;readonly priority:GPUBuffer;
  readonly base:number;readonly phaseCapacity:number;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly width:number,readonly height:number,readonly capacity:number){
   const base=Math.ceil(width/TILE)*Math.ceil(height/TILE),sizes=bufferSizes(base,capacity);
@@ -58,7 +57,6 @@ class ViewAllocation extends GiGpuOwner{
    });
    this.histories=[history("A"),history("B")];
    this.rays=this.allocate("actual compact primary probe connections",this.phaseCapacity*GI_SCENE_RAY_BYTES,S);
-   this.hits=this.allocate("actual shared query candidates",this.phaseCapacity*WORLD_DISTANCE_HIT_BYTES,S);
    this.work=this.allocate("actual primary angular work and radiance", (8+7*this.phaseCapacity)*4,S);
    this.args=this.allocate("actual primary angular dispatch",32,S|GPUBufferUsage.INDIRECT);
    this.proposalInverse=this.allocate("actual solid-angle inverse proposal density",this.phaseCapacity*4,S);
@@ -71,19 +69,14 @@ class ViewAllocation extends GiGpuOwner{
  }
 }
 
-export type PrimaryIncidentGatherInput=WorldSourceLightingInput & {readonly representativeMap:GPUTextureView;readonly cameraPosition:readonly number[];readonly cameraCut?:boolean};
-export interface PrimaryIncidentConnectionWork{
- readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;
- readonly count:number;readonly field:GPUBuffer;readonly params:GPUBuffer;
-}
-
-type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldSourceLighting;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
+export type PrimaryIncidentGatherInput=WorldProbeLightingInput & {readonly representativeMap:GPUTextureView;readonly cameraPosition:readonly number[];readonly cameraCut?:boolean};
+type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldProbeTransport;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
 type PendingPublication=Publication&{readonly command:GPUCommandContext};
 
 /** One real View owner. Placement is a compact 16x16 coarse representative,
  * restricted 8x8 fine repair, then restricted 4x4 child repair. History is world-reprojected, not previous pixel
  * RGB. The actual independent low-frequency directions use the scene's existing
- * angular solve callback; no independent geometry/light/Native path exists. */
+ * angular solve callback only where the world probe field has no support. */
 export class PrimaryIncidentGather{
  private programs:Programs|null=null;
  private compile:Promise<void>|null=null;
@@ -176,13 +169,7 @@ export class PrimaryIncidentGather{
    },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
   },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
  }
- screenHistory(input:Pick<PrimaryIncidentGatherInput,"cameraCut"|"width"|"height">,source:WorldSourceLighting):ScreenIncidentHistory|undefined{
-  const prev=this.published,a=this.allocation;
-  if(!prev||!a?.valid||prev.allocation!==a||prev.source!==source||prev.physical!==source.physicalIdentity||input.cameraCut||a.width!==input.width||a.height!==input.height)return undefined;
-  const h=a.histories[prev.index];
-  return{probes:h.probes,subcells:h.subcells,field:h.field,previousVP:prev.vp,provisional:prev.lighting!==source.lightingIdentity||prev.geometryRevision!==source.geometryRevision};
- }
- encode(input:PrimaryIncidentGatherInput,source:WorldSourceLighting,resolveUnknown:(work:WorldSourceUnknownWork)=>void):{field:GPUBuffer}|undefined{
+ encode(input:PrimaryIncidentGatherInput,source:WorldProbeTransport,resolveLocal:(work:WorldProbeWork)=>void):{field:GPUBuffer}|undefined{
   const {command,width,height}=input;
   if(this.stopped||command.closed||input.snapshot.command!==command||input.viewProjection.length!==16||input.inverseViewProjection.length!==16)return undefined;
   const a=this.allocation,p=this.programs;if(!a?.valid||a.width!==width||a.height!==height||!p||this.pending)return undefined;
@@ -217,15 +204,16 @@ export class PrimaryIncidentGather{
   hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,0],20);
   hf.set(input.cameraPosition.slice(0,3),24);
   const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
-  dispatch("one current compatible incident field per probe",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
+  dispatch("world directional support at actual receiver probes",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field)],0,1,extent);
+  dispatch("only unsupported probes own independent local history",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
   dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2),b(13,a.priority)],Math.ceil(a.phaseCapacity/64));
   dispatch("actual compact view angular count",p.dispatch,[b(0,a.work),b(1,a.args)],1);
-  const parameters=new ArrayBuffer(WORLD_SOURCE_SETTINGS_BYTES),f=new Float32Array(parameters),u=new Uint32Array(parameters);
+  const parameters=new ArrayBuffer(48),f=new Float32Array(parameters),u=new Uint32Array(parameters);
   u.set([source.capacity,sequence,input.lights.activeLocalLightIds.length,Number(input.solarEnabled)],0);
   f.set(input.sunDirection,4);f[7]=input.sunCosHalfAngle;f[8]=input.sunTanAngularRadius;
   f[9]=Number(provisional);f[10]=Number(input.physicalEpoch.hasMovingInstances===true);f[11]=a.phaseCapacity;
   const params=command.allocateTransientBufferAndLoad(parameters,GPUBufferUsage.UNIFORM);
-  source.resolveAngularConnections({...input,screenHistory:this.screenHistory(input,source)},{rays:a.rays,hits:a.hits,work:a.work,args:a.args,count:a.phaseCapacity,field:cur.field,params,viewField:true,proposalInverse:a.proposalInverse},resolveUnknown);
+  resolveLocal({rays:a.rays,work:a.work,args:a.args,count:a.phaseCapacity,field:cur.field,params,viewField:true,proposalInverse:a.proposalInverse});
   // All reads of the previous independent field have finished. Reuse that
   // bank as this frame's display-only spatial reconstruction, keeping cur
   // untouched for the next independent physical/history solve.

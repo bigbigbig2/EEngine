@@ -80,7 +80,7 @@ import {
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
-import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/world_source_lighting.js";
+import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/incident_directional_field.js";
 import { INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
 import { primaryProbeReconstructWgsl } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";

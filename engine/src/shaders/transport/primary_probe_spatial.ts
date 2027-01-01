@@ -1,4 +1,4 @@
-import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
+import { WORLD_INCIDENT_FIELD_WGSL } from "./incident_directional_field.js";
 import { DEFERRED_LOCAL_UNPACK_WGSL,OPAQUE_DEFERRED_EXT_MASK } from "../deferred_surface_read.js";
 import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
@@ -227,6 +227,9 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let a=probes[i];let center=source[i];let centerField=center.field;
  if !ps_probe_valid(a){display[i]=ps_display(center,false,a);return;}
  let centerValid=ps_field_valid(centerField);
+ // World field already integrates spatial support. Do not duplicate that
+ // estimation, or smear the shared estimate across independently sampled fallback domains.
+ if centerValid&&centerField.coeff[8].w<0.0{display[i]=ps_display(center,true,a);return;}
  let dims=p.dims.xy;
  if dims.x==0u||dims.y==0u||a.identity.z>=dims.x*dims.y{display[i]=ps_display(center,false,a);return;}
  let pixel=vec2u(a.identity.z%dims.x,a.identity.z/dims.x);
@@ -260,6 +263,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
    let geom=ps_geometry(a,probes[k]);if geom<=best{continue;}
    // A single scalar validity load is sufficient for selecting candidates;
    // full SH loads happen only for the chosen candidate.
+   if source[k].field.coeff[8].w<0.0{continue;}
    let count=source[k].field.coeff[0].w;
    if !(count>0.0&&count<=16777214.0){continue;}
    choice=k;best=geom;
