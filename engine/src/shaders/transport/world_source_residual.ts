@@ -4,6 +4,7 @@ import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
 import { worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
+import { WORLD_DISTANCE_HIT_WGSL } from "./world_distance_field.js";
 
 // Necessary precise residual for an actual compact source-field direction.
 // This is not a second screen GI path: the 16-way source partition bounds
@@ -33,7 +34,8 @@ ${GI_SCENE_RAY_WGSL}${DEFERRED_OCT_CODEC_WGSL}
  // direction both misrepresents its bandwidth and starves real VT residency.
  // Only the existing source-footprint marker is set; closest geometry and
  // Alpha still use the original exact low-four-bit rules.
- rays[dst]=GiSceneRay(vec4f(r.originNear.xyz+n*bias,0.0),vec4f(r.directionFar.xyz,1e20),vec4u(0u,0x8000000bu,r.rules.z,0u));
+ let origin=select(r.originNear.xyz+n*bias,r.originNear.xyz,(r.rules.y&0x800u)!=0u);
+ rays[dst]=GiSceneRay(vec4f(origin,0.0),vec4f(r.directionFar.xyz,1e20),vec4u(0u,0x8000000bu,r.rules.z,0u));
  indices[dst]=lane;
 }
 `;
@@ -50,16 +52,31 @@ ${GI_SCENE_RAY_WGSL}
 }
 `;
 export const WORLD_SOURCE_RESIDUAL_SCATTER_WGSL=/* wgsl */`
-${GI_SCENE_RAY_WGSL}
+${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}
 @group(0) @binding(0) var<uniform> p:vec4u; // first, n, updates word offset, actual indirect count word
 @group(0) @binding(1) var<storage,read_write> work:array<u32>;
 @group(0) @binding(2) var<storage,read> indices:array<u32>;
 @group(0) @binding(3) var<storage,read> li:array<vec4f>;
 @group(0) @binding(4) var<storage,read> hits:array<GiSceneHit>;
 @group(0) @binding(5) var<storage,read> args:array<u32>;
+@group(0) @binding(6) var<storage,read_write> candidates:array<WorldDistanceHit>;
+@group(0) @binding(7) var<storage,read_write> sourceRays:array<GiSceneRay>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=min(p.y,args[p.w]){return;}
  let dst=indices[p.x+i];let v=li[i];
+ // A finite reflection reconstructor consumes actual endpoint distance and
+ // normal, not the former SDF candidate after a true exact residual.
+ let r=sourceRays[dst];let h=hits[i];
+ if (r.rules.y&0x800u)!=0u{
+  // The precise residual restored the full original physical interval.
+  // Retire any stale limited screen/prefix facts before reconstruction.
+  sourceRays[dst].directionFar.w=1e20;
+  sourceRays[dst].rules.y=(r.rules.y&~0x50000000u)|2u;
+  let cap=(arrayLength(&work)-8u)/7u;work[8u+2u*cap+dst]=0u;
+  if h.identity.x==1u{let ng=h.attributes.geometric.xyz;candidates[dst]=WorldDistanceHit(vec4f(r.originNear.xyz+r.directionFar.xyz*h.surface.x,h.surface.x),vec4f(select(ng,-ng,dot(ng,r.directionFar.xyz)>0.0),0.0),h.identity);}
+  else if h.identity.x==0u{candidates[dst]=WorldDistanceHit(vec4f(0.0,0.0,0.0,1e20),vec4f(0.0),vec4u(0u));}
+  else{candidates[dst]=WorldDistanceHit(vec4f(0.0),vec4f(0.0),vec4u(2u,0u,0u,0u));}
+ }
  if v.w!=1.0||any(v.rgb<vec3f(0.0))||any(v.rgb>vec3f(3.402823466e38)){return;}
  // Physical escape is complete. An opaque exact one-hop terminal solution
  // may lack higher angular information; it is an explicit represented

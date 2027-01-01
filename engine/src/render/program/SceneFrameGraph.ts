@@ -1554,7 +1554,7 @@ export function compileSceneFrameGraph(
           textureRevision:f.virtualTextures?.mappingGeneration(context.encoder as GPUCommandContext)??0,environmentRevision:f.lightingEnvironmentRevision,sunRevision:f.lightingSunRevision,
           hasMovingInstances:!!f.hasMovingInstances,movingBounds:f.movingCasterBounds??null},
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,closurePool:mrt?.closurePoolBuffer,sunMask:sunShadowMask!==undefined?resolveTextureView(resources.get(sunShadowMask)):undefined,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,primaryGather:owners.surface.primaryIncidentGather??undefined,cameraCut:f.temporalReset,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
+        depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,closurePool:mrt?.closurePoolBuffer,sunMask:sunShadowMask!==undefined?resolveTextureView(resources.get(sunShadowMask)):undefined,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,primaryGather:owners.surface.primaryIncidentGather??undefined,finiteView:owners.surface.finiteSpecularView??undefined,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15)),cameraCut:f.temporalReset,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
         hzb:builtHzb!==undefined?resolveTextureView(resources.get(builtHzb)):undefined,
         sunShadow:request.environmentSource==="physical"&&f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
         glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
@@ -1563,7 +1563,7 @@ export function compileSceneFrameGraph(
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth,sunShadowMask])
       if(id!==undefined&&id!==null)incident.read(id);
     if(request.incidentTransport)incidentMap=incident.create("Transport/current geometry-adaptive primary incident gather",{
-      kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"rgba32uint",domain:"internal-full",
+      kind:"transient_texture",width:Math.ceil(request.internalWidth/8),height:Math.ceil(request.internalHeight/8),format:"rgba32uint",domain:"tile",
       usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});
     if(request.exactOptical||request.glassOptical)opticalMap=incident.create("Transport/current sparse authored delta index",{
       kind:"transient_texture",width:request.internalWidth,height:request.internalHeight,format:"r32uint",domain:"internal-full",
@@ -1602,7 +1602,7 @@ export function compileSceneFrameGraph(
     request.aerialPerspective !== false &&
     envInlineNoDebugView;
   const deferredLightingReads=()=>[
-    deferredSurfaceProduct,incidentMap,opticalMap,cameraBuffer,result.frame.depth,builtHzb,gpuPreviousExposure,
+    deferredSurfaceProduct,incidentMap,opticalMap,cameraBuffer,result.frame.depth,incidentMap!==undefined?result.frame.visibilityKey:undefined,builtHzb,gpuPreviousExposure,
     lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
     surfaceEnvironment?.diffuse,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,
     sunShadowMask,vsmSamplingConstants,vsmAtlasDepth,finalLighting,lightingRanges,
@@ -1679,7 +1679,7 @@ export function compileSceneFrameGraph(
     }
     return {
           lightingEntries: entries,
-          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap),request.exactOptical&&opticalMap!==undefined?texture(opticalMap):undefined):undefined,
+          incidentSamples:incidentMap!==undefined?frame.transport.world.incident!.product(texture(incidentMap),texture(result.frame.visibilityKey),request.exactOptical&&opticalMap!==undefined?texture(opticalMap):undefined):undefined,
           primaryVisibility:frame.transport.world.primaryVisibility&&frame.transport.world.query?{owner:frame.transport.world.primaryVisibility,snapshot:frame.transport.world.query}:undefined,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,

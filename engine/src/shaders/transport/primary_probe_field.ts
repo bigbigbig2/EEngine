@@ -25,7 +25,7 @@ fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
 fn pg_finite(v:vec3f)->bool{return all(abs(v)<vec3f(3.402823466e38));}
 fn pg_compatible(cur:Probe,old:Probe)->f32{
- if old.identity.w!=1u||old.identity.x!=cur.identity.x||old.identity.y!=cur.identity.y||dot(old.geometric.xyz,cur.geometric.xyz)<0.98{return -1.0;}
+ if old.identity.w==0u||old.identity.x!=cur.identity.x||old.identity.y!=cur.identity.y||dot(old.geometric.xyz,cur.geometric.xyz)<0.98{return -1.0;}
  let delta=old.positionRadius.xyz-cur.positionRadius.xyz;
  if !pg_finite(delta){return -1.0;}
  let scale=max(1e-5,max(cur.geometric.w,old.geometric.w));
@@ -99,7 +99,7 @@ fn pg_provisional_world(world:WorldIncidentField,local:WorldIncidentField)->Worl
 fn initialize(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
  let r=probes[i];var local:WorldIncidentField;
- if r.identity.w!=1u{field[i]=local;return;}
+ if r.identity.w==0u{field[i]=local;return;}
  // Real geometric consumers request the fixed actual source domain even
  // before a usable incident field exists. Unseen/unconsumed charts are not
  // re-solved on a perpetual full-world phase; actual use resumes production.
@@ -126,14 +126,14 @@ fn initialize(@builtin(global_invocation_id) id:vec3u){
 fn request(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z||i%16u!=p.control.w%16u{return;}
  let r=probes[i];var previous=field[i];
- if r.identity.w!=1u||r.identity.x==0u||previous.coeff[8].w==1.0||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
+ if r.identity.w==0u||r.identity.x==0u||previous.coeff[8].w==1.0||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
  let lane=atomicAdd(&work[0],1u);if lane>=p.history.z{return;}
  if previous.coeff[8].w==2.0{previous=pg_local_attempts(previous);field[i]=previous;}
  atomicStore(&work[8u+lane],i);atomicStore(&work[8u+2u*p.history.z+lane],0u);
  let n=r.geometric.xyz;let seq=u32(min(previous.coeff[5].w,16777214.0));
  let seed=pg_hash(r.identity.x^pg_hash(r.identity.y)^r.identity.z^pg_hash(p.control.w));
  let u=fract(pg_rand(seed)+f32(seq)*0.7548776662466927);let v=fract(pg_rand(seed^0x9e3779b9u)+f32(seq)*0.5698402909980532);
- let z=u;let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;
+ let z=select(2.0*u,sqrt(max(0.0,2.0*u-1.0)),u>=0.5);let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;
  let x=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(n.z)>0.9),n));let y=cross(n,x);
  let d=normalize(x*(radius*cos(phi))+y*(radius*sin(phi))+n*z);
  let support=max(1e-5,r.positionRadius.w);
@@ -149,7 +149,3 @@ fn provisional(@builtin(global_invocation_id) id:vec3u){
  if world.coeff[8].w==2.0{field[i]=pg_provisional_world(world,local);}
 }
 `;
-
-
-
-

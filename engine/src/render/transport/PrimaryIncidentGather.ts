@@ -179,6 +179,14 @@ export class PrimaryIncidentGather{
   const h=a.histories[prev.index];
   return{probes:h.probes,subcells:h.subcells,field:h.field,previousVP:prev.vp,provisional:prev.lighting!==source.lightingIdentity||prev.geometryRevision!==source.geometryRevision};
  }
+ currentScreenField(source:WorldSourceLighting):ScreenIncidentHistory|undefined{
+  const current=this.encoding;if(!current||current.source!==source)return undefined;
+  const a=current.allocation,h=a.histories[current.index];
+  // Finite/high-frequency solve follows this View's ordinary incident solve.
+  // Its endpoint may consume the actual current directional field instead
+  // of an already shaded camera RGB or the preceding stale world solution.
+  return{probes:h.probes,subcells:h.subcells,field:h.field,previousVP:current.vp,provisional:false};
+ }
  encode(input:PrimaryIncidentGatherInput,source:WorldSourceLighting,resolveUnknown:(work:WorldSourceUnknownWork)=>void):{field:GPUBuffer}|undefined{
   const {command,width,height}=input;
   if(this.stopped||command.closed||input.snapshot.command!==command||input.viewProjection.length!==16||input.inverseViewProjection.length!==16)return undefined;

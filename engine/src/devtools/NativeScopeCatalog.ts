@@ -722,4 +722,5 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 417, owner: "WorldSourceLighting", name: "World source/actual direct and angular radiance", domain: "gpu", role: "production" },
   { id: 418, owner: "WorldSurfaceAtlas", name: "World source/actual Native chart material", domain: "gpu", role: "production" },
   { id: 419, owner: "IncidentScreenTrace", name: "World source/current HiZ candidate trace", domain: "gpu", role: "production" },
+  { id: 420, owner: "FiniteSpecularView", name: "Finite reflection/actual adaptive demand and physical reconstruction", domain: "gpu", role: "production" },
 ];

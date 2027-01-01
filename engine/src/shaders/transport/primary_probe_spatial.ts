@@ -1,4 +1,5 @@
 import { WORLD_INCIDENT_FIELD_WGSL } from "./world_source_lighting.js";
+import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 import { PRIMARY_PROBE_RECORD_WGSL } from "./primary_incident_gather.js";
 
 /**
@@ -20,6 +21,7 @@ export const PRIMARY_PROBE_SPATIAL_SETTINGS_BYTES=16;
 export const PRIMARY_PROBE_SPATIAL_WGSL=/* wgsl */`
 ${PRIMARY_PROBE_RECORD_WGSL}
 ${WORLD_INCIDENT_FIELD_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
 struct ProbeSpatialParams{dims:vec4u}
 @group(0) @binding(0) var<uniform> p:ProbeSpatialParams;
 @group(0) @binding(1) var<storage,read> probes:array<PrimaryProbeRecord>;
@@ -32,7 +34,7 @@ fn ps_extent()->u32{
  return min(min(header[7],p.dims.z),min(arrayLength(&probes),min(arrayLength(&source),arrayLength(&display))));
 }
 fn ps_probe_valid(r:PrimaryProbeRecord)->bool{
- return r.identity.w==1u&&r.identity.x!=0u&&
+ return r.identity.w!=0u&&r.identity.x!=0u&&
   all(abs(r.positionRadius.xyz)<vec3f(3.402823466e38))&&
   r.positionRadius.w>0.0&&r.positionRadius.w<3.402823466e38&&
   r.geometric.w>0.0&&r.geometric.w<3.402823466e38&&
@@ -76,9 +78,15 @@ fn ps_geometry(a:PrimaryProbeRecord,b:PrimaryProbeRecord)->f32{
 fn ps_count(f:WorldIncidentField)->f32{return clamp(f.coeff[0].w,1.0,32.0);}
 // Display-only actual history confidence controls the existing geometric TAA
 // correspondence. It never changes the physical completion/debt receipt.
-fn ps_display(f:WorldIncidentField,centerValid:bool)->WorldIncidentField{
+fn ps_display(f:WorldIncidentField,centerValid:bool,r:PrimaryProbeRecord)->WorldIncidentField{
  var out=f;
  let n=select(0.0,ps_count(f),centerValid&&p.dims.w!=0u);
+ // Display bank only. The actual receiver's geometry and measured support
+ // are packed into otherwise unused metadata lanes, not duplicated buffers.
+ // The raw independent 9 SH estimator and its variance/debt live in b4.
+ out.coeff[2].w=r.positionRadius.x;out.coeff[3].w=r.positionRadius.y;out.coeff[4].w=r.positionRadius.z;
+ out.coeff[5].w=r.positionRadius.w;out.coeff[6].w=f32(deferred_pack_oct8(r.geometric.xyz));
+ out.coeff[7].w=select(0.0,f32(r.identity.w),ps_probe_valid(r)&&r.identity.w<=16777216u);
  out.coeff[8].w=n/(1.0+n);
  return out;
 }
@@ -116,10 +124,10 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;let extent=ps_extent();
  if i>=extent{return;}
  let a=probes[i];let center=source[i];
- if !ps_probe_valid(a){display[i]=ps_display(center,false);return;}
+ if !ps_probe_valid(a){display[i]=ps_display(center,false,a);return;}
  let centerValid=ps_field_valid(center);
  let dims=p.dims.xy;
- if dims.x==0u||dims.y==0u||a.identity.z>=dims.x*dims.y{display[i]=ps_display(center,false);return;}
+ if dims.x==0u||dims.y==0u||a.identity.z>=dims.x*dims.y{display[i]=ps_display(center,false,a);return;}
  let pixel=vec2u(a.identity.z%dims.x,a.identity.z/dims.x);
  let grid=(dims+7u)/8u;let tile=vec2i(pixel/8u);
  var sum:array<vec3f,9>;
@@ -170,14 +178,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   allKnown=allKnown&&world_field_known(f)&&((probes[choice].identity.y&0x7fffffffu)==(a.identity.y&0x7fffffffu));
   for(var k=0u;k<9u;k++){sum[k]+=w*f.coeff[k].rgb;}
  }}
- if !(wTotal>0.0&&wTotal<3.402823466e38)||!usedNeighbour{display[i]=ps_display(center,centerValid);return;}
+ if !(wTotal>0.0&&wTotal<3.402823466e38)||!usedNeighbour{display[i]=ps_display(center,centerValid,a);return;}
  var out=center;
  // The same normalized positive weights apply to every signed angular
  // coefficient. Do NOT clamp SH coefficients, divide by accepted angular
  // mass, or infer failed directions from the neighbour's represented RGB.
  for(var j=0u;j<9u;j++){
   let c=sum[j]/wTotal;
-  if !all(abs(c)<=vec3f(3.402823466e38)){display[i]=ps_display(center,centerValid);return;}
+  if !all(abs(c)<=vec3f(3.402823466e38)){display[i]=ps_display(center,centerValid,a);return;}
   out.coeff[j]=vec4f(c,center.coeff[j].w);
  }
  // Display confidence is not extra independent sample count. Preserve the
@@ -188,6 +196,6 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  out.coeff[1].w=select(2.0,1.0,allKnown&&out.coeff[7].w==0.0);
  // This is output-only. Keep the source's provenance metadata; a filtered
  // field MUST NOT be read as independent history or source-world input.
- display[i]=ps_display(out,centerValid);
+ display[i]=ps_display(out,centerValid,a);
 }
 `;

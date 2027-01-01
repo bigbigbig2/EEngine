@@ -1,0 +1,134 @@
+/**
+ * Output-side, four-neighbour geometry-aware low-frequency reconstruction.
+ * Screen Probe Gather-style bilinear interpolation is fused into the
+ * existing opaque consumer. No full-resolution probe index texture/pass.
+ *
+ * Requires current_incident_representative: texture_2d<u32> (8x8 tile,
+ * four adaptive index+1), current_incident_field: array<WorldIncidentField>
+ * (filtered DISPLAY bank), and deferred_unpack_oct8(). Base index is
+ * tileLinear+1. The DISPLAY metadata is deliberately NOT estimator state:
+ * w0 valid count, w1 completion, w2..4 world position, w5 measured support
+ * radius, w6 numeric oct8x2, w7 numeric physical visibility slot+1, w8
+ * temporal support. No full SH record is read by this helper.
+ *
+ * Output words: lower 18 bits index+1, upper 14 bits normalized geometric
+ * weight; accepted geometric weights sum exactly 16383. An admitted probe
+ * with no known angular samples retains its weight so the consumer can
+ * expose missing angular support. A rejected geometric tap is not itself
+ * an unknown physical light contribution. This is spatial approximation,
+ * not exact visibility or formal same-quality performance evidence.
+ */
+export const PRIMARY_PROBE_RECONSTRUCT_WGSL=/* wgsl */`
+struct PrimaryProbeTap{
+ index:u32,
+ support:f32,
+ available:bool,
+}
+fn pp_reconstruct_empty()->PrimaryProbeTap{return PrimaryProbeTap(0u,0.0,false);}
+// Scalar component loads only: no aggregate WorldIncidentField load or SH
+// arithmetic until the actual four selected taps reach the opaque consumer.
+fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
+ if index==0u||index>0x3ffffu||index-1u>=arrayLength(&current_incident_field){return pp_reconstruct_empty();}
+ let i=index-1u;
+ let key=current_incident_field[i].coeff[7].w;
+ if !(key>=1.0&&key<=16777216.0)||u32(key)!=slot{return pp_reconstruct_empty();}
+ let oct=current_incident_field[i].coeff[6].w;
+ if !(oct>=0.0&&oct<=65535.0){return pp_reconstruct_empty();}
+ let pn=deferred_unpack_oct8(u32(oct));
+ let normal=dot(ng,pn);
+ if normal<0.97{return pp_reconstruct_empty();}
+ let radius=current_incident_field[i].coeff[5].w;
+ if !(radius>0.0&&radius<3.402823466e38){return pp_reconstruct_empty();}
+ let point=vec3f(current_incident_field[i].coeff[2].w,
+  current_incident_field[i].coeff[3].w,current_incident_field[i].coeff[4].w);
+ if !all(abs(point)<vec3f(3.402823466e38)){return pp_reconstruct_empty();}
+ let delta=point-worldPos;
+ let span=length(delta);
+ // Receiver's half-tile diagonal in actual world-space pixel footprint,
+ // limited to the observed probe radius: a tiny sliver cannot suddenly
+ // gain a full adjacent tile's spatial support. A broad planar receiver
+ // can, however, interpolate across a tile boundary and tile centre.
+ let interpolationFootprint=min(radius,5.65685424949*footprint);
+ let coverage=radius+interpolationFootprint+0.5*footprint;
+ if !(span<coverage){return pp_reconstruct_empty();}
+ let height=max(abs(dot(delta,ng)),abs(dot(delta,pn)));
+ let numerical=max(1e-5,2e-6*max(length(worldPos),length(point)));
+ let angular=sqrt(max(0.0,1.0-normal*normal));
+ // The two observed tangent planes must agree. Tighten the existing
+ // primary placement rule with subpixel physical depth support (curved
+ // surfaces may account for their observed normal change).
+ let planeWidth=numerical+min(0.015*span,0.5*footprint)+0.5*angular*span;
+ if !(height<=planeWidth){return pp_reconstruct_empty();}
+ let plane=max(0.0,1.0-height/planeWidth);
+ let n=max(0.0,(normal-0.97)/0.03);
+ // Do not multiply by a narrow, tile-sized radial window: that would
+ // reconstruct the old block boundaries. Taper only the extra measured
+ // interpolation footprint, smoothly reaching zero at its true edge.
+ let extra=max(0.0,span-radius)/max(1e-6,coverage-radius);
+ let radial=max(0.0,1.0-extra*extra);
+ let support=plane*plane*n*n*radial*radial;
+ if !(support>0.0){return pp_reconstruct_empty();}
+ let count=current_incident_field[i].coeff[0].w;
+ return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
+}
+fn pp_reconstruct_tile(tile:vec2u,pixel:vec2u,grid:vec2u,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
+ let base=tile.y*grid.x+tile.x+1u;
+ let first=pp_reconstruct_tap(base,worldPos,ng,footprint,slot);
+ // Ordinary coherent surfaces take this base fast path; only actual
+ // mixed/unsupported tiles need a texture lookup and adaptive checks.
+ if first.available{return first;}
+ let entries=textureLoad(current_incident_representative,vec2i(tile),0);
+ let rel=clamp(vec2i(pixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
+ let sub=u32(rel.x/4+2*(rel.y/4));
+ let preferred=pp_reconstruct_tap(entries[sub],worldPos,ng,footprint,slot);
+ if preferred.available{return preferred;}
+ var best=first;
+ if preferred.support>best.support{best=preferred;}
+ // The nearest screen subcell may have a different real depth layer.
+ // Alternate actual adaptive entries are legal only after geometry tests.
+ for(var j=0u;j<4u;j++){
+  if j==sub{continue;}
+  let tap=pp_reconstruct_tap(entries[j],worldPos,ng,footprint,slot);
+  if (tap.available&&!best.available)||(tap.available==best.available&&tap.support>best.support){best=tap;}
+ }
+ return best;
+}
+// Current receiver attributes come from actual Native visible surface data.
+// The footprint is the world-space maximum of current horizontal/vertical
+// one-pixel depth-plane chords; no screen-resolution lowering occurs.
+fn primary_probe_reconstruct(pixel:vec2u,dims:vec2u,worldPos:vec3f,geometricNg:vec3f,pixelFootprint:f32,rawSlotPlusOne:u32)->vec4u{
+ if any(dims==vec2u(0u))||any(pixel>=dims)||rawSlotPlusOne==0u||
+  !all(abs(worldPos)<vec3f(3.402823466e38))||
+  !(pixelFootprint>0.0&&pixelFootprint<3.402823466e38)||
+  !(abs(dot(geometricNg,geometricNg)-1.0)<0.002){return vec4u(0u);}
+ let grid=(dims+7u)/8u;
+ if any(textureDimensions(current_incident_representative)!=grid){return vec4u(0u);}
+ // Pixel centres mapped to the actual 8x8 tile-centre lattice.
+ // Clamping lattice coordinates before floor makes image edges a
+ // single genuine tap rather than duplicated samples.
+ let x=clamp((vec2f(pixel)+0.5)/8.0-0.5,vec2f(0.0),vec2f(grid-1u));
+ let lo=vec2u(floor(x));let hi=min(lo+1u,grid-1u);
+ let f=fract(x);
+ let tiles=array<vec2u,4>(lo,vec2u(hi.x,lo.y),vec2u(lo.x,hi.y),hi);
+ let bilinear=vec4f((1.0-f.x)*(1.0-f.y),f.x*(1.0-f.y),(1.0-f.x)*f.y,f.x*f.y);
+ var indices=vec4u(0u);
+ var weights=vec4f(0.0);
+ var total=0.0;
+ var largest=0u;
+ for(var j=0u;j<4u;j++){
+  if !(bilinear[j]>0.0){continue;}
+  let tap=pp_reconstruct_tile(tiles[j],pixel,grid,worldPos,geometricNg,pixelFootprint,rawSlotPlusOne);
+  let w=tap.support*bilinear[j];
+  if !(w>0.0){continue;}
+  indices[j]=tap.index;weights[j]=w;total+=w;
+  if w>weights[largest]{largest=j;}
+ }
+ if !(total>0.0){return vec4u(0u);}
+ // Exact total integer weight; missing ANGULAR samples are not removed
+ // from this denominator and do not get relabelled complete.
+ var quantized=vec4u(floor(weights/total*16383.0));
+ let used=quantized.x+quantized.y+quantized.z+quantized.w;
+ quantized[largest]+=16383u-min(16383u,used);
+ return indices|(quantized<<vec4u(18u));
+}
+`;

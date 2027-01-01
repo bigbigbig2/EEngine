@@ -7,9 +7,9 @@ import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
-import { SHARED_WORLD_SUN_VISIBILITY_WGSL } from "../lighting/sun_shadow_v2.js";
+import { SHARED_WORLD_SUN_VISIBILITY_WGSL } from "../lighting/world_sun_visibility.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
-import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL,INCIDENT_SOURCE_MATERIAL_WGSL } from "./incident_endpoint.js";
+import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL,INCIDENT_SOURCE_MATERIAL_WGSL } from "./incident_source_math.js";
 import { WORLD_SURFACE_RECORD_WGSL,worldSurfaceLookupWgsl } from "./world_surface_atlas.js";
 import { WORLD_DISTANCE_HIT_WGSL,WORLD_DISTANCE_SHADOW_BIT } from "./world_distance_field.js";
 
@@ -97,7 +97,7 @@ ${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_SURFACE_RECORD_WGSL}${W
  atomicStore(&work[8u+slot],i);atomicStore(&work[8u+2u*u32(p.radius.w)+slot],0u);
  let seq=u32(min(old.coeff[5].w,16777214.0));let seed=sf_hash(i^sf_hash(r.identity.x)^r.identity.y);
  let u=fract(sf_rand(seed)+f32(seq)*0.7548776662466927);let v=fract(sf_rand(seed^0x9e3779b9u)+f32(seq)*0.5698402909980532);
- let z=u;let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;let n=r.geometric.xyz;
+ let z=select(2.0*u,sqrt(max(0.0,2.0*u-1.0)),u>=0.5);let radius=sqrt(max(0.0,1.0-z*z));let phi=6.28318530718*v;let n=r.geometric.xyz;
  let x=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(n.z)>0.9),n));let y=cross(n,x);
  let d=normalize(x*(radius*cos(phi))+y*(radius*sin(phi))+n*z);
  rays[slot]=sf_source_ray(r,d,1e20,false);
@@ -272,6 +272,15 @@ fn source_outgoing(index:u32,d:vec3f)->vec4f{
   let l=sample_native_environment_atlas_mip(sky,skySampler,direction,0u);if sf_finite(l)&&all(l>=vec3f(0.0)){sf_store(lane,vec4f(l,select(1.0,2.0,(r.rules.y&0x10000000u)!=0u)));}return;
  }
  if h.identity.x!=1u{return;}
+ // A finite optical lobe may only use approximate SDF/card geometry when
+ // the real world interval fits its measured outgoing angular footprint.
+ // Narrow/near high-frequency support stays an actual precise tail.
+ if (r.rules.y&0x800u)!=0u{
+  let q=(r.rules.y>>12u)&0xfffu;
+  let cone=f32(q)*(3.14159265359/4095.0);
+  let support=max(bitcast<f32>(r.rules.z),h.pointT.w*tan(min(0.25*cone,1.0)));
+  if q==0u||!(support>0.0)||h.normalScale.w>support{return;}
+ }
  let src=worldSurfaceLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,direction);
  if src.status==1u&&dot(world_surfaces[src.index].geometric.xyz,h.normalScale.xyz)>0.5{work[8u+u32(p.radius.w)+lane]=src.index+1u;var v=source_outgoing(src.index,direction);if v.w==1.0&&(r.rules.y&0x10000000u)!=0u{v.w=2.0;}sf_store(lane,v);}
 }
@@ -299,7 +308,13 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  // An unresolved sample contributes no *known* term and retains explicit
  // missing support; dividing only by successful directions would brighten
  // scenes when blocked or difficult directions are preferentially unknown.
- let c=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722)),valid);
+ // Mixture of uniform hemisphere and cosine-power hemisphere has positive
+ // support everywhere and a known actual solid-angle PDF. This reduces
+ // diffuse/high-energy variance without conditioning on accepted rays.
+ let e=unpack2x16snorm(rays[lane].rules.x);var ng=vec3f(e,1.0-abs(e.x)-abs(e.y));
+ if ng.z<0.0{ng=vec3f((vec2f(1.0)-abs(ng.yx))*select(vec2f(-1.0),vec2f(1.0),ng.xy>=vec2f(0.0)),ng.z);}
+ ng=normalize(ng);let inverseDensity=1.0/(0.5+clamp(dot(ng,rays[lane].directionFar.xyz),0.0,1.0));
+ let c=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722))*inverseDensity,valid);
  let shortMean=mix(old.coeff[2].w,c,select(0.2,1.0,attempts==1.0));let longMean=old.coeff[3].w;
  let variance=mix(old.coeff[4].w,(c-shortMean)*(c-shortMean),select(0.2,1.0,attempts==1.0));
  let different=max(0.0,abs(shortMean-longMean)-sqrt(max(variance,0.0)));
@@ -307,7 +322,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  let alpha=clamp(max(1.0/min(attempts,32.0),adaptive*0.5),0.0,1.0);
  let basis=world_sh(rays[lane].directionFar.xyz);
  for(var j=0u;j<9u;j++){
-  let known=select(vec3f(0.0),sampleValue.rgb*(6.28318530718*basis[j]),valid);
+  let known=select(vec3f(0.0),sampleValue.rgb*(6.28318530718*basis[j]*inverseDensity),valid);
   old.coeff[j]=vec4f(mix(old.coeff[j].rgb,known,alpha),old.coeff[j].w);
  }
  old.coeff[0].w=min(old.coeff[0].w+select(0.0,1.0,valid),16777214.0);
@@ -315,5 +330,17 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]=old;
+}
+`;
+
+/** Finite directional consumers publish actual source use without modifying
+ * the ordinary angular estimator. No second source field. */
+export const WORLD_SOURCE_USE_ONLY_WGSL=/* wgsl */`
+@group(0) @binding(0) var<storage,read> work:array<u32>;
+@group(0) @binding(4) var<storage,read_write> lastUse:array<atomic<u32>>;
+@group(0) @binding(5) var<uniform> usageParams:vec4u;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=work[0]{return;}let cap=(arrayLength(&work)-8u)/7u;
+ let used=work[8u+cap+i];if used>0u&&used-1u<arrayLength(&lastUse){atomicMax(&lastUse[used-1u],usageParams.x);}
 }
 `;

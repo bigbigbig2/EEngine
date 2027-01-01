@@ -80,6 +80,7 @@ import {
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
 import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/world_source_lighting.js";
+import { PRIMARY_PROBE_RECONSTRUCT_WGSL } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
 import { cloudBindingsWgsl } from "./clouds.js";
@@ -146,7 +147,9 @@ export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
 export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
+export const OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING=24;
 export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
+export const OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING=26;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
 export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -3778,6 +3781,9 @@ ${
 ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<WorldIncidentField>;
+@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
+${PRIMARY_PROBE_RECONSTRUCT_WGSL}
+${profile.finiteSpecular?`@group(0) @binding(${OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING}) var finite_specular_radiance:texture_2d<f32>;`:""}
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage,read> exact_optical_radiance:array<vec4f>;`:""}
 `:""}
@@ -4398,8 +4404,8 @@ fn main(
       ? `${hasDebugView ? "var vsm_debug_active = false;\n  var vsm_debug_rgb = vec3f(0.0);" : ""}`
       : ""
   }
+  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
   {
-    let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
     view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
     direction = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
     ${
@@ -4789,10 +4795,22 @@ fn main(
     // the low-frequency incident hemisphere. Known partial illumination is
     // retained while outstanding/unsupported physical components remain
     // explicitly incomplete (reactive and actual completion channel).
-    let gather=textureLoad(current_incident_representative,vec2i(pixel),0);
+    // The final Native receiver already knows its actual position, geometric
+    // normal and visibility slot. Reconstruct the low-frequency directional
+    // field from four nearby *real* tile supports here, not a redundant
+    // full-resolution map pass or block-constant lighting.
+    let rv=(vec2f(pixel)+0.5)/vec2f(dims);let inv=settings.inverse_view_projection;
+    let hw=(inv*vec4f(rv.x*2.0-1.0,1.0-rv.y*2.0,reverse_z,1.0)).w;
+    let mx=inv[0]*(2.0/f32(dims.x));let my=-inv[1]*(2.0/f32(dims.y));
+    let dx=(mx.xyz-position*mx.w)/(hw+mx.w);let dy=(my.xyz-position*my.w)/(hw+my.w);
+    let currentNg=deferred_unpack_oct8((flags>>8u)&0xffffu);
+    let rawSlot=textureLoad(current_incident_visibility,vec2i(pixel),0).x;
+    let gather=primary_probe_reconstruct(pixel,dims,position,currentNg,max(length(dx),length(dy)),rawSlot+1u);
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
+    ${profile.finiteSpecular?`let finiteSpecular=textureLoad(finite_specular_radiance,vec2i(pixel),0);
+    let finiteRepresented=wants_continuous_specular&&finiteSpecular.w>0.0&&finiteSpecular.w<=2.0&&deferred_finite_vec3(finiteSpecular.rgb)&&all(finiteSpecular.rgb>=vec3f(0.0));`:"let finiteRepresented=false;"}
     if wants_diffuse||wants_continuous_specular {
       incident_complete=false;
       var irradiance=vec3f(0.0);var glossyIncident=vec3f(0.0);
@@ -4835,20 +4853,26 @@ fn main(
             if independent_kind==1u{
               let nvg=max(dot(independent_glossy_n,direction),0.0);
               incident_specular=glossyIncident*mat_f0*authored_independent_directional_energy(independent_kind,mat_roughness,nvg);
-              if !broad_supported{incident_complete=false;}
+              if !broad_supported&&!finiteRepresented{incident_complete=false;}
             }else{incident_complete=false;}
           }else`:""}{
             if n_dot_v>0.0{
               var dfg_inc=unpack2x16float(cached_dfg_u);
               if !has_cached_dfg {dfg_inc=sample_environment_dfg(environment_dfg,environment_sampler,n_dot_v,mat_roughness);cached_dfg_u=pack2x16float(dfg_inc);has_cached_dfg=true;}
               incident_specular=glossyIncident*environment_dfg_multi_scatter_f90(dfg_inc,mat_f0,base_f90);
-              if !broad_supported{incident_complete=false;}
+              if !broad_supported&&!finiteRepresented{incident_complete=false;}
             }
           }
           if !deferred_finite_vec3(incident_specular)||any(incident_specular<vec3f(0.0)){incident_specular=vec3f(0.0);incident_complete=false;}
         }
       }
     }
+    ${profile.finiteSpecular?`if finiteRepresented {
+      // This actual sampled finite BRDF response replaces (never adds to)
+      // the low-bandwidth SH proxy for the same base reflection lobe.
+      incident_specular=finiteSpecular.rgb;
+      if finiteSpecular.w!=1.0{incident_complete=false;}
+    }else if wants_continuous_specular{incident_complete=false;}`:""}
     ${independentSource?`    if independent_delta&&wants_specular{
             ${profile.exactOptical?`let lane=textureLoad(exact_optical_map,vec2i(pixel),0).x;
             if lane>=0xfffffffeu||lane>=arrayLength(&exact_optical_radiance){incident_complete=false;incident_reactivity=1.0;}

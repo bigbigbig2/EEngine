@@ -28,6 +28,8 @@ import {
   OPAQUE_DEFERRED_INCIDENT_BINDING,
   OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,
+  OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,
+  OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING,
   OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
@@ -222,6 +224,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(hasThinFilm),
     Number(profile.hasIndependentSourceClosures === true),
     Number(profile.incidentTransport===true),
+    Number(profile.finiteSpecular===true),
     Number(profile.exactOptical===true),
     Number(profile.primaryVisibility===true),
     Number(inlineAerial),
@@ -1659,8 +1662,9 @@ export class OpaqueDeferredLightingPass {
         ? [texture(OPAQUE_DEFERRED_VBAO_HALF_BINDING, "uint")]
         : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
-      ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),
+      ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),texture(OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,"uint"),
         read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)]:[]),
+      ...(profile.incidentTransport&&profile.finiteSpecular?[texture(OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING,"unfilterable-float")]:[]),
       ...(profile.incidentTransport&&profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint"),
         read(OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
@@ -2585,6 +2589,7 @@ export class OpaqueDeferredLightingPass {
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
       (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
       (frame.incidentSamples!==undefined)===(frame.profile.incidentTransport===true) &&
+      (frame.incidentSamples?.finiteRadiance!==undefined)===(frame.profile.finiteSpecular===true) &&
       (frame.incidentSamples?.opticalMap!==undefined)===(frame.profile.exactOptical===true) &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
@@ -2603,6 +2608,7 @@ export class OpaqueDeferredLightingPass {
             ...frame.profile,
             sunShadows: effectiveSunShadows,
             incidentTransport:frame.incidentSamples!==undefined,
+            finiteSpecular:frame.incidentSamples?.finiteRadiance!==undefined,
             exactOptical:frame.incidentSamples?.opticalMap!==undefined,
             primaryVisibility:primary!==undefined,
             clouds,
@@ -2654,6 +2660,8 @@ export class OpaqueDeferredLightingPass {
       ...(frame.incidentSamples?[
         {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
         {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field}},
+        {binding:OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,resource:createNativeTextureView(frame.incidentSamples.visibility)},
+        ...(frame.incidentSamples.finiteRadiance?[{binding:OPAQUE_DEFERRED_FINITE_SPECULAR_BINDING,resource:createNativeTextureView(frame.incidentSamples.finiteRadiance)}]:[]),
         ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)},
           {binding:OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received!}}]:[])
       ]:[]),

@@ -3,7 +3,7 @@ import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js"
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
 import { DEFERRED_LOCAL_UNPACK_WGSL,OPAQUE_DEFERRED_EXT_MASK,OPAQUE_DEFERRED_FLAG_EMISSIVE,OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW } from "../deferred_surface_read.js";
-import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL } from "./incident_endpoint.js";
+import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_CHOOSE_WGSL } from "./incident_source_math.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
 import { WORLD_DISTANCE_HIT_WGSL } from "./world_distance_field.js";
@@ -167,7 +167,7 @@ struct ScreenProbe{positionRadius:vec4f,geometric:vec4f,identity:vec4u,worldGath
 @group(0) @binding(14) var dfg:texture_2d<f32>;
 @group(0) @binding(15) var dfgSampler:sampler;
 fn ss_compatible(s:ScreenNative,r:ScreenProbe)->f32{
- if r.identity.w!=1u||r.identity.x!=s.ordinal||r.identity.y!=s.descriptor||dot(r.geometric.xyz,s.g.geometric_normal)<0.98{return -1.0;}
+ if r.identity.w==0u||r.identity.x!=s.ordinal||r.identity.y!=s.descriptor||dot(r.geometric.xyz,s.g.geometric_normal)<0.98{return -1.0;}
  let delta=r.positionRadius.xyz-s.g.position;if !ss_finite(delta){return -1.0;}
  let scale=max(1e-5,max(s.footprint,r.geometric.w));
  if abs(dot(delta,s.g.geometric_normal))>scale*0.5{return -1.0;}
@@ -213,5 +213,3 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let rgb=old.rgb+diff+glossy;if ss_rgb(rgb){ss_store(lane,vec4f(rgb,2.0));}
 }
 `;
-
-

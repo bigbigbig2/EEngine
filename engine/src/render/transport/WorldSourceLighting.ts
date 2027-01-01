@@ -16,7 +16,7 @@ import {
   WORLD_INCIDENT_FIELD_BYTES, WORLD_SOURCE_DIRECT_BYTES, WORLD_SOURCE_SETTINGS_BYTES,
   WORLD_SOURCE_SELECT_WGSL, WORLD_SOURCE_DISPATCH_WGSL, worldSourceDirectWgsl,
   WORLD_SOURCE_SHADOW_RESOLVE_WGSL, WORLD_SOURCE_SCREEN_BOUND_WGSL,
-  WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL
+  WORLD_SOURCE_BOUNCE_WGSL, WORLD_SOURCE_FIELD_PUBLISH_WGSL,WORLD_SOURCE_USE_ONLY_WGSL
 } from "../../shaders/transport/world_source_lighting.js";
 
 export interface WorldSourceShadowUnknownWork{readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly direct:GPUBuffer;readonly args:GPUBuffer;readonly count:number;}
@@ -25,11 +25,13 @@ export interface WorldSourceUnknownWork{
    * far/rules; an independent exact residual must restore the original
    * distant domain and exact GiSceneRay ABI before testing an unresolved lane. */
   readonly rays:GPUBuffer;
+  readonly hits:GPUBuffer;
   /** Header work[0]=actual selected; source indices at word 8. */
   readonly work:GPUBuffer;
   /** Four u32 bitcast-float words per lane inside work; w!=1 is unresolved. */
   readonly updatesWordOffset:number;
   readonly usageEpoch:number;
+  readonly finite:boolean;
   /** Offset zero: groups64,1,1, actual selected count. */
   readonly args:GPUBuffer;
   readonly count:number;
@@ -87,7 +89,7 @@ function program(device:GPUDevice,name:string,source:string):Pipeline{
   void promise.then(value=>{entry.value=value;},error=>{entry.error=error;});
   return entry;
 }
-type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline};
+type Programs={select:Pipeline;dispatch:Pipeline;direct:Pipeline;shadow:Pipeline;screen:Pipeline;bounce:Pipeline;screenSource:Pipeline;screenSourceMask:Pipeline;screenPrior:Pipeline;publish:Pipeline;useOnly:Pipeline};
 function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
   const screenSource=program(device,"current raster physical source/"+Number(physical),worldScreenSourceWgsl(physical,false));
   return {
@@ -100,7 +102,8 @@ function programs(device:GPUDevice,physical:boolean,csm:boolean):Programs{
     screenSource,
     screenSourceMask:physical?program(device,"current raster physical source/verified mask",worldScreenSourceWgsl(true,true)):screenSource,
     screenPrior:program(device,"current raster prior compatible angular source",WORLD_SCREEN_SOURCE_PRIOR_WGSL),
-    publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL)
+    publish:program(device,"world incident field publication",WORLD_SOURCE_FIELD_PUBLISH_WGSL),
+    useOnly:program(device,"actual finite directional source demand",WORLD_SOURCE_USE_ONLY_WGSL)
   };
 }
 function align(n:number){return Math.max(16,Math.ceil(n/4)*4);}
@@ -364,7 +367,7 @@ export class WorldSourceLighting{
   /** One common real angular solver for world-source updates and necessary
    * uncovered primary probe demands. Same current HiZ, world geometry,
    * physical source radiance and precise residual, no duplicate world field. */
-  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field:GPUBuffer;params:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void,usageEpoch=this.usageEpoch):void{
+  resolveAngularConnections(input:WorldSourceLightingInput,work:Readonly<{rays:GPUBuffer;hits:GPUBuffer;work:GPUBuffer;args:GPUBuffer;count:number;field?:GPUBuffer;params:GPUBuffer}>,resolveUnknown?: (work:WorldSourceUnknownWork)=>void,usageEpoch=this.usageEpoch):void{
     const {command,snapshot}=input,p=this.currentPrograms,a=this.require(),sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
     if(!p||!sky||snapshot.command!==command||!this.readyState)throw new Error("Current shared angular transport unavailable");
     const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
@@ -399,9 +402,10 @@ export class WorldSourceLighting{
           [b(0,work.params),b(1,work.work),b(2,work.rays),b(3,history.probes),b(4,history.subcells),b(5,history.field),b(6,input.closurePool),b(7,priorParams),t(8,input.depth),t(9,input.rt0),t(10,input.rt1),t(11,input.rt2),t(12,input.visibility),b(13,a.slotToOrdinal),t(14,sky.views.dfg),t(15,sky.sampler)],417);
       }
     }
-    resolveUnknown?.({rays:work.rays,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count,usageEpoch});
+    resolveUnknown?.({rays:work.rays,hits:work.hits,work:work.work,args:work.args,count:work.count,updatesWordOffset:8+3*work.count,usageEpoch,finite:work.field===undefined});
     const usageParams=command.allocateTransientBufferAndLoad(Uint32Array.of(usageEpoch,0,0,0).buffer,GPUBufferUsage.UNIFORM);
-    dispatch("World source/publish actual angular field",p.publish,[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams)],408);
+    if(work.field)dispatch("World source/publish actual angular field",p.publish,[b(0,work.work),b(1,work.rays),b(3,work.field),b(4,a.lastUse),b(5,usageParams)],408);
+    else dispatch("World source/publish finite actual receiver demand",p.useOnly,[b(0,work.work),b(4,a.lastUse),b(5,usageParams)],408);
   }
   observe(command:GPUCommandContext):void{this.require().observe(command);this.atlas.observe(command);}
   destroy():void{
