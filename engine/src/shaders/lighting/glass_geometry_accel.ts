@@ -68,7 +68,7 @@ var<workgroup> grefs:array<u32,128>;
 var<workgroup> gpos0:array<vec4f,128>;
 var<workgroup> gpos1:array<vec4f,128>;
 var<workgroup> gpos2:array<vec4f,128>;
-var<workgroup> gn:u32;var<workgroup> gvalid:atomic<u32>;var<workgroup> gneed:u32;
+var<workgroup> gn:u32;var<workgroup> gvalid:atomic<u32>;var<workgroup> gneed:u32;var<workgroup> gbase:u32;
 var<workgroup> motionCount:atomic<u32>;var<workgroup> motionUnknown:atomic<u32>;
 fn glass_accel_collect(root:u32)->u32{
  var stack:array<u32,32>;var sp=1u;stack[0]=root;var result=0u;var visited=0u;
@@ -185,21 +185,24 @@ fn glass_accel_motion(lid:u32){
 fn main(@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){
  let item=wid.x+wid.y*65535u;
  if item==0u{glass_accel_motion(lid);return;}
- let i=item-1u;if i>=glass_accel[0].y{return;}
- let list=GLASS_ACCEL_HEADER+(glass_accel[0].x+3u)/4u;let ord=glass_accel[list+(i>>2u)][i&3u];
- let base=glass_accel_record_base()+i*GLASS_ACCEL_STRIDE;if base+5u>=arrayLength(&glass_accel)||ord>=shi_core_cfg.counts.x{return;}
  if lid==0u{
-   let root=shi_inst_root_node(ord);let old=glass_accel[base];
+   gneed=0u;gn=0u;gbase=0u;atomicStore(&gvalid,1u);
+   let i=item-1u;
+   if i<glass_accel[0].y{
+   let list=GLASS_ACCEL_HEADER+(glass_accel[0].x+3u)/4u;let ord=glass_accel[list+(i>>2u)][i&3u];
+   let base=glass_accel_record_base()+i*GLASS_ACCEL_STRIDE;
+   if base+5u<arrayLength(&glass_accel)&&ord<shi_core_cfg.counts.x{
+   gbase=base;let root=shi_inst_root_node(ord);let old=glass_accel[base];
    let flags=shi_inst_flags(ord);let eligible=shi_tr_valid(ord)&&(flags&${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.Transparent}u)==${GPU_INSTANCE_FLAGS.Active|GPU_INSTANCE_FLAGS.Transparent}u&&
       (flags&${GPU_INSTANCE_FLAGS.AlphaTested|GPU_INSTANCE_FLAGS.WindAnimated}u)==0u&&root<arrayLength(&shi_cwbvh8_nodes);
    gneed=u32(eligible&&(old.x!=root||old.y==0u||old.w!=ord));
    let overlap=glass_accel_overlap_list(base,ord);
    glass_accel[base]=vec4u(root,select(old.y,1u,gneed!=0u||!eligible),overlap,ord);
    if !eligible||gneed!=0u{glass_accel[base+3u]=vec4u(0u);}
-   gn=0u;atomicStore(&gvalid,1u);
    if gneed!=0u{gn=glass_accel_collect(root);}
+   }}
  }
- let need=workgroupUniformLoad(&gneed);let count=workgroupUniformLoad(&gn);
+ let need=workgroupUniformLoad(&gneed);let count=workgroupUniformLoad(&gn);let base=workgroupUniformLoad(&gbase);
  if need==0u||count==0u{return;}
  for(var k=lid;k<count;k+=64u){
    let packedRef=grefs[k];let t=shi_core_load_cluster_tri(packedRef>>7u,packedRef&127u);
