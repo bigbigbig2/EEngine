@@ -114,8 +114,10 @@ try {
       root: REPO_ROOT, sceneId: id, mode, blendPath, glbPath, infoPath, snapshotPath, calibrationPath: calPath,
       blender: bVer, samples, maxBounces, backend: values.cpu ? "CPU" : (values.backend ?? "AUTO")
     })]));
-    const canonicalScript=requests.canonical.sourceMaterialContract
-      ? resolve(import.meta.dirname,"oracles/t1-cycles/render_flagship_source_contract_refs.py") : SCRIPT;
+    const canonicalScript=requests.canonical.authoredWorldSky
+      ? resolve(import.meta.dirname,"oracles/t1-cycles/render_flagship_authored_sky_refs.py")
+      : requests.canonical.sourceMaterialContract
+        ? resolve(import.meta.dirname,"oracles/t1-cycles/render_flagship_source_contract_refs.py") : SCRIPT;
     const requestPaths = {};
     for (const prefix of ["source", "canonical"]) {
       requestPaths[prefix] = join(outDir, `${prefix}_request.json`);

@@ -43,6 +43,12 @@ export function flagshipRequest({ root, sceneId, mode, blendPath, glbPath, infoP
   if (mode === "canonical") files.push(referenceFile(calibrationPath));
   // Source A remains bound to the unchanged original producer. An authored
   // source contract changes only canonical B, with additional exact files.
+  const authoredWorldSky = mode === "canonical" && info.world?.authoredSky?.protocol === "eengine-authored-world-sky-v1";
+  if (authoredWorldSky) {
+    const residual=referenceFile(resolve(infoPath,"..",info.world.file));
+    if(residual.sha256!==info.world.fileSha256) throw new Error("Stale authored World angular radiance");
+    files.push(referenceFile(resolve(root,"tools/diagnostics/oracles/t1-cycles/render_flagship_authored_sky_refs.py")),residual,referenceFile(infoPath));
+  }
   const sourceMaterialContract = mode === "canonical" && Boolean(info.sourceMaterialContracts?.length);
   if (sourceMaterialContract) {
     files.push(referenceFile(resolve(root,"tools/diagnostics/oracles/t1-cycles/render_flagship_source_contract_refs.py")), referenceFile(infoPath));
@@ -65,6 +71,7 @@ export function flagshipRequest({ root, sceneId, mode, blendPath, glbPath, infoP
     quality: { samplesPerSeed: samples, maxBounces, denoise: false, adaptiveSampling: false, clamp: [0, 0], filterGlossy: 0, caustics: true },
     files,
     ...(sourceMaterialContract?{sourceMaterialContract:true}:{}),
+    ...(authoredWorldSky?{authoredWorldSky:true}:{}),
     ...(mode === "canonical" ? { sceneInfo: { path: resolve(infoPath).replaceAll("\\", "/"), linear: linearSceneInfo(info) } } : {})
   };
 }

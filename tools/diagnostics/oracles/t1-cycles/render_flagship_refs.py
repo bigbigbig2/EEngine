@@ -704,21 +704,6 @@ def build_canonical_scene(scene_info, glb_path, scene_info_path=""):
             sky.sun_intensity = float(wspec["sunIntensity"])
         nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
         bg.inputs["Strength"].default_value = float(wspec.get("bgStrength", 1.0))
-    elif wspec.get("authoredSky"):
-        source = wspec["authoredSky"]
-        if source.get("protocol") != "eengine-authored-world-sky-v1":
-            raise ValueError("Unknown authored World source representation")
-        sky = nt.nodes.new("ShaderNodeTexSky")
-        params = source["parameters"]
-        sky.sky_type = params["sky_type"]
-        for key, value in params.items():
-            if key == "sky_type":
-                continue
-            if not hasattr(sky,key):
-                raise ValueError("Canonical authored sky parameter unsupported: "+key)
-            setattr(sky,key,value)
-        nt.links.new(sky.outputs["Color"],bg.inputs["Color"])
-        bg.inputs["Strength"].default_value = float(source["backgroundStrength"])
     elif wspec["kind"] == "environment-map":
         env_file = wspec.get("file") or ""
         env_path = os.path.join(os.path.dirname(os.path.abspath(scene_info_path)), env_file) if scene_info_path else env_file
