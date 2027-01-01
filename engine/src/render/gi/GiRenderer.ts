@@ -1,4 +1,3 @@
-import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 import type { GiBroadUncertainRiskResources } from "./GiBroadUncertainRisk.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -555,7 +554,6 @@ export class GiRenderer {
           ? Math.max(generation.source.currentContentRevision, observed.revision)
           : generation.source.currentContentRevision;
         const activeMaterials = wq.fullMaterials;
-        const dfg = input.physical?.ibl?.views.dfg ?? input.lights.authoredIbl?.views.dfg;
         const events = this.changeSources.observe({
           sunDirection: input.sunDirection,
           sunIrradiance: input.sunIrradiance,
@@ -572,7 +570,7 @@ export class GiRenderer {
 
         const refCam = view?.camera ?? [0, 0, 0];
         const lightSync = this.lightGrid.sync(input.lights, refCam, activeMaterials?.materials.lease.sources);
-        const forceRevoxelize = events.clear || events.window || g3aStep.requiresFullClear;
+        const forceRevoxelize = events.clear || g3aStep.requiresFullClear;
         // The shared classifier already publishes the actual old/new swept bounds.
         // Refresh affected cascades in the same frame, never defer motion to a
         // camera-near 16-frame heartbeat or keep stale coarser geometry.
@@ -597,15 +595,13 @@ export class GiRenderer {
           lightSync.changed ||
           (events.geometry && !events.geometryLocal);
 
-        const fieldEncoded = activeMaterials !== null && dfg !== undefined && this.worldField.step(command, {
+        const fieldEncoded = this.worldField.step(command, {
           query,
-          sparseBatch:wq.owner.acquireSparseWorldBatch(),
           referenceCamera: refCam,
           referenceForward: view?.forward,
           sunDirection: input.sunDirection,
-          sunIrradiance:input.sunIrradiance,
-          solarRadius: input.physical?0.004675:(authoredSolarDisc(input.lights.source.environment)?.angularDiameter??0)*0.5,
-          physical:input.physical,
+          sunIrradiance: input.sunIrradiance,
+          physical: input.physical,
           authoredEnvironment: input.authoredEnvironment,
           lightGrid: this.lightGrid.resources,
           lightCount: this.lightGrid.lightCount,
@@ -615,8 +611,18 @@ export class GiRenderer {
           forceBootstrap,
           hasSceneChange,
           sunCsm: resources.sunCsm,
-          materials:activeMaterials,
-          dfg,
+          gbuf:
+            resources.gbufRt0 !== undefined && resources.gbufRt2 !== undefined
+              ? {
+                  camera: resources.camera,
+                  depth: resources.depth,
+                  rt0: resources.gbufRt0,
+                  rt2: resources.gbufRt2,
+                  width: input.width,
+                  height: input.height,
+                  frameIndex: resources.gbufFrameIndex ?? 0,
+                }
+              : undefined,
         });
         if (!fieldEncoded) {
           // A compiled PSO is not a produced world field. Keep the failure visible and
@@ -631,7 +637,7 @@ export class GiRenderer {
       this.oracleProbeOverride === null &&
       this.screenProbes !== null &&
       this.worldField !== null &&
-      resources.nearest !== undefined && wq.inlineQuery !== null
+      resources.nearest !== undefined
     ) {
       const camMat = input.view.camera.camera.worldMatrix;
       return this.screenProbes.encode(command, {
@@ -648,8 +654,7 @@ export class GiRenderer {
         camera: resources.camera,
         gbufRt2: resources.gbufRt2,
         gbufFrameIndex: resources.gbufFrameIndex,
-        worldField:this.worldField,
-        query:wq.inlineQuery,
+        worldField: this.worldField,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
         preExposureBuffer: resources.preExposureBuffer,

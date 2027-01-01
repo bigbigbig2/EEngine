@@ -1,4 +1,3 @@
-import type { GiSceneQuery } from "./GiSceneQuery.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -52,7 +51,6 @@ export interface ScreenProbeEncodeInput {
   readonly gbufRt2?: GPUTexture;
   readonly gbufFrameIndex?: number;
   readonly worldField: WorldRadianceField;
-  readonly query:GiSceneQuery;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly preExposure?: number;
@@ -68,7 +66,6 @@ interface ScreenProbeSharedPipelines {
   readonly trace: GPUComputePipeline;
   readonly traceG0: GPUBindGroupLayout;
   readonly traceG1: GPUBindGroupLayout;
-  readonly traceG2: GPUBindGroupLayout;
   readonly atrousFused: GPUComputePipeline;
   readonly atrousFusedG0: GPUBindGroupLayout;
   readonly atrousSplit: GPUComputePipeline;
@@ -175,7 +172,6 @@ function compileSharedPipelines(
       trace,
       traceG0: trace.getBindGroupLayout(0),
       traceG1: trace.getBindGroupLayout(1),
-      traceG2: trace.getBindGroupLayout(2),
       atrousFused,
       atrousFusedG0: atrousFused.getBindGroupLayout(0),
       atrousSplit,
@@ -258,8 +254,6 @@ export class ScreenProbeGi {
   private readonly atrousStep2Buf: GPUBuffer;
 
   private shared: ScreenProbeSharedPipelines | null = null;
-  private wpoTrace:GPUComputePipeline|null=null;
-  private wpoPending=false;
   private readonly project = new Map<ScreenProbeProjectKey, ScreenProbeProjectEntry>();
   private readonly projectPending = new Set<ScreenProbeProjectKey>();
   private stopped = false;
@@ -437,23 +431,6 @@ export class ScreenProbeGi {
     if (this.stopped || this.shared === null) {
       return false;
     }
-    if(!input.query.shadowInlineReady||!input.worldField.hasPublishedField)return false;
-    if(input.query.hasWindGeometry&&!this.wpoTrace){
-      if(!this.wpoPending){
-        this.wpoPending=true;
-        const device=this.device;
-        const subgroup=device.features.has("subgroups" as GPUFeatureName);
-        void PipelineCompilationQueue.forDevice(device).run(()=>device.createComputePipelineAsync({
-          label:"ScreenProbeGi/current WPO residual",layout:"auto",compute:{
-            module:device.createShaderModule({code:screenProbeTraceActiveWgsl(subgroup,true)}),entryPoint:"screen_probe_trace_active",
-          }}),"ScreenProbeGi/current WPO residual",PipelineCompilationPriority.Normal)
-          .then(p=>{if(!this.stopped)this.wpoTrace=p;}).catch(()=>undefined).finally(()=>{this.wpoPending=false;});
-      }
-      return false;
-    }
-    const trace=input.query.hasWindGeometry?this.wpoTrace!:this.shared.trace;
-    const traceG2=input.query.encodeInlineCore8ShadowGroup(command,trace.getBindGroupLayout(2),{smoothNormals:false});
-    if(traceG2===null)return false;
     const physical = input.physical !== null;
     const hasPhysicalIbl = physical && input.physical.ibl !== null;
     const envMode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
@@ -572,7 +549,7 @@ export class ScreenProbeGi {
 
     // 2b. Indirect Active-Probe Near Hi-Z Screen Trace + 3-Cascade WRF DDA
     const traceG0 = this.bindGroups.create(this.device, {
-      layout: trace.getBindGroupLayout(0),
+      layout: this.shared.traceG0,
       entries: [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: { buffer: input.camera } },
@@ -585,17 +562,17 @@ export class ScreenProbeGi {
       ],
     });
     const traceG1 = this.bindGroups.create(this.device, {
-      layout: trace.getBindGroupLayout(1),
+      layout: this.shared.traceG1,
       entries: [
         { binding: 0, resource: { buffer: wrf.params } },
-        { binding: 1, resource: { buffer: wrf.arena } },
+        { binding: 1, resource: { buffer: wrf.occArena } },
+        { binding: 2, resource: { buffer: wrf.totalRadiance } },
       ],
     });
     const tracePass = beginNativeComputePass(command, 321, { label: "ScreenProbeGi/trace" });
-    tracePass.setPipeline(trace);
+    tracePass.setPipeline(this.shared.trace);
     tracePass.setBindGroup(0, traceG0);
     tracePass.setBindGroup(1, traceG1);
-    tracePass.setBindGroup(2,traceG2);
     tracePass.dispatchWorkgroupsIndirect(res.activeArgsBuf, 0);
     tracePass.end();
 

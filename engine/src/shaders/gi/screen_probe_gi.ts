@@ -3,10 +3,9 @@ import {
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
 } from "../deferred_surface_read.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
-import { giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import { WRF_EXACT_RESIDUAL_WGSL, WRF_FIELD_TOTAL_OFFSET, WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "./world_radiance_field.js";
+import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "./world_radiance_field.js";
 
 /**
  * Unified Screen-Space Radiance Probe GI (`ScreenProbeGi`).
@@ -440,7 +439,6 @@ fn screen_probe_reproject_compact(
       }
       let poRad = sp_unpack_rgb9e5(packed.x);
       let poMeta = unpack4x8unorm(packed.y);
-      if poMeta.z<=0.0{continue;} // unqualified transport cannot become valid history
       histRad += (poRad * expRatio) * w;
       histSky += poMeta.x * w;
       histNear += poMeta.y * w;
@@ -464,7 +462,7 @@ fn screen_probe_reproject_compact(
   }
   let anyTrace = workgroupUniformLoad(&wg_any_trace) != 0u;
 
-  let realHistConf = select(0.0,clamp(max(histW,0.5),0.0,1.0),hasHist&&!isImpulse&&!resetHist);
+  let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
   // Active probes carry per-lane histW in .w for Pass 2b; inactive probes carry final reactivity in .w.
   let outW = select(realHistRej, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
@@ -486,7 +484,7 @@ fn screen_probe_reproject_compact(
  * into LDS, and uses merged 8 B/cell `oct_buf`.
  * Storage buffers: 3 (Group 0) + 2 (Group 1) = 5 (<= 8 WebGPU Core limit).
  */
-export function screenProbeTraceActiveWgsl(useSubgroups=false,withWpo=false):string {
+export function screenProbeTraceActiveWgsl(useSubgroups = false): string {
   return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
@@ -505,11 +503,11 @@ ${WRF_COMMON_WGSL}
 
 @group(1) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
+@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
 
-${wrfDdaHelpersWgsl("wrf_occ","wrf_occ",false,"wrf_occ",WRF_FIELD_TOTAL_OFFSET)}
-${giCwbvh8RefractTraceCore8InlineWgsl(64,2,8,false,withWpo)}
-${WRF_EXACT_RESIDUAL_WGSL}
+${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
 
+var<workgroup> wg_dda_base: vec4f;
 var<workgroup> wg_view_row2: vec3f;
 var<workgroup> wg_probe_t: vec3f;
 var<workgroup> wg_probe_b: vec3f;
@@ -540,6 +538,7 @@ fn screen_probe_trace_active(
   let n0 = probe.normalValid.xyz;
 
   if (lid == 0u) {
+    wg_dda_base = wrf_safe_dda_base(p0, n0);
     wg_view_row2 = vec3f(sp_camera.view_matrix[0].z, sp_camera.view_matrix[1].z, sp_camera.view_matrix[2].z);
     let basis0 = sp_probe_basis(n0);
     wg_probe_t = basis0[0];
@@ -567,10 +566,8 @@ fn screen_probe_trace_active(
   var outRad = clamp(hRad, vec3f(0.0), vec3f(65000.0));
   var outSky = hSky;
   var outNear = hNear;
-  var qualified=hMeta.z>0.0;
 
   if (traceThisRay) {
-    qualified=true;
     let r2Idx = (sp_params.flags.x + localId.x * 7u + localId.y * 13u + pCoord.x * 3u + pCoord.y * 5u) & 31u;
     let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.88;
     let octE = ((vec2f(localId.xy) + vec2f(0.5) + jitter) * (1.0 / ${SCREEN_PROBE_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
@@ -578,9 +575,10 @@ fn screen_probe_trace_active(
     let dir = wg_probe_t * localDir.x + wg_probe_b * localDir.y + n0 * localDir.z;
 
     var radLocal = vec3f(0.0);
-    var skyVis = 0.0;
+    var skyVis = 1.0;
     var nearVis = 1.0;
     var resolved = false;
+    var tSafe = 0.0;
 
     // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.2 m) ONLY for away-from-camera rays at <= 14 m
     // (toward-camera rays strictly reject hits in gi_screen_trace; beyond 14 m WRF C0/C1 covers directly).
@@ -617,8 +615,7 @@ fn screen_probe_trace_active(
           }
           if (dot(nHit, dir) < -0.05) {
             let lookup = wrf_lookup_surface_radiance(pHit, nHit);
-            if (lookup.w > 0.0) {
-              qualified=lookup.w>0.5;
+            if (lookup.w > 0.5) {
               nearVis = clamp(evalDist / 0.45, 0.0, 1.0);
               skyVis = 0.0;
               radLocal = lookup.rgb;
@@ -626,27 +623,26 @@ fn screen_probe_trace_active(
             }
           }
         }
+      } else {
+        tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
       }
     }
 
     // Stage 2: Seamless 3-cascade hierarchical bitmask DDA starting at C0 so boundary probes whose
     // normal-offset origin steps into C0 never skip fine 0.25 m geometry (e.g. window blinds/mullions).
     if (!resolved) {
-      // Real ray origin is independent of coarse cell-centre bias.
-      let origin=p0+n0*0.001;
-      let ddaHit=wrf_trace_dda(origin,dir,0.0,110.0,0u,false,true);
+      let ddaBase = wg_dda_base;
+      let ddaOrigin = ddaBase.xyz + dir * max(0.06 * ddaBase.w, tSafe);
+      let ddaHit = wrf_trace_dda(ddaOrigin, dir, 0.0, 110.0, 0u, false, false);
       if (ddaHit.hit) {
-        qualified=wrf_surface_complete(ddaHit.face);
-        let totalDist = ddaHit.t;
+        let totalDist = ddaHit.t + tSafe;
         nearVis = clamp(totalDist / 0.45, 0.0, 1.0);
         skyVis = 0.0;
         radLocal = ddaHit.radiance;
       } else {
-        let exact=wrf_exact_world_residual(origin,dir,lid);
-        skyVis=select(0.0,1.0,exact.w==2.0);
-        radLocal=exact.rgb;
-        nearVis=select(0.0,1.0,exact.w>0.0);
-        qualified=exact.w==1.0||exact.w==2.0;
+        nearVis = 1.0;
+        skyVis = 1.0;
+        radLocal = vec3f(0.0);
       }
     }
 
@@ -680,9 +676,9 @@ ${
   }
   let probeMeanRad = wg_rad_sum[0] * (1.0 / 64.0);`
 }
-  // A real bright authored source is not a firefly; do not clip its energy.
+  outRad = min(outRad, probeMeanRad * 28.0 + vec3f(4.0));
 
-  if (traceThisRay && hasHist && qualified) {
+  if (traceThisRay && hasHist) {
     let steadyAlpha = mix(0.38, 0.22, clamp(histW, 0.0, 1.0));
     let alpha = select(steadyAlpha, 0.65, isImpulse);
     let maxHistoryRgb = select(
@@ -695,7 +691,7 @@ ${
     outNear = mix(hNear, outNear, alpha);
   }
 
-  let realHistConf = select(0.0,select(0.5,clamp(max(histW,0.5),0.0,1.0),hasHist&&!isImpulse&&!resetHist),qualified);
+  let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
   out_oct_buf[cellIdx] = sp_pack_oct_cell(outRad, outSky, outNear, realHistConf, realHistRej);
 }

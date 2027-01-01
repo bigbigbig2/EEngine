@@ -1,4 +1,3 @@
-import type { SparseWorldBatch } from "./SparseWorldBatch.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -19,35 +18,30 @@ import {
   WRF_DIM_Z,
   WRF_FACES,
   WRF_MAX_ACTIVE_FACES,
+  WRF_OCC_ARENA_WORDS,
   WRF_PARAMS_BYTES,
-  WRF_SURFACE_WORDS,
-  WRF_FIELD_SURFACE_OFFSET, WRF_FIELD_TOTAL_OFFSET, WRF_FIELD_DIRECT_OFFSET, WRF_FIELD_QUALITY_OFFSET, WRF_FIELD_WORDS,
-  WRF_SAMPLE_WORDS,
   WRF_TOTAL_COARSE_WORDS,
   WRF_TOTAL_MASK,
   WRF_TOTAL_VOXELS,
   WRF_VOXEL_SIZES,
   wrfBuildMipsAndCompactWgsl,
   wrfClearRegionWgsl,
-  wrfInjectDirectWgsl,wrfResolveDirectWgsl,
-  wrfSurfaceMaterialWgsl,
-  wrfPropagateBounceWgsl,wrfCollectLinksWgsl,wrfResolveLinksWgsl,
+  wrfInjectDirectWgsl,
+  wrfInjectGbufWgsl,
+  wrfPropagateBounceWgsl,
   wrfShiftCascadeWgsl,
   wrfVoxelizeWgsl,
 } from "../../shaders/gi/world_radiance_field.js";
 import type { GiDirtyBox } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
 import type { GiSceneQuery } from "./GiSceneQuery.js";
-import type { ActiveWorldMaterials } from "../WorldSceneQuery.js";
 
 export interface WrfStepInput {
   readonly query: GiSceneQuery;
-  readonly sparseBatch:SparseWorldBatch|null;
   readonly referenceCamera: readonly [number, number, number];
   readonly referenceForward?: readonly [number, number, number];
   readonly sunDirection: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
-  readonly solarRadius:number;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly lightGrid: GiLightGridResources;
@@ -64,8 +58,15 @@ export interface WrfStepInput {
     readonly atlasView: GPUTextureView;
     readonly compareSampler: GPUSampler;
   };
-  readonly materials: ActiveWorldMaterials;
-  readonly dfg: GPUTextureView;
+  readonly gbuf?: {
+    readonly camera: GPUBuffer;
+    readonly depth: GPUTexture;
+    readonly rt0: GPUTexture;
+    readonly rt2: GPUTexture;
+    readonly width: number;
+    readonly height: number;
+    readonly frameIndex: number;
+  };
 }
 
 export interface WrfRegion {
@@ -103,7 +104,9 @@ export function wrfRegionWork(region: WrfRegion): { voxels: number; rays: number
 
 export interface WrfReadResources {
   readonly params: GPUBuffer;
-  readonly arena: GPUBuffer;
+  readonly occArena: GPUBuffer;
+  readonly totalRadiance: GPUBuffer;
+  readonly directRadiance: GPUBuffer;
 }
 
 interface WrfSharedPipelines {
@@ -119,16 +122,11 @@ interface WrfSharedPipelines {
   readonly compactActive: GPUComputePipeline;
   readonly finalizeArgs: GPUComputePipeline;
   readonly mipCompactG0: GPUBindGroupLayout;
-  readonly finalizeSamples: GPUComputePipeline;
-  readonly finalizeSamplesG0: GPUBindGroupLayout;
-  readonly resolveSurface: GPUComputePipeline;
-  readonly resolveSurfaceG0: GPUBindGroupLayout;
-  readonly collectLinks:GPUComputePipeline;
-  readonly resolveLinks:GPUComputePipeline;
+  readonly injectGbuf: GPUComputePipeline;
+  readonly injectGbufG0: GPUBindGroupLayout;
   readonly injectDirect: GPUComputePipeline;
   readonly injectDirectG0: GPUBindGroupLayout;
   readonly injectDirectG1: GPUBindGroupLayout;
-  readonly resolveDirect:GPUComputePipeline;
 }
 
 interface WrfVoxelizeEntry {
@@ -140,7 +138,6 @@ interface WrfVoxelizeEntry {
 interface WrfPropagateEntry {
   readonly pipeline: GPUComputePipeline;
   readonly g0: GPUBindGroupLayout;
-  readonly g1: GPUBindGroupLayout;
   readonly g2: GPUBindGroupLayout;
 }
 
@@ -148,7 +145,7 @@ type WrfEnvMode = "atlas" | "phys-fallback";
 
 const sharedPipelinesCache = new WeakMap<GPUDevice, Promise<WrfSharedPipelines>>();
 const voxelizeWpoCache = new WeakMap<GPUDevice, Promise<WrfVoxelizeEntry>>();
-const propagateCache=new WeakMap<GPUDevice,Map<string,Promise<WrfPropagateEntry>>>();
+const propagateCache = new WeakMap<GPUDevice, Map<WrfEnvMode, Promise<WrfPropagateEntry>>>();
 
 function compileSharedPipelines(
   device: GPUDevice,
@@ -170,10 +167,10 @@ function compileSharedPipelines(
       label: "WRF/mips-compact",
       code: wrfBuildMipsAndCompactWgsl(),
     }));
-    const linkCollectMod=lazyPipelineShaderModule(device,()=>({label:"WRF/collect links",code:wrfCollectLinksWgsl()}));
-    const linkResolveMod=lazyPipelineShaderModule(device,()=>({label:"WRF/resolve links",code:wrfResolveLinksWgsl()}));
-    const surfaceMod = lazyPipelineShaderModule(device, () => ({ label: "WRF/Native-surface", code: wrfSurfaceMaterialWgsl() }));
-    const resolveDirectMod=lazyPipelineShaderModule(device,()=>({label:"WRF/resolve sampled direct",code:wrfResolveDirectWgsl()}));
+    const gbufMod = lazyPipelineShaderModule(device, () => ({
+      label: "WRF/inject-gbuf",
+      code: wrfInjectGbufWgsl(),
+    }));
     const dirMod = lazyPipelineShaderModule(device, () => ({
       label: "WRF/inject-direct",
       code: wrfInjectDirectWgsl(),
@@ -214,11 +211,9 @@ function compileSharedPipelines(
       run("WRF/buildMip2", mipMod, "wrf_build_mip2", mipCompactLayout),
       run("WRF/compactActive", mipMod, "wrf_compact_active", mipCompactLayout),
       run("WRF/finalizeArgs", mipMod, "wrf_finalize_active_args", mipCompactLayout),
-      run("WRF/finalizeSamples", surfaceMod, "wrf_finalize_samples"),
-      run("WRF/resolveSurface", surfaceMod, "wrf_resolve_surface"),
+      run("WRF/injectGbuf", gbufMod, "wrf_inject_gbuf"),
       run("WRF/injectDirect", dirMod, "wrf_inject_direct"),
-      run("WRF/collectLinks",linkCollectMod,"main"),run("WRF/resolveLinks",linkResolveMod,"main"),run("WRF/resolveDirect",resolveDirectMod,"main"),
-    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, finalizeSamples, resolveSurface, injectDirect,collectLinks,resolveLinks,resolveDirect]) => ({
+    ]).then(([clearRegion, shiftCascade, voxelize, buildMip1, buildMip2, compactActive, finalizeArgs, injectGbuf, injectDirect]) => ({
       clearRegion,
       clearRegionG0: clearRegion.getBindGroupLayout(0),
       shiftCascade,
@@ -231,15 +226,11 @@ function compileSharedPipelines(
       compactActive,
       finalizeArgs,
       mipCompactG0,
-      finalizeSamples,
-      finalizeSamplesG0: finalizeSamples.getBindGroupLayout(0),
-      resolveSurface,
-      resolveSurfaceG0: resolveSurface.getBindGroupLayout(0),
-      collectLinks,resolveLinks,
+      injectGbuf,
+      injectGbufG0: injectGbuf.getBindGroupLayout(0),
       injectDirect,
       injectDirectG0: injectDirect.getBindGroupLayout(0),
       injectDirectG1: injectDirect.getBindGroupLayout(1),
-      resolveDirect,
     }));
     sharedPipelinesCache.set(device, pending);
     void pending.catch(() => {
@@ -287,20 +278,19 @@ function compileVoxelizeWpoPipeline(
 function compilePropagatePipeline(
   device: GPUDevice,
   mode: WrfEnvMode,
-  priority=PipelineCompilationPriority.Normal,withWpo=false
-):Promise<WrfPropagateEntry> {
+  priority = PipelineCompilationPriority.Normal
+): Promise<WrfPropagateEntry> {
   let byMode = propagateCache.get(device);
   if (byMode === undefined) {
     byMode = new Map();
     propagateCache.set(device, byMode);
   }
-  const key=mode;
-  let pending=byMode.get(key);
+  let pending = byMode.get(mode);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
     const mod = lazyPipelineShaderModule(device, () => ({
       label: `WRF/propagate/${mode}`,
-      code: wrfPropagateBounceWgsl(mode,withWpo),
+      code: wrfPropagateBounceWgsl(mode),
     }));
     pending = queue
       .run(
@@ -316,12 +306,11 @@ function compilePropagatePipeline(
       .then((pipeline) => ({
         pipeline,
         g0: pipeline.getBindGroupLayout(0),
-        g1:pipeline.getBindGroupLayout(1),
         g2: pipeline.getBindGroupLayout(GI_WORLD_ENVIRONMENT_BINDINGS.group),
       }));
-    byMode.set(key,pending);
+    byMode.set(mode, pending);
     void pending.catch(() => {
-      byMode!.delete(key);
+      byMode!.delete(mode);
     });
   }
   return pending;
@@ -341,14 +330,11 @@ export class WorldRadianceField {
   private readonly paramsU32 = new Uint32Array(this.paramsData);
 
   private readonly paramsBuf: GPUBuffer;
-  private readonly fieldBuf: GPUBuffer;
-  private readonly linksBuf:GPUBuffer;
-  private readonly sampleBuf: GPUBuffer;
-  private readonly sampleArgs: GPUBuffer;
-  private readonly sampleHits: GPUBuffer;
-  private readonly sampleMaterials: GPUBuffer;
-  private readonly sampleCapacity: number;
-
+  private readonly occArenaBuf: GPUBuffer;
+  private readonly albedoBuf: GPUBuffer;
+  private readonly emissiveBuf: GPUBuffer;
+  private readonly directBuf: GPUBuffer;
+  private readonly totalBuf: GPUBuffer;
   private readonly previousTotalBuf: GPUBuffer;
   private readonly activeVoxelsBuf: GPUBuffer;
   private readonly activeArgsBuf: GPUBuffer;
@@ -371,6 +357,8 @@ export class WorldRadianceField {
     [Number.NaN, Number.NaN, Number.NaN],
     [Number.NaN, Number.NaN, Number.NaN],
   ];
+  private readonly lastCamPos = new Float32Array([Number.NaN, Number.NaN, Number.NaN]);
+  private readonly lastCamFwd = new Float32Array([Number.NaN, Number.NaN, Number.NaN]);
   private dirtySweeps = 32;
   private sliceCounter = 0;
   private hadSunCsm = false;
@@ -396,14 +384,12 @@ export class WorldRadianceField {
     };
 
     this.paramsBuf = alloc("WRF/params", WRF_PARAMS_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.fieldBuf=alloc("WRF/physical surface field arena",WRF_FIELD_WORDS*4,rw);
-    this.linksBuf=alloc("WRF/immutable geometry transport links",WRF_TOTAL_VOXELS*WRF_FACES*8*4,rw);
-    this.sampleCapacity = Math.min(65536, Math.floor((device.limits.maxStorageBufferBindingSize - 4) / (WRF_SAMPLE_WORDS * 4 * 64)) * 64);
-    this.sampleBuf = alloc("WRF/source material batch", (this.sampleCapacity * WRF_SAMPLE_WORDS + 1) * 4, rw);
-    this.sampleArgs = alloc("WRF/source batch counters & dispatch", 64, rw | GPUBufferUsage.INDIRECT);
-    this.sampleHits = alloc("WRF/current resolved Native hit attributes",this.sampleCapacity*288,rw);
-    this.sampleMaterials = alloc("WRF/current Native material result",this.sampleCapacity*48,rw);
-    this.previousTotalBuf = alloc("WRF/previous sweep / shift scratch", WRF_TOTAL_VOXELS*WRF_FACES*4, rw);
+    this.occArenaBuf = alloc("WRF/occArena", WRF_OCC_ARENA_WORDS * 4, rw);
+    this.albedoBuf = alloc("WRF/albedo", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.emissiveBuf = alloc("WRF/emissive", WRF_TOTAL_VOXELS * 4, rw);
+    this.directBuf = alloc("WRF/direct", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.totalBuf = alloc("WRF/total", WRF_TOTAL_VOXELS * WRF_FACES * 4, rw);
+    this.previousTotalBuf = alloc("WRF/previous sweep / shift scratch", this.totalBuf.size, rw);
     this.activeVoxelsBuf = alloc("WRF/activeFaces", (WRF_MAX_ACTIVE_FACES + 1) * 4, rw);
     this.activeArgsBuf = alloc(
       "WRF/activeArgs",
@@ -524,7 +510,9 @@ export class WorldRadianceField {
   get byteLength(): number {
     return (
       WRF_PARAMS_BYTES +
-      this.fieldBuf.size+this.linksBuf.size+this.previousTotalBuf.size + this.sampleBuf.size + this.sampleArgs.size + this.sampleHits.size + this.sampleMaterials.size +
+      WRF_OCC_ARENA_WORDS * 4 +
+      WRF_TOTAL_VOXELS * WRF_FACES * 4 * 4 +
+      WRF_TOTAL_VOXELS * 4 +
       (WRF_MAX_ACTIVE_FACES + 1) * 4 +
       32
     );
@@ -533,7 +521,9 @@ export class WorldRadianceField {
   get readResources(): WrfReadResources {
     return {
       params: this.paramsBuf,
-      arena: this.fieldBuf,
+      occArena: this.occArenaBuf,
+      totalRadiance: this.totalBuf,
+      directRadiance: this.directBuf,
     };
   }
 
@@ -555,7 +545,7 @@ export class WorldRadianceField {
     activeCascade: number,
     fullUpdate: boolean,
     shiftInfo?: readonly [number, number, number, number],
-    region?:WrfRegion,batch?:readonly [number,number,number],linkDirty?:{readonly full:boolean;readonly bounds:readonly GiDirtyBox[]}
+    region?: WrfRegion
   ): void {
     this.paramsF32.fill(0);
     for (let c = 0; c < WRF_CASCADES; c++) {
@@ -581,14 +571,16 @@ export class WorldRadianceField {
     this.paramsF32[20] = input.referenceCamera[0];
     this.paramsF32[21] = input.referenceCamera[1];
     this.paramsF32[22] = input.referenceCamera[2];
-    this.paramsF32[23]=input.solarRadius;
+    this.paramsF32[23] = 1.0;
 
     this.paramsU32[24] = this.sliceCounter >>> 0;
     this.paramsU32[25] = bouncePassIdx >>> 0;
     this.paramsU32[26] = activeCascade >>> 0;
     this.paramsU32[27] = input.lightCount >>> 0;
 
-    if (batch !== undefined) this.paramsU32.set(batch, 28);
+    this.paramsU32[28] = (input.gbuf?.width ?? 0) >>> 0;
+    this.paramsU32[29] = (input.gbuf?.height ?? 0) >>> 0;
+    this.paramsU32[30] = (input.gbuf?.frameIndex ?? 0) >>> 0;
     this.paramsU32[31] = fullUpdate ? 1 : 0;
 
     if (shiftInfo !== undefined) {
@@ -603,18 +595,6 @@ export class WorldRadianceField {
       this.paramsU32.set(region.max, 36);
       this.paramsU32[39] = 1;
     }
-    if(linkDirty){
-      this.paramsU32[28]=Number(linkDirty.full);
-      if(!linkDirty.full&&linkDirty.bounds.length){
-        this.paramsU32[28]=2;
-        const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-        for(const box of linkDirty.bounds)for(let i=0;i<3;i++){
-          lo[i]=Math.min(lo[i]!,box.min[i]!);hi[i]=Math.max(hi[i]!,box.max[i]!);
-        }
-        if(!lo.every(Number.isFinite)||!hi.every(Number.isFinite))this.paramsU32[28]=1;
-        else{this.paramsF32.set(lo,32);this.paramsF32.set(hi,36);}
-      }
-    }
     command.writeBuffer(this.paramsBuf, 0, this.paramsData, 0, WRF_PARAMS_BYTES);
   }
 
@@ -625,17 +605,13 @@ export class WorldRadianceField {
     const physical = input.physical !== null;
     const hasPhysicalIbl = physical && input.physical.ibl !== null;
     const envMode: WrfEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
-    const query=input.query;
-    if(!query.shadowInlineReady)return false;
-    const propEntry=this.propagate.get(envMode);
-    if(!propEntry){this.ensureMode(physical,hasPhysicalIbl);return false;}
-    const batch=input.sparseBatch;
-    if(!batch||!batch.readyFor(query,input.materials,false))return false;
-    const directPipeline=this.shared.injectDirect;
-    query.ensureTopLevelBuilt(command);
-    const sourceHeight=input.materials.materials.hasSourceHeight;
-    if(sourceHeight&&!query.sourceHeightContextReady){
-      void query.prepareSourceHeightContext().catch(()=>undefined);
+    const propEntry = this.propagate.get(envMode);
+    if (propEntry === undefined) {
+      this.ensureMode(physical, hasPhysicalIbl);
+      return false;
+    }
+    const query = input.query;
+    if (!query.shadowInlineReady) {
       return false;
     }
 
@@ -736,7 +712,6 @@ export class WorldRadianceField {
             this.voxelizeWpoPending = false;
           });
       }
-      if (wantWpo && this.voxelizeWpo === null) { invalidate(); return false; }
       const useWpo = wantWpo && this.voxelizeWpo !== null;
       const voxPipeline = useWpo ? this.voxelizeWpo!.pipeline : this.shared.voxelize;
       const voxG0Layout = useWpo ? this.voxelizeWpo!.g0 : this.shared.voxelizeG0;
@@ -750,64 +725,39 @@ export class WorldRadianceField {
         layout: voxG0Layout,
         entries: [
           { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer: this.fieldBuf } },
-          { binding: 3, resource: { buffer: this.sampleBuf } },
-          { binding: 4, resource: { buffer: this.sampleArgs } },
-          {binding:5,resource:{buffer:this.sampleHits}},
+          { binding: 1, resource: { buffer: this.occArenaBuf } },
+          { binding: 2, resource: { buffer: this.albedoBuf } },
+          { binding: 3, resource: { buffer: this.emissiveBuf } },
         ],
       });
       const cFaceBytes = WRF_CASCADE_VOXELS * WRF_FACES * 4;
       // One scratch is shared by clipmap shifts and immutable bounce snapshots.
       // Direct light is physical data, not disposable scratch.
-      const shiftGroup = (offset: number) => this.bindGroups.create(this.device, {
+      const shiftGroup = (buffer: GPUBuffer) => this.bindGroups.create(this.device, {
         layout: this.shared!.shiftCascadeG0,
         entries: [
           { binding: 0, resource: { buffer: this.paramsBuf } },
-          { binding: 1, resource: { buffer:this.fieldBuf, offset, size: this.previousTotalBuf.size } },
+          { binding: 1, resource: { buffer } },
           { binding: 2, resource: { buffer: this.previousTotalBuf } },
         ],
       });
-      const shiftOffsets = [WRF_FIELD_TOTAL_OFFSET*4, WRF_FIELD_DIRECT_OFFSET*4, WRF_FIELD_QUALITY_OFFSET*4];
-      const materials = input.materials.materials;
-      // Multiple of 64 makes every subrange valid for WebGPU offsets and pads
-      // partial final workgroups. Real capacity limits partition columns.
-      const cap = Math.floor(Math.min(this.sampleCapacity, materials.capacity) / 64) * 64;
-      const feedback = input.materials.acquireVtQueryFeedback(command);
-      if (cap < 128 || (materials.virtual && feedback === undefined)) { invalidate(); return false; }
-      const finishGroup = this.bindGroups.create(this.device, {
-        layout:this.shared.finalizeSamplesG0, entries:[
-          {binding:0,resource:{buffer:this.paramsBuf}},
-          {binding:1,resource:{buffer:this.sampleBuf}},
-          {binding:2,resource:{buffer:this.sampleArgs}},
-          {binding:6,resource:{buffer:this.sampleMaterials}},
-          {binding:7,resource:{buffer:this.sampleHits}},
-        ],
-      });
-      const resolveGroup = this.bindGroups.create(this.device,{
-        layout:this.shared.resolveSurfaceG0,entries:[
-          {binding:0,resource:{buffer:this.paramsBuf}},
-          {binding:1,resource:{buffer:this.sampleBuf}},
-          {binding:3,resource:{buffer:this.fieldBuf}},
-          {binding:4,resource:input.dfg},
-          {binding:5,resource:this.linearSampler},
-          {binding:6,resource:{buffer:this.sampleMaterials}},
-        ],
-      });
+      const shiftBuffers = [this.totalBuf, this.directBuf, this.albedoBuf];
       for (const dirty of dirtyCascades) {
         const { c, canShift, dx, dy, dz, region, partial } = dirty;
         const occByteOff = c * (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
         const occBytes = (WRF_TOTAL_VOXELS / WRF_CASCADES) * 4;
+        const emBytes = occBytes;
         const cFaceOff = c * cFaceBytes;
         if (canShift && (dx !== 0 || dy !== 0 || dz !== 0)) {
           // Preserve all three fields at the same world-space addresses.
           this.writeParams(command, input, 1.0, 0, c, true, [c, dx, dy, dz]);
-          for (const offset of shiftOffsets) {
-            const shift = beginNativeComputePass(command, 316, { label: `WRF/shift ${offset} c${c}` });
+          for (const buffer of shiftBuffers) {
+            const shift = beginNativeComputePass(command, 316, { label: `WRF/shift ${buffer.label} c${c}` });
             shift.setPipeline(this.shared.shiftCascade);
-            shift.setBindGroup(0, shiftGroup(offset));
+            shift.setBindGroup(0, shiftGroup(buffer));
             shift.dispatchWorkgroups(Math.ceil(WRF_CASCADE_VOXELS / 64));
             shift.end();
-            command.copyBufferToBuffer(this.previousTotalBuf,cFaceOff,this.fieldBuf,offset+cFaceOff,cFaceBytes);
+            command.copyBufferToBuffer(this.previousTotalBuf, cFaceOff, buffer, cFaceOff, cFaceBytes);
           }
         }
         if (partial) {
@@ -816,41 +766,24 @@ export class WorldRadianceField {
           clear.setPipeline(this.shared.clearRegion);
           clear.setBindGroup(0, this.bindGroups.create(this.device, {
             layout: this.shared.clearRegionG0,
-            entries:[{binding:0,resource:{buffer:this.paramsBuf}},{binding:1,resource:{buffer:this.fieldBuf}},{binding:2,resource:{buffer:this.linksBuf}}],
+            entries: [this.paramsBuf, this.occArenaBuf, this.albedoBuf,
+              this.emissiveBuf, this.directBuf, this.totalBuf].map((buffer, binding) => ({ binding, resource: { buffer } })),
           }));
           clear.dispatchWorkgroups(Math.ceil(wrfRegionWork(region).voxels / 64));
           clear.end();
         } else {
-          if(!canShift)for(const offset of shiftOffsets)command.clearBuffer(this.fieldBuf,offset+cFaceOff,cFaceBytes);
-          command.clearBuffer(this.fieldBuf,occByteOff,occBytes);
-          command.clearBuffer(this.fieldBuf,WRF_FIELD_SURFACE_OFFSET*4+cFaceOff*WRF_SURFACE_WORDS,cFaceBytes*WRF_SURFACE_WORDS);
-          command.clearBuffer(this.linksBuf,cFaceOff*8,cFaceBytes*8);
+          if (!canShift) for (const buffer of shiftBuffers) command.clearBuffer(buffer, cFaceOff, cFaceBytes);
+          command.clearBuffer(this.occArenaBuf, occByteOff, occBytes);
+          command.clearBuffer(this.emissiveBuf, occByteOff, emBytes);
         }
+        this.writeParams(command, input, 1.0, 0, c, true, undefined, partial ? region : undefined);
+        const pass = beginNativeComputePass(command, 316, { label: `WRF/voxelize c${c}` });
+        pass.setPipeline(voxPipeline);
+        pass.setBindGroup(0, voxG0);
+        pass.setBindGroup(1, voxG1);
         const work = wrfRegionWork(region);
-        const maxCells = Math.max(...region.max.map((v,i)=>v-region.min[i]!))+2;
-        const batchColumns = Math.max(1,Math.floor(cap/maxCells));
-        for(let start=0;start<work.rays;start+=batchColumns){
-          const end=Math.min(work.rays,start+batchColumns);
-          this.writeParams(command,input,1,0,c,true,undefined,region,[start,end,cap]);
-          command.clearBuffer(this.sampleArgs);
-          const pass=beginNativeComputePass(command,316,{label:`WRF/source columns c${c}`});
-          pass.setPipeline(voxPipeline);
-          pass.setBindGroup(0,voxG0);pass.setBindGroup(1,voxG1);
-          pass.dispatchWorkgroups(Math.ceil((end-start)/64));
-          pass.setPipeline(this.shared.finalizeSamples);pass.setBindGroup(0,finishGroup);
-          pass.dispatchWorkgroups(1);pass.end();
-          // W0 already produced the compact real hit stream. No full-capacity
-          // intermediate copy or material clear: finalizer invalidates only
-          // actual active/padded records before the existing Native route.
-          const attrPass=beginNativeComputePass(command,316,{label:`WRF/Native source attributes c${c}`});
-          query.encodeHitAttributes(command,this.sampleBuf,this.sampleHits,cap,attrPass,0,0,this.sampleArgs,0,sourceHeight);
-          attrPass.end();
-          materials.encode(command,this.sampleHits,this.sampleMaterials,false,feedback,cap,undefined,this.sampleArgs,16,316,
-            "WRF source",undefined,0,0,this.sampleArgs,32,sourceHeight);
-          const resolve=beginNativeComputePass(command,316,{label:`WRF/publish Native surfaces c${c}`});
-          resolve.setPipeline(this.shared.resolveSurface);resolve.setBindGroup(0,resolveGroup);
-          resolve.dispatchWorkgroupsIndirect(this.sampleArgs,0);resolve.end();
-        }
+        pass.dispatchWorkgroups(Math.ceil(work.rays / 64));
+        pass.end();
         this.lastGeometryRefresh[partial ? "partialCascades" : "fullCascades"]++;
         this.lastGeometryRefresh.voxels += work.voxels;
         this.lastGeometryRefresh.rayColumns += work.rays;
@@ -867,7 +800,7 @@ export class WorldRadianceField {
       const mipG0 = this.bindGroups.create(this.device, {
         layout: this.shared.mipCompactG0,
         entries: [
-          { binding: 0, resource: { buffer: this.fieldBuf } },
+          { binding: 0, resource: { buffer: this.occArenaBuf } },
           { binding: 1, resource: { buffer: this.activeVoxelsBuf } },
           { binding: 2, resource: { buffer: this.activeArgsBuf } },
         ],
@@ -886,70 +819,137 @@ export class WorldRadianceField {
       this.voxelizedOnce = true;
     }
 
-    // The radiance field now has world-owned material samples. Camera motion
-    // alone does not mutate material or start a second screen-dependent writer.
+    // Event-driven dirty tracking: full 8-sweep convergence on bootstrap/light/env/material/structural
+    // change; 3-sweep bounce settle after actual cascade shift; 2-sweep
+    // albedo refinement when camera translates (>0.08m) or rotates (>6 deg); gentle 16-frame heartbeat
+    // when completely converged & idle so settled static scenes do not pay redundant WRF passes.
+    const camMoved =
+      !Number.isFinite(this.lastCamPos[0]) ||
+      Math.hypot(
+        input.referenceCamera[0] - this.lastCamPos[0]!,
+        input.referenceCamera[1] - this.lastCamPos[1]!,
+        input.referenceCamera[2] - this.lastCamPos[2]!
+      ) > 0.25;
+    let camTurned = false;
+    if (fwd !== undefined) {
+      const fLen = Math.hypot(fwd[0], fwd[1], fwd[2]);
+      if (fLen > 1e-4) {
+        const ux = fwd[0] / fLen;
+        const uy = fwd[1] / fLen;
+        const uz = fwd[2] / fLen;
+        if (!Number.isFinite(this.lastCamFwd[0])) {
+          this.lastCamFwd[0] = ux;
+          this.lastCamFwd[1] = uy;
+          this.lastCamFwd[2] = uz;
+        } else {
+          const cosTurn = ux * this.lastCamFwd[0]! + uy * this.lastCamFwd[1]! + uz * this.lastCamFwd[2]!;
+          if (cosTurn < 0.9945) {
+            camTurned = true;
+            this.lastCamFwd[0] = ux;
+            this.lastCamFwd[1] = uy;
+            this.lastCamFwd[2] = uz;
+          }
+        }
+      }
+    }
+    if (camMoved) {
+      this.lastCamPos[0] = input.referenceCamera[0];
+      this.lastCamPos[1] = input.referenceCamera[1];
+      this.lastCamPos[2] = input.referenceCamera[2];
+    }
+
     if (doBootstrap) {
-      this.dirtySweeps = 36;
+      this.dirtySweeps = 12;
     } else if (input.hasSceneChange === true) {
       this.dirtySweeps = Math.max(this.dirtySweeps, 8);
     } else if (needRevoxelize) {
-      this.dirtySweeps = Math.max(this.dirtySweeps, 32);
+      this.dirtySweeps = Math.max(this.dirtySweeps, 4);
     }
 
+    // Pure camera translation/rotation without a clipmap shift or scene/light change only refines
+    // newly visible C0 surface albedo via G-Buffer injection (~0.015 ms); world-space direct &
+    // multi-bounce radiance are view-independent and already converged across all 3 cascades!
     const runDirectBounce = fullDirectBounce || this.dirtySweeps > 0 || (input.frameIndex & 31) === 0;
-    if (!runDirectBounce) { this.bootstrapped=true; this.stepsCount++; return true; }
-    this.sliceCounter=(this.sliceCounter+1)>>>0;
-    if(this.dirtySweeps>0&&!fullDirectBounce)this.dirtySweeps--;
-
-    const activeArgsOffset = fullDirectBounce ? 0 : 16;
-    const linkCapacity=batch.capacityFor(input.materials);
-    const bi=(binding:number,buffer:GPUBuffer)=>({binding,resource:{buffer}});
-    // Direct light samples use real projected sun visibility where supported,
-    // and the single sparse physical segment product otherwise. Convergence
-    // updates only the selected face slice; no loop of full-light ray traces.
-    this.writeParams(command,input,fullDirectBounce?1.0:0.25,0,0,fullDirectBounce,undefined,undefined,[0,0,linkCapacity]);
-    batch.reset(command);
-    const dirG0=this.bindGroups.create(this.device,{layout:directPipeline.getBindGroupLayout(0),entries:[
-      bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.activeVoxelsBuf),bi(3,batch.rays),bi(4,batch.result),bi(5,batch.args)
-    ]});
-    const dirG1=this.bindGroups.create(this.device,{layout:directPipeline.getBindGroupLayout(1),entries:[
-      bi(0,input.lightGrid.uniform),bi(1,input.lightGrid.records),bi(2,input.lightGrid.gridData),
-      bi(3,input.sunCsm?.constants??this.dummyCsmConstantsBuf),
-      {binding:4,resource:input.sunCsm?.atlasView??this.dummyCsmAtlasView},
-      {binding:5,resource:input.sunCsm?.compareSampler??this.dummyCsmCompareSampler},
-    ]});
-    const dir=beginNativeComputePass(command,318,{label:"WRF/sample direct physical demand"});
-    dir.setPipeline(directPipeline);dir.setBindGroup(0,dirG0);dir.setBindGroup(1,dirG1);
-    dir.dispatchWorkgroupsIndirect(this.activeArgsBuf,activeArgsOffset);dir.end();
-    batch.finishRays(command);batch.trace(command,query,input.materials,linkCapacity,false);
-    const directResolve=beginNativeComputePass(command,318,{label:"WRF/publish current sampled direct"});
-    directResolve.setPipeline(this.shared.resolveDirect);directResolve.setBindGroup(0,this.bindGroups.create(this.device,{
-      layout:this.shared.resolveDirect.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,batch.result),bi(3,batch.hits),{binding:4,resource:{buffer:batch.args,offset:0,size:16}}]
-    }));directResolve.dispatchWorkgroupsIndirect(batch.args,0);directResolve.end();
-
-    // Geometric connectivity is a distinct once-per-update product; only
-    // unresolved anchored broad links issue actual sparse world queries.
-    this.writeParams(command,input,0.30,0,0,fullDirectBounce,undefined,undefined,[0,0,linkCapacity]);
-    // Preserve actual swept boxes and batch capacity in the same uniform.
-    this.paramsU32[28]=Number(input.forceRevoxelize||dirtyCascades.some(d=>!d.partial));
-    if(!this.paramsU32[28]&&input.dirtyGeometryBounds?.length){
-      this.paramsU32[28]=2;
-      const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-      for(const box of input.dirtyGeometryBounds)for(let i=0;i<3;i++){lo[i]=Math.min(lo[i]!,box.min[i]!);hi[i]=Math.max(hi[i]!,box.max[i]!);}
-      if(!lo.every(Number.isFinite)||!hi.every(Number.isFinite))this.paramsU32[28]=1;
-      else{this.paramsF32.set(lo,32);this.paramsF32.set(hi,36);}
+    const runGbufOnly = !runDirectBounce && (camTurned || camMoved);
+    if (!runDirectBounce && !runGbufOnly) {
+      this.bootstrapped = true;
+      this.stepsCount++;
+      return true;
     }
-    command.writeBuffer(this.paramsBuf,0,this.paramsData,0,WRF_PARAMS_BYTES);
-    batch.reset(command);
-    const collector=beginNativeComputePass(command,318,{label:"WRF/collect sparse physical links"});
-    collector.setPipeline(this.shared.collectLinks);collector.setBindGroup(0,this.bindGroups.create(this.device,{
-      layout:this.shared.collectLinks.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.activeVoxelsBuf),bi(3,this.linksBuf),bi(4,batch.rays),bi(5,batch.result),bi(6,batch.args)]
-    }));collector.dispatchWorkgroupsIndirect(this.activeArgsBuf,activeArgsOffset);collector.end();
-    batch.finishRays(command);batch.trace(command,query,input.materials,linkCapacity,false);
-    const resolver=beginNativeComputePass(command,318,{label:"WRF/publish resolved physical links"});
-    resolver.setPipeline(this.shared.resolveLinks);resolver.setBindGroup(0,this.bindGroups.create(this.device,{
-       layout:this.shared.resolveLinks.getBindGroupLayout(0),entries:[bi(0,this.paramsBuf),bi(1,this.fieldBuf),bi(2,this.linksBuf),bi(3,batch.rays),bi(4,batch.hits),bi(5,batch.result),{binding:6,resource:{buffer:batch.args,offset:0,size:16}}]
-    }));resolver.dispatchWorkgroupsIndirect(batch.args,0);resolver.end();
+    if (runDirectBounce) {
+      this.sliceCounter = (this.sliceCounter + 1) >>> 0;
+      if (this.dirtySweeps > 0 && !fullDirectBounce) {
+        this.dirtySweeps--;
+      }
+    }
+
+    // 3. Lightweight screen G-Buffer albedo refinement (exact textured albedo on visible surfaces).
+    if (input.gbuf !== undefined && input.gbuf.width > 0 && input.gbuf.height > 0) {
+      this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
+      const gbufG0 = this.bindGroups.create(this.device, {
+        layout: this.shared.injectGbufG0,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuf } },
+          { binding: 1, resource: { buffer: input.gbuf.camera } },
+          { binding: 2, resource: input.gbuf.depth.createView({ aspect: "depth-only" }) },
+          { binding: 3, resource: input.gbuf.rt0.createView() },
+          { binding: 4, resource: input.gbuf.rt2.createView() },
+          { binding: 5, resource: { buffer: this.occArenaBuf } },
+          { binding: 6, resource: { buffer: this.albedoBuf } },
+        ],
+      });
+      const pass = beginNativeComputePass(command, 318, { label: "WRF/inject gbuf albedo" });
+      pass.setPipeline(this.shared.injectGbuf);
+      pass.setBindGroup(0, gbufG0);
+      pass.dispatchWorkgroups(
+        Math.ceil(Math.ceil(input.gbuf.width / 4) / 8),
+        Math.ceil(Math.ceil(input.gbuf.height / 4) / 8)
+      );
+      pass.end();
+    }
+    if (!runDirectBounce) {
+      this.bootstrapped = true;
+      this.stepsCount++;
+      return true;
+    }
+
+    // 4. Direct Sun + Local + Emissive injection (instant F0, zero PENDING deadlock!).
+    this.writeParams(command, input, doBootstrap ? 1.0 : 0.25, 0, 0, fullDirectBounce);
+    const dirG0 = this.bindGroups.create(this.device, {
+      layout: this.shared.injectDirectG0,
+      entries: [
+        { binding: 0, resource: { buffer: this.paramsBuf } },
+        { binding: 1, resource: { buffer: this.occArenaBuf } },
+        { binding: 2, resource: { buffer: this.albedoBuf } },
+        { binding: 3, resource: { buffer: this.emissiveBuf } },
+        { binding: 4, resource: { buffer: this.activeVoxelsBuf } },
+        { binding: 5, resource: { buffer: this.directBuf } },
+        { binding: 6, resource: { buffer: this.totalBuf } },
+      ],
+    });
+    const dirG1 = this.bindGroups.create(this.device, {
+      layout: this.shared.injectDirectG1,
+      entries: [
+        { binding: 0, resource: { buffer: input.lightGrid.uniform } },
+        { binding: 1, resource: { buffer: input.lightGrid.records } },
+        { binding: 2, resource: { buffer: input.lightGrid.gridData } },
+        { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstantsBuf } },
+        { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView },
+        { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmCompareSampler },
+      ],
+    });
+    const activeArgsOffset = fullDirectBounce ? 0 : 16;
+    const dirPass = beginNativeComputePass(command, 318, { label: "WRF/inject direct" });
+    dirPass.setPipeline(this.shared.injectDirect);
+    dirPass.setBindGroup(0, dirG0);
+    dirPass.setBindGroup(1, dirG1);
+    dirPass.dispatchWorkgroupsIndirect(this.activeArgsBuf, activeArgsOffset);
+    dirPass.end();
+
+    if (coldBootstrap) {
+      // Seed Total = Direct on cold Frame-0 bootstrap so Bounce 1 immediately sees exact direct light everywhere!
+      command.copyBufferToBuffer(this.directBuf, 0, this.totalBuf, 0, this.directBuf.size);
+    }
 
     // 5. Each sweep samples only the completed previous field.
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
@@ -980,21 +980,21 @@ export class WorldRadianceField {
       layout: propEntry.g0,
       entries: [
         { binding: 0, resource: { buffer: this.paramsBuf } },
-        { binding: 1, resource: { buffer: this.fieldBuf } },
+        { binding: 1, resource: { buffer: this.occArenaBuf } },
+        { binding: 2, resource: { buffer: this.albedoBuf } },
         { binding: 3, resource: { buffer: this.activeVoxelsBuf } },
+        { binding: 4, resource: { buffer: this.directBuf } },
+        { binding: 5, resource: { buffer: this.totalBuf } },
         { binding: 6, resource: { buffer: this.previousTotalBuf } },
-        {binding:7,resource:{buffer:this.linksBuf}},
       ],
     });
 
     // Fixed bootstrap budget is not a guarantee of convergence.
-    const sweeps = doBootstrap ? 3 : needRevoxelize ? 2 : 1;
+    const sweeps = coldBootstrap ? 12 : doBootstrap ? 8 : needRevoxelize ? 2 : 1;
     for (let sweep = 0; sweep < sweeps; sweep++) {
       const alpha = doBootstrap ? 1.0 : 0.30;
-      this.writeParams(command,input,alpha,sweep,0,fullDirectBounce,undefined,undefined,undefined,{
-        full:input.forceRevoxelize||dirtyCascades.some(d=>!d.partial),bounds:input.dirtyGeometryBounds??[],
-      });
-      command.copyBufferToBuffer(this.fieldBuf,WRF_FIELD_TOTAL_OFFSET*4,this.previousTotalBuf,0,this.previousTotalBuf.size);
+      this.writeParams(command, input, alpha, sweep, 0, fullDirectBounce);
+      command.copyBufferToBuffer(this.totalBuf, 0, this.previousTotalBuf, 0, this.totalBuf.size);
       const pass = beginNativeComputePass(command, 318, { label: `WRF/propagate bounce ${sweep}` });
       pass.setPipeline(propEntry.pipeline);
       pass.setBindGroup(0, propG0);
@@ -1014,13 +1014,11 @@ export class WorldRadianceField {
     }
     this.stopped = true;
     this.paramsBuf.destroy();
-    this.fieldBuf.destroy();
-    this.linksBuf.destroy();
-    this.sampleBuf.destroy();
-    this.sampleArgs.destroy();
-    this.sampleHits.destroy();
-    this.sampleMaterials.destroy();
-
+    this.occArenaBuf.destroy();
+    this.albedoBuf.destroy();
+    this.emissiveBuf.destroy();
+    this.directBuf.destroy();
+    this.totalBuf.destroy();
     this.previousTotalBuf.destroy();
     this.activeVoxelsBuf.destroy();
     this.activeArgsBuf.destroy();

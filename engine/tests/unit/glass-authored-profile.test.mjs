@@ -20,14 +20,15 @@ test("sparse actual authored ray source only, exact material slot and optics han
  assert.equal(authoredMaterialProfileForOptics(other),null);
  assert.throws(()=>attachAuthoredMaterialProfile(optics,packed),/owner/);
 });
-test("Current glass frame ABI preserves the authored angular source and optical history flags",()=>{
+test("Glass authored punctual input retains true radius/cutoff and isolated nested mask within old 464B",()=>{
  const matrix=new Float32Array(16);
- const common={inverseViewProjection:matrix,viewProjection:matrix,cameraPosition:[0,0,0],preExposure:1,
- sunDirection:[0,1,0],sunActive:true,sunIrradiance:[10,11,12],width:133,height:71,skyScale:0.7,
- frameIndex:35,hasWrf:true,writeVirtualMotion:true,clearStandaloneVirtualMotion:false,solarRadius:0.004675};
- const data=packSolidGlassParams(common),f=new Float32Array(data),u=new Uint32Array(data);
- assert.equal(data.byteLength,SOLID_GLASS_PARAMS_BYTES);assert.equal(data.byteLength,272);
- assert.equal(f[51],1);assert.equal(f[55],1);assert.deepEqual([...f.slice(56,59)],[10,11,12]);
- assert.equal(u[60],133);assert.equal(u[61],71);assert.equal(u[62],(35<<16)|9);
- assert.equal(f[63],Math.fround(common.solarRadius));
+ const common={inverseViewProjection:matrix,viewProjection:matrix,cameraPosition:[0,0,0],preExposure:1,sunDirection:[0,1,0],sunActive:false,sunIrradiance:[0,0,0],hasCwbvh:true,width:1,height:1,hasFog:false,hasSharedShadow:false,skyScale:0,nestedColsMask:0xf1234567};
+ const base={position:[1,2,3],range:0,colorIntensity:[1,1,1],isSpot:false,direction:[0,1,0],cosOuter:-1,invCosRange:1,castsShadow:true,radius:0};
+ const data=packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:1},{...base,smoothM2:.005,radius:.18},{...base}]});
+ assert.equal(data.byteLength,SOLID_GLASS_PARAMS_BYTES);assert.equal(data.byteLength,464);
+ const f=new Float32Array(data),u=new Uint32Array(data);
+ assert.equal(f[51],0);assert.equal(f[62],1);assert.equal(f[63],0);
+ assert.equal(f[78],Math.fround(.005));assert.equal(f[79],Math.fround(.18));assert.equal(f[94],0);assert.equal(f[95],Math.fround(.01));
+ assert.equal(u[114],0xf1234567);
+ assert.throws(()=>packSolidGlassParams({...common,punctualLights:[{...base,smoothM2:-1}]}),/smooth/);
 });

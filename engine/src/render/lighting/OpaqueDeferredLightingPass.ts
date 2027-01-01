@@ -1973,7 +1973,7 @@ export class OpaqueDeferredLightingPass {
       this.device.createBuffer({
         label: "Opaque deferred/half-res GI sparse refl tile args",
         size: 16,
-        usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
       }),
       16,
       "Opaque deferred/half-res GI sparse refl tile args",

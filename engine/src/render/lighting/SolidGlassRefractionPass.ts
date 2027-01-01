@@ -1,5 +1,3 @@
-import type { SparseWorldBatch } from "../gi/SparseWorldBatch.js";
-import type { ActiveWorldMaterials } from "../WorldSceneQuery.js";
 /**
  * Sparse Active-Tile In-Place Physical Glass & Water GPU Owner (`Transparency/SolidGlassRefract`, Scope 386).
  *
@@ -17,15 +15,15 @@ import {
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
-import type { GiLightGridResources } from "../gi/GiLightGrid.js";
+import { GI_CWBVH8_SHADOW_OPTICS_BYTES } from "../../shaders/gi/gi_cwbvh8.js";
 import { WRF_PARAMS_BYTES } from "../../shaders/gi/world_radiance_field.js";
+import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import {
   glassCompactTilesWgsl,
   glassScatterTilesWgsl,
   packSolidGlassParams,
   SOLID_GLASS_PARAMS_BYTES,
-  unifiedGlassWaterWgsl,glassTerminalShadeWgsl,glassCompositeTerminalWgsl,
+  unifiedGlassWaterWgsl,
   type SolidGlassPunctualLightInput
 } from "../../shaders/lighting/solid_glass_refraction.js";
 import type { WrfReadResources } from "../gi/WorldRadianceField.js";
@@ -41,7 +39,6 @@ export interface SolidGlassRefractionEncodeInput {
   readonly command: GPUCommandContext;
   readonly width: number;
   readonly height: number;
-  readonly maximumVisibleTiles?:number;
   readonly inverseViewProjection: Float32Array;
   readonly viewProjection: Float32Array;
   readonly prevViewProjection?: Float32Array | null;
@@ -50,8 +47,7 @@ export interface SolidGlassRefractionEncodeInput {
   readonly sunDirection: readonly [number, number, number];
   readonly sunActive: boolean;
   readonly sunIrradiance: readonly [number, number, number];
-  readonly skyScale:number;
-  readonly solarRadius?:number;
+  readonly skyScale: number;
   readonly glassGbuf: GPUTexture;
   readonly glassDepth: GPUTexture;
   /** Post-sky + fog resolved HDR — read in shade pass, written in-place on active glass pixels in scatter pass. */
@@ -62,11 +58,13 @@ export interface SolidGlassRefractionEncodeInput {
   readonly tileColorBuffer: GPUBuffer;
   readonly tileVmBuffer: GPUBuffer;
   readonly skySpecIbl?: GPUTextureView | null;
-  readonly query: GiSceneQuery | null;
-  readonly sparseBatch?:SparseWorldBatch|null;
-  readonly activeMaterials?:ActiveWorldMaterials|null;
+  readonly shadowOpticsBuffer?: GPUBuffer | null;
   readonly wrf?: WrfReadResources | null;
-  readonly lightGrid?:GiLightGridResources|null;
+  readonly sunCsm?: {
+    readonly constants: GPUBuffer;
+    readonly atlasView: GPUTextureView;
+    readonly compareSampler: GPUSampler;
+  } | null;
   readonly transmissionTermsBuffer?: GPUBuffer | null;
   /** Target half-res virtual motion texture (either `HybridReflectionsRuntime.virtualMotion` in-place or standalone). */
   readonly opticalVirtualMotionOut?: GPUTexture | null;
@@ -76,6 +74,8 @@ export interface SolidGlassRefractionEncodeInput {
 }
 
 interface GlassShadePipelineEntry {
+  readonly g0Layout: GPUBindGroupLayout;
+  readonly g1Layout: GPUBindGroupLayout;
   readonly ready: Promise<void>;
   pipeline?: GPUComputePipeline;
 }
@@ -92,10 +92,8 @@ const COMPUTE = GPUShaderStage.COMPUTE;
 const INDIRECT_INIT = new Uint32Array([0, 1, 1, 0]);
 
 export class SolidGlassRefractionPass {
-  private readonly shadePipelines=new Map<string,GlassShadePipelineEntry>();
+  private readonly shadePipelines = new Map<boolean, GlassShadePipelineEntry>();
   private auxPipelines: GlassAuxPipelines | null = null;
-  private terminalShade:GlassShadePipelineEntry|null=null;
-  private compositeShade=new Map<boolean,GlassShadePipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache(96);
   private readonly tracked = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly paramsData = new ArrayBuffer(SOLID_GLASS_PARAMS_BYTES);
@@ -104,12 +102,17 @@ export class SolidGlassRefractionPass {
   private indirectArgsBuf: GPUBuffer | null = null;
   private linearSampler: GPUSampler | null = null;
   private pointSampler: GPUSampler | null = null;
+  private dummyOpticsBuf: GPUBuffer | null = null;
   private dummySkyTex: GPUTexture | null = null;
   private dummySkyView: GPUTextureView | null = null;
   private dummyVmotionOutTex: GPUTexture | null = null;
   private dummyVmotionOutView: GPUTextureView | null = null;
   private dummyWrfParamsBuf: GPUBuffer | null = null;
   private dummyWrfStorageBuf: GPUBuffer | null = null;
+  private dummyCsmConstBuf: GPUBuffer | null = null;
+  private dummyCsmAtlasTex: GPUTexture | null = null;
+  private dummyCsmAtlasView: GPUTextureView | null = null;
+  private dummyCsmSampler: GPUSampler | null = null;
 
   private _lastOpticalVirtualMotionPopulated = false;
   private destroyed = false;
@@ -209,6 +212,15 @@ export class SolidGlassRefractionPass {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge"
     });
+    this.dummyOpticsBuf = this.trackBuffer(
+      this.device.createBuffer({
+        label: "UnifiedGlassWater/dummyOptics",
+        size: GI_CWBVH8_SHADOW_OPTICS_BYTES,
+        usage: GPUBufferUsage.STORAGE
+      }),
+      "UnifiedGlassWater/dummyOptics",
+      GI_CWBVH8_SHADOW_OPTICS_BYTES
+    );
     this.dummySkyTex = this.trackTexture(
       this.device.createTexture({
         label: "UnifiedGlassWater/dummySky",
@@ -243,13 +255,38 @@ export class SolidGlassRefractionPass {
     this.dummyWrfStorageBuf = this.trackBuffer(
       this.device.createBuffer({
         label: "UnifiedGlassWater/dummyWrfStorage",
-        size: 64,
+        size: 16,
         usage: GPUBufferUsage.STORAGE
       }),
       "UnifiedGlassWater/dummyWrfStorage",
-      64
+      16
     );
-
+    this.dummyCsmConstBuf = this.trackBuffer(
+      this.device.createBuffer({
+        label: "UnifiedGlassWater/dummyCsmConst",
+        size: VSM_PROJECTION_CONSTANT_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      }),
+      "UnifiedGlassWater/dummyCsmConst",
+      VSM_PROJECTION_CONSTANT_BYTES
+    );
+    this.dummyCsmAtlasTex = this.trackTexture(
+      this.device.createTexture({
+        label: "UnifiedGlassWater/dummyCsmAtlas",
+        size: [1, 1],
+        format: "depth32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      }),
+      "UnifiedGlassWater/dummyCsmAtlas",
+      4
+    );
+    this.dummyCsmAtlasView = this.dummyCsmAtlasTex.createView({ aspect: "depth-only" });
+    this.dummyCsmSampler = this.device.createSampler({
+      label: "UnifiedGlassWater/dummyCsmCompare",
+      minFilter: "linear",
+      magFilter: "linear",
+      compare: "greater-equal"
+    });
   }
 
   prepare(
@@ -261,8 +298,7 @@ export class SolidGlassRefractionPass {
     }
     const aux = this.ensureAuxPipelines(priority);
     const shade = this.ensureShadePipeline(false, priority);
-    const tail=this.ensureTerminalPipelines(false,priority);
-    return Promise.all([aux.ready,shade.ready,tail.shade.ready,tail.composite.ready]).then(()=>undefined);
+    return Promise.all([aux.ready, shade.ready]).then(() => undefined);
   }
 
   private ensureAuxPipelines(priority = PipelineCompilationPriority.Normal): GlassAuxPipelines {
@@ -346,11 +382,50 @@ export class SolidGlassRefractionPass {
     return entry;
   }
 
-  private ensureShadePipeline(lightingTerms:boolean,priority=PipelineCompilationPriority.Normal,withWpo=false):GlassShadePipelineEntry {
-    const key=`${Number(withWpo)}`;
-    const existing=this.shadePipelines.get(key);if(existing!==undefined)return existing;
-    const entry:GlassShadePipelineEntry={ready:Promise.resolve()};
-    const code=unifiedGlassWaterWgsl(lightingTerms,withWpo);
+  private ensureShadePipeline(
+    lightingTerms: boolean,
+    priority = PipelineCompilationPriority.Normal
+  ): GlassShadePipelineEntry {
+    const existing = this.shadePipelines.get(lightingTerms);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const g0Entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint" } },
+      { binding: 2, visibility: COMPUTE, texture: { sampleType: "depth" } },
+      { binding: 3, visibility: COMPUTE, texture: { sampleType: "float" } },
+      { binding: 4, visibility: COMPUTE, texture: { sampleType: "depth" } },
+      { binding: 5, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 6, visibility: COMPUTE, texture: { sampleType: "float" } },
+      { binding: 7, visibility: COMPUTE, sampler: { type: "filtering" } },
+      { binding: 8, visibility: COMPUTE, buffer: { type: "uniform" } },
+      { binding: 9, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 10, visibility: COMPUTE, buffer: { type: "storage" } },
+      { binding: 11, visibility: COMPUTE, buffer: { type: "storage" } },
+      ...(lightingTerms ? [{ binding: 12, visibility: COMPUTE, buffer: { type: "storage" as const } }] : [])
+    ];
+    const g0Layout = this.device.createBindGroupLayout({
+      label: `UnifiedGlassWater/g0/${Number(lightingTerms)}`,
+      entries: g0Entries
+    });
+    const g1Layout = this.device.createBindGroupLayout({
+      label: `UnifiedGlassWater/g1/${Number(lightingTerms)}`,
+      entries: [
+        { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 4, visibility: COMPUTE, texture: { sampleType: "depth" } },
+        { binding: 5, visibility: COMPUTE, sampler: { type: "comparison" } }
+      ]
+    });
+    const layout = this.device.createPipelineLayout({
+      label: `UnifiedGlassWater/layout/${Number(lightingTerms)}`,
+      bindGroupLayouts: [g0Layout, g1Layout]
+    });
+    const entry: GlassShadePipelineEntry = { g0Layout, g1Layout, ready: Promise.resolve() };
+    const code = unifiedGlassWaterWgsl(lightingTerms);
     const ready = PipelineCompilationQueue.forDevice(this.device)
       .run(
         async () => {
@@ -360,7 +435,7 @@ export class SolidGlassRefractionPass {
           });
           return this.device.createComputePipelineAsync({
             label: `UnifiedGlassWater/${Number(lightingTerms)}`,
-            layout:"auto",
+            layout,
             compute: { module: mod, entryPoint: "main" }
           });
         },
@@ -371,28 +446,14 @@ export class SolidGlassRefractionPass {
         entry.pipeline = pipeline;
       })
       .catch((error) => {
-        if (this.shadePipelines.get(key) === entry) {
-          this.shadePipelines.delete(key);
+        if (this.shadePipelines.get(lightingTerms) === entry) {
+          this.shadePipelines.delete(lightingTerms);
         }
         throw error;
       });
     Object.assign(entry, { ready });
-    this.shadePipelines.set(key,entry);
+    this.shadePipelines.set(lightingTerms, entry);
     return entry;
-  }
-
-  private ensureTerminalPipelines(terms:boolean,priority=PipelineCompilationPriority.Normal){
-    const compile=(label:string,code:string):GlassShadePipelineEntry=>{
-      const entry:GlassShadePipelineEntry={ready:Promise.resolve()};
-      const ready=PipelineCompilationQueue.forDevice(this.device).run(()=>this.device.createComputePipelineAsync({
-        label,layout:"auto",compute:{module:this.device.createShaderModule({label,code}),entryPoint:"main"}
-      }),label,priority).then(p=>{entry.pipeline=p;});
-      Object.assign(entry,{ready});return entry;
-    };
-    if(!this.terminalShade)this.terminalShade=compile("Glass/actual Native endpoint and direct sample",glassTerminalShadeWgsl());
-    let composite=this.compositeShade.get(terms);
-    if(!composite){composite=compile("Glass/publish physical terminal "+Number(terms),glassCompositeTerminalWgsl(terms));this.compositeShade.set(terms,composite);}
-    return {shade:this.terminalShade,composite};
   }
 
   encode(input: SolidGlassRefractionEncodeInput): boolean {
@@ -402,24 +463,24 @@ export class SolidGlassRefractionPass {
     }
     const lightingTerms = input.transmissionTermsBuffer !== null && input.transmissionTermsBuffer !== undefined;
     const aux = this.ensureAuxPipelines(PipelineCompilationPriority.Material);
-    const query=input.query,batch=input.sparseBatch,materials=input.activeMaterials;
-    if(query===null||!query.shadowInlineReady||!batch||!materials||!batch.readyFor(query,materials,true))return false;
-    const capacity=batch.capacityFor(materials),tail=this.ensureTerminalPipelines(lightingTerms,PipelineCompilationPriority.Material);
-    const shade=this.ensureShadePipeline(lightingTerms,PipelineCompilationPriority.Material,query.hasWindGeometry);
+    const shade = this.ensureShadePipeline(lightingTerms, PipelineCompilationPriority.Material);
     if (
       aux.compactPipeline === undefined ||
       aux.scatterPipeline === undefined ||
-      shade.pipeline === undefined ||tail.shade.pipeline===undefined||tail.composite.pipeline===undefined
+      shade.pipeline === undefined
     ) {
       this._lastOpticalVirtualMotionPopulated = false;
       return false;
     }
 
     this.ensureResources();
-    query.ensureTopLevelBuilt(input.command);
-    const queryGroup=query.encodeInlineCore8ShadowGroup(input.command,shade.pipeline.getBindGroupLayout(2),{smoothNormals:true});
-    if(queryGroup===null)return false;
+    const opticsBuf = input.shadowOpticsBuffer ?? this.dummyOpticsBuf!;
+    const opticsCount =
+      input.shadowOpticsBuffer !== null && input.shadowOpticsBuffer !== undefined
+        ? Math.floor(input.shadowOpticsBuffer.size / GI_CWBVH8_SHADOW_OPTICS_BYTES)
+        : 0;
     const hasWrf = input.wrf !== null && input.wrf !== undefined;
+    const hasSunCsm = input.sunCsm !== null && input.sunCsm !== undefined;
     const hasVmOut = input.opticalVirtualMotionOut !== null && input.opticalVirtualMotionOut !== undefined;
     const inPlaceVm = input.inPlaceVirtualMotion === true;
     const clearStandaloneVm = hasVmOut && !inPlaceVm;
@@ -439,9 +500,10 @@ export class SolidGlassRefractionPass {
         height: input.height,
         frameIndex: input.frameIndex ?? 0,
         hasWrf,
+        hasSunCsm,
         writeVirtualMotion: hasVmOut,
         clearStandaloneVirtualMotion: clearStandaloneVm,
-        solarRadius:input.solarRadius
+        opticsCount
       },
       this.paramsData
     );
@@ -469,30 +531,34 @@ export class SolidGlassRefractionPass {
 
     const shadeG0 = this.bindGroups.create(this.device, {
       label: "UnifiedGlassWater/shadeG0",
-      layout: shade.pipeline.getBindGroupLayout(0),
+      layout: shade.g0Layout,
       entries: [
         { binding: 0, resource: { buffer: this.paramsBuf! } },
         { binding: 1, resource: createNativeTextureView(input.glassGbuf) },
         { binding: 2, resource: glassDepthView },
         { binding: 3, resource: createNativeTextureView(input.opaqueHdr) },
         { binding: 4, resource: input.opaqueDepth.createView({ aspect: "depth-only" }) },
+        { binding: 5, resource: { buffer: opticsBuf } },
         { binding: 6, resource: input.skySpecIbl ?? this.dummySkyView! },
         { binding: 7, resource: this.linearSampler! },
         { binding: 8, resource: { buffer: this.indirectArgsBuf! } },
         { binding: 9, resource: { buffer: input.activeTilesBuffer } },
         { binding: 10, resource: { buffer: input.tileColorBuffer } },
-        { binding: 11, resource: { buffer: input.tileVmBuffer } }
+        { binding: 11, resource: { buffer: input.tileVmBuffer } },
+        ...(lightingTerms ? [{ binding: 12, resource: { buffer: input.transmissionTermsBuffer! } }] : [])
       ]
     });
 
     const shadeG1 = this.bindGroups.create(this.device, {
       label: "UnifiedGlassWater/shadeG1",
-      layout: shade.pipeline.getBindGroupLayout(1),
+      layout: shade.g1Layout,
       entries: [
         { binding: 0, resource: { buffer: input.wrf?.params ?? this.dummyWrfParamsBuf! } },
-        { binding: 1, resource: { buffer: input.wrf?.arena ?? this.dummyWrfStorageBuf! } },
-        {binding:2,resource:{buffer:batch.rays}},{binding:3,resource:{buffer:batch.hits}},
-        {binding:4,resource:{buffer:batch.result}},{binding:5,resource:{buffer:batch.args}}
+        { binding: 1, resource: { buffer: input.wrf?.occArena ?? this.dummyWrfStorageBuf! } },
+        { binding: 2, resource: { buffer: input.wrf?.totalRadiance ?? this.dummyWrfStorageBuf! } },
+        { binding: 3, resource: { buffer: input.sunCsm?.constants ?? this.dummyCsmConstBuf! } },
+        { binding: 4, resource: input.sunCsm?.atlasView ?? this.dummyCsmAtlasView! },
+        { binding: 5, resource: input.sunCsm?.compareSampler ?? this.dummyCsmSampler! }
       ]
     });
 
@@ -510,47 +576,18 @@ export class SolidGlassRefractionPass {
       ]
     });
 
-    const bi=(binding:number,buffer:GPUBuffer)=>({binding,resource:{buffer}});
-    const tc={buffer:batch.args,offset:0,size:16};
-    const tailG0=this.bindGroups.create(this.device,{layout:tail.shade.pipeline.getBindGroupLayout(0),entries:[
-      bi(0,this.paramsBuf!),{binding:1,resource:tc},bi(2,batch.hits),bi(3,batch.material),bi(4,batch.rays),bi(5,batch.result),
-      {binding:6,resource:createNativeTextureView(input.glassGbuf)},{binding:7,resource:glassDepthView}
-    ]});
-    const tailG1=this.bindGroups.create(this.device,{layout:tail.shade.pipeline.getBindGroupLayout(1),entries:[
-      bi(0,input.wrf?.params??this.dummyWrfParamsBuf!),bi(1,input.wrf?.arena??this.dummyWrfStorageBuf!),
-      bi(2,input.lightGrid?.uniform??this.dummyWrfParamsBuf!),bi(3,input.lightGrid?.records??this.dummyWrfStorageBuf!),bi(4,input.lightGrid?.gridData??this.dummyWrfStorageBuf!)
-    ]});
-    const compositeG=this.bindGroups.create(this.device,{layout:tail.composite.pipeline.getBindGroupLayout(0),entries:[
-      bi(0,this.paramsBuf!),bi(1,this.indirectArgsBuf!),bi(2,input.activeTilesBuffer),bi(3,input.tileColorBuffer),bi(4,input.tileVmBuffer),
-      bi(5,batch.result),bi(6,batch.hits),
-      ...(lightingTerms?[{binding:7,resource:createNativeTextureView(input.opaqueHdr)},bi(8,input.transmissionTermsBuffer!)]:[])
-    ]});
-    // The true current GPU list is compacted once. The CPU bound is
-    // conservative projected geometry; when unavailable the full tile domain
-    // is processed. Each batch can emit ALL three real requests per lane.
-    const compactPass=beginNativeComputePass(input.command,386,{label:"Glass/compact actual active tiles"});
-    compactPass.setPipeline(aux.compactPipeline);compactPass.setBindGroup(0,compactBg);
-    compactPass.dispatchWorkgroups(Math.ceil(input.width/16),Math.ceil(input.height/16));compactPass.end();
-    const fullTiles=Math.ceil(input.width/8)*Math.ceil(input.height/8);
-    const tileUpper=Math.min(fullTiles,Math.max(1,input.maximumVisibleTiles??fullTiles));
-    const batchTiles=Math.max(1,Math.floor(capacity/(64*3)));
-    for(let start=0;start<tileUpper;start+=batchTiles){
-      const n=Math.min(batchTiles,tileUpper-start);
-      input.command.writeBuffer(this.paramsBuf!,256,new Uint32Array([start,n,0,0]).buffer,0,16);
-      batch.reset(input.command,capacity);
-      const geometry=beginNativeComputePass(input.command,386,{label:"Glass/current bounded optical geometry"});
-      geometry.setPipeline(shade.pipeline);geometry.setBindGroup(0,shadeG0);geometry.setBindGroup(1,shadeG1);geometry.setBindGroup(2,queryGroup);
-      geometry.dispatchWorkgroups(n);geometry.end();
-      batch.finishRays(input.command);batch.replay(input.command,query,materials,capacity);
-      const terminal=beginNativeComputePass(input.command,386,{label:"Glass/actual Native endpoint and direct sample"});
-      terminal.setPipeline(tail.shade.pipeline);terminal.setBindGroup(0,tailG0);terminal.setBindGroup(1,tailG1);
-      terminal.dispatchWorkgroupsIndirect(batch.args,0);terminal.end();
-      batch.trace(input.command,query,materials,capacity,false);
-      const composite=beginNativeComputePass(input.command,386,{label:"Glass/publish actual terminal radiance"});
-      composite.setPipeline(tail.composite.pipeline);composite.setBindGroup(0,compositeG);
-      composite.dispatchWorkgroups(n);composite.end();
-    }
-    input.command.writeBuffer(this.paramsBuf!,256,new Uint32Array(4).buffer,0,16);
+    // Pass 1: Compact active glass tiles + Indirect shade reading opaqueHdr (read-only).
+    const shadePass = beginNativeComputePass(input.command, 386, {
+      label: "Transparency/SolidGlassRefract"
+    });
+    shadePass.setPipeline(aux.compactPipeline);
+    shadePass.setBindGroup(0, compactBg);
+    shadePass.dispatchWorkgroups(Math.ceil(input.width / 16), Math.ceil(input.height / 16));
+    shadePass.setPipeline(shade.pipeline);
+    shadePass.setBindGroup(0, shadeG0);
+    shadePass.setBindGroup(1, shadeG1);
+    shadePass.dispatchWorkgroupsIndirect(this.indirectArgsBuf!, 0);
+    shadePass.end();
 
     // Pass 2: Indirect in-place scatter into opaqueHdr (STORAGE_BINDING) & opticalVirtualMotionOut.
     const scatterPass = beginNativeComputePass(input.command, 386, {
@@ -582,11 +619,16 @@ export class SolidGlassRefractionPass {
     this.tracked.clear();
     this.paramsBuf = null;
     this.indirectArgsBuf = null;
+    this.dummyOpticsBuf = null;
     this.dummySkyTex = null;
     this.dummySkyView = null;
     this.dummyVmotionOutTex = null;
     this.dummyVmotionOutView = null;
     this.dummyWrfParamsBuf = null;
     this.dummyWrfStorageBuf = null;
+    this.dummyCsmConstBuf = null;
+    this.dummyCsmAtlasTex = null;
+    this.dummyCsmAtlasView = null;
+    this.dummyCsmSampler = null;
   }
 }

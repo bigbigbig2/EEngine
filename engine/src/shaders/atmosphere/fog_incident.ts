@@ -105,12 +105,13 @@ fn fog_inc_eval(p:vec3u,dims:vec3u,v:vec3f,fog:FogParameters,env:PhysicalEnviron
   if head!=FOG_INCIDENT_NONE{return vec4f(0.0);}
   let group=fog_incident[3]+fog_inc_group_id(p,dims)*136u;let g=bitcast<f32>(fog_incident[o+8u]);
   if (flag&2u)!=0u {
-    var rad=vec3f(0.0);
+    var total=0.0;var sky=0.0;var wall=0.0;var r=vec3f(0.0);
     for(var k=0u;k<24u;k++){
-      let q=fog_inc_read4(group+k*4u);
-      rad+=q.rgb*fog_hg_phase(g,dot(v,FOG_ENV_FIB_DIRS[k]))*(12.566370614359/24.0);
+      let q=fog_inc_read4(group+k*4u);let w=fog_hg_phase(clamp(g*.90,-.68,.68),dot(v,FOG_ENV_FIB_DIRS[k]));total+=w;
+      if q.w>0.5 {sky+=w;}else if q.w>-.5 {wall+=w;r+=q.rgb*w;}
     }
-    result+=fog_inc_read3(o+5u)*rad;
+    let solid=clamp(1.0-sky/max(total,1e-5),0.0,1.0);
+    if wall>1e-5 {result+=fog_inc_read3(o+5u)*(r/wall)*solid;}
   }
   if (flag&4u)!=0u {
     let base=group+96u;let g1=clamp(g*.5,-.75,.75);let g2=g1*g1;
