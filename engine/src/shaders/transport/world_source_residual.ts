@@ -121,7 +121,7 @@ struct SourceDirect{wi:vec4f,incident:vec4f}
 @group(0) @binding(5) var<storage,read_write> header:array<atomic<u32>>;
 @group(0) @binding(6) var<storage,read> direct:array<SourceDirect>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[1]{return;}let i=work[8u+p.x+lane];
+ let lane=id.x;if lane>=min(work[1],p.x){return;}let i=work[8u+p.x+lane];
  if direct[i].incident.w!=0.0{return;}
  let dst=atomicAdd(&header[0],1u);if dst>=p.y{atomicAdd(&header[1],1u);return;}
  let r=sourceRays[lane];rays[dst]=GiSceneRay(vec4f(r.originNear.xyz,max(r.originNear.w,0.0001)),r.directionFar,vec4u(0u,r.rules.y&15u,bitcast<u32>(-1.0),0u));

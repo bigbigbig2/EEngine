@@ -15,7 +15,8 @@ import { PRIMARY_PROBE_SPATIAL_WGSL } from "../../shaders/transport/primary_prob
 const PROBE_BYTES=PRIMARY_PROBE_BYTES;
 const HEADER_BYTES=32;
 const TILE=8;
-const PARTITION=16;
+const MACRO=16;
+const PHASE_FINE_PARTITION=8;
 const PROBE_MAX_ADAPTIVE=4;
 
 type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
@@ -34,19 +35,19 @@ function obtainPrograms(device:GPUDevice):Promise<Programs>{
 
 type HistoryBuffers={probes:GPUBuffer;subcells:GPUBuffer;field:GPUBuffer;header:GPUBuffer};
 function bufferSizes(base:number,capacity:number):number[]{
- const phase=Math.ceil(capacity/PARTITION);
+ const phase=Math.ceil(base/PHASE_FINE_PARTITION);
  return [capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
   capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
-  phase*GI_SCENE_RAY_BYTES,phase*WORLD_DISTANCE_HIT_BYTES,(8+7*phase)*4,32,16,phase*4];
+  phase*GI_SCENE_RAY_BYTES,phase*WORLD_DISTANCE_HIT_BYTES,(8+7*phase)*4,32,16,phase*4,capacity*4];
 }
 class ViewAllocation extends GiGpuOwner{
  readonly histories:readonly [HistoryBuffers,HistoryBuffers];
- readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;
+ readonly rays:GPUBuffer;readonly hits:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;readonly priority:GPUBuffer;
  readonly base:number;readonly phaseCapacity:number;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly width:number,readonly height:number,readonly capacity:number){
   const base=Math.ceil(width/TILE)*Math.ceil(height/TILE),sizes=bufferSizes(base,capacity);
   super(device,"Transport/primary incident gather",sizes.reduce((sum,x)=>sum+Math.max(16,x),0),accounting);
-  this.base=base;this.phaseCapacity=Math.ceil(capacity/PARTITION);
+  this.base=base;this.phaseCapacity=Math.ceil(base/PHASE_FINE_PARTITION);
   const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
   try{
    const history=(name:string):HistoryBuffers=>({
@@ -61,6 +62,7 @@ class ViewAllocation extends GiGpuOwner{
    this.work=this.allocate("actual primary angular work and radiance", (8+7*this.phaseCapacity)*4,S);
    this.args=this.allocate("actual primary angular dispatch",32,S|GPUBufferUsage.INDIRECT);
    this.proposalInverse=this.allocate("actual solid-angle inverse proposal density",this.phaseCapacity*4,S);
+   this.priority=this.allocate("actual independent angular priority queue",capacity*4,S);
    // Separate indirect record: placement extent publication writes the header and
    // WebGPU prohibits a buffer being writable storage and indirect input
    // within the same compute pass, even if the bytes are disjoint.
@@ -78,8 +80,8 @@ export interface PrimaryIncidentConnectionWork{
 type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldSourceLighting;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
 type PendingPublication=Publication&{readonly command:GPUCommandContext};
 
-/** One real View owner. Placement is a fixed 8x8 base grid plus only actual
- * incompatible 4x4 domains. History is world-reprojected, not previous pixel
+/** One real View owner. Placement is a compact 16x16 coarse representative,
+ * restricted 8x8 fine repair, then restricted 4x4 child repair. History is world-reprojected, not previous pixel
  * RGB. The actual independent low-frequency directions use the scene's existing
  * angular solve callback; no independent geometry/light/Native path exists. */
 export class PrimaryIncidentGather{
@@ -137,10 +139,10 @@ export class PrimaryIncidentGather{
   if(!Number.isSafeInteger(base)||gx>this.device.limits.maxComputeWorkgroupsPerDimension||gy>this.device.limits.maxComputeWorkgroupsPerDimension)return false;
   const old=this.allocation,compatible=old?.valid&&old.width===width&&old.height===height;
   const limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
-  const possible=base*(1+PROBE_MAX_ADAPTIVE);
-  // Initial adaptive storage is one per base tile; grow only on real GPU
-  // demand, to the full representable four adaptive subcells when required.
-  const desired=Math.max(compatible?old.capacity:0,base+Math.max(base,Math.min(PROBE_MAX_ADAPTIVE*base,this.demand)));
+  const possible=base*(1+PROBE_MAX_ADAPTIVE)+Math.ceil(width/MACRO)*Math.ceil(height/MACRO);
+  // All actual representatives are compact. Start at the fine tile count;
+  // grow on observed real demand (including coarse), not an implicit base prefix.
+  const desired=Math.max(compatible?old.capacity:0,base,Math.min(possible,Math.ceil(this.demand*1.15)));
   let capacity=Math.min(0x3ffff,possible,desired,Math.floor(limit/VIEW_INCIDENT_FIELD_BYTES),Math.floor(limit/PROBE_BYTES),this.device.limits.maxComputeWorkgroupsPerDimension*64);
   if(capacity<base||bufferSizes(base,capacity).some(x=>Math.max(16,x)>limit))return false;
   const bytes=(n:number)=>bufferSizes(base,n).reduce((sum,x)=>sum+Math.max(16,x),0);
@@ -169,7 +171,7 @@ export class PrimaryIncidentGather{
      const h=new Uint32Array(row.bytes);
      if(this.currentWidth!==a.width||this.currentHeight!==a.height)continue;
      this.evidence=Object.freeze({attempted:h[0]!,overflow:h[1]!,validBase:h[2]!,adaptive:h[3]!,extent:h[7]!});
-     if(h[0]!>this.demand){this.demand=h[0]!;if(a.base+this.demand>a.capacity)this.wakeup?.();}
+     if(h[0]!>this.demand){this.demand=h[0]!;if(this.demand>a.capacity)this.wakeup?.();}
     }finally{ring.release(row.slotIndex);}}
    },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
   },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
@@ -206,8 +208,8 @@ export class PrimaryIncidentGather{
   vf.set(input.inverseViewProjection,0);vu.set([width,height,input.frameIndex>>>0,a.capacity],16);
   const vp=command.allocateTransientBufferAndLoad(view,GPUBufferUsage.UNIFORM);
   command.clearBuffer(cur.header);command.clearBuffer(a.work,0,32);
-  const tileX=Math.ceil(width/TILE),tileY=Math.ceil(height/TILE);
-  dispatch("actual base and adaptive physical probes and local support",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header),t(8,input.representativeMap)],tileX,tileY);
+  const tileX=Math.ceil(width/MACRO),tileY=Math.ceil(height/MACRO);
+  dispatch("actual hierarchical physical probes and local support",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header),t(8,input.representativeMap)],tileX,tileY);
   dispatch("actual compact placement extent",p.extent,[b(0,vp),b(5,cur.probes),b(7,cur.header),b(11,a.extent)],1);
   const extent={buffer:a.extent,offset:0};
   const h=new ArrayBuffer(112),hf=new Float32Array(h),hu=new Uint32Array(h);
@@ -215,8 +217,8 @@ export class PrimaryIncidentGather{
   hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,0],20);
   hf.set(input.cameraPosition.slice(0,3),24);
   const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
-  dispatch("one current compatible incident field per probe",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header)],0,1,extent);
-  dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2)],0,1,extent);
+  dispatch("one current compatible incident field per probe",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
+  dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2),b(13,a.priority)],Math.ceil(a.phaseCapacity/64));
   dispatch("actual compact view angular count",p.dispatch,[b(0,a.work),b(1,a.args)],1);
   const parameters=new ArrayBuffer(WORLD_SOURCE_SETTINGS_BYTES),f=new Float32Array(parameters),u=new Uint32Array(parameters);
   u.set([source.capacity,sequence,input.lights.activeLocalLightIds.length,Number(input.solarEnabled)],0);

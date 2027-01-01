@@ -4794,7 +4794,7 @@ fn main(
     ${profile.incidentTransport?`
     // The display bank owns the actual shared directional estimate already
     // integrated against each representative kernel, including observed
-    // higher-order remainder. One uniformly selected actual angle corrects
+    // higher-order remainder. One mass-weighted actual stratum angle corrects
     // to the pixel Native BRDF; matching materials need no high-band
     // resampling. No per-pixel LUT, SH rotation, or new physical ray.
     // Unknown angular work stays incomplete; this is not a claim of
@@ -4829,7 +4829,7 @@ fn main(
         let lowSpec=specProbe.rgb;let lowDiffuse=diffuseProbe.rgb;
         if !(count>0.0&&count<=16777214.0)||!deferred_finite_vec3(lowSpec)||!deferred_finite_vec3(lowDiffuse){continue;}
         // Weighted mixture of the per-probe response integrals and one
-        // uniformly selected actual historical angle from precisely the
+        // mass-selected actual historical angle from precisely the
         // same directional estimator. Subtract the representative actual
         // response, NOT just its low-band projection.
         let nextWeight=represented+weight;

@@ -4,7 +4,7 @@ import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js"
 import { LIGHTING_BRDF_TYPES_WGSL,LIGHTING_BRDF_MATH_WGSL } from "../lighting_brdf.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL } from "./incident_source_math.js";
 import { INCIDENT_HEMISPHERE_TRANSFER_WGSL,INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./incident_hemisphere_transfer.js";
-import { PRIMARY_PROBE_RECORD_WGSL } from "./primary_incident_gather.js";
+import { PRIMARY_PROBE_RECORD_WGSL,PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 
 /**
  * One output-side directional probe reconstruction. Inspiration: Wicked
@@ -23,7 +23,7 @@ import { PRIMARY_PROBE_RECORD_WGSL } from "./primary_incident_gather.js";
  */
 export const PRIMARY_PROBE_SPATIAL_SETTINGS_BYTES=32;
 export const PRIMARY_PROBE_SPATIAL_WGSL=/* wgsl */`
-${PRIMARY_PROBE_RECORD_WGSL}
+${PRIMARY_PROBE_RECORD_WGSL}${PRIMARY_PROBE_MAP_WGSL}
 ${WORLD_INCIDENT_FIELD_WGSL}
 ${INCIDENT_BRDF_CONSTANTS_WGSL}
 struct GpuPrimitiveTypeTable{direction:vec3f,color:vec3f,radius:f32,distance:f32}
@@ -35,7 +35,7 @@ ${INCIDENT_BASE_PROJECTED_KERNEL_WGSL}
 struct ProbeSpatialParams{dims:vec4u,camera:vec4f}
 @group(0) @binding(0) var<uniform> p:ProbeSpatialParams;
 @group(0) @binding(1) var<storage,read> probes:array<PrimaryProbeRecord>;
-@group(0) @binding(2) var<storage,read> subcellMap:array<u32>;
+@group(0) @binding(2) var<storage,read> subcellMap:array<vec4u>;
 @group(0) @binding(3) var<storage,read> header:array<u32>;
 @group(0) @binding(4) var<storage,read> source:array<ViewIncidentField>;
 @group(0) @binding(5) var<storage,read_write> display:array<ViewIncidentField>;
@@ -130,34 +130,41 @@ fn ps_display(f:ViewIncidentField,centerValid:bool,r:PrimaryProbeRecord)->ViewIn
   }
  }
  if !projection.supported{var empty:IncidentHemisphereTransferResult;projection=empty;}
- // Each of the four independent reservoirs has the same realized angular
- // EMA and spatial weights as SH. Never renormalize by represented draws.
- // The outgoing pixel will subtract one uniformly selected representative
- // kernel and add its own true kernel on exactly that same draw.
- let selectedIndex=min(3u,u32(ps_random(r.identity.z,p.dims.w>>1u,0xa341316cu)*4.0));
+ // The actual angular strata are disjoint weighted observations of the
+ // SH estimator. The representative control integral and sampled remainder
+ // use their probability mass; no uniform weighting or empty-bin filling.
+ var totalMass=0.0;var massValid=valid;
+ for(var j=0u;j<4u;j++){
+  let w=f.samples[j].weightedLi.w;
+  if !(w>=0.0&&w<=1.00001){massValid=false;}else{totalMass+=w;}
+ }
+ let drawThreshold=ps_random(r.identity.z,p.dims.w>>1u,0xa341316cu)*totalMass;
+ var cumulative=0.0;
+ var chosen=false;
  var selected:IncidentAngularSample;
  var selectedSpec=vec3f(0.0);var selectedDiffuse=0.0;
- var allSamplesKnown=valid;
- if valid{
+ var allSamplesKnown=massValid&&abs(totalMass-1.0)<=0.002;
+ if massValid&&totalMass>0.0{
   for(var j=0u;j<4u;j++){
-   let s=f.samples[j];let wi=s.directionState.xyz;
-   if s.weightedLi.w!=1.0||!iht_finite(s.weightedLi.xyz)||!iht_unit(wi){
+   let s=f.samples[j];let wi=s.directionState.xyz;let weight=s.weightedLi.w;
+   if weight<=0.0{continue;}
+   cumulative+=weight;let selectThis=!chosen&&drawThreshold<cumulative;
+   if selectThis{chosen=true;}
+   if !iht_finite(s.weightedLi.xyz)||!iht_unit(wi){
     allSamplesKnown=false;continue;
    }
    if s.directionState.w!=1.0{allSamplesKnown=false;}
-   let kd=max(0.0,dot(ng,wi));
-   var ks=vec3f(0.0);
+   let kd=max(0.0,dot(ng,wi));var ks=vec3f(0.0);
    if specValid{
     ks=incident_base_projected_kernel(material,geometry,wi);
     if !iht_finite(ks){ks=vec3f(0.0);allSamplesKnown=false;}
    }
-   let dl=s.weightedLi.xyz*(kd-world_irradiance_kernel_projected(ng,wi))*0.25;
-   let sl=s.weightedLi.xyz*(ks-iht_kernel_projected(projection,wi))*0.25;
-   // A non-finite physical term is explicit debt, not a new proposal or
-   // reason to remove this draw from the denominator.
+   let mass=weight/totalMass;
+   let dl=s.weightedLi.xyz*(kd-world_irradiance_kernel_projected(ng,wi))*mass;
+   let sl=s.weightedLi.xyz*(ks-iht_kernel_projected(projection,wi))*mass;
    if iht_finite(dl){diffuse+=dl;}else{allSamplesKnown=false;}
    if iht_finite(sl){specular+=sl;}else{allSamplesKnown=false;}
-   if j==selectedIndex{selected=s;selectedSpec=ks;selectedDiffuse=kd;}
+   if selectThis{selected=IncidentAngularSample(s.directionState,vec4f(s.weightedLi.xyz,1.0));selectedSpec=ks;selectedDiffuse=kd;}
   }
  }
  if !iht_finite(specular){specular=vec3f(0.0);allSamplesKnown=false;}
@@ -228,29 +235,28 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  var wTotal=0.0;var samples=0.0;var debt=0.0;
  var allKnown=centerValid&&world_field_known(centerField);
  var usedNeighbour=false;
- var selected:array<IncidentAngularSample,4>;
- var randomIndex=0u;
+ var selected:array<IncidentAngularSample,4>;var stratumMass:array<f32,4>;
+ var randomIndex=0u;var seen:array<u32,9>;var seenCount=0u;
  if centerValid{
   let w=ps_confidence(centerField);
   wTotal=w;samples=w*centerField.coeff[0].w;debt=w*centerField.coeff[7].w;selected=center.samples;
+  for(var j=0u;j<4u;j++){stratumMass[j]=w*clamp(center.samples[j].weightedLi.w,0.0,1.0);}
   for(var k=0u;k<9u;k++){sum[k]=centerField.coeff[k].rgb*w;}
  }
- // At most 9 additional real field loads: choose one best geometrically
- // compatible candidate among each tile's base and four adaptive probes.
- // No per-pixel filter and no repeatedly accumulated neighbour cache.
+ // A hierarchy's coarse anchor may appear in several fine lookup tiles.
+ // Integrate each actual neighbour once; a repeated map ID is not another
+ // physical direction or independent spatial observation.
  for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
   let t=tile+vec2i(x,y);
   if any(t<vec2i(0))||any(t>=vec2i(grid)){continue;}
-  let base=u32(t.y)*grid.x+u32(t.x);
+  let base=u32(t.y)*grid.x+u32(t.x);if base>=arrayLength(&subcellMap){continue;}
+  let packed=subcellMap[base];
   var choice=0xffffffffu;var best=0.0;
-  for(var j=0u;j<5u;j++){
-   var k=base;
-   if j>0u{
-    let at=base*4u+j-1u;
-    if at>=arrayLength(&subcellMap){continue;}
-    let entry=subcellMap[at];if entry==0u{continue;}k=entry-1u;
-   }
+  for(var j=0u;j<6u;j++){
+   let entry=primary_probe_map_index(packed,j);if entry==0u{continue;}let k=entry-1u;
    if k>=extent||k==i{continue;}
+   var duplicate=false;for(var z=0u;z<seenCount;z++){if seen[z]==k{duplicate=true;}}
+   if duplicate{continue;}
    let geom=ps_geometry(a,probes[k]);if geom<=best{continue;}
    // A single scalar validity load is sufficient for selecting candidates;
    // full SH loads happen only for the chosen candidate.
@@ -266,15 +272,18 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   var edge=1.0;if centerValid{edge=ps_signal(centerField,f,a.geometric.xyz);}
   let w=best*ps_confidence(f)*edge;
   if !(w>0.0&&w<3.402823466e38){continue;}
-  usedNeighbour=true;
+  usedNeighbour=true;seen[seenCount]=choice;seenCount++;
   wTotal+=w;samples+=w*f.coeff[0].w;debt+=w*f.coeff[7].w;
   // Exactly the signed SH spatial mixture's weight. Never reject based on
   // the selected angular sample's brightness, state or known/unknown term.
   // A real unknown draw must remain in the same sampling denominator.
   randomIndex++;
   for(var j=0u;j<4u;j++){
+   let mass=w*clamp(record.samples[j].weightedLi.w,0.0,1.0);
+   let nextMass=stratumMass[j]+mass;
    let u=ps_random(i,p.dims.w>>1u,randomIndex*4u+j);
-   if u*wTotal<w{selected[j]=record.samples[j];}
+   if mass>0.0&&u*nextMass<mass{selected[j]=record.samples[j];}
+   stratumMass[j]=nextMass;
   }
   // Same raw primitive retains current geometric qualification. A
   // coplanar neighbouring primitive is useful but provisional support,
@@ -283,7 +292,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   for(var k=0u;k<9u;k++){sum[k]+=w*f.coeff[k].rgb;}
  }}
  if !(wTotal>0.0&&wTotal<3.402823466e38)||!usedNeighbour{display[i]=ps_display(center,centerValid,a);return;}
- var out=center;out.samples=selected;
+ var out=center;
+ for(var j=0u;j<4u;j++){selected[j].weightedLi.w=stratumMass[j]/wTotal;out.samples[j]=selected[j];}
  // The same normalized positive weights apply to every signed angular
  // coefficient. Do NOT clamp SH coefficients, divide by accepted angular
  // mass, or infer failed directions from the neighbour's represented RGB.

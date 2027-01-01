@@ -1,12 +1,13 @@
+import { PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 /**
  * Output-side, four-neighbour geometry-aware low-frequency reconstruction.
  * Screen Probe Gather-style bilinear interpolation is fused into the
  * existing opaque consumer. No full-resolution probe index texture/pass.
  *
  * Requires current_incident_representative: texture_2d<u32> (8x8 tile,
- * four adaptive index+1), current_incident_field: array<ViewIncidentField>
- * (filtered DISPLAY bank), and deferred_unpack_oct8(). Base index is
- * tileLinear+1. The DISPLAY metadata is deliberately NOT estimator state:
+ * six packed actual hierarchical indices), current_incident_field: array<ViewIncidentField>
+ * (filtered DISPLAY bank), and deferred_unpack_oct8(). The coarse/fine/child indices are real compact
+ * anchors, not implicit tile identities. The DISPLAY metadata is deliberately NOT estimator state:
  * w0 valid count, w1 completion, w2..4 world position, w5 measured support
  * radius, w6 numeric oct8x2, w7 numeric physical visibility slot+1, w8
  * temporal support. No full SH record is read by this helper.
@@ -25,17 +26,16 @@ const PRIMARY_PROBE_TILE_CACHE_WGSL=/* wgsl */`
 // Display consumers need only the actual selected draw, not the three
 // other historical estimator draws (only raw bank and spatial pass own).
 struct ProbeDisplayCache{field:WorldIncidentField,sample:IncidentAngularSample}
-var<workgroup> pp_cache:array<ProbeDisplayCache,45>;
+var<workgroup> pp_cache:array<ProbeDisplayCache,54>;
 var<workgroup> pp_origin:vec2i;
 fn primary_probe_prefetch(tile:vec2u,lane:u32){
  let origin=vec2i(tile)-vec2i(1);if lane==0u{pp_origin=origin;}
- if lane<45u{
-  let t=lane/5u;let j=lane%5u;let cell=origin+vec2i(i32(t%3u),i32(t/3u));
+ if lane<54u{
+  let t=lane/6u;let j=lane%6u;let cell=origin+vec2i(i32(t%3u),i32(t/3u));
   let grid=textureDimensions(current_incident_representative);
   var f:ProbeDisplayCache;
   if all(cell>=vec2i(0))&&all(cell<vec2i(grid)){
-   let base=vec2u(cell);var index=base.y*grid.x+base.x+1u;
-   if j>0u{index=textureLoad(current_incident_representative,cell,0)[j-1u];}
+   let index=primary_probe_map_index(textureLoad(current_incident_representative,cell,0),j);
    if index>0u&&index-1u<arrayLength(&current_incident_field){f.field=current_incident_field[index-1u].field;f.sample=current_incident_field[index-1u].samples[0];}
   }
   pp_cache[lane]=f;
@@ -45,18 +45,18 @@ fn primary_probe_prefetch(tile:vec2u,lane:u32){
 fn pp_index(tile:vec2u,j:u32)->u32{
  let rel=vec2i(tile)-pp_origin;
  if any(rel<vec2i(0))||any(rel>=vec2i(3)){return 0u;}
- return (u32(rel.y)*3u+u32(rel.x))*5u+j+1u;
+ return (u32(rel.y)*3u+u32(rel.x))*6u+j+1u;
 }
 fn primary_probe_coeff(index:u32,j:u32)->vec4f{return pp_cache[index].field.coeff[j];}
 fn primary_probe_sample(index:u32)->IncidentAngularSample{return pp_cache[index].sample;}
-fn pp_count()->u32{return 45u;}
+fn pp_count()->u32{return 54u;}
 `;
 const PRIMARY_PROBE_DIRECT_WGSL=/* wgsl */ `
 fn primary_probe_coeff(index:u32,j:u32)->vec4f{return current_incident_field[index].field.coeff[j];}
 fn primary_probe_sample(index:u32)->IncidentAngularSample{return current_incident_field[index].samples[0];}
 fn pp_count()->u32{return arrayLength(&current_incident_field);}
 `;
-export function primaryProbeReconstructWgsl(shared=false):string{return (shared?PRIMARY_PROBE_TILE_CACHE_WGSL:PRIMARY_PROBE_DIRECT_WGSL)+/* wgsl */`
+export function primaryProbeReconstructWgsl(shared=false):string{return PRIMARY_PROBE_MAP_WGSL+(shared?PRIMARY_PROBE_TILE_CACHE_WGSL:PRIMARY_PROBE_DIRECT_WGSL)+/* wgsl */`
 struct PrimaryProbeTap{
  index:u32,
  support:f32,
@@ -110,23 +110,22 @@ fn pp_reconstruct_tap(index:u32,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)-
  return PrimaryProbeTap(index,support,count>0.0&&count<=16777214.0);
 }
 fn pp_reconstruct_tile(tile:vec2u,pixel:vec2u,grid:vec2u,worldPos:vec3f,ng:vec3f,footprint:f32,slot:u32)->PrimaryProbeTap{
- let base=${shared?"pp_index(tile,0u)":"tile.y*grid.x+tile.x+1u"};
- let first=pp_reconstruct_tap(base,worldPos,ng,footprint,slot);
- // Ordinary coherent surfaces take this base fast path; only actual
- // mixed/unsupported tiles need a texture lookup and adaptive checks.
- if first.available{return first;}
- let entries=${shared?"vec4u(pp_index(tile,1u),pp_index(tile,2u),pp_index(tile,3u),pp_index(tile,4u))":"textureLoad(current_incident_representative,vec2i(tile),0)"};
+ ${shared?"":"let entries=textureLoad(current_incident_representative,vec2i(tile),0);"}
+ let fine=${shared?"pp_index(tile,1u)":"primary_probe_map_index(entries,1u)"};
+ let coarse=${shared?"pp_index(tile,0u)":"primary_probe_map_index(entries,0u)"};
+ let f=pp_reconstruct_tap(fine,worldPos,ng,footprint,slot);
+ if f.available{return f;}
+ let c=pp_reconstruct_tap(coarse,worldPos,ng,footprint,slot);
+ if c.available{return c;}
  let rel=clamp(vec2i(pixel)-vec2i(tile*8u),vec2i(0),vec2i(7));
  let sub=u32(rel.x/4+2*(rel.y/4));
- let preferred=pp_reconstruct_tap(entries[sub],worldPos,ng,footprint,slot);
+ let preferred=pp_reconstruct_tap(${shared?"pp_index(tile,sub+2u)":"primary_probe_map_index(entries,sub+2u)"},worldPos,ng,footprint,slot);
  if preferred.available{return preferred;}
- var best=first;
+ var best=f;if c.support>best.support{best=c;}
  if preferred.support>best.support{best=preferred;}
- // The nearest screen subcell may have a different real depth layer.
- // Alternate actual adaptive entries are legal only after geometry tests.
  for(var j=0u;j<4u;j++){
   if j==sub{continue;}
-  let tap=pp_reconstruct_tap(entries[j],worldPos,ng,footprint,slot);
+  let tap=pp_reconstruct_tap(${shared?"pp_index(tile,j+2u)":"primary_probe_map_index(entries,j+2u)"},worldPos,ng,footprint,slot);
   if (tap.available&&!best.available)||(tap.available==best.available&&tap.support>best.support){best=tap;}
  }
  return best;

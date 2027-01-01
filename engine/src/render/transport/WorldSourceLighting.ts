@@ -350,11 +350,16 @@ export class WorldSourceLighting{
         b(0,params),b(1,this.atlas.surfaces),b(2,this.atlas.materials),b(3,this.atlas.dispatchArgs),b(4,a.field),b(5,a.work),b(6,a.rays),b(7,a.lastUse)
       ]}));select.dispatchWorkgroupsIndirect(this.atlas.dispatchArgs,0);select.end();
       dispatch("compact angular work",p.dispatch,[b(0,a.work),b(1,a.args)],1);
-      dispatch("one selected direct sample per actual source",p.direct,[
+      // Current consumed source-light facts are independent of the much
+      // slower indirect angular phase. The same direct owner resolves new
+      // demand immediately (no duplicate material/geometry source probe).
+      const direct=p.direct.value!,directPass=command.beginComputePass({label:"WorldSourceLighting/current consumed source direct"},408);
+      directPass.setPipeline(direct);directPass.setBindGroup(0,this.device.createBindGroup({layout:direct.getBindGroupLayout(0),entries:[
         b(0,params),b(1,this.atlas.surfaces),b(2,a.work),b(3,a.direct),b(4,input.lights.buffer_data),b(5,a.localLights),b(6,a.shadowRays),
         ...(physical?[b(7,input.environment!.parameters)]:[]),
-        ...(csm?[b(8,input.sunShadow!.constants),t(9,input.sunShadow!.atlas),t(10,this.compareSampler)]:[])
-      ],0,1,0);
+        ...(csm?[b(8,input.sunShadow!.constants),t(9,input.sunShadow!.atlas),t(10,this.compareSampler)]:[]),
+        b(11,a.lastUse),b(12,this.atlas.dispatchArgs)
+      ]}));directPass.dispatchWorkgroupsIndirect(this.atlas.dispatchArgs,0);directPass.end();
       dispatch("compact unresolved direct visibility",p.dispatch,[b(0,a.work),b(1,a.args)],1);
       if(!this.distance.encode(command,snapshot,a.shadowRays,a.hits,a.workCapacity,a.args,16))
         throw new Error("Actual world source shadow distance route unavailable");

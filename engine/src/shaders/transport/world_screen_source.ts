@@ -1,3 +1,4 @@
+import { PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 import { LIGHT_DATABASE_READ_WGSL,DIRECTIONAL_LIGHT_DESCRIPTOR,POINT_LIGHT_DESCRIPTOR,SPOT_LIGHT_DESCRIPTOR,RECT_AREA_LIGHT_DESCRIPTOR,LIGHT_FLAG_SOURCE_SHADOW } from "../../gpu/LightDatabase.js";
 import { CLOSURE_PIXEL_FLAG_SLAB2 } from "../../gpu/SparseTileClosurePoolAbi.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
@@ -157,12 +158,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  * into the ordinary radiance estimate. */
 export const WORLD_SCREEN_SOURCE_PRIOR_WGSL=/* wgsl */`
 ${COMMON}
-${WORLD_INCIDENT_FIELD_WGSL}${OPENPBR_CLOSURE_MATH_WGSL}${INCIDENT_HEMISPHERE_TRANSFER_WGSL}
+${WORLD_INCIDENT_FIELD_WGSL}${PRIMARY_PROBE_MAP_WGSL}${OPENPBR_CLOSURE_MATH_WGSL}${INCIDENT_HEMISPHERE_TRANSFER_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 struct ScreenPriorParams{inverseVP:mat4x4f,previousVP:mat4x4f,dimensions:vec4u}
 struct ScreenProbe{positionRadius:vec4f,geometric:vec4f,identity:vec4u}
 @group(0) @binding(3) var<storage,read> previousProbes:array<ScreenProbe>;
-@group(0) @binding(4) var<storage,read> previousSubcells:array<u32>;
+@group(0) @binding(4) var<storage,read> previousSubcells:array<vec4u>;
 @group(0) @binding(5) var<storage,read> previousField:array<ViewIncidentField>;
 @group(0) @binding(7) var<uniform> view:ScreenPriorParams;
 @group(0) @binding(14) var dfg:texture_2d<f32>;
@@ -184,9 +185,10 @@ fn ss_previous(s:ScreenNative)->u32{
  var best=0xffffffffu;var score=3.402823466e38;
  for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
   let t=tile+vec2i(x,y);if any(t<vec2i(0))||any(t>=vec2i(grid)){continue;}
-  let b=u32(t.y)*grid.x+u32(t.x);
-  for(var j=0u;j<5u;j++){
-   var k=b;if j>0u{let at=b*4u+j-1u;if at>=arrayLength(&previousSubcells){continue;}let idx=previousSubcells[at];if idx==0u{continue;}k=idx-1u;}
+  let b=u32(t.y)*grid.x+u32(t.x);if b>=arrayLength(&previousSubcells){continue;}
+  let packed=previousSubcells[b];
+  for(var j=0u;j<6u;j++){
+   let idx=primary_probe_map_index(packed,j);if idx==0u{continue;}let k=idx-1u;
    if k>=arrayLength(&previousProbes)||k>=arrayLength(&previousField){continue;}
    if !world_field_available(previousField[k].field){continue;}
    let d=ss_compatible(s,previousProbes[k]);if d>=0.0&&d<score{score=d;best=k;}

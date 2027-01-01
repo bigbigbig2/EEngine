@@ -27,12 +27,12 @@ export const WORLD_SOURCE_SETTINGS_BYTES=48;
  * reproduces the low-frequency projection, not unrepresented delta signals. */
 export const WORLD_INCIDENT_FIELD_WGSL=/* wgsl */`
 struct WorldIncidentField{coeff:array<vec4f,9>}
-// Four independent draws of the SAME actual positive-weight angular
-// estimator (no extra ray). Raw field is SH; a display record reuses its
-// RGB positions for representative response integrals and selected response:
-// coeff0/1.rgb specular/irradiance integral, coeff2.rgb sampled specular
-// kernel, coeff3.x sampled cosine kernel. Geometry/status w stays intact.
-// Display samples[0] is uniformly selected from the four raw draws.
+// Four disjoint angular strata of the SAME actual positive-weight EMA
+// estimator (one actual draw updates one stratum; no duplicated rays).
+// Raw sample.weightedLi.w is its stratum's probability mass; a represented
+// unknown still owns mass and zero known Li. Display picks with that mass
+// and publishes its selected draw with w=1. Raw field is SH; display's RGB
+// positions own representative integral/kernel response only.
 struct IncidentAngularSample{directionState:vec4f,weightedLi:vec4f}
 struct ViewIncidentField{field:WorldIncidentField,samples:array<IncidentAngularSample,4>}
 fn incident_sample_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
@@ -115,10 +115,18 @@ ${GI_SCENE_RAY_WGSL}${GI_SECONDARY_MATERIAL_WGSL}${WORLD_SURFACE_RECORD_WGSL}${W
 export const WORLD_SOURCE_DISPATCH_WGSL=`
 @group(0) @binding(0) var<storage,read> work:array<u32>;
 @group(0) @binding(1) var<storage,read_write> args:array<vec4u>;
-@compute @workgroup_size(1)fn main(){args[0]=vec4u((work[0]+63u)/64u,1u,1u,work[0]);args[1]=vec4u((work[1]+63u)/64u,1u,1u,work[1]);}
+@compute @workgroup_size(1)fn main(){
+ let capacity=(arrayLength(&work)-8u)/7u;
+ let n=min(capacity,work[0]);let shadow=min(capacity,work[1]);
+ args[0]=vec4u((n+63u)/64u,1u,1u,n);args[1]=vec4u((shadow+63u)/64u,1u,1u,shadow);
+}
 `;
-/** Actual light selection once per updated world source, not once per receiver
- * path. A finite Sun uses the same integrated-PCSS approximation as primary
+/** Actual direct source production is driven by consumers, not by the
+ * slower angular-bounce partition. A newly demanded source gets its current
+ * direct fact before later incident consumers, without repeat geometry.
+ * Stable source light samples refresh on their existing phase. A finite
+ * unresolved selected shadow keeps the SAME physical sample until resolved.
+ * A single pass owns the shared current source-light fact. A finite Sun uses the same integrated-PCSS approximation as primary
  * lighting where its actual atlas covers the source; every other case asks the
  * world geometry product, with explicit unknown, not a fake lit result. */
 export function worldSourceDirectWgsl(physical:boolean,csm:boolean):string{return /* wgsl */`
@@ -134,10 +142,30 @@ ${csm?VSM_SAMPLING_TYPES_WGSL+SHARED_WORLD_SUN_VISIBILITY_WGSL:""}
 @group(0) @binding(5) var<storage,read> active_local:array<u32>;
 @group(0) @binding(6) var<storage,read_write> shadowRays:array<GiSceneRay>;
 ${physical?"@group(0) @binding(7) var<uniform> physical_environment:PhysicalEnvironmentParameters;":""}
-${csm?"@group(0) @binding(8) var<uniform> vsm_constants:VsmSamplingConstants; @group(0) @binding(9) var shadow_atlas:texture_depth_2d; @group(0) @binding(10) var shadow_compare_sampler:sampler_comparison;":""}
+ ${csm?"@group(0) @binding(8) var<uniform> vsm_constants:VsmSamplingConstants; @group(0) @binding(9) var shadow_atlas:texture_depth_2d; @group(0) @binding(10) var shadow_compare_sampler:sampler_comparison;":""}
+@group(0) @binding(11) var<storage,read> lastUse:array<u32>;
+@group(0) @binding(12) var<storage,read> sourceArgs:array<u32>;
+fn sf_queue_shadow(i:u32,r:WorldSurfaceRecord,wi:vec3f,far:f32,rgb:vec3f){
+ // Keep the exact selected light and its finite segment even if the
+ // current compact visibility scratch is occupied. No resampling after a
+ // capacity failure, no fabricated visibility; actual debt remains unpaid.
+ direct[i]=SourceDirect(vec4f(wi,far),vec4f(rgb,0.0));
+ let dst=atomicAdd(&work[1],1u);if dst>=u32(p.radius.w){return;}
+ atomicStore(&work[8u+u32(p.radius.w)+dst],i);shadowRays[dst]=sf_source_ray(r,wi,far,true);
+ direct[i].incident.w=2.0;
+}
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=atomicLoad(&work[0]){return;}let i=atomicLoad(&work[8u+lane]);if i>=p.control.x{return;}
- var zero:SourceDirect;direct[i]=zero;let r=surfaces[i];let pos=r.positionSupport.xyz;
+ let i=id.x;if i>=sourceArgs[3]||i>=p.control.x||i>=arrayLength(&lastUse){return;}
+ let useEpoch=lastUse[i];let epoch=p.control.y+1u;
+ if useEpoch==0u||useEpoch>epoch||epoch-useEpoch>32u{return;}
+ let r=surfaces[i];if r.geometric.w!=1.0||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{return;}
+ let old=direct[i];
+ if old.incident.w==1.0&&i%16u!=p.control.y%16u{return;}
+ if old.incident.w==0.0&&old.wi.w>1e-5&&old.wi.w<=1e20&&sf_finite(old.incident.rgb)&&
+    abs(dot(old.wi.xyz,old.wi.xyz)-1.0)<0.002{
+  sf_queue_shadow(i,r,old.wi.xyz,old.wi.w,old.incident.rgb);return;
+ }
+ var zero:SourceDirect;direct[i]=zero;let pos=r.positionSupport.xyz;
  let dirMask=directional_lights_iteration_mask(&node);let nd=countOneBits(dirMask);let nl=p.control.z;
  if nl>arrayLength(&active_local){return;}
  ${physical?`let hasSun=(p.control.w&1u)!=0u&&physical_environment.solar_disabled==0u;let hasMoon=physical_environment.moon_intensity>0.0;`:"let hasSun=false;let hasMoon=false;"}
@@ -173,8 +201,7 @@ ${csm?"@group(0) @binding(8) var<uniform> vsm_constants:VsmSamplingConstants; @g
   if vis.y==1.0{direct[i]=SourceDirect(vec4f(wi,1.0),vec4f(rgb*vis.x,1.0));return;}
  }`:""}
  let far=select(inc.distance-1e-5,1e20,infinite);if !(far>1e-5){return;}
- let dst=atomicAdd(&work[1],1u);if dst>=u32(p.radius.w){return;}
- atomicStore(&work[8u+u32(p.radius.w)+dst],i);shadowRays[dst]=sf_source_ray(r,wi,far,true);direct[i]=SourceDirect(vec4f(wi,0.0),vec4f(rgb,2.0));
+ sf_queue_shadow(i,r,wi,far,rgb);
 }
 `;}
 export const WORLD_SOURCE_SHADOW_RESOLVE_WGSL=/* wgsl */`
@@ -185,7 +212,7 @@ ${GI_SCENE_RAY_WGSL}${WORLD_DISTANCE_HIT_WGSL}${worldSurfaceLookupWgsl(0,6)}${CO
 @group(0) @binding(3) var<storage,read> hits:array<WorldDistanceHit>;
 @group(0) @binding(4) var<storage,read_write> direct:array<SourceDirect>;
 @compute @workgroup_size(64)fn main(@builtin(global_invocation_id) id:vec3u){
- let lane=id.x;if lane>=work[1]{return;}let i=work[8u+u32(p.radius.w)+lane];let old=direct[i];if old.incident.w!=2.0{return;}
+ let lane=id.x;if lane>=min(work[1],u32(p.radius.w)){return;}let i=work[8u+u32(p.radius.w)+lane];let old=direct[i];if old.incident.w!=2.0{return;}
  let h=hits[lane];if h.identity.x==0u&&(h.identity.w&${WORLD_DISTANCE_DEPARTURE_BIT}u)==0u{direct[i].incident.w=1.0;return;}
  if h.identity.x==1u{
   let ray=rays[lane];let actual=worldSurfaceBlockerLookup(h.identity.y,h.pointT.xyz,h.normalScale.w,ray.directionFar.xyz,ray.originNear.w-h.pointT.w,ray.directionFar.w-h.pointT.w,false);
@@ -342,14 +369,25 @@ ${view?"@group(0) @binding(6) var<storage,read> proposalInverse:array<f32>;":""}
  old.coeff[6].w=min(old.coeff[6].w+select(0.0,1.0,unresolved),16777214.0);
  old.coeff[7].w=mix(old.coeff[7].w,select(0.0,1.0,unresolved),alpha);
  old.coeff[1].w=select(1.0,2.0,old.coeff[7].w>0.0);field[index]${view?".field":""}=old;
- ${view?`// Each independent reservoir follows the identical EMA distribution
- // and actual solid-angle proposal. Duplicate draws are legal, not claimed
- // to be four new or independent physical rays. Unknown draws retain support.
+ ${view?`// Stratified directional reuse: four disjoint hemisphere quadrants.
+ // Every actual observation belongs to one stratum. Maintain its exact
+ // EMA probability mass and a conditional weighted reservoir; the sum is
+ // the same distribution as the raw SH (including actual unknown draws).
+ let axis=normalize(cross(select(vec3f(0.0,0.0,1.0),vec3f(0.0,1.0,0.0),abs(ng.z)>0.9),ng));
+ let other=cross(ng,axis);let wi=rays[lane].directionFar.xyz;
+ let sector=select(0u,1u,dot(axis,wi)>=0.0)+select(0u,2u,dot(other,wi)>=0.0);
  let weighted=select(vec3f(0.0),sampleValue.rgb*inversePdf,valid);
- let sample=IncidentAngularSample(vec4f(rays[lane].directionFar.xyz,select(0.0,sampleValue.w,pdfValid)),vec4f(weighted,1.0));
  for(var j=0u;j<4u;j++){
-  let random=incident_sample_rand(index^incident_sample_hash(usageParams.x)^incident_sample_hash(u32(attempts))^incident_sample_hash(j+0x7939b989u));
-  if alpha>=1.0||random<alpha||field[index].samples[j].weightedLi.w==0.0{field[index].samples[j]=sample;}
+  let old=field[index].samples[j];let retained=(1.0-alpha)*clamp(old.weightedLi.w,0.0,1.0);
+  var mass=retained;
+  if j==sector{
+   mass+=alpha;
+   let random=incident_sample_rand(index^incident_sample_hash(usageParams.x)^incident_sample_hash(u32(attempts))^incident_sample_hash(j+0x7939b989u));
+   if retained==0.0||random*mass<alpha{
+    field[index].samples[j]=IncidentAngularSample(vec4f(wi,select(0.0,sampleValue.w,pdfValid)),vec4f(weighted,mass));
+   }
+  }
+  field[index].samples[j].weightedLi.w=mass;
  }`:""}
 }
 `;}

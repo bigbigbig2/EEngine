@@ -2,6 +2,7 @@ import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 
 export const PRIMARY_PROBE_BYTES=48;
 export const PRIMARY_PROBE_TILE_SIZE=8;
+export const PRIMARY_PROBE_MACRO_SIZE=16;
 export const PRIMARY_PROBE_ADAPTIVE_SIZE=4;
 export const PRIMARY_PROBE_HEADER_BYTES=32;
 export const PRIMARY_PROBE_DISPATCH_OFFSET=0;
@@ -10,6 +11,19 @@ struct PrimaryProbeRecord {
  positionRadius:vec4f, // xyz current true raster position; w measured spatial support
  geometric:vec4f, // xyz current actual oriented Ng; w pixel world footprint
  identity:vec4u, // ordinal+1, raw visibility key, pixel linear, raw visibility slot+1 (0 unknown)
+}
+`;
+
+/** Six compact representative addresses per 8x8 tile, each index+1.
+ * Slot 0 is the 16x16 coarse sample, 1 is this tile's fine sample,
+ * and slots 2..5 are its four 4x4 children. Zero means absent. */
+export const PRIMARY_PROBE_MAP_WGSL=/* wgsl */`
+fn primary_probe_map_index(packed:vec4u,slot:u32)->u32{
+ if slot>=6u{return 0u;}
+ let bit=slot*18u;let word=bit>>5u;let shift=bit&31u;
+ var v=packed[word]>>shift;
+ if shift>14u{v|=packed[word+1u]<<(32u-shift);}
+ return v&0x3ffffu;
 }
 `;
 
@@ -32,7 +46,6 @@ struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 @group(0) @binding(11) var<storage,read_write> extentArgs:vec4u;
 
 fn pg_grid()->vec2u{return (p.dimensions.xy+7u)/8u;}
-fn pg_base_count()->u32{let g=pg_grid();return g.x*g.y;}
 fn pg_capacity()->u32{return min(min(p.dimensions.w,arrayLength(&probes)),0x3ffffu);}
 fn pg_finite(v:vec3f)->bool{return all(abs(v)<=vec3f(3.402823466e38));}
 fn pg_empty()->PrimaryProbeRecord{
@@ -72,83 +85,72 @@ fn pg_compatible(a:PrimaryProbeRecord,b:PrimaryProbeRecord)->bool{
  return abs(dot(delta,n0))<=tolerance&&abs(dot(delta,n1))<=tolerance;
 }
 
-var<workgroup> pg_tile:array<PrimaryProbeRecord,64>;
-var<workgroup> pg_base_candidate:atomic<u32>;
-var<workgroup> pg_sub_candidate:array<atomic<u32>,4>;
-var<workgroup> pg_radius:array<atomic<u32>,5>;
-var<workgroup> pg_adaptive_indices:array<u32,4>;
-fn pg_local_pixel(i:u32)->vec2i{return vec2i(i32(i%8u),i32(i/8u));}
-fn pg_score(i:u32,center2:vec2i)->u32{
- let d=pg_local_pixel(i)*2-center2;
- return u32(d.x*d.x+d.y*d.y)*64u+i;
+// 256*48 + 21*12 = 12540 bytes, below the WebGPU 16 KiB minimum.
+var<workgroup> pg_tile:array<PrimaryProbeRecord,256>;
+var<workgroup> pg_candidate:array<atomic<u32>,21>;
+var<workgroup> pg_radius:array<atomic<u32>,21>;
+var<workgroup> pg_indices:array<u32,21>;
+fn pg_local_pixel(i:u32)->vec2i{return vec2i(i32(i%16u),i32(i/16u));}
+fn pg_score(i:u32,center2:vec2i)->u32{let d=pg_local_pixel(i)*2-center2;return u32(d.x*d.x+d.y*d.y)*256u+i;}
+fn pg_support(i:u32,r:PrimaryProbeRecord)->bool{
+ let candidate=atomicLoad(&pg_candidate[i]);if candidate==0xffffffffu{return false;}
+ let sample=pg_tile[candidate&255u];
+ if !pg_compatible(sample,r){return false;}
+ let rad=distance(sample.positionRadius.xyz,r.positionRadius.xyz)+r.geometric.w*0.5;
+ atomicMax(&pg_radius[i],bitcast<u32>(rad));return true;
 }
-@compute @workgroup_size(8,8) fn place(
+fn pg_pack(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32)->vec4u{
+ return vec4u(a|(b<<18u),(b>>14u)|(c<<4u)|(d<<22u),(d>>10u)|(e<<8u)|(f<<26u),f>>6u);
+}
+@compute @workgroup_size(16,16)fn place(
  @builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,
- @builtin(local_invocation_index) lane:u32
-){
- let pix=group.xy*8u+local.xy;let r=pg_pixel(pix);pg_tile[lane]=r;
- if lane==0u{atomicStore(&pg_base_candidate,0xffffffffu);}
- if lane<4u{atomicStore(&pg_sub_candidate[lane],0xffffffffu);}
- if lane<5u{atomicStore(&pg_radius[lane],0u);}
- if lane<4u{pg_adaptive_indices[lane]=0u;}
+ @builtin(local_invocation_index) lane:u32){
+ let pix=group.xy*16u+local.xy;let r=pg_pixel(pix);pg_tile[lane]=r;
+ if lane<21u{atomicStore(&pg_candidate[lane],0xffffffffu);atomicStore(&pg_radius[lane],0u);pg_indices[lane]=0u;}
  workgroupBarrier();
- if r.identity.w!=0u{atomicMin(&pg_base_candidate,pg_score(lane,vec2i(7)));}
+ let valid=r.identity.w!=0u;
+ if valid{atomicMin(&pg_candidate[0],pg_score(lane,vec2i(15)));}
  workgroupBarrier();
- let grid=pg_grid();let tile=group.y*grid.x+group.x;let cap=pg_capacity();let baseCount=pg_base_count();
- let chosen=atomicLoad(&pg_base_candidate);
- if lane<4u{subcellMap[tile*4u+lane]=0u;}
- let usable=chosen!=0xffffffffu&&tile<cap;
- let base=pg_tile[chosen&63u];let sub=local.x/4u+(local.y/4u)*2u;
- let baseCompatible=usable&&pg_compatible(base,r);
- if usable&&r.identity.w!=0u{
-  if baseCompatible{
-   let rad=distance(base.positionRadius.xyz,r.positionRadius.xyz)+r.geometric.w*0.5;
-   atomicMax(&pg_radius[0],bitcast<u32>(rad));
-  }else{
-   let center2=vec2i(i32(sub%2u)*8+3,i32(sub/2u)*8+3);
-   atomicMin(&pg_sub_candidate[sub],pg_score(lane,center2));
-  }
+ let fine=local.x/8u+(local.y/8u)*2u;let fineSlot=1u+fine;
+ let child=(local.x%8u)/4u+((local.y%8u)/4u)*2u;let childSlot=5u+fine*4u+child;
+ var coarseCompatible=false;
+ if valid{
+  coarseCompatible=pg_support(0u,r);
+  if !coarseCompatible{atomicMin(&pg_candidate[fineSlot],pg_score(lane,vec2i(i32(fine%2u)*16+7,i32(fine/2u)*16+7)));}
  }
  workgroupBarrier();
- let subSelected=atomicLoad(&pg_sub_candidate[sub]);
- if usable&&r.identity.w!=0u&&subSelected!=0xffffffffu{
-  let sample=pg_tile[subSelected&63u];
-  if pg_compatible(sample,r){
-   let rad=distance(sample.positionRadius.xyz,r.positionRadius.xyz)+r.geometric.w*0.5;
-   atomicMax(&pg_radius[sub+1u],bitcast<u32>(rad));
-  }
+ var fineCompatible=false;
+ if valid&&!coarseCompatible{
+  fineCompatible=pg_support(fineSlot,r);
+  if !fineCompatible{atomicMin(&pg_candidate[childSlot],pg_score(lane,vec2i(i32(fine%2u)*16+i32(child%2u)*8+3,i32(fine/2u)*16+i32(child/2u)*8+3)));}
  }
  workgroupBarrier();
- if usable{
-  if lane==0u{
-   var b=base;b.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[0]));
-   probes[tile]=b;atomicAdd(&header[2],1u);
-  }
-  if lane<4u{
-   let selected=atomicLoad(&pg_sub_candidate[lane]);
-   if selected!=0xffffffffu{
-    let ticket=atomicAdd(&header[0],1u);let index=baseCount+ticket;
-    if index>=cap{atomicAdd(&header[1],1u);}
-    else{
-     var sample=pg_tile[selected&63u];sample.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[lane+1u]));
-     probes[index]=sample;subcellMap[tile*4u+lane]=index+1u;
-     pg_adaptive_indices[lane]=index+1u;
-     atomicAdd(&header[3],1u);
-    }
+ if valid&&!coarseCompatible&&!fineCompatible{_ = pg_support(childSlot,r);}
+ workgroupBarrier();
+ if lane<21u{
+  let chosen=atomicLoad(&pg_candidate[lane]);
+  if chosen!=0xffffffffu{
+   let index=atomicAdd(&header[0],1u);
+   if index>=pg_capacity(){atomicAdd(&header[1],1u);}
+   else{
+    var sample=pg_tile[chosen&255u];sample.positionRadius.w=bitcast<f32>(atomicLoad(&pg_radius[lane]));
+    probes[index]=sample;pg_indices[lane]=index+1u;
+    atomicAdd(&header[select(3u,2u,lane==0u)],1u);
    }
   }
- }else if lane==0u{
-  if tile<cap{probes[tile]=pg_empty();}
-  else if chosen!=0xffffffffu{atomicAdd(&header[1],1u);}
  }
- // One texel per real 8x8 tile. Main shading knows base index from the
- // tile's linear address and independently validates/interpolates nearby
- // representatives. Zero means that subcell has no admitted representative.
  workgroupBarrier();
- if lane==0u{textureStore(out,vec2i(group.xy),vec4u(pg_adaptive_indices[0],pg_adaptive_indices[1],pg_adaptive_indices[2],pg_adaptive_indices[3]));}
+ if lane<4u{
+  let grid=pg_grid();let tile=group.xy*2u+vec2u(lane%2u,lane/2u);
+  if all(tile<grid){
+   let c=5u+lane*4u;let packed=pg_pack(pg_indices[0],pg_indices[1u+lane],pg_indices[c],pg_indices[c+1u],pg_indices[c+2u],pg_indices[c+3u]);
+   let base=(tile.y*grid.x+tile.x)*4u;for(var i=0u;i<4u;i++){subcellMap[base+i]=packed[i];}
+   textureStore(out,vec2i(tile),packed);
+  }
+ }
 }
 @compute @workgroup_size(1) fn dispatch_args(){
- let extent=min(pg_capacity(),pg_base_count()+atomicLoad(&header[3]));
+ let extent=min(pg_capacity(),atomicLoad(&header[0]));
  let groups=(extent+63u)/64u;
  atomicStore(&header[4],groups);atomicStore(&header[5],1u);atomicStore(&header[6],1u);atomicStore(&header[7],extent);
  extentArgs=vec4u(groups,1u,1u,extent);
