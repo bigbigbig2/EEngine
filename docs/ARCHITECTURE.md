@@ -44,6 +44,8 @@ Scene / RenderSource / Asset products
 | 介质与成像 | `PhysicalEnvironmentRuntime`、`FogView` 继续产生实际大气/消光/直接体积照明；已删除其旧粗 GI/SDF 耦合和私有诊断状态。`TemporalFabric` / `NativeTaa` 使用真实表面/运动/曝光与提交身份，保留未来真实光学 virtual motion 的边界，不再读取退役镜面历史。 |
 | 未实施完整通用光学 | `Renderer.transportAvailability(scene)` 明确报告已请求但尚无生产求解器的 GI/方向反射、真实折射传输和焦散，以及旧光学调试请求；`render` 在完整链缺失时拒绝，而不是把旧算法、常数、天空或零当结果。诊断也查询此真实状态；该 API 只报告已知请求算法是否不可用，不是设备资格或物理品质证明。 |
 
+**实际结构构建验证：** 在源码提交 `1af0fe522` 上，`tsc --noEmit` 通过；Vite 使用 `build --configLoader runner --target esnext --minify false` 完整编译628个生产模块；同一次生成657份类型声明，四个公开导出入口的 JS/类型目标全部存在。默认包构建配方中的 esbuild 配置目录/大包临时文件访问遭 Windows 拒绝，未改变默认编译目标、压缩参数或系统权限；不能把上述可编译/可打包的 ESNext 结果冒充默认包配方已验。全过程未执行 GPU 或全量测试；光学产品品质和真实性能仍留待后续阶段。
+
 **下一段的实际物理接口要求（不定义无消费者 GPU 缓冲区）：**
 
 - 真实几何查询产出有限区间的当前命中/source/尺度、几何和材质版本、真实逃逸或 Unknown。真实表面与可见性独立存在；任何普通光学估计器不能把代理空间或未命中状态重新定义成天空。
