@@ -6120,7 +6120,7 @@ export class Renderer {
               height,
               frameIndex,
               lights: environment.lights,
-              authoredEnvironment: environmentSource === "authored" ? environment.lights.authoredIbl.views.radiance : null,
+              authoredEnvironment: environmentSource === "authored" ? environment.lights.authoredIbl.views.specular : null,
               physical: environmentSource === "physical" ? environmentView : null,
               sunDirection: sunDirNorm,
               sunIrradiance: giSunIrradiance,

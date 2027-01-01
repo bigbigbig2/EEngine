@@ -155,6 +155,13 @@ export interface HybridReflectionsFrameInput {
   readonly settings: ScreenSpaceReflectionsSettings;
   readonly reset?: boolean;
   readonly sceneStaticKey?: string;
+  /** Optional merged AABB of moving/dynamic scene objects (rays hitting it stay 100% full-rate). */
+  readonly dynamicBounds?: {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  } | null;
+  /** Disable off-screen mirror checkerboard (e.g. when dynamic instances exist without tight dirty boxes). */
+  readonly forceFullRateMirror?: boolean;
   readonly diagnostic?: {
     readonly mode: SssrDiagnosticMode;
     readonly buffer: GPUBuffer;
@@ -332,6 +339,8 @@ export class HybridReflectionsRuntime {
   private readonly lightingU32 = new Uint32Array(this.lightingData);
   private readonly prevViewProj = new Float32Array(16);
   private readonly prevInvProj = new Float32Array(16);
+  private readonly prevCamPos = new Float32Array(3);
+  private readonly prevCamFwd = new Float32Array(3);
 
   private readonly linearSampler: GPUSampler;
   private readonly dummyLobesTex: GPUTexture;
@@ -891,6 +900,53 @@ export class HybridReflectionsRuntime {
     this.lightingU32[13] = this.submittedPhase >>> 0;
     this.lightingU32[14] = cap.mirrorQueueCapacity >>> 0;
     this.lightingU32[15] = lastMip >>> 0;
+
+    // Dynamic-AABB-guarded 2x1 mirror checkerboard: strictly disabled on F0, reset, whip-pans (>0.25m or >3deg),
+    // or unknown moving instances without tight bounds; active on static & smooth motion outside dynamic AABB.
+    const ivCur = input.camera.inverseView;
+    const camPosCurX = ivCur[12] ?? camPos[0]!;
+    const camPosCurY = ivCur[13] ?? camPos[1]!;
+    const camPosCurZ = ivCur[14] ?? camPos[2]!;
+    const camFwdX = ivCur[8] ?? 0;
+    const camFwdY = ivCur[9] ?? 0;
+    const camFwdZ = ivCur[10] ?? -1;
+    const camStepDist = this.hasPreviousCamera
+      ? Math.hypot(
+          camPosCurX - this.prevCamPos[0]!,
+          camPosCurY - this.prevCamPos[1]!,
+          camPosCurZ - this.prevCamPos[2]!
+        )
+      : 1e9;
+    const camCosRot = this.hasPreviousCamera
+      ? camFwdX * this.prevCamFwd[0]! + camFwdY * this.prevCamFwd[1]! + camFwdZ * this.prevCamFwd[2]!
+      : 0;
+    const isCameraWhip = camStepDist > 0.25 || camCosRot < 0.9986; // > 0.25 m/frame or > 3.0 deg/frame
+    const allowMirrorCb =
+      historyValid &&
+      !input.reset &&
+      !isCameraWhip &&
+      input.forceFullRateMirror !== true &&
+      this.submittedPhase >= 2;
+    const dynBox = input.dynamicBounds ?? null;
+    if (dynBox !== null) {
+      this.lightingF32[16] = dynBox.min[0] - 0.35;
+      this.lightingF32[17] = dynBox.min[1] - 0.35;
+      this.lightingF32[18] = dynBox.min[2] - 0.35;
+      this.lightingF32[19] = 1.0;
+      this.lightingF32[20] = dynBox.max[0] + 0.35;
+      this.lightingF32[21] = dynBox.max[1] + 0.35;
+      this.lightingF32[22] = dynBox.max[2] + 0.35;
+      this.lightingF32[23] = allowMirrorCb ? 1.0 : 0.0;
+    } else {
+      this.lightingF32[16] = 0;
+      this.lightingF32[17] = 0;
+      this.lightingF32[18] = 0;
+      this.lightingF32[19] = 0.0;
+      this.lightingF32[20] = 0;
+      this.lightingF32[21] = 0;
+      this.lightingF32[22] = 0;
+      this.lightingF32[23] = allowMirrorCb ? 1.0 : 0.0;
+    }
     this.device.queue.writeBuffer(set.lightingUniform, 0, this.lightingData);
     this.device.queue.writeBuffer(set.mirrorArgs, 0, ZERO_MIRROR_ARGS);
 
@@ -1063,6 +1119,13 @@ export class HybridReflectionsRuntime {
     this.historyKey = pending.historyKey;
     this.prevViewProj.set(pending.input.camera.viewProjection);
     this.prevInvProj.set(pending.input.camera.inverseProjection);
+    const iv = pending.input.camera.inverseView;
+    this.prevCamPos[0] = iv[12] ?? 0;
+    this.prevCamPos[1] = iv[13] ?? 0;
+    this.prevCamPos[2] = iv[14] ?? 0;
+    this.prevCamFwd[0] = iv[8] ?? 0;
+    this.prevCamFwd[1] = iv[9] ?? 0;
+    this.prevCamFwd[2] = iv[10] ?? -1;
     this.hasPreviousCamera = true;
     this.lastMaxAlpha = pending.maxAlpha;
     this.lastStrength = pending.strength;

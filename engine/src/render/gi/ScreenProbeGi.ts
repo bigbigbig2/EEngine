@@ -90,7 +90,6 @@ interface ScreenProbeViewResources {
   readonly envVisibility: GPUTexture;
   readonly metaPingPong: readonly [GPUTexture, GPUTexture];
   readonly octBufPingPong: readonly [GPUBuffer, GPUBuffer];
-  readonly nearBufPingPong: readonly [GPUBuffer, GPUBuffer];
   readonly probeGeometry: GPUBuffer;
   readonly activeProbesBuf: GPUBuffer;
   readonly activeArgsBuf: GPUBuffer;
@@ -107,8 +106,10 @@ interface ScreenProbeViewResources {
   byteLength: number;
 }
 
+type ScreenProbeEnvMode = "atlas" | "phys-fallback";
+
 const sharedCache = new WeakMap<GPUDevice, Promise<ScreenProbeSharedPipelines>>();
-const projectCache = new WeakMap<GPUDevice, Map<boolean, Promise<ScreenProbeProjectEntry>>>();
+const projectCache = new WeakMap<GPUDevice, Map<ScreenProbeEnvMode, Promise<ScreenProbeProjectEntry>>>();
 
 function compileSharedPipelines(
   device: GPUDevice,
@@ -171,7 +172,7 @@ function compileSharedPipelines(
 
 function compileProjectPipeline(
   device: GPUDevice,
-  physical: boolean,
+  mode: ScreenProbeEnvMode,
   priority = PipelineCompilationPriority.Normal
 ): Promise<ScreenProbeProjectEntry> {
   let byMode = projectCache.get(device);
@@ -179,23 +180,23 @@ function compileProjectPipeline(
     byMode = new Map();
     projectCache.set(device, byMode);
   }
-  let pending = byMode.get(physical);
+  let pending = byMode.get(mode);
   if (pending === undefined) {
     const queue = PipelineCompilationQueue.forDevice(device);
     const useSubgroups = device.features?.has("subgroups" as GPUFeatureName) ?? false;
     const mod = lazyPipelineShaderModule(device, () => ({
-      label: `ScreenProbeGi/project/${physical ? "phys" : "auth"}`,
-      code: screenProbeProjectShWgsl(physical, useSubgroups),
+      label: `ScreenProbeGi/project/${mode}`,
+      code: screenProbeProjectShWgsl(mode, useSubgroups),
     }));
     pending = queue
       .run(
         () =>
           device.createComputePipelineAsync({
-            label: `ScreenProbeGi/project/${physical ? "phys" : "auth"}`,
+            label: `ScreenProbeGi/project/${mode}`,
             layout: "auto",
             compute: { module: mod(), entryPoint: "screen_probe_project_sh" },
           }),
-        `ScreenProbeGi/project/${physical ? "phys" : "auth"}`,
+        `ScreenProbeGi/project/${mode}`,
         priority
       )
       .then((pipeline) => ({
@@ -203,9 +204,9 @@ function compileProjectPipeline(
         g0: pipeline.getBindGroupLayout(0),
         g1: pipeline.getBindGroupLayout(1),
       }));
-    byMode.set(physical, pending);
+    byMode.set(mode, pending);
     void pending.catch(() => {
-      byMode!.delete(physical);
+      byMode!.delete(mode);
     });
   }
   return pending;
@@ -227,6 +228,7 @@ export class ScreenProbeGi {
   private readonly paramsF32 = new Float32Array(this.paramsData);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
 
+  private readonly linearSampler: GPUSampler;
   private readonly dummyEnvTex: GPUTexture;
   private readonly dummyEnvView: GPUTextureView;
   private readonly dummyRt2Tex: GPUTexture;
@@ -235,8 +237,8 @@ export class ScreenProbeGi {
   private readonly atrousStep2Buf: GPUBuffer;
 
   private shared: ScreenProbeSharedPipelines | null = null;
-  private readonly project = new Map<boolean, ScreenProbeProjectEntry>();
-  private readonly projectPending = new Set<boolean>();
+  private readonly project = new Map<ScreenProbeEnvMode, ScreenProbeProjectEntry>();
+  private readonly projectPending = new Set<ScreenProbeEnvMode>();
   private stopped = false;
 
   private constructor(
@@ -255,6 +257,14 @@ export class ScreenProbeGi {
         );
       }
     };
+
+    this.linearSampler = device.createSampler({
+      label: "ScreenProbeGi/envLinear",
+      magFilter: "linear",
+      minFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
 
     this.dummyEnvTex = device.createTexture({
       label: "ScreenProbeGi/dummyEnv",
@@ -293,45 +303,46 @@ export class ScreenProbeGi {
 
   static prewarm(
     device: GPUDevice,
-    physical: boolean,
+    _physical: boolean,
     priority = PipelineCompilationPriority.Background
   ): Promise<void> {
     return Promise.all([
       compileSharedPipelines(device, priority),
-      compileProjectPipeline(device, physical, priority),
+      compileProjectPipeline(device, "atlas", priority),
     ]).then(() => undefined);
   }
 
   static async create(
     device: GPUDevice,
     accounting: ResourceAccounting | undefined,
-    initialPhysical: boolean,
+    _initialPhysical: boolean,
     priority = PipelineCompilationPriority.Normal
   ): Promise<ScreenProbeGi> {
     const owner = new ScreenProbeGi(device, accounting);
     const [shared, proj] = await Promise.all([
       compileSharedPipelines(device, priority),
-      compileProjectPipeline(device, initialPhysical, priority),
+      compileProjectPipeline(device, "atlas", priority),
     ]);
     owner.shared = shared;
-    owner.project.set(initialPhysical, proj);
+    owner.project.set("atlas", proj);
     return owner;
   }
 
-  ensureMode(physical: boolean): void {
-    if (this.stopped || this.project.has(physical) || this.projectPending.has(physical)) {
+  ensureMode(physical: boolean, hasPhysicalIbl = true): void {
+    const mode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
+    if (this.stopped || this.project.has(mode) || this.projectPending.has(mode)) {
       return;
     }
-    this.projectPending.add(physical);
-    void compileProjectPipeline(this.device, physical, PipelineCompilationPriority.Normal)
+    this.projectPending.add(mode);
+    void compileProjectPipeline(this.device, mode, PipelineCompilationPriority.Normal)
       .then((entry) => {
         if (!this.stopped) {
-          this.project.set(physical, entry);
+          this.project.set(mode, entry);
         }
       })
       .catch(() => undefined)
       .finally(() => {
-        this.projectPending.delete(physical);
+        this.projectPending.delete(mode);
       });
   }
 
@@ -339,8 +350,9 @@ export class ScreenProbeGi {
     return !this.stopped && this.shared !== null;
   }
 
-  isReadyFor(physical: boolean): boolean {
-    return !this.stopped && this.shared !== null && this.project.has(physical);
+  isReadyFor(physical: boolean, hasPhysicalIbl = true): boolean {
+    const mode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
+    return !this.stopped && this.shared !== null && this.project.has(mode);
   }
 
   get viewCount(): number {
@@ -400,9 +412,11 @@ export class ScreenProbeGi {
       return false;
     }
     const physical = input.physical !== null;
-    const projEntry = this.project.get(physical);
+    const hasPhysicalIbl = physical && input.physical.ibl !== null;
+    const envMode: ScreenProbeEnvMode = physical && !hasPhysicalIbl ? "phys-fallback" : "atlas";
+    const projEntry = this.project.get(envMode);
     if (projEntry === undefined) {
-      this.ensureMode(physical);
+      this.ensureMode(physical, hasPhysicalIbl);
       return false;
     }
     const res = this.views.get(input.view);
@@ -492,7 +506,7 @@ export class ScreenProbeGi {
     placePass.dispatchWorkgroups(Math.ceil(res.dims.probeW / 8), Math.ceil(res.dims.probeH / 8));
     placePass.end();
 
-    // 2a. Ultra-lean History Reprojection + Active-Probe Compaction (~22 VGPRs)
+    // 2a. Ultra-lean History Reprojection + Active-Probe Compaction (~22 VGPRs, merged 8 B/cell octBuf)
     command.writeBuffer(res.activeArgsBuf, 0, ACTIVE_ARGS_RESET.buffer, 0, 16);
     const reprojectG0 = this.bindGroups.create(this.device, {
       layout: this.shared.reprojectG0,
@@ -501,11 +515,9 @@ export class ScreenProbeGi {
         { binding: 1, resource: { buffer: res.probeGeometry } },
         { binding: 2, resource: prevMetaView },
         { binding: 3, resource: { buffer: res.octBufPingPong[readSlot] } },
-        { binding: 4, resource: { buffer: res.nearBufPingPong[readSlot] } },
-        { binding: 5, resource: { buffer: res.octBufPingPong[writeSlot] } },
-        { binding: 6, resource: { buffer: res.nearBufPingPong[writeSlot] } },
-        { binding: 7, resource: { buffer: res.activeProbesBuf } },
-        { binding: 8, resource: { buffer: res.activeArgsBuf } },
+        { binding: 4, resource: { buffer: res.octBufPingPong[writeSlot] } },
+        { binding: 5, resource: { buffer: res.activeProbesBuf } },
+        { binding: 6, resource: { buffer: res.activeArgsBuf } },
       ],
     });
     const reprojectPass = beginNativeComputePass(command, 321, { label: "ScreenProbeGi/reprojectCompact" });
@@ -526,7 +538,6 @@ export class ScreenProbeGi {
         { binding: 5, resource: nearestView },
         { binding: 6, resource: rt2View },
         { binding: 7, resource: { buffer: res.octBufPingPong[writeSlot] } },
-        { binding: 8, resource: { buffer: res.nearBufPingPong[writeSlot] } },
       ],
     });
     const traceG1 = this.bindGroups.create(this.device, {
@@ -544,38 +555,40 @@ export class ScreenProbeGi {
     tracePass.dispatchWorkgroupsIndirect(res.activeArgsBuf, 0);
     tracePass.end();
 
-    // 3. Spatial gather + SH-L1 & 0-frame Sky SH-L1 projection
+    // 3. Spatial gather + two-phase SH-L1 & 1-tap HW-bilinear sky atlas SH-L1 projection
     const projG0 = this.bindGroups.create(this.device, {
       layout: projEntry.g0,
       entries: [
         { binding: 0, resource: { buffer: res.paramsBuf } },
         { binding: 1, resource: { buffer: res.probeGeometry } },
         { binding: 2, resource: { buffer: res.octBufPingPong[writeSlot] } },
-        { binding: 3, resource: { buffer: res.nearBufPingPong[writeSlot] } },
-        { binding: 4, resource: sh0View },
-        { binding: 5, resource: sh1View },
-        { binding: 6, resource: octFilteredView },
-        { binding: 7, resource: { buffer: res.envSh0Buf } },
-        { binding: 8, resource: { buffer: res.envSh1Buf } },
+        { binding: 3, resource: sh0View },
+        { binding: 4, resource: sh1View },
+        { binding: 5, resource: octFilteredView },
+        { binding: 6, resource: { buffer: res.envSh0Buf } },
+        { binding: 7, resource: { buffer: res.envSh1Buf } },
       ],
     });
     const B = GI_WORLD_ENVIRONMENT_BINDINGS;
     const envEntries: GPUBindGroupEntry[] =
-      physical && input.physical !== null
+      envMode === "atlas"
         ? [
             {
               binding: B.environment,
               resource:
-                input.physical.ibl !== null && input.physical.ibl.hasDynamicSkyContent
-                  ? input.physical.ibl.views.skyCloudField
-                  : this.dummyEnvView,
+                physical && input.physical?.ibl !== null && input.physical?.ibl !== undefined
+                  ? input.physical.ibl.views.specular
+                  : (input.authoredEnvironment ?? this.dummyEnvView),
             },
-            { binding: B.atmosphere, resource: { buffer: input.physical.parameters } },
-            { binding: B.transmittance, resource: input.physical.luts.views.transmittance },
-            { binding: B.skyView, resource: input.physical.luts.views.worldSkyView },
-            { binding: B.atmosphereSampler, resource: input.physical.luts.sampler },
+            { binding: B.atmosphereSampler, resource: this.linearSampler },
           ]
-        : [{ binding: B.environment, resource: input.authoredEnvironment ?? this.dummyEnvView }];
+        : [
+            { binding: B.environment, resource: this.dummyEnvView },
+            { binding: B.atmosphere, resource: { buffer: input.physical!.parameters } },
+            { binding: B.transmittance, resource: input.physical!.luts.views.transmittance },
+            { binding: B.skyView, resource: input.physical!.luts.views.worldSkyView },
+            { binding: B.atmosphereSampler, resource: input.physical!.luts.sampler },
+          ];
     const projG1 = this.bindGroups.create(this.device, {
       layout: projEntry.g1,
       entries: envEntries,
@@ -751,14 +764,9 @@ export class ScreenProbeGi {
       makeTex("ScreenProbeGi/meta1", dims.probeW, dims.probeH, "rgba16float", 8, storageTexUsage),
     ];
     const octBufBytes = Math.max(256, dims.probeCount * 64 * 8);
-    const nearBufBytes = Math.max(256, dims.probeCount * 64 * 4);
     const octBufPingPong: readonly [GPUBuffer, GPUBuffer] = [
       makeBuf("ScreenProbeGi/octBuf0", octBufBytes, GPUBufferUsage.STORAGE),
       makeBuf("ScreenProbeGi/octBuf1", octBufBytes, GPUBufferUsage.STORAGE),
-    ];
-    const nearBufPingPong: readonly [GPUBuffer, GPUBuffer] = [
-      makeBuf("ScreenProbeGi/nearBuf0", nearBufBytes, GPUBufferUsage.STORAGE),
-      makeBuf("ScreenProbeGi/nearBuf1", nearBufBytes, GPUBufferUsage.STORAGE),
     ];
     const probeGeometry = makeBuf(
       "ScreenProbeGi/probeGeometry",
@@ -804,7 +812,6 @@ export class ScreenProbeGi {
       envVisibility,
       metaPingPong,
       octBufPingPong,
-      nearBufPingPong,
       probeGeometry,
       activeProbesBuf,
       activeArgsBuf,
@@ -835,8 +842,6 @@ export class ScreenProbeGi {
       res.metaPingPong[1].destroy();
       res.octBufPingPong[0].destroy();
       res.octBufPingPong[1].destroy();
-      res.nearBufPingPong[0].destroy();
-      res.nearBufPingPong[1].destroy();
       res.probeGeometry.destroy();
       res.activeProbesBuf.destroy();
       res.activeArgsBuf.destroy();

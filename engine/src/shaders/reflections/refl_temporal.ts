@@ -104,7 +104,8 @@ fn refl_temporal_spatial(
     let rad_p = textureLoad(raw_rad, vec2i(c), 0).x;
     wg_rad[slot] = rad_p;
     wg_aux[slot] = aux;
-    if (rad_p != REFL_RADIANCE_INVALID && refl_raw_aux_valid(aux)) {
+    let slot_valid = refl_raw_aux_valid(aux) && (rad_p != REFL_RADIANCE_INVALID || refl_raw_aux_cb_skip(aux));
+    if (slot_valid) {
       if (sx >= 2 && sx < 10 && sy >= 2 && sy < 10) {
         atomicStore(&wg_any_valid, 1u);
       }
@@ -143,7 +144,8 @@ fn refl_temporal_spatial(
   let c_slot = (local_id.y + 2u) * 12u + (local_id.x + 2u);
   let c_rad_p = wg_rad[c_slot];
   let c_aux = wg_aux[c_slot];
-  let c_valid = in_bounds && (c_rad_p != REFL_RADIANCE_INVALID) && refl_raw_aux_valid(c_aux);
+  let c_cb_skip = refl_raw_aux_cb_skip(c_aux) && (c_rad_p == REFL_RADIANCE_INVALID);
+  let c_valid = in_bounds && refl_raw_aux_valid(c_aux) && (c_rad_p != REFL_RADIANCE_INVALID || c_cb_skip);
 
   var sky_byte = 0u;
   var out_stat_val = 0u;
@@ -170,34 +172,40 @@ fn refl_temporal_spatial(
       let c_sub = refl_raw_aux_sub(c_aux);
       let c_lobe = refl_raw_aux_lobe(c_aux);
       let c_mirror = refl_raw_aux_is_mirror(c_aux);
-      let c_dist = refl_raw_aux_hit_dist(c_aux);
-      let c_sky = refl_raw_aux_is_sky(c_aux);
-      let c_sky_frac = refl_raw_aux_sky_frac(c_aux);
+      var c_dist = refl_raw_aux_hit_dist(c_aux);
+      var c_sky = refl_raw_aux_is_sky(c_aux);
+      var c_sky_frac = refl_raw_aux_sky_frac(c_aux);
       let c_rough = refl_raw_aux_rough(c_aux);
       sky_byte = u32(round(clamp(c_sky_frac, 0.0, 1.0) * 255.0)) & 255u;
 
-      let c_rgb = deferred_unpack_rgb9e5(c_rad_p);
+      var c_rgb = select(deferred_unpack_rgb9e5(c_rad_p), vec3f(0.0), c_cb_skip);
       let c_z = wg_z[c_slot];
       let c_n = wg_n_xyz[c_slot];
 
-      // 1. LDS 3x3 / 5x5 roughness-adaptive edge-stopping spatial filter (bypassed for mirrors!) + variance bounds.
-      var m1 = c_rgb;
-      var m2 = c_rgb * c_rgb;
-      var m_cnt = 1.0;
+      // 1. LDS 3x3 / 13-tap diamond roughness-adaptive edge-stopping spatial filter (bypassed for mirrors!) + variance bounds.
+      var m1 = select(c_rgb, vec3f(0.0), c_cb_skip);
+      var m2 = select(c_rgb * c_rgb, vec3f(0.0), c_cb_skip);
+      var m_cnt = select(1.0, 0.0, c_cb_skip);
       let do_spatial = !c_mirror && c_rough >= 0.08;
       let rad_lim = select(1, 2, do_spatial && c_rough >= 0.16);
       let k_rough_scale = smoothstep(0.06, 0.16, c_rough);
       let k_decay = select(0.48, 0.22, c_rough >= 0.18);
       let karis_strength = select(0.0, smoothstep(0.10, 0.20, c_rough) * 0.45, do_spatial);
       let c_lum = sssr_luma(c_rgb, 1.0);
-      let c_w0 = 1.0 / (1.0 + c_lum * karis_strength);
+      let c_w0 = select(1.0 / (1.0 + c_lum * karis_strength), 0.0, c_cb_skip);
       var filt_sum = c_rgb * c_w0;
       var filt_sky_sum = c_sky_frac * c_w0;
       var filt_w = c_w0;
+      var cb_dist_sum = 0.0;
+      var cb_dist_w = 0.0;
+      var cb_sky_cnt = 0.0;
 
       for (var oy = -rad_lim; oy <= rad_lim; oy++) {
         for (var ox = -rad_lim; ox <= rad_lim; ox++) {
           if (ox == 0 && oy == 0) {
+            continue;
+          }
+          if (rad_lim == 2 && (abs(ox) + abs(oy)) > 2) {
             continue;
           }
           let ns = u32(i32(local_id.y) + 2 + oy) * 12u + u32(i32(local_id.x) + 2 + ox);
@@ -220,6 +228,18 @@ fn refl_temporal_spatial(
             m1 += nrgb;
             m2 += nrgb * nrgb;
             m_cnt += 1.0;
+            if (c_cb_skip && (abs(ox) + abs(oy) == 1)) {
+              let cw = nd * nd;
+              filt_sum += nrgb * cw;
+              filt_sky_sum += refl_raw_aux_sky_frac(na) * cw;
+              filt_w += cw;
+              if (refl_raw_aux_is_sky(na)) {
+                cb_sky_cnt += cw;
+              } else {
+                cb_dist_sum += refl_raw_aux_hit_dist(na) * cw;
+                cb_dist_w += cw;
+              }
+            }
           }
 
           if (do_spatial) {
@@ -238,8 +258,18 @@ fn refl_temporal_spatial(
         }
       }
 
-      let cur_filtered = filt_sum / max(filt_w, 1.0e-5);
-      let cur_sky_filtered = filt_sky_sum / max(filt_w, 1.0e-5);
+      if (c_cb_skip) {
+        if (filt_w > 1.0e-4) {
+          c_rgb = filt_sum / filt_w;
+          c_sky_frac = filt_sky_sum / filt_w;
+          c_sky = cb_sky_cnt > cb_dist_w;
+          c_dist = select(-1.0, cb_dist_sum / max(cb_dist_w, 1.0e-4), !c_sky && cb_dist_w > 1.0e-4);
+        } else if (m_cnt > 0.0) {
+          c_rgb = m1 / m_cnt;
+        }
+      }
+      let cur_filtered = select(filt_sum / max(filt_w, 1.0e-5), c_rgb, c_cb_skip);
+      let cur_sky_filtered = select(filt_sky_sum / max(filt_w, 1.0e-5), c_sky_frac, c_cb_skip);
       sky_byte = u32(round(clamp(cur_sky_filtered, 0.0, 1.0) * 255.0)) & 255u;
       let mean = select(cur_filtered, m1 / max(m_cnt, 1.0), m_cnt > 0.0);
       let std_dev = select(vec3f(0.0), sqrt(max(m2 / max(m_cnt, 1.0) - mean * mean, vec3f(0.0))), m_cnt > 1.0);
@@ -305,6 +335,10 @@ fn refl_temporal_spatial(
           var prev_w_sum = 0.0;
           for (var ty = 0; ty <= 1; ty++) {
             for (var tx = 0; tx <= 1; tx++) {
+              let bw = select(1.0 - fr.x, fr.x, tx != 0) * select(1.0 - fr.y, fr.y, ty != 0);
+              if (bw < 1.0e-4) {
+                continue;
+              }
               let tc = clamp(p00 + vec2i(tx, ty), vec2i(0), work_max);
               let pr = textureLoad(prev_rad, tc, 0);
               if (pr.x == REFL_RADIANCE_INVALID || (pr.w & 1u) == 0u || ((pr.w >> 2u) & 3u) != c_lobe) {
@@ -319,7 +353,6 @@ fn refl_temporal_spatial(
               if (!(tap_z > 0.0) || rel_tz > z_tol_tap) {
                 continue;
               }
-              let bw = select(1.0 - fr.x, fr.x, tx != 0) * select(1.0 - fr.y, fr.y, ty != 0);
               prev_acc += deferred_unpack_rgb9e5(pr.x) * bw;
               prev_w_sum += bw;
             }
@@ -333,42 +366,55 @@ fn refl_temporal_spatial(
             let mv_px = length((uv - reproj_uv) * vec2f(work_dims));
             let is_moving = smoothstep(0.15, 1.5, mv_px);
 
-            // Detect moving reflected objects on static/moving mirror surfaces (e.g. rotating armillary rings)
-            // and flush stale reflection history immediately so mirrors never leave double-image ghost trails!
-            if (c_mirror) {
-              let p_lum = sssr_luma(prev_rgb_unexp, 1.0);
-              let c_lum_f = sssr_luma(cur_filtered, 1.0);
-              let s_lum = sssr_luma(std_dev, 1.0);
-              let d_lum = abs(p_lum - c_lum_f);
-              let rel_jump = d_lum / max(max(p_lum, c_lum_f) + 0.08, 0.08);
-              if (d_lum > s_lum * 1.35 + 0.025) {
-                mirror_disagree = smoothstep(0.28, 0.65, rel_jump);
+            if (c_cb_skip) {
+              // Checkerboard-skipped static mirror pixel: exact 1-frame-ago reprojection at 0 blur on static,
+              // smoothly variance-bounded against horizontal traced neighbors during camera parallax!
+              let cb_gamma = mix(3.25, 1.45, is_moving);
+              let cb_lo = max(mean - std_dev * cb_gamma, vec3f(0.0));
+              let cb_hi = mean + std_dev * cb_gamma;
+              let prev_cb = select(clamp(prev_rgb_unexp, cb_lo, cb_hi), prev_rgb_unexp, mv_px < 0.15);
+              out_age = max(prev_st.y, 1.0);
+              resolved = mix(cur_filtered, prev_cb, mix(0.96, 0.84, is_moving));
+              accepted = true;
+              reason = select(6u, 7u, use_virtual);
+            } else {
+              // Detect moving reflected objects on static/moving mirror surfaces (e.g. rotating armillary rings)
+              // and flush stale reflection history immediately so mirrors never leave double-image ghost trails!
+              if (c_mirror) {
+                let p_lum = sssr_luma(prev_rgb_unexp, 1.0);
+                let c_lum_f = sssr_luma(cur_filtered, 1.0);
+                let s_lum = sssr_luma(std_dev, 1.0);
+                let d_lum = abs(p_lum - c_lum_f);
+                let rel_jump = d_lum / max(max(p_lum, c_lum_f) + 0.08, 0.08);
+                if (d_lum > s_lum * 1.35 + 0.025) {
+                  mirror_disagree = smoothstep(0.28, 0.65, rel_jump);
+                }
               }
+
+              // Tighter variance box for mirrors & during motion -> crisp motion, zero ghosting.
+              let gamma = mix(
+                mix(0.95, 2.35, smoothstep(0.02, 0.25, c_rough)),
+                mix(0.75, 1.55, smoothstep(0.02, 0.25, c_rough)),
+                is_moving
+              );
+              let clamp_lo = max(mean - std_dev * gamma, vec3f(0.0));
+              let clamp_hi = mean + std_dev * gamma;
+              let prev_clamped = clamp(prev_rgb_unexp, clamp_lo, clamp_hi);
+
+              let max_age = mix(
+                mix(14.0, 32.0, smoothstep(0.02, 0.25, c_rough)),
+                mix(3.0, 8.0, smoothstep(0.02, 0.25, c_rough)),
+                is_moving
+              );
+              out_age = min(prev_st.y + 1.0, max_age);
+              let max_w = mix(0.88 + 0.08 * frame.settings.z, mix(0.55, 0.78, smoothstep(0.04, 0.20, c_rough)), is_moving);
+              var hist_w = min(1.0 - 1.0 / max(out_age, 1.0), max_w);
+              hist_w *= (1.0 - mirror_disagree * 0.92);
+              out_age = mix(out_age, 1.0, mirror_disagree);
+              resolved = mix(cur_filtered, prev_clamped, hist_w);
+              accepted = true;
+              reason = select(6u, 7u, use_virtual);
             }
-
-            // Tighter variance box for mirrors & during motion -> crisp motion, zero ghosting.
-            let gamma = mix(
-              mix(0.95, 2.35, smoothstep(0.02, 0.25, c_rough)),
-              mix(0.75, 1.55, smoothstep(0.02, 0.25, c_rough)),
-              is_moving
-            );
-            let clamp_lo = max(mean - std_dev * gamma, vec3f(0.0));
-            let clamp_hi = mean + std_dev * gamma;
-            let prev_clamped = clamp(prev_rgb_unexp, clamp_lo, clamp_hi);
-
-            let max_age = mix(
-              mix(14.0, 32.0, smoothstep(0.02, 0.25, c_rough)),
-              mix(3.0, 8.0, smoothstep(0.02, 0.25, c_rough)),
-              is_moving
-            );
-            out_age = min(prev_st.y + 1.0, max_age);
-            let max_w = mix(0.88 + 0.08 * frame.settings.z, mix(0.55, 0.78, smoothstep(0.04, 0.20, c_rough)), is_moving);
-            var hist_w = min(1.0 - 1.0 / max(out_age, 1.0), max_w);
-            hist_w *= (1.0 - mirror_disagree * 0.92);
-            out_age = mix(out_age, 1.0, mirror_disagree);
-            resolved = mix(cur_filtered, prev_clamped, hist_w);
-            accepted = true;
-            reason = select(6u, 7u, use_virtual);
           }
         } else {
           reason = 2u;

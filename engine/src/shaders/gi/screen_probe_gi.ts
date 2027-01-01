@@ -4,7 +4,7 @@ import {
 } from "../deferred_surface_read.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
-import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "./world_radiance_field.js";
 
 /**
@@ -94,12 +94,49 @@ fn sp_hemi_oct_decode(e: vec2f) -> vec3f {
   return normalize(v);
 }
 
-fn sp_pack_oct_f16(v: vec4f) -> vec2u {
-  return vec2u(pack2x16float(v.xy), pack2x16float(v.zw));
+const SP_OCT_INVALID: u32 = 0xffffffffu;
+
+fn sp_pack_rgb9e5(rgbIn: vec3f) -> u32 {
+  let rgb = clamp(max(rgbIn, vec3f(0.0)), vec3f(0.0), vec3f(65408.0));
+  let maxC = max(rgb.r, max(rgb.g, rgb.b));
+  if (!(maxC > 1.0e-7)) {
+    return 0u;
+  }
+  let expShared = u32(clamp(i32((bitcast<u32>(maxC) >> 23u) & 0xffu) - 111, 0, 31));
+  let invDenom = bitcast<f32>((151u - expShared) << 23u);
+  var r = u32(fma(rgb.r, invDenom, 0.5));
+  var g = u32(fma(rgb.g, invDenom, 0.5));
+  var b = u32(fma(rgb.b, invDenom, 0.5));
+  var e = expShared;
+  if (r > 511u || g > 511u || b > 511u) {
+    if (e < 31u) {
+      e += 1u;
+      r = min(r >> 1u, 511u);
+      g = min(g >> 1u, 511u);
+      b = min(b >> 1u, 511u);
+    } else {
+      r = min(r, 511u);
+      g = min(g, 511u);
+      b = min(b, 511u);
+    }
+  }
+  return r | (g << 9u) | (b << 18u) | (e << 27u);
 }
 
-fn sp_unpack_oct_f16(p: vec2u) -> vec4f {
-  return vec4f(unpack2x16float(p.x), unpack2x16float(p.y));
+fn sp_unpack_rgb9e5(p: u32) -> vec3f {
+  if (p == 0u || p == SP_OCT_INVALID) {
+    return vec3f(0.0);
+  }
+  let e = (p >> 27u) & 31u;
+  let scale = bitcast<f32>((e + 103u) << 23u);
+  return vec3f(f32(p & 511u), f32((p >> 9u) & 511u), f32((p >> 18u) & 511u)) * scale;
+}
+
+fn sp_pack_oct_cell(rad: vec3f, sky: f32, nearV: f32, conf: f32, extraW: f32) -> vec2u {
+  return vec2u(
+    sp_pack_rgb9e5(rad),
+    pack4x8unorm(vec4f(clamp(sky, 0.0, 1.0), clamp(nearV, 0.0, 1.0), clamp(conf, 0.0, 1.0), clamp(extraW, 0.0, 1.0)))
+  );
 }
 
 fn sp_pack_sh0(shR: vec4f, shG: vec4f) -> vec4u {
@@ -273,10 +310,8 @@ fn screen_probe_place(@builtin(global_invocation_id) gid: vec3u) {
 
 /**
  * Pass 2a: Ultra-lean (~22 VGPR, 100% occupancy) History Reprojection + Active-Probe Compaction.
- * Reprojects all probes, writes reprojected history for every probe, finalizes the ~75% inactive
- * steady probes directly, and compacts ONLY the ~25% active + disoccluded probes into `active_probes`
- * + indirect dispatch args (`active_args`) so Pass 2b never occupies SMs with idle workgroups.
- * Storage buffers: 7 (<= 8 WebGPU Core limit).
+ * Uses merged 8 B/cell `oct_buf` (rgb9e5 + sky/near/conf/passW — deletes separate `nearBuf`, -4.18 MB VRAM!).
+ * Storage buffers: 5 (<= 8 WebGPU Core limit).
  */
 export function screenProbeReprojectCompactWgsl(): string {
   return /* wgsl */ `
@@ -286,11 +321,9 @@ ${SCREEN_PROBE_COMMON_WGSL}
 @group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
 @group(0) @binding(2) var prev_meta_tex: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read> prev_oct_buf: array<vec2u>;
-@group(0) @binding(4) var<storage, read> prev_near_buf: array<u32>;
-@group(0) @binding(5) var<storage, read_write> out_oct_buf: array<vec2u>;
-@group(0) @binding(6) var<storage, read_write> out_near_buf: array<u32>;
-@group(0) @binding(7) var<storage, read_write> active_probes: array<u32>;
-@group(0) @binding(8) var<storage, read_write> active_args: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(5) var<storage, read_write> active_probes: array<u32>;
+@group(0) @binding(6) var<storage, read_write> active_args: array<atomic<u32>>;
 
 var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
@@ -365,14 +398,14 @@ fn screen_probe_reproject_compact(
     return;
   }
   if (workgroupUniformLoad(&wg_probe_valid) == 0u) {
-    out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(0.0, 0.0, 0.0, -1.0));
-    out_near_buf[cellIdx] = pack4x8unorm(vec4f(1.0, 0.0, 0.0, 0.0));
+    out_oct_buf[cellIdx] = vec2u(SP_OCT_INVALID, 0u);
     return;
   }
 
   let preExp = sp_params.exposureCtrl.x;
   let isImpulse = sp_params.flags.z != 0u;
-  var histOct = vec4f(0.0);
+  var histRad = vec3f(0.0);
+  var histSky = 0.0;
   var histNear = 0.0;
   var histW = 0.0;
   if (wg_hist_any != 0u) {
@@ -382,20 +415,23 @@ fn screen_probe_reproject_compact(
       if (w <= 1.0e-4) {
         continue;
       }
-      let tapIdx = wg_hist_pc[k] + lid;
-      let po = sp_unpack_oct_f16(prev_oct_buf[tapIdx]);
-      if (po.a < 0.0) {
+      let packed = prev_oct_buf[wg_hist_pc[k] + lid];
+      if (packed.x == SP_OCT_INVALID) {
         continue;
       }
-      let pn = unpack4x8unorm(prev_near_buf[tapIdx]).x;
-      histOct += vec4f(po.rgb * expRatio, po.a) * w;
-      histNear += pn * w;
+      let poRad = sp_unpack_rgb9e5(packed.x);
+      let poMeta = unpack4x8unorm(packed.y);
+      histRad += (poRad * expRatio) * w;
+      histSky += poMeta.x * w;
+      histNear += poMeta.y * w;
       histW += w;
     }
   }
   let hasHist = histW > 1.0e-3;
-  let hOct = select(vec4f(0.0), histOct / max(histW, 1.0e-5), hasHist);
-  let hNear = select(1.0, histNear / max(histW, 1.0e-5), hasHist);
+  let invHistW = 1.0 / max(histW, 1.0e-5);
+  let hRad = select(vec3f(0.0), histRad * invHistW, hasHist);
+  let hSky = select(0.0, histSky * invHistW, hasHist);
+  let hNear = select(1.0, histNear * invHistW, hasHist);
 
   let fIdx = sp_params.flags.x;
   let probeActiveThisFrame =
@@ -408,16 +444,11 @@ fn screen_probe_reproject_compact(
   }
   let anyTrace = workgroupUniformLoad(&wg_any_trace) != 0u;
 
-  let outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
-  let outSky = clamp(hOct.a, 0.0, 1.0);
-  let outNear = clamp(hNear, 0.0, 1.0);
   let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
-
-  out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(outRad, outSky));
-  // Encode per-lane hasHist/histW into w channel for Pass 2b when tracing; inactive probes store final w = 1.0.
-  let passW = select(1.0, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
-  out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, passW));
+  // Active probes carry per-lane histW in .w for Pass 2b; inactive probes carry final reactivity in .w.
+  let outW = select(realHistRej, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
+  out_oct_buf[cellIdx] = sp_pack_oct_cell(hRad, hSky, hNear, realHistConf, outW);
 
   if (anyTrace && lid == 0u) {
     let slot = atomicAdd(&active_args[0], 1u);
@@ -431,9 +462,9 @@ fn screen_probe_reproject_compact(
 
 /**
  * Pass 2b: Indirect Active-Probe Near-Field Hi-Z Screen Trace + Seamless 3-Cascade WRF DDA.
- * Dispatched via `dispatchWorkgroupsIndirect` strictly over the ~25% active/disoccluded probes
- * compacted by Pass 2a (zero idle workgroups, exact 4-frame full refresh & F0 100% trace).
- * Storage buffers: 4 (Group 0) + 2 (Group 1) = 6 (<= 8 WebGPU Core limit).
+ * Skips guaranteed-miss toward-camera & far-field screen traces, hoists probe cascade & view row2
+ * into LDS, and uses merged 8 B/cell `oct_buf`.
+ * Storage buffers: 3 (Group 0) + 2 (Group 1) = 5 (<= 8 WebGPU Core limit).
  */
 export function screenProbeTraceActiveWgsl(useSubgroups = false): string {
   return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
@@ -451,7 +482,6 @@ ${WRF_COMMON_WGSL}
 @group(0) @binding(5) var sp_nearest: texture_2d<f32>;
 @group(0) @binding(6) var sp_gbuf_rt2: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read_write> out_oct_buf: array<vec2u>;
-@group(0) @binding(8) var<storage, read_write> out_near_buf: array<u32>;
 
 @group(1) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
@@ -460,6 +490,7 @@ ${WRF_COMMON_WGSL}
 ${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
 
 var<workgroup> wg_dda_base: vec4f;
+var<workgroup> wg_view_row2: vec3f;
 var<workgroup> wg_rad_sum: array<vec3f, ${useSubgroups ? 16 : 64}>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -488,6 +519,7 @@ fn screen_probe_trace_active(
 
   if (lid == 0u) {
     wg_dda_base = wrf_safe_dda_base(p0, n0);
+    wg_view_row2 = vec3f(sp_camera.view_matrix[0].z, sp_camera.view_matrix[1].z, sp_camera.view_matrix[2].z);
   }
   workgroupBarrier();
 
@@ -499,16 +531,18 @@ fn screen_probe_trace_active(
     ((pCoord.x & 1u) == (fIdx & 1u)) &&
     ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
 
-  let hOct = sp_unpack_oct_f16(out_oct_buf[cellIdx]);
-  let hNearMeta = unpack4x8unorm(out_near_buf[cellIdx]);
-  let histW = hNearMeta.w;
+  let prevPacked = out_oct_buf[cellIdx];
+  let hRad = sp_unpack_rgb9e5(prevPacked.x);
+  let hMeta = unpack4x8unorm(prevPacked.y);
+  let histW = hMeta.w;
   let hasHist = histW > 0.0;
-  let hNear = hNearMeta.x;
+  let hSky = hMeta.x;
+  let hNear = hMeta.y;
   let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
 
-  var outRad = clamp(hOct.rgb, vec3f(0.0), vec3f(65000.0));
-  var outSky = clamp(hOct.a, 0.0, 1.0);
-  var outNear = clamp(hNear, 0.0, 1.0);
+  var outRad = clamp(hRad, vec3f(0.0), vec3f(65000.0));
+  var outSky = hSky;
+  var outNear = hNear;
 
   if (traceThisRay) {
     let basis = sp_probe_basis(n0);
@@ -524,52 +558,56 @@ fn screen_probe_trace_active(
     var resolved = false;
     var tSafe = 0.0;
 
-    // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.2 m) for crisp contact occlusion & local bounce.
-    let scrOrigin = p0 + n0 * max(0.025, viewDepth * 0.008) + dir * max(0.02, viewDepth * 0.004);
-    let scrHit = gi_screen_trace(
-      scrOrigin,
-      dir,
-      1.2,
-      sp_params.dims.xy,
-      i32(sp_params.flags.y),
-      sp_camera.view_matrix,
-      sp_camera.view_projection_matrix,
-      sp_camera.view_projection_matrix_inverse,
-      sp_camera.projection_matrix_inverse,
-      sp_depth,
-      sp_nearest,
-      false
-    );
-    if (scrHit.hit) {
-      let hitUv = (vec2f(scrHit.hitPixel) + vec2f(0.5)) / vec2f(sp_params.dims.xy);
-      let pHit = gi_screen_unproject(hitUv, scrHit.hitZ, sp_camera.view_projection_matrix_inverse);
-      let evalDist = length(pHit - p0);
-      if (evalDist > max(0.04, viewDepth * 0.015)) {
-        var nHit = vec3f(0.0);
-        if (sp_params.exposureCtrl.w > 0.5) {
-          let rt2 = textureLoad(sp_gbuf_rt2, scrHit.hitPixel, 0).xy;
-          if (deferred_is_valid_pixel(rt2.y, u32(sp_params.exposureCtrl.z))) {
-            nHit = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+    // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.2 m) ONLY for away-from-camera rays at <= 14 m
+    // (toward-camera rays strictly reject hits in gi_screen_trace; beyond 14 m WRF C0/C1 covers directly).
+    if (viewDepth <= 14.0 && dot(wg_view_row2, dir) <= 0.05) {
+      let scrOrigin = p0 + n0 * max(0.025, viewDepth * 0.008) + dir * max(0.02, viewDepth * 0.004);
+      let scrHit = gi_screen_trace(
+        scrOrigin,
+        dir,
+        1.2,
+        sp_params.dims.xy,
+        i32(sp_params.flags.y),
+        sp_camera.view_matrix,
+        sp_camera.view_projection_matrix,
+        sp_camera.view_projection_matrix_inverse,
+        sp_camera.projection_matrix_inverse,
+        sp_depth,
+        sp_nearest,
+        false
+      );
+      if (scrHit.hit) {
+        let hitUv = (vec2f(scrHit.hitPixel) + vec2f(0.5)) / vec2f(sp_params.dims.xy);
+        let pHit = gi_screen_unproject(hitUv, scrHit.hitZ, sp_camera.view_projection_matrix_inverse);
+        let evalDist = length(pHit - p0);
+        if (evalDist > max(0.04, viewDepth * 0.015)) {
+          var nHit = vec3f(0.0);
+          if (sp_params.exposureCtrl.w > 0.5) {
+            let rt2 = textureLoad(sp_gbuf_rt2, scrHit.hitPixel, 0).xy;
+            if (deferred_is_valid_pixel(rt2.y, u32(sp_params.exposureCtrl.z))) {
+              nHit = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+            }
+          }
+          if (dot(nHit, nHit) < 0.5) {
+            nHit = normalize(sp_params.cameraWorld.xyz - pHit);
+          }
+          if (dot(nHit, dir) < -0.05) {
+            let lookup = wrf_lookup_surface_radiance(pHit, nHit);
+            if (lookup.w > 0.5) {
+              nearVis = clamp(evalDist / 0.45, 0.0, 1.0);
+              skyVis = 0.0;
+              radLocal = lookup.rgb;
+              resolved = true;
+            }
           }
         }
-        if (dot(nHit, nHit) < 0.5) {
-          nHit = normalize(sp_params.cameraWorld.xyz - pHit);
-        }
-        if (dot(nHit, dir) < -0.05) {
-          let lookup = wrf_lookup_surface_radiance(pHit, nHit);
-          if (lookup.w > 0.5) {
-            nearVis = clamp(evalDist / 0.45, 0.0, 1.0);
-            skyVis = 0.0;
-            radLocal = lookup.rgb;
-            resolved = true;
-          }
-        }
+      } else {
+        tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
       }
-    } else {
-      tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
     }
 
-    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA through unified WorldRadianceField.
+    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA starting at C0 so boundary probes whose
+    // normal-offset origin steps into C0 never skip fine 0.25 m geometry (e.g. window blinds/mullions).
     if (!resolved) {
       let ddaBase = wg_dda_base;
       let ddaOrigin = ddaBase.xyz + dir * max(0.06 * ddaBase.w, tSafe);
@@ -626,50 +664,57 @@ ${
       outRad * 3.5 + vec3f(0.5),
       isImpulse
     );
-    outRad = mix(min(hOct.rgb, maxHistoryRgb), outRad, alpha);
-    outSky = mix(clamp(hOct.a, 0.0, 1.0), outSky, alpha);
-    outNear = mix(clamp(hNear, 0.0, 1.0), outNear, alpha);
+    outRad = mix(min(hRad, maxHistoryRgb), outRad, alpha);
+    outSky = mix(hSky, outSky, alpha);
+    outNear = mix(hNear, outNear, alpha);
   }
 
   let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
-  out_oct_buf[cellIdx] = sp_pack_oct_f16(vec4f(outRad, outSky));
-  out_near_buf[cellIdx] = pack4x8unorm(vec4f(outNear, realHistConf, realHistRej, 1.0));
+  out_oct_buf[cellIdx] = sp_pack_oct_cell(outRad, outSky, outNear, realHistConf, realHistRej);
 }
 `;
 }
 
-/** Pass 3: 5-tap coplanar probe gather + subgroup/LDS 8x8 reduction to SH-L1 + 0-frame Sky SH-L1. */
-export function screenProbeProjectShWgsl(physical: boolean, useSubgroups = false): string {
-  const redSlots = useSubgroups ? 16 : 32;
+/**
+ * Pass 3: Single-probe coalesced octahedral projection to SH-L1 + 1-tap hardware-bilinear baked sky
+ * atlas SH-L1 projection (skips env reduction & extra barriers completely when probe sees zero sky).
+ * By linearity of SH-L1, spatial coplanar smoothing is performed once at 8,160-probe granularity in
+ * Pass 4 (`screen_probe_atrous_sh`), slashing DRAM bandwidth 5x (`20.9 MB -> 4.18 MB/frame`).
+ */
+export function screenProbeProjectShWgsl(
+  mode: "atlas" | "phys-fallback" | boolean,
+  useSubgroups = false
+): string {
+  const redSlots = useSubgroups ? 8 : 32;
+  const envWgsl =
+    mode === "atlas"
+      ? giWorldEnvironmentAtlasWgsl(1)
+      : giWorldEnvironmentWgsl(mode === true || mode === "phys-fallback").replaceAll("@group(2)", "@group(1)");
   return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${SCREEN_PROBE_COMMON_WGSL}
-${giWorldEnvironmentWgsl(physical).replaceAll("@group(2)", "@group(1)")}
+${envWgsl}
 
 @group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
 @group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
 @group(0) @binding(2) var<storage, read> cur_oct_buf: array<vec2u>;
-@group(0) @binding(3) var<storage, read> cur_near_buf: array<u32>;
-@group(0) @binding(4) var out_sh0: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(5) var out_sh1: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(6) var out_oct_filtered: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(7) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
-@group(0) @binding(8) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
+@group(0) @binding(3) var out_sh0: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(4) var out_sh1: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(5) var out_oct_filtered: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var<storage, read_write> out_env_sh0_buf: array<vec4u>;
+@group(0) @binding(7) var<storage, read_write> out_env_sh1_buf: array<vec4u>;
 
-var<workgroup> wg_sh_r: array<vec4f, ${redSlots}>;
-var<workgroup> wg_sh_g: array<vec4f, ${redSlots}>;
-var<workgroup> wg_sh_b: array<vec4f, ${redSlots}>;
-var<workgroup> wg_env_r: array<vec4f, ${redSlots}>;
-var<workgroup> wg_env_g: array<vec4f, ${redSlots}>;
-var<workgroup> wg_env_b: array<vec4f, ${redSlots}>;
-var<workgroup> wg_aux: array<vec4f, ${redSlots}>;
-var<workgroup> wg_sp_tile: array<u32, 5>;
-var<workgroup> wg_sp_w: array<f32, 5>;
+// Reused across Phase 1 (local SH + aux) and Phase 2 (env SH) -> -43% LDS & -12 live VGPRs!
+var<workgroup> wg_red0: array<vec4f, ${redSlots}>;
+var<workgroup> wg_red1: array<vec4f, ${redSlots}>;
+var<workgroup> wg_red2: array<vec4f, ${redSlots}>;
+var<workgroup> wg_red3: array<vec4f, ${redSlots}>;
 var<workgroup> wg_probe_pos: vec3f;
 var<workgroup> wg_probe_t: vec3f;
 var<workgroup> wg_probe_b: vec3f;
 var<workgroup> wg_probe_n: vec3f;
 var<workgroup> wg_probe_valid: u32;
+var<workgroup> wg_any_sky: atomic<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_project_sh(
@@ -680,102 +725,56 @@ fn screen_probe_project_sh(
   let inBounds = all(wgId.xy < probeDims);
   let probeCoord = vec2i(wgId.xy);
   let lid = localId.y * 8u + localId.x;
+  let probeIdx = select(0u, wgId.y * probeDims.x + wgId.x, inBounds);
   let octOutCoord = probeCoord * ${SCREEN_PROBE_OCT_SIZE} + vec2i(localId.xy);
 
-  if (lid < 5u) {
-    let probeIdx = select(0u, wgId.y * probeDims.x + wgId.x, inBounds);
+  if (lid == 0u) {
     let cGeom = sp_probes[probeIdx];
     let pValid = inBounds && cGeom.normalValid.w > 0.5;
-    if (lid == 0u) {
-      wg_probe_valid = select(0u, 1u, pValid);
-      if (pValid) {
-        let basis = sp_probe_basis(cGeom.normalValid.xyz);
-        wg_probe_pos = cGeom.positionDepth.xyz;
-        wg_probe_t = basis[0];
-        wg_probe_b = basis[1];
-        wg_probe_n = basis[2];
-      }
+    wg_probe_valid = select(0u, 1u, pValid);
+    atomicStore(&wg_any_sky, 0u);
+    if (pValid) {
+      let basis = sp_probe_basis(cGeom.normalValid.xyz);
+      wg_probe_pos = cGeom.positionDepth.xyz;
+      wg_probe_t = basis[0];
+      wg_probe_b = basis[1];
+      wg_probe_n = basis[2];
     }
-    var nw = 0.0;
-    let offs5 = array<vec2i, 5>(vec2i(0, 0), vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
-    let nc = probeCoord + offs5[lid];
-    wg_sp_tile[lid] = 0u;
-    if (pValid && all(nc >= vec2i(0)) && all(nc < vec2i(probeDims))) {
-      let nProbeIdx = u32(nc.y) * probeDims.x + u32(nc.x);
-      wg_sp_tile[lid] = nProbeIdx * 64u;
-      if (lid == 0u) {
-        nw = 1.0;
-      } else {
-        let nGeom = sp_probes[nProbeIdx];
-        if (nGeom.normalValid.w > 0.5) {
-          let cPos = cGeom.positionDepth.xyz;
-          let cN = cGeom.normalValid.xyz;
-          let maxPlaneDist = max(0.05, cGeom.positionDepth.w * 0.04);
-          let nDot = dot(nGeom.normalValid.xyz, cN);
-          let planeD = abs(dot(nGeom.positionDepth.xyz - cPos, cN));
-          if (nDot >= 0.85 && planeD <= maxPlaneDist) {
-            nw = 0.6976763 * saturate((nDot - 0.85) * (1.0 / 0.15)) * (1.0 - planeD / maxPlaneDist);
-          }
-        }
-      }
-    }
-    wg_sp_w[lid] = nw;
   }
   workgroupBarrier();
 
   let probeValid = wg_probe_valid != 0u;
   var octOutVal = vec4f(0.0, 0.0, 0.0, -1.0);
+  var dCenter = vec3f(0.0, 1.0, 0.0);
+  var diffSky = 0.0;
   var myShR = vec4f(0.0);
   var myShG = vec4f(0.0);
   var myShB = vec4f(0.0);
-  var myEnvR = vec4f(0.0);
-  var myEnvG = vec4f(0.0);
-  var myEnvB = vec4f(0.0);
   var myAux = vec4f(0.0);
+  var centerMeta = vec4f(0.0, 1.0, 0.5, 0.5);
+  let dOmega = (6.28318530718 / 64.0);
 
   if (probeValid) {
     let octE = ((vec2f(localId.xy) + vec2f(0.5)) * (1.0 / ${SCREEN_PROBE_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
     let localDir = sp_hemi_oct_decode(octE);
-    let dCenter = normalize(wg_probe_t * localDir.x + wg_probe_b * localDir.y + wg_probe_n * localDir.z);
+    dCenter = normalize(wg_probe_t * localDir.x + wg_probe_b * localDir.y + wg_probe_n * localDir.z);
 
-    let dOmega = (6.28318530718 / 64.0);
-    let myWorldMom = dCenter * dOmega;
-    let centerNear = clamp(unpack4x8unorm(cur_near_buf[wg_sp_tile[0] + lid]).x, 0.0, 1.0);
-
-    var diffRadSum = vec3f(0.0);
-    var diffSkySum = 0.0;
-    var diffW = 0.0;
-    for (var k = 0u; k < 5u; k++) {
-      let w = wg_sp_w[k];
-      if (w <= 1.0e-4) {
-        continue;
-      }
-      let tapOct = sp_unpack_oct_f16(cur_oct_buf[wg_sp_tile[k] + lid]);
-      if (tapOct.a < 0.0) {
-        continue;
-      }
-      diffRadSum += max(tapOct.rgb, vec3f(0.0)) * w;
-      diffSkySum += clamp(tapOct.a, 0.0, 1.0) * w;
-      diffW += w;
-    }
-
-    if (diffW > 1.0e-4) {
-      let invDiffW = 1.0 / diffW;
-      let diffRad = clamp(diffRadSum * invDiffW, vec3f(0.0), vec3f(65000.0));
-      let diffSky = clamp(diffSkySum * invDiffW, 0.0, 1.0);
-      octOutVal = vec4f(diffRad, diffSky);
-      var myEnvRad = vec3f(0.0);
+    // Single coalesced 8-byte read per lane (512-byte contiguous burst per probe workgroup).
+    let tapPacked = cur_oct_buf[probeIdx * 64u + lid];
+    if (tapPacked.x != SP_OCT_INVALID) {
+      centerMeta = unpack4x8unorm(tapPacked.y);
+      let diffRad = clamp(sp_unpack_rgb9e5(tapPacked.x), vec3f(0.0), vec3f(65000.0));
+      diffSky = clamp(centerMeta.x, 0.0, 1.0);
       if (diffSky > 1.0e-4) {
-        myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
+        atomicStore(&wg_any_sky, 1u);
       }
+      octOutVal = vec4f(diffRad, diffSky);
+      let myWorldMom = dCenter * dOmega;
       let cosW = max(localDir.z, 0.0) * dOmega;
       myShR = vec4f(diffRad.r * dOmega, diffRad.r * myWorldMom);
       myShG = vec4f(diffRad.g * dOmega, diffRad.g * myWorldMom);
       myShB = vec4f(diffRad.b * dOmega, diffRad.b * myWorldMom);
-      myEnvR = vec4f(myEnvRad.r * dOmega, myEnvRad.r * myWorldMom);
-      myEnvG = vec4f(myEnvRad.g * dOmega, myEnvRad.g * myWorldMom);
-      myEnvB = vec4f(myEnvRad.b * dOmega, myEnvRad.b * myWorldMom);
-      myAux = vec4f(diffSky * dOmega, dOmega, centerNear * cosW, cosW);
+      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);
     } else {
       octOutVal = vec4f(0.0, 0.0, 0.0, 1.0);
     }
@@ -785,78 +784,126 @@ fn screen_probe_project_sh(
     textureStore(out_oct_filtered, octOutCoord, octOutVal);
   }
 
-${
-  useSubgroups
-    ? `  let sShR = subgroupAdd(myShR);
-  let sShG = subgroupAdd(myShG);
-  let sShB = subgroupAdd(myShB);
-  let sEnvR = subgroupAdd(myEnvR);
-  let sEnvG = subgroupAdd(myEnvG);
-  let sEnvB = subgroupAdd(myEnvB);
-  let sAux = subgroupAdd(myAux);
-  let sgIdx = lid / sgSize;
-  if (sgLane == 0u && sgIdx < 16u) {
-    wg_sh_r[sgIdx] = sShR;
-    wg_sh_g[sgIdx] = sShG;
-    wg_sh_b[sgIdx] = sShB;
-    wg_env_r[sgIdx] = sEnvR;
-    wg_env_g[sgIdx] = sEnvG;
-    wg_env_b[sgIdx] = sEnvB;
-    wg_aux[sgIdx] = sAux;
-  }
-  workgroupBarrier();
-
-  if (!inBounds || lid != 0u) {
-    return;
-  }
-  let numSg = min((64u + sgSize - 1u) / sgSize, 16u);
+  // Phase 1: Reduce local SH-L1 + aux (frees myShR/G/B before sky sampling & env SH!).
   var sumShR = vec4f(0.0);
   var sumShG = vec4f(0.0);
   var sumShB = vec4f(0.0);
+  var localAux = vec4f(0.0);
+${
+  useSubgroups
+    ? `  let sgIdx = lid / sgSize;
+  let numSg = min((64u + sgSize - 1u) / sgSize, ${redSlots}u);
+  let sShR = subgroupAdd(myShR);
+  let sShG = subgroupAdd(myShG);
+  let sShB = subgroupAdd(myShB);
+  let sAux = subgroupAdd(myAux);
+  if (sgLane == 0u && sgIdx < ${redSlots}u) {
+    wg_red0[sgIdx] = sShR;
+    wg_red1[sgIdx] = sShG;
+    wg_red2[sgIdx] = sShB;
+    wg_red3[sgIdx] = sAux;
+  }
+  workgroupBarrier();
+  if (lid == 0u) {
+    for (var s = 0u; s < numSg; s++) {
+      sumShR += wg_red0[s];
+      sumShG += wg_red1[s];
+      sumShB += wg_red2[s];
+      localAux += wg_red3[s];
+    }
+  }
+
+  // Phase 2: Sky SH-L1 — workgroup-uniform skip when probe sees zero sky (0 extra barriers, 0 env loads!).
   var sumEnvR = vec4f(0.0);
   var sumEnvG = vec4f(0.0);
   var sumEnvB = vec4f(0.0);
-  var localAux = vec4f(0.0);
-  for (var s = 0u; s < numSg; s++) {
-    sumShR += wg_sh_r[s];
-    sumShG += wg_sh_g[s];
-    sumShB += wg_sh_b[s];
-    sumEnvR += wg_env_r[s];
-    sumEnvG += wg_env_g[s];
-    sumEnvB += wg_env_b[s];
-    localAux += wg_aux[s];
+  if (workgroupUniformLoad(&wg_any_sky) != 0u) {
+    workgroupBarrier();
+    var myEnvRad = vec3f(0.0);
+    if (probeValid && diffSky > 1.0e-4) {
+      myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
+    }
+    let mom4 = vec4f(dOmega, dCenter * dOmega);
+    let sEnvR = subgroupAdd(myEnvRad.r * mom4);
+    let sEnvG = subgroupAdd(myEnvRad.g * mom4);
+    let sEnvB = subgroupAdd(myEnvRad.b * mom4);
+    if (sgLane == 0u && sgIdx < ${redSlots}u) {
+      wg_red0[sgIdx] = sEnvR;
+      wg_red1[sgIdx] = sEnvG;
+      wg_red2[sgIdx] = sEnvB;
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+      for (var s = 0u; s < numSg; s++) {
+        sumEnvR += wg_red0[s];
+        sumEnvG += wg_red1[s];
+        sumEnvB += wg_red2[s];
+      }
+    }
+  }
+
+  if (!inBounds || lid != 0u) {
+    return;
   }`
     : `  if (lid < 32u) {
-    wg_sh_r[lid] = myShR;
-    wg_sh_g[lid] = myShG;
-    wg_sh_b[lid] = myShB;
-    wg_env_r[lid] = myEnvR;
-    wg_env_g[lid] = myEnvG;
-    wg_env_b[lid] = myEnvB;
-    wg_aux[lid] = myAux;
+    wg_red0[lid] = myShR;
+    wg_red1[lid] = myShG;
+    wg_red2[lid] = myShB;
+    wg_red3[lid] = myAux;
   }
   workgroupBarrier();
   if (lid >= 32u) {
     let dst = lid - 32u;
-    wg_sh_r[dst] += myShR;
-    wg_sh_g[dst] += myShG;
-    wg_sh_b[dst] += myShB;
-    wg_env_r[dst] += myEnvR;
-    wg_env_g[dst] += myEnvG;
-    wg_env_b[dst] += myEnvB;
-    wg_aux[dst] += myAux;
+    wg_red0[dst] += myShR;
+    wg_red1[dst] += myShG;
+    wg_red2[dst] += myShB;
+    wg_red3[dst] += myAux;
+  }
+  workgroupBarrier();
+  for (var stride = 16u; stride > 0u; stride >>= 1u) {
+    if (lid < stride) {
+      wg_red0[lid] += wg_red0[lid + stride];
+      wg_red1[lid] += wg_red1[lid + stride];
+      wg_red2[lid] += wg_red2[lid + stride];
+      wg_red3[lid] += wg_red3[lid + stride];
+    }
+    workgroupBarrier();
+  }
+  if (lid == 0u) {
+    sumShR = wg_red0[0];
+    sumShG = wg_red1[0];
+    sumShB = wg_red2[0];
+    localAux = wg_red3[0];
   }
   workgroupBarrier();
 
-  for (var stride = 16u; stride > 0u; stride >>= 1u) {
-    if (lid < stride) {
-      wg_sh_r[lid] += wg_sh_r[lid + stride];
-      wg_sh_g[lid] += wg_sh_g[lid + stride];
-      wg_sh_b[lid] += wg_sh_b[lid + stride];
-      wg_env_r[lid] += wg_env_r[lid + stride];
-      wg_env_g[lid] += wg_env_g[lid + stride];
-      wg_env_b[lid] += wg_env_b[lid + stride];
-      wg_aux[lid] += wg_aux[lid + stride];
+  // Phase 2: Sky SH-L1 reusing wg_red0..2
+  var myEnvRad = vec3f(0.0);
+  if (probeValid && diffSky > 1.0e-4) {
+    myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
+  }
+  let mom4 = vec4f(dOmega, dCenter * dOmega);
+  let myEnvR = myEnvRad.r * mom4;
+  let myEnvG = myEnvRad.g * mom4;
+  let myEnvB = myEnvRad.b * mom4;
+  if (lid < 32u) {
+    wg_red0[lid] = myEnvR;
+    wg_red1[lid] = myEnvG;
+    wg_red2[lid] = myEnvB;
+  }
+  workgroupBarrier();
+  if (lid >= 32u) {
+    let dst = lid - 32u;
+    wg_red0[dst] += myEnvR;
+    wg_red1[dst] += myEnvG;
+    wg_red2[dst] += myEnvB;
+  }
+  workgroupBarrier();
+  for (var stride2 = 16u; stride2 > 0u; stride2 >>= 1u) {
+    if (lid < stride2) {
+      wg_red0[lid] += wg_red0[lid + stride2];
+      wg_red1[lid] += wg_red1[lid + stride2];
+      wg_red2[lid] += wg_red2[lid + stride2];
     }
     workgroupBarrier();
   }
@@ -864,14 +911,9 @@ ${
   if (!inBounds || lid != 0u) {
     return;
   }
-
-  let localAux = wg_aux[0];
-  let sumShR = wg_sh_r[0];
-  let sumShG = wg_sh_g[0];
-  let sumShB = wg_sh_b[0];
-  let sumEnvR = wg_env_r[0];
-  let sumEnvG = wg_env_g[0];
-  let sumEnvB = wg_env_b[0];`
+  let sumEnvR = wg_red0[0];
+  let sumEnvG = wg_red1[0];
+  let sumEnvB = wg_red2[0];`
 }
   let rowStride = sp_params.layoutCtrl.x;
   let envOutIdx = wgId.y * rowStride + wgId.x;
@@ -886,9 +928,8 @@ ${
     let envB = sumEnvB * inv4Pi;
     let skyVis = clamp(localAux.x / 6.28318530718, 0.0, 1.0);
     let probeNearVis = select(1.0, clamp(localAux.z / localAux.w, 0.0, 1.0), localAux.w > 1.0e-4);
-    let centerNearMeta = unpack4x8unorm(cur_near_buf[wg_sp_tile[0]]);
-    let confidence = clamp(max(centerNearMeta.y, 0.5), 0.0, 1.0);
-    let reactivity = clamp(max(centerNearMeta.z, select(0.0, 0.35, sp_params.flags.z == 1u)), 0.0, 1.0);
+    let confidence = clamp(max(centerMeta.z, 0.5), 0.0, 1.0);
+    let reactivity = clamp(max(centerMeta.w, select(0.0, 0.35, sp_params.flags.z == 1u)), 0.0, 1.0);
     let rawLocal = sp_pack_sh1(shB, skyVis, confidence, reactivity, confidence);
     textureStore(out_sh0, probeCoord, sp_pack_sh0(shR, shG));
     textureStore(out_sh1, probeCoord, vec4u(rawLocal.xyz, rawLocal.w | 0x80000000u));

@@ -7657,30 +7657,42 @@ fn mrr_intersect_tri(v0: vec3f, e1: vec3f, e2: vec3f, ro: vec3f, rd: vec3f, tMin
   return select(-1.0, t, t >= tMin && t <= tMax);
 }
 
-// Returns vec3u(bitcast<u32>(bestT), bestOrdinal, bestTriRef); bestOrdinal == 0xffffffffu on miss.
-fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u32) -> vec3u {
+fn mrr_oct_encode(n: vec3f) -> vec2f {
+  let inv_l1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-8);
+  var p = n.xy * inv_l1;
+  if (n.z < 0.0) {
+    let old = p;
+    p.x = (1.0 - abs(old.y)) * select(-1.0, 1.0, old.x >= 0.0);
+    p.y = (1.0 - abs(old.x)) * select(-1.0, 1.0, old.y >= 0.0);
+  }
+  return clamp(p, vec2f(-1.0), vec2f(1.0));
+}
+
+// Returns vec4u(bitcast<u32>(bestT), bestOrdinal, bestTriOrProxy, bestLocalNOct); bestOrdinal == 0xffffffffu on miss.
+fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u32) -> vec4u {
   let tMin = 5.0e-5;
   var bestT = max(tMin, tMaxIn);
   let leafLimit = shi_core_cfg.limits.w;
   if (bestT <= tMin || leafLimit == 0u || leafLimit > 0x80000u) {
-    return vec3u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u);
+    return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
   }
   let rootN = shi_load_top(1u);
   if ((rootN.occupied & 1u) == 0u) {
-    return vec3u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u);
+    return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
   }
   let safeWorldDir = select(rayDir, select(vec3f(1.0e-18), vec3f(-1.0e-18), rayDir < vec3f(0.0)), abs(rayDir) < vec3f(1.0e-18));
   let worldInvDir = vec3f(1.0) / safeWorldDir;
   let worldOriginInv = rayOrigin * worldInvDir;
   let rootSpan = mrr_box_span(worldOriginInv, worldInvDir, rootN.low, rootN.high, tMin, bestT);
   if (rootSpan.x > rootSpan.y) {
-    return vec3u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u);
+    return vec4u(bitcast<u32>(tMaxIn), 0xffffffffu, 0u, 0u);
   }
   wg_mrr_ctx[lid] = 1u;
   wg_mrr_ctx[${wgSize}u + lid] = 0u;
 
   var bestOrd = 0xffffffffu;
   var bestTri = 0u;
+  var bestLocalNOct = 0u;
   var inBlas = false;
   var curOrd = 0u;
   var localOrigin = vec3f(0.0);
@@ -7873,6 +7885,8 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
           p1 = coldTri.v1;
           p2 = coldTri.v2;
         }
+        let e1 = p1 - v0;
+        let e2 = p2 - v0;
         ${withWpo ? /* wgsl */ `
         var hitT = -1.0;
         if ((shi_inst_flags(curOrd) & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
@@ -7888,12 +7902,16 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
             }
           }
         } else {
-          hitT = mrr_intersect_tri(v0, p1 - v0, p2 - v0, localOrigin, localDir, bMinT, bestT);
-        }` : "let hitT = mrr_intersect_tri(v0, p1 - v0, p2 - v0, localOrigin, localDir, bMinT, bestT);"}
+          hitT = mrr_intersect_tri(v0, e1, e2, localOrigin, localDir, bMinT, bestT);
+        }` : "let hitT = mrr_intersect_tri(v0, e1, e2, localOrigin, localDir, bMinT, bestT);"}
         if (hitT > 0.0 && hitT < bestT) {
           bestT = hitT;
           bestOrd = curOrd;
-          bestTri = (clusterIdx << 7u) | origLane;
+          bestTri = 0u;
+          let ln = cross(e1, e2);
+          let ln2 = dot(ln, ln);
+          let lnu = select(vec3f(0.0, 1.0, 0.0), ln * inverseSqrt(ln2), ln2 > 1.0e-18);
+          bestLocalNOct = pack2x16snorm(mrr_oct_encode(lnu));
         }
       }
     } else if (nodeGroup >= 0x01000000u) {
@@ -7911,6 +7929,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
         continue;
       }
       let p_e = shi_cwbvh8_nodes[curNode].p_e_imask;
+      let base_meta = shi_cwbvh8_nodes[curNode].base_meta;
       let adjO = (bitcast<vec3f>(p_e.xyz) - localOrigin) * localInvDir;
       let adjStep = vec3f(
         bitcast<f32>((p_e.w & 0xffu) << 23u),
@@ -7934,7 +7953,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       var nearChildT = 3.0e38;
       let curFar = bestT;
       for (var half = 0u; half < 2u; half++) {
-        let mw = select(shi_cwbvh8_nodes[curNode].base_meta.w, shi_cwbvh8_nodes[curNode].base_meta.z, half == 0u);
+        let mw = select(base_meta.w, base_meta.z, half == 0u);
         if (mw == 0u) {
           continue;
         }
@@ -8011,10 +8030,10 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       let hitIntMask = hitPacked & 0xffu;
       let bestBit = (hitPacked >> 16u) & 0xffu;
       if (hitLeafMask != 0u) {
-        triGroup = (shi_cwbvh8_nodes[curNode].base_meta.y & 0x00ffffffu) | (hitLeafMask << 24u);
+        triGroup = (base_meta.y & 0x00ffffffu) | (hitLeafMask << 24u);
       }
       if (hitIntMask != 0u) {
-        let childBase = shi_cwbvh8_nodes[curNode].base_meta.x & 0x00ffffffu;
+        let childBase = base_meta.x & 0x00ffffffu;
         let rem = hitIntMask & ~(1u << bestBit);
         if (rem != 0u && sp < ${effectiveStackDepth}u) {
           wg_mrr_stack[sp * ${wgSize}u + lid] = childBase | (rem << 24u);
@@ -8033,7 +8052,7 @@ fn mrr_trace_opaque_closest(rayOrigin: vec3f, rayDir: vec3f, tMaxIn: f32, lid: u
       runLoop = mrr_tlas_ascend(lid);
     }
   }
-  return vec3u(bitcast<u32>(bestT), bestOrd, bestTri);
+  return vec4u(bitcast<u32>(bestT), bestOrd, bestTri, bestLocalNOct);
 }
 `;
 }

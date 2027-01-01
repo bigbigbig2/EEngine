@@ -69,3 +69,30 @@ fn gi_environment(position: vec3f, direction: vec3f) -> vec3f {
 }
 `;
 }
+
+/**
+ * Single-tap hardware-bilinear folded-gutter octahedral atlas environment sampler for GI & WRF.
+ * Consumes `physical.ibl.views.specular` (mip 0 = exact sky_luminance_scale * sky_ibl_scale,
+ * including dynamic clouds & lightning) or `authoredIbl.views.specular` in 1 `textureSampleLevel`
+ * (zero Hillaire atmosphere trig, zero 4-tap software loads, falls back cleanly on square/1x1 maps).
+ */
+export function giWorldEnvironmentAtlasWgsl(groupIndex: number = B.group): string {
+  return /* wgsl */ `
+${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+
+// Baked folded-gutter sky atlas (mip 0) + linear sampler
+@group(${groupIndex}) @binding(${B.environment})
+var environment_map: texture_2d<f32>;
+
+@group(${groupIndex}) @binding(${B.atmosphereSampler})
+var environment_sampler: sampler;
+
+fn gi_environment(_position: vec3f, direction: vec3f) -> vec3f {
+  let ext = textureDimensions(environment_map, 0);
+  if (ext.x <= 1u && ext.y <= 1u) {
+    return textureLoad(environment_map, vec2i(0), 0).rgb;
+  }
+  return sample_native_environment_atlas_mip(environment_map, environment_sampler, direction, 0u);
+}
+`;
+}

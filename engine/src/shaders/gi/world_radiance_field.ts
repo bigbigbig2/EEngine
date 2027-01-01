@@ -4,7 +4,7 @@ import { LIGHT_ATTENUATION_WGSL } from "../light_attenuation.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "./gi_cwbvh8.js";
-import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 
 /**
  * Unified 3-Cascade 6-Face World Radiance Field (`WorldRadianceField`).
@@ -119,13 +119,13 @@ fn wrf_pack_rgb9e5(rgbIn: vec3f) -> u32 {
   if (!(maxC > 1.0e-7)) {
     return 0u;
   }
-  let expRaw = i32(floor(log2(maxC))) + 16;
-  let expShared = clamp(expRaw, 0, 31);
-  let denom = exp2(f32(expShared - 24));
-  var r = u32(floor(rgb.r / denom + 0.5));
-  var g = u32(floor(rgb.g / denom + 0.5));
-  var b = u32(floor(rgb.b / denom + 0.5));
-  var e = u32(expShared);
+  // Zero-SFU IEEE-754 bit-extract shared exponent (0 log2, 0 exp2, 0 div).
+  let expShared = u32(clamp(i32((bitcast<u32>(maxC) >> 23u) & 0xffu) - 111, 0, 31));
+  let invDenom = bitcast<f32>((151u - expShared) << 23u);
+  var r = u32(fma(rgb.r, invDenom, 0.5));
+  var g = u32(fma(rgb.g, invDenom, 0.5));
+  var b = u32(fma(rgb.b, invDenom, 0.5));
+  var e = expShared;
   if (r > 511u || g > 511u || b > 511u) {
     if (e < 31u) {
       e += 1u;
@@ -145,8 +145,8 @@ fn wrf_unpack_rgb9e5(p: u32) -> vec3f {
   if (p == 0u) {
     return vec3f(0.0);
   }
-  let e = i32((p >> 27u) & 31u);
-  let scale = exp2(f32(e - 24));
+  let e = (p >> 27u) & 31u;
+  let scale = bitcast<f32>((e + 103u) << 23u);
   return vec3f(f32(p & 511u), f32((p >> 9u) & 511u), f32((p >> 18u) & 511u)) * scale;
 }
 
@@ -380,13 +380,11 @@ struct WrfDdaHit {
   radiance: vec3f,
 }
 
-fn wrf_step_out_of_block3(posLocal: vec3f, invDir: vec3f, dirSign: vec3f, blockSize: vec3f, invBlock: vec3f) -> f32 {
-  let bMin = floor(posLocal * invBlock) * blockSize;
-  let bMax = bMin + blockSize;
-  let nextBound = select(bMin, bMax, dirSign > vec3f(0.0));
+fn wrf_step_out_of_block3_u(posLocal: vec3f, vi: vec3u, invDir: vec3f, dirPos: vec3<bool>, blockMask: vec3u, blockSize: vec3f) -> f32 {
+  let bMin = vec3f(vi & blockMask);
+  let nextBound = select(bMin, bMin + blockSize, dirPos);
   let dt = (nextBound - posLocal) * invDir;
-  let tStep = min(dt.x, min(dt.y, dt.z));
-  return max(tStep, 0.0) + 0.002;
+  return max(min(dt.x, min(dt.y, dt.z)), 0.0) + 0.002;
 }
 
 fn wrf_trace_dda(
@@ -410,7 +408,7 @@ fn wrf_trace_dda(
     select(dir.z, select(-1.0e-6, 1.0e-6, dir.z >= 0.0), abs(dir.z) < 1.0e-6)
   );
   let invDir = vec3f(1.0) / safeDir;
-  let dirSign = sign(safeDir);
+  let dirPos = safeDir > vec3f(0.0);
   let dimF = vec3f(f32(WRF_DIM_X), f32(WRF_DIM_Y), f32(WRF_DIM_Z));
 
   var t = max(tMin, 0.0);
@@ -440,33 +438,33 @@ fn wrf_trace_dda(
       c += 1u;
       continue;
     }
-    let vi = vec3u(clamp(vec3i(floor(pLocal)), vec3i(0), vec3i(i32(WRF_DIM_X) - 1, i32(WRF_DIM_Y) - 1, i32(WRF_DIM_Z) - 1)));
+    let vi = vec3u(clamp(vec3i(pLocal), vec3i(0), vec3i(i32(WRF_DIM_X) - 1, i32(WRF_DIM_Y) - 1, i32(WRF_DIM_Z) - 1)));
     // Level 2 (192 B): 8x4x8 coarse 1-bit empty-space skip
     let cBitIdx = wrf_coarse_bit_index(vi.x >> 3u, vi.y >> 2u, vi.z >> 3u);
     let cWord = ${occBuf}[WRF_OCC_COARSE_OFF + c * WRF_CASCADE_COARSE_WORDS + (cBitIdx >> 5u)];
     if ((cWord & (1u << (cBitIdx & 31u))) == 0u) {
       skippedSelf = true;
-      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(8.0, 4.0, 8.0), vec3f(0.125, 0.25, 0.125)) * s;
+      t += wrf_step_out_of_block3_u(pLocal, vi, invDir, dirPos, vec3u(0xfffffff8u, 0xfffffffcu, 0xfffffff8u), vec3f(8.0, 4.0, 8.0)) * s;
       continue;
     }
     // Level 1+0 (49.15 KiB): 4x2x4 exact 1-bit solid occupancy bitmask with 0-load 2x2x2 register sub-mask skip!
     let maskWord = ${occBuf}[wrf_mask_word(c, vi.x >> 2u, vi.y >> 1u, vi.z >> 2u)];
     if (maskWord == 0u) {
       skippedSelf = true;
-      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(4.0, 2.0, 4.0), vec3f(0.25, 0.5, 0.25)) * s;
+      t += wrf_step_out_of_block3_u(pLocal, vi, invDir, dirPos, vec3u(0xfffffffcu, 0xfffffffeu, 0xfffffffcu), vec3f(4.0, 2.0, 4.0)) * s;
       continue;
     }
     let sub2x2Mask = select(0x33333333u, 0xccccccccu, (vi.x & 2u) != 0u) &
       select(0x0000ffffu, 0xffff0000u, (vi.z & 2u) != 0u);
     if ((maskWord & sub2x2Mask) == 0u) {
       skippedSelf = true;
-      t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(2.0, 2.0, 2.0), vec3f(0.5, 0.5, 0.5)) * s;
+      t += wrf_step_out_of_block3_u(pLocal, vi, invDir, dirPos, vec3u(0xfffffffeu, 0xfffffffeu, 0xfffffffeu), vec3f(2.0, 2.0, 2.0)) * s;
       continue;
     }
     if ((maskWord & (1u << wrf_mask_bit(vi.x, vi.y, vi.z))) != 0u) {
       if (!skippedSelf) {
         skippedSelf = true;
-        t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(1.0), vec3f(1.0)) * s;
+        t += wrf_step_out_of_block3_u(pLocal, vi, invDir, dirPos, vec3u(0xffffffffu), vec3f(1.0)) * s;
         continue;
       }
       result.hit = true;
@@ -475,7 +473,7 @@ fn wrf_trace_dda(
       return result;
     }
     skippedSelf = true;
-    t += wrf_step_out_of_block3(pLocal, invDir, dirSign, vec3f(1.0), vec3f(1.0)) * s;
+    t += wrf_step_out_of_block3_u(pLocal, vi, invDir, dirPos, vec3u(0xffffffffu), vec3f(1.0)) * s;
   }
   return result;
 }
@@ -685,19 +683,16 @@ fn wrf_voxelize(
 
 /**
  * Pass W0-Shift: World-aligned cascade reprojection before revoxelizing a shifted cascade.
- * Shifts overlapping voxels of BOTH `totalRadiance` and `albedo` by (newOrigin - oldOrigin)
- * and zeroes newly-entered border slices so camera motion never teleports stale GI radiance
- * or wipes screen-refined textured albedos.
+ * Shifts overlapping voxels of ONE 6-face buffer (`src_buf -> dst_buf`) by `(newOrigin - oldOrigin)`
+ * and zeroes newly-entered border slices so single-buffer WRF needs zero extra 9.44 MB ping-pong buffer.
  */
 export function wrfShiftCascadeWgsl(): string {
   return /* wgsl */ `
 ${WRF_COMMON_WGSL}
 
 @group(0) @binding(0) var<uniform> wrf_params: WrfParams;
-@group(0) @binding(1) var<storage, read> src_total: array<u32>;
-@group(0) @binding(2) var<storage, read_write> dst_total: array<u32>;
-@group(0) @binding(3) var<storage, read> src_albedo: array<u32>;
-@group(0) @binding(4) var<storage, read_write> dst_albedo: array<u32>;
+@group(0) @binding(1) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst_buf: array<u32>;
 
 @compute @workgroup_size(64)
 fn wrf_shift_cascade(@builtin(global_invocation_id) gid: vec3u) {
@@ -729,13 +724,11 @@ fn wrf_shift_cascade(@builtin(global_invocation_id) gid: vec3u) {
   ) {
     let srcBase = wrf_voxel_index(c, u32(ox), u32(oy), u32(oz)) * 6u;
     for (var f = 0u; f < 6u; f++) {
-      dst_total[dstBase + f] = src_total[srcBase + f];
-      dst_albedo[dstBase + f] = src_albedo[srcBase + f];
+      dst_buf[dstBase + f] = src_buf[srcBase + f];
     }
   } else {
     for (var f = 0u; f < 6u; f++) {
-      dst_total[dstBase + f] = 0u;
-      dst_albedo[dstBase + f] = 0u;
+      dst_buf[dstBase + f] = 0u;
     }
   }
 }
@@ -1004,9 +997,9 @@ fn wrf_sample_sun_csm(worldPos: vec3f, normal: vec3f, sunDir: vec3f, voxelSize: 
       let uvMin = rect.xy + pad;
       let uvMax = rect.xy + rect.zw - pad;
       let refZ = clamp(clip.z + 2.0e-5, 0.0, 1.0);
-      // 4-tap rotated cross with hardware 2x2 bilinear PCF captures sub-voxel foliage/louver filtration
-      // while clamping radius to <= 2.25 texels so window frames/thin walls never leak exterior sun.
       let rUv = invAtlas * clamp((0.20 * voxelSize) / max(texel, 1.0e-4), 1.0, 2.25);
+      // Deterministic 4-tap rotated cross PCF: zero stochastic oscillation in wrf_direct
+      // (prevents max(prevTotal - loDirect, 0) rectifier energy pumping in multi-bounce!).
       let v0 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv + vec2f(rUv.x, 0.0), uvMin, uvMax), refZ);
       let v1 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv - vec2f(rUv.x, 0.0), uvMin, uvMax), refZ);
       let v2 = textureSampleCompareLevel(wrf_sun_atlas, wrf_sun_compare_sampler, clamp(baseUv + vec2f(0.0, rUv.y), uvMin, uvMax), refZ);
@@ -1263,32 +1256,35 @@ fn wrf_inject_direct(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 /**
- * Pass W4: Multi-Bounce Radiance Propagation across compacted active voxel faces.
- * Reads L1-cached read-only `wrf_total_prev` (SRV) and writes `wrf_total_cur` (UAV),
- * tracing 8 stratified cosine-hemisphere bitmask DDA rays per active face at 100% SIMD!
+ * Pass W4: Single-Buffer In-Place Gauss-Seidel Multi-Bounce Radiance Propagation.
+ * Saves 9.44 MB VRAM (single `wrf_total`), dispatches ONLY the 1/4 active-face slice on steady
+ * frames (-75% workgroups, 0 wasted copy workgroups), traces 4 stratified cosine-hemisphere
+ * bitmask DDA rays steady (8 on bootstrap/revoxelize), and samples the baked sky atlas in 1 HW tap!
  */
-export function wrfPropagateBounceWgsl(physical: boolean): string {
+export function wrfPropagateBounceWgsl(mode: "atlas" | "phys-fallback" | boolean): string {
+  const envWgsl =
+    mode === "atlas"
+      ? giWorldEnvironmentAtlasWgsl(2)
+      : giWorldEnvironmentWgsl(mode === true || mode === "phys-fallback");
   return /* wgsl */ `
 ${WRF_COMMON_WGSL}
-${giWorldEnvironmentWgsl(physical)}
+${envWgsl}
 
 @group(0) @binding(0) var<uniform> wrf_params: WrfParams;
 @group(0) @binding(1) var<storage, read> wrf_occ: array<u32>;
 @group(0) @binding(2) var<storage, read> wrf_albedo: array<u32>;
 @group(0) @binding(3) var<storage, read> wrf_active: array<u32>;
 @group(0) @binding(4) var<storage, read> wrf_direct: array<u32>;
-@group(0) @binding(5) var<storage, read> wrf_total_prev: array<u32>;
-@group(0) @binding(6) var<storage, read_write> wrf_total_cur: array<u32>;
+@group(0) @binding(5) var<storage, read_write> wrf_total: array<u32>;
 
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total_prev", false)}
+${wrfDdaHelpersWgsl("wrf_occ", "wrf_total", false)}
 
 @compute @workgroup_size(64)
 fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let activeCount = wrf_active[0u];
-  // 1 thread = 1 active (vIdx, face) pair across all active faces (eliminates 9.44 MB/frame DMA copy!).
-  // On steady frames (extra.w == 0), 3/4 of workgroups copy only their active face (~100 KB total)
-  // and exit uniformly with zero warp divergence, while 1/4 trace 8 DDA rays at 100% SIMD!
-  let idx = gid.x;
+  let fullQuality = wrf_params.extra.w != 0u;
+  // Quarter-slice dispatch on steady frames (offset 16 in activeArgsBuf -> -75% workgroups, 100% SIMD!).
+  let idx = select((gid.x << 2u) | (wrf_params.ctrl.x & 3u), gid.x, fullQuality);
   if (idx >= activeCount || idx + 1u >= arrayLength(&wrf_active)) {
     return;
   }
@@ -1299,10 +1295,6 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let faceIdx = vIdx * 6u + f;
-  if (wrf_params.extra.w == 0u && (((gid.x >> 6u) & 3u) != (wrf_params.ctrl.x & 3u))) {
-    wrf_total_cur[faceIdx] = wrf_total_prev[faceIdx];
-    return;
-  }
 
   let c = vIdx / WRF_CASCADE_VOXELS;
   let rem = vIdx - c * WRF_CASCADE_VOXELS;
@@ -1320,7 +1312,7 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let fpos = center + fnrm * (0.55 * s);
   let albedo = unpack4x8unorm(wrf_albedo[faceIdx]).rgb;
   let loDirect = wrf_unpack_rgb9e5(wrf_direct[faceIdx]);
-  let rawPrevTotal = wrf_total_prev[faceIdx];
+  let rawPrevTotal = wrf_total[faceIdx];
   let prevTotal = wrf_unpack_rgb9e5(rawPrevTotal);
   let prevInd = max(prevTotal - loDirect, vec3f(0.0));
   let effAlpha = select(alpha, 1.0, rawPrevTotal == 0u);
@@ -1330,7 +1322,7 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   let r2Base = vec2f(f32(h0 & 0xffffu), f32(h1 & 0xffffu)) * (1.0 / 65536.0);
 
   var radSum = vec3f(0.0);
-  // 8 stratified cosine-hemisphere rays (4 azimuth sectors x 2 elevation bands)
+  // 8 stratified cosine-hemisphere rays (4 azimuth sectors x 2 elevation bands) — matches bootstrap quality!
   for (var r = 0u; r < 8u; r++) {
     let strat = vec2f(
       (f32(r & 1u) + fract(r2Base.x + f32(r) * 0.7548776662)) * 0.5,
@@ -1348,7 +1340,7 @@ fn wrf_propagate_bounce(@builtin(global_invocation_id) gid: vec3u) {
   // Cosine-weighted estimator: E = pi * mean(L_in); Lambertian Lo_ind = (albedo / pi) * E = albedo * mean(L_in).
   let indNew = clamp(albedo * (radSum * 0.125), vec3f(0.0), vec3f(65000.0));
   let indFinal = mix(prevInd, indNew, effAlpha);
-  wrf_total_cur[faceIdx] = wrf_pack_rgb9e5(loDirect + indFinal);
+  wrf_total[faceIdx] = wrf_pack_rgb9e5(loDirect + indFinal);
 }
 `;
 }

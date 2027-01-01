@@ -23,18 +23,22 @@ import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
 import { SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./refl_common.js";
 import { SSSR_SURFACE_LOBES_WGSL } from "./refl_surface_lobes.js";
 
-/** Compact 64-byte reflection lighting & feature control uniform. */
-export const REFL_LIGHTING_PARAMS_BYTES = 64;
+/** Compact 96-byte reflection lighting, feature control & dynamic-AABB guard uniform. */
+export const REFL_LIGHTING_PARAMS_BYTES = 96;
 
 /** Roughness alpha threshold below which off-screen Hi-Z misses escalate to sparse Core8 mirror trace (`r < 0.04`). */
 export const REFL_MIRROR_EXACT_MAX_ALPHA = 0.0016;
 
 export const REFL_RAW_AUX_CODEC_WGSL = /* wgsl */ `
+const REFL_RAW_AUX_CB_SKIP_BIT: u32 = 1u << 29u;
+
 struct ReflLightingParams {
   sun_dir_active: vec4f, // xyz = unit dir TO sun, w = hasSun (0/1)
   sun_irr_exp: vec4f,    // rgb = linear Rec.709 W/m^2, w = preExposure (for secondary clearcoat)
   cam_wrf: vec4f,        // xyz = camera world pos, w = hasWrf (0/1)
   flags: vec4u,          // x = bit0:hasSunCsm | bit1:hasMirrorCwbvh | bit2:hasPrevHdr | bit3:allowCoat | bit4:secBank, y = frameIndex, z = mirrorCap, w = maxMip
+  dyn_box_min: vec4f,    // xyz = merged dynamic AABB min (padded), w = hasDynBox (0/1)
+  dyn_box_max: vec4f,    // xyz = merged dynamic AABB max (padded), w = allowMirrorCheckerboard (0/1)
 }
 
 fn refl_raw_aux_pack(
@@ -68,6 +72,7 @@ fn refl_raw_aux_sky_frac(a: u32) -> f32 { return f32((a >> 14u) & 31u) * (1.0 / 
 fn refl_raw_aux_valid(a: u32) -> bool { return (a & (1u << 19u)) != 0u; }
 fn refl_raw_aux_is_sky(a: u32) -> bool { return (a & (1u << 20u)) != 0u; }
 fn refl_raw_aux_rough(a: u32) -> f32 { return f32((a >> 21u) & 255u) * (1.0 / 255.0); }
+fn refl_raw_aux_cb_skip(a: u32) -> bool { return (a & REFL_RAW_AUX_CB_SKIP_BIT) != 0u; }
 `;
 
 /**
@@ -385,14 +390,15 @@ fn refl_trace_hiz_wrf(
         refl_dir = normalize(refl_dir + geom_n * (0.04 - r_dot_g));
       }
 
-      // Stage A: Fast Hi-Z screen-space raymarch for crisp & glossy lobes (r < 0.22), smoothly
-      // crossfading brushed/rough metals (r in [0.14, 0.22]) into prefiltered WRF DDA so wide
+      // Stage A: Fast Hi-Z screen-space raymarch for crisp & glossy lobes (r < 0.16), smoothly
+      // crossfading brushed/rough metals (r in [0.12, 0.16]) into prefiltered WRF DDA so wide
       // 1-spp GGX cones never boil on sunlit edges; rougher lobes go straight to smooth WRF DDA.
+      let is_mirror_lobe = target_a < ${REFL_MIRROR_EXACT_MAX_ALPHA};
       var ssr_rad = vec3f(0.0);
       var ssr_conf = 0.0;
       var ssr_dist = -1.0;
 
-      if (has_prev_hdr && target_r < 0.22) {
+      if (has_prev_hdr && target_r < 0.16) {
         let p_bias = world_pos + geom_n * max(0.012, view_depth * 0.0025);
         // Clip reflection ray end strictly in front of camera near plane in view space so clip.w > 0 always!
         // Use full 64 m world reach for rays moving away from camera so planar pools (e.g. Atrium) resolve
@@ -405,7 +411,7 @@ fn refl_trace_hiz_wrf(
           let max_fwd = (-0.18 - v_orig_z) / v_dir_z;
           ray_len = min(ray_len, max_fwd);
         }
-        if (v_orig_z < -0.18 && ray_len > 0.05) {
+        if (v_orig_z < -0.18 && ray_len > 0.05 && (is_mirror_lobe || v_dir_z <= 0.35)) {
         let ss_origin = sssr_project(p_bias, frame.view_projection);
         let ss_far = sssr_project(p_bias + refl_dir * ray_len, frame.view_projection);
         let ss_dir = ss_far - ss_origin;
@@ -421,7 +427,7 @@ fn refl_trace_hiz_wrf(
                 let hrt2 = textureLoad(gbuf_rt2, hpx, 0).xy;
                 if (deferred_is_valid_pixel(hrt2.y, frame.dimensions.w)) {
                   let hn = deferred_oct_decode(unpack2x16snorm(hrt2.x));
-                  if (dot(hn, refl_dir) > 0.15) {
+                  if (dot(hn, refl_dir) > 0.22) {
                     facing_ok = false;
                   }
                 }
@@ -440,14 +446,14 @@ fn refl_trace_hiz_wrf(
                       let pz = textureLoad(prev_depth, prev_px, 0);
                       let rel_pz = abs(pz - prev_ss.z) / max(max(pz, prev_ss.z), 1.0e-5);
                       if (pz > 0.0 && rel_pz < 0.12) {
-                        let fov_b = 0.045 * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
+                        let fov_b = select(0.045, 0.015, is_mirror_lobe) * vec2f(f32(frame.dimensions.y) / f32(frame.dimensions.x), 1.0);
                         let b_xy = smoothstep(vec2f(0.0), fov_b, prev_ss.xy) *
                           (vec2f(1.0) - smoothstep(vec2f(1.0) - fov_b, vec2f(1.0), prev_ss.xy));
                         let thick_w = 1.0 - smoothstep(eff_thick * 0.68, eff_thick, err_d);
                         let inv_pe = 1.0 / max(prev_exposure[0], 1.0e-20);
                         ssr_dist = length(hit_world - world_pos);
                         ssr_rad = refl_sample_prev_hdr_unexposed(prev_ss.xy, inv_pe, target_r, ssr_dist);
-                        let rough_ssr_fade = 1.0 - smoothstep(0.14, 0.22, target_r);
+                        let rough_ssr_fade = 1.0 - smoothstep(0.12, 0.16, target_r);
                         ssr_conf = b_xy.x * b_xy.y * thick_w * rough_ssr_fade;
                       }
                     }
@@ -461,23 +467,40 @@ fn refl_trace_hiz_wrf(
       }
 
       // Stage B: Off-screen / occluded miss resolution.
-      // Only true mirror base lobes (r < 0.04) escalate to sparse Core8 exact triangle trace;
-      // glossy clearcoats and rougher surfaces resolve smoothly via WorldRadianceField DDA.
-      // Include both base and clearcoat mirrors so crisp water/lacquer coats get exact Core8 fallback + virtual motion.
-      let is_mirror_lobe = target_a < ${REFL_MIRROR_EXACT_MAX_ALPHA};
+      // Only true mirror lobes (r < 0.04) escalate to sparse Core8 exact triangle trace;
+      // static off-screen misses use a dynamic-AABB-guarded 2x1 checkerboard (100% full-rate on F0,
+      // whip-pans, and any ray intersecting moving object bounds like Atrium's rotating armillary!).
       var final_rad = ssr_rad;
       var final_dist = ssr_dist;
       var is_sky = false;
       var sky_frac = 0.0;
+      var cb_skip = false;
 
       if (ssr_conf < 0.96) {
         if (is_mirror_lobe && has_mirror_cwbvh && ssr_conf < 0.25) {
-          // Escalate genuine off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
-          push_mirror = true;
-          mirror_dir = refl_dir;
-          let r5 = u32(round(clamp(target_r * 4.0, 0.0, 1.0) * 31.0)) & 31u;
-          mirror_meta_hi = (best_sub & 3u) | ((primary_lobe & 1u) << 2u) | (r5 << 3u);
-          mirror_slot_local = atomicAdd(&wg_mirror_count, 1u);
+          if (lighting.dyn_box_max.w > 0.5 && (((work_xy.x ^ work_xy.y ^ lighting.flags.y) & 1u) != 0u)) {
+            var hits_dyn = false;
+            if (lighting.dyn_box_min.w > 0.5) {
+              let safe_rd = select(refl_dir, select(vec3f(1.0e-6), vec3f(-1.0e-6), refl_dir < vec3f(0.0)), abs(refl_dir) < vec3f(1.0e-6));
+              let inv_rd = vec3f(1.0) / safe_rd;
+              let t0 = (lighting.dyn_box_min.xyz - world_pos) * inv_rd;
+              let t1 = (lighting.dyn_box_max.xyz - world_pos) * inv_rd;
+              let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+              let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+              hits_dyn = tmax >= max(tmin, 0.0);
+            }
+            if (!hits_dyn) {
+              cb_skip = true;
+            }
+          }
+          if (!cb_skip) {
+            // Escalate genuine off-screen mirror misses to sparse coherent Core8 exact trace (Pass R1b).
+            push_mirror = true;
+            mirror_dir = refl_dir;
+            let r5 = u32(round(clamp(target_r * 4.0, 0.0, 1.0) * 31.0)) & 31u;
+            mirror_meta_hi = (best_sub & 3u) | ((primary_lobe & 1u) << 2u) | (r5 << 3u);
+            mirror_slot_local = atomicAdd(&wg_mirror_count, 1u);
+          }
         } else {
           let wrf_res = refl_trace_wrf_or_sky(world_pos, geom_n, refl_dir, target_r, has_wrf);
           let fb_is_sky = wrf_res.a < 0.0;
@@ -488,26 +511,18 @@ fn refl_trace_hiz_wrf(
         }
       }
 
-      textureStore(out_raw_rad, vec2i(work_xy), vec4u(refl_pack_rad_u32(final_rad, !push_mirror), 0u, 0u, 0u));
-      textureStore(
-        out_raw_aux,
-        vec2i(work_xy),
-        vec4u(
-          refl_raw_aux_pack(
-            best_sub,
-            primary_lobe,
-            is_mirror_lobe,
-            final_dist,
-            is_sky,
-            sky_frac,
-            true,
-            target_r
-          ),
-          0u,
-          0u,
-          0u
-        )
-      );
+      textureStore(out_raw_rad, vec2i(work_xy), vec4u(refl_pack_rad_u32(final_rad, !push_mirror && !cb_skip), 0u, 0u, 0u));
+      let packed_aux = refl_raw_aux_pack(
+        best_sub,
+        primary_lobe,
+        is_mirror_lobe,
+        final_dist,
+        is_sky,
+        sky_frac,
+        true,
+        target_r
+      ) | select(0u, REFL_RAW_AUX_CB_SKIP_BIT, cb_skip);
+      textureStore(out_raw_aux, vec2i(work_xy), vec4u(packed_aux, 0u, 0u, 0u));
 
       // Inline Dual-Lobe Clearcoat Secondary Base (zero extra continuation passes or tile pools!).
       if (allow_coat && best_lobes.coat_eligible && best_lobes.base_eligible) {
@@ -536,12 +551,15 @@ fn refl_trace_hiz_wrf(
   }
 
   workgroupBarrier();
+  let wgc = atomicLoad(&wg_mirror_count);
+  let alloc = (wgc + 31u) & ~31u;
   if (lid == 0u) {
-    let wgc = atomicLoad(&wg_mirror_count);
-    if (wgc > 0u) {
-      let base = atomicAdd(&mirror_args[3], wgc);
+    if (alloc > 0u) {
+      // Align every 8x8 tile's mirror queue allocation to 32-lane warp boundaries so partial edge tiles
+      // and checkerboard tiles NEVER misalign subsequent tiles or mix unrelated BLAS trees in one warp!
+      let base = atomicAdd(&mirror_args[3], alloc);
       wg_mirror_base = base;
-      let clamped_end = min(base + wgc, lighting.flags.z);
+      let clamped_end = min(base + alloc, lighting.flags.z);
       if (clamped_end > 0u) {
         atomicMax(&mirror_args[0], (clamped_end + 63u) >> 6u);
       }
@@ -556,6 +574,12 @@ fn refl_trace_hiz_wrf(
       let packed_xy = (work_xy.x & 0xfffu) | ((work_xy.y & 0xfffu) << 12u) | ((mirror_meta_hi & 0xffu) << 24u);
       let packed_dir = pack2x16snorm(deferred_oct_encode(mirror_dir));
       mirror_queue[dst] = vec2u(packed_xy, packed_dir);
+    }
+  }
+  if (lid >= wgc && lid < alloc) {
+    let dst = wg_mirror_base + lid;
+    if (dst < lighting.flags.z && dst < arrayLength(&mirror_queue)) {
+      mirror_queue[dst] = vec2u(0xffffffffu, 0u);
     }
   }
 }
@@ -667,22 +691,21 @@ fn refl_mirror_trace(
     }
     n_out = select(proxy_n, -proxy_n, dot(proxy_n, rd) > 0.0);
   } else {
-    let hit_tri = shi_core_load_cluster_tri(tri_idx >> 7u, tri_idx & 127u);
-    if (hit_tri.valid) {
-      let ord_flags = shi_inst_flags(ord);
-      let local_n = cross(hit_tri.v1 - hit_tri.v0, hit_tri.v2 - hit_tri.v0);
-      let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
-      let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
-      let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
-      var wgn = vec3f(dot(m0, local_n), dot(m1, local_n), dot(m2, local_n));
-      if ((ord_flags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
-        wgn = -wgn;
-      }
-      let l2 = dot(wgn, wgn);
-      if (l2 > 1.0e-18) {
-        let wn = wgn * inverseSqrt(l2);
-        n_out = select(wn, -wn, dot(wn, rd) > 0.0);
-      }
+    // Winning triangle's local geometric normal is already oct16-packed inside hit.w by mrr_trace_opaque_closest
+    // (0 cold V5 cluster/bank loads!).
+    let ord_flags = shi_inst_flags(ord);
+    let local_n = deferred_oct_decode(unpack2x16snorm(hit.w));
+    let m0 = vec3f(shi_w2o_elem(ord, 0u), shi_w2o_elem(ord, 1u), shi_w2o_elem(ord, 2u));
+    let m1 = vec3f(shi_w2o_elem(ord, 4u), shi_w2o_elem(ord, 5u), shi_w2o_elem(ord, 6u));
+    let m2 = vec3f(shi_w2o_elem(ord, 8u), shi_w2o_elem(ord, 9u), shi_w2o_elem(ord, 10u));
+    var wgn = vec3f(dot(m0, local_n), dot(m1, local_n), dot(m2, local_n));
+    if ((ord_flags & ${GPU_INSTANCE_FLAGS.MirrorHandedness}u) != 0u) {
+      wgn = -wgn;
+    }
+    let l2 = dot(wgn, wgn);
+    if (l2 > 1.0e-18) {
+      let wn = wgn * inverseSqrt(l2);
+      n_out = select(wn, -wn, dot(wn, rd) > 0.0);
     }
   }
 

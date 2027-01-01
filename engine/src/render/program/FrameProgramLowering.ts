@@ -2116,6 +2116,19 @@ function compileSceneGraph(
                 frame.view.environment.scene.physical_environment.weather.snapshot().enabled !== true
                   ? `${frame.sceneRevision}/${frame.instanceRevision}/${frame.runtime.shadingPublication.revision}/${frame.view.environment.scene.physical_environment.celestialRevision}`
                   : undefined,
+              dynamicBounds:
+                frame.movingCasterBounds !== null &&
+                frame.movingCasterBounds !== undefined &&
+                Number.isFinite(frame.movingCasterBounds.min[0]) &&
+                Math.abs(frame.movingCasterBounds.min[0]) < 1e6
+                  ? {
+                      min: frame.movingCasterBounds.min,
+                      max: frame.movingCasterBounds.max
+                    }
+                  : null,
+              forceFullRateMirror:
+                frame.hasMovingInstances === true &&
+                (frame.movingCasterBounds === null || frame.movingCasterBounds === undefined),
               diagnostic,
               capture:
                 reflectionCapture < 0

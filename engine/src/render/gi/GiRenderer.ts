@@ -332,6 +332,7 @@ export class GiRenderer {
     this.prepareOwners(input);
 
     const physical = input.physical !== null;
+    const hasPhysicalIbl = physical && input.physical.ibl !== null;
     const wq = input.worldQuery;
     const response = this.lightingResponse(input);
     const override = this.oracleProbeOverride;
@@ -347,7 +348,7 @@ export class GiRenderer {
 
     const worldReady =
       this.worldField !== null &&
-      this.worldField.isReadyFor(physical) &&
+      this.worldField.isReadyFor(physical, hasPhysicalIbl) &&
       wq !== null &&
       wq.ready &&
       wq.inlineQuery !== null &&
@@ -370,7 +371,7 @@ export class GiRenderer {
       diffuse = override.diffuse;
       visibility = override.visibility;
       identity = override.identity;
-    } else if (worldReady && this.screenProbes !== null && this.screenProbes.isReadyFor(physical)) {
+    } else if (worldReady && this.screenProbes !== null && this.screenProbes.isReadyFor(physical, hasPhysicalIbl)) {
       const output = this.screenProbes.prepareView(input.view, input.width, input.height, this.lastFence);
       // Instant Frame-0 GI: WorldRadianceField voxelizes + injects direct + 3 bounce sweeps on Frame 0!
       computeReady = true;
@@ -412,6 +413,7 @@ export class GiRenderer {
     const queue = PipelineCompilationQueue.forDevice(device);
     const accounting = this.graphics.resource_accounting;
     const initialPhysical = input.physical !== null;
+    const hasPhysicalIbl = initialPhysical && input.physical.ibl !== null;
 
     if (this.worldField === null && this.worldFieldPending === null) {
       this.worldFieldPending = queue
@@ -434,7 +436,7 @@ export class GiRenderer {
           this.worldFieldPending = null;
         });
     } else if (this.worldField !== null) {
-      this.worldField.ensureMode(initialPhysical);
+      this.worldField.ensureMode(initialPhysical, hasPhysicalIbl);
     }
 
     if (this.screenProbes === null && this.screenProbesPending === null) {
@@ -458,7 +460,7 @@ export class GiRenderer {
           this.screenProbesPending = null;
         });
     } else if (this.screenProbes !== null) {
-      this.screenProbes.ensureMode(initialPhysical);
+      this.screenProbes.ensureMode(initialPhysical, hasPhysicalIbl);
     }
 
     if (this.lightGrid === null) {
@@ -584,6 +586,14 @@ export class GiRenderer {
           lightSync.fullReset;
         forceBootstrapProbe = forceBootstrap;
 
+        const hasSceneChange =
+          forceBootstrap ||
+          revoxelizeNearOnly ||
+          events.localLights ||
+          events.materials ||
+          lightSync.changed ||
+          (events.geometry && !events.geometryLocal);
+
         this.worldField.step(command, {
           query,
           referenceCamera: refCam,
@@ -598,6 +608,7 @@ export class GiRenderer {
           forceRevoxelize,
           revoxelizeNearOnly,
           forceBootstrap,
+          hasSceneChange,
           sunCsm: resources.sunCsm,
           gbuf:
             resources.gbufRt0 !== undefined && resources.gbufRt2 !== undefined
