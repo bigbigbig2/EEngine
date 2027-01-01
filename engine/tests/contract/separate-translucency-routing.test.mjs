@@ -12,43 +12,8 @@ import {
   nativeTransparencyDescriptor
 } from "../../.test-dist/shaders/native/native_transparency.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
-import {
-  buildFrameProgram,
-  frameHasOit,
-  frameHasSeparateTranslucency,
-  frameUsesInlineTemporalClassification
-} from "../../.test-dist/render/program/FrameProgram.js";
 
 globalThis.GPUBufferUsage = { STORAGE: 128 };
-
-function baseSceneRequest(overrides = {}) {
-  return {
-    kind: "scene",
-    intent: "present",
-    viewFamily: "main",
-    outputWidth: 1920,
-    outputHeight: 1080,
-    outputFormat: "bgra8unorm",
-    capabilityProfile: "test-epoch",
-    internalWidth: 1920,
-    internalHeight: 1080,
-    virtualGeometry: true,
-    virtualBankCount: 4,
-    previousHzb: true,
-    currentHzbLateRecheck: false,
-    activeSets: [0],
-    hasLit: true,
-    hasOpaqueLit: true,
-    physicalEnvironment: true,
-    environmentSource: "physical",
-    aoProfile: "fast",
-    reflectionProfile: "base",
-    shadowProfile: "vsm-directional-high",
-    fsr3Enabled: true,
-    bloomEnabled: true,
-    ...overrides
-  };
-}
 
 test("StandardMaterial.transparency_order defaults to separate and triggers structure change on toggle", () => {
   const m = new StandardMaterial();
@@ -65,45 +30,6 @@ test("StandardMaterial.transparency_order defaults to separate and triggers stru
   assert.equal(structureChanges, 1);
   assert.equal(m.equals(m2), false);
   assert.notEqual(m.hash(), m2.hash());
-});
-
-test("FrameProgram routes default separate translucency Post-TSR with 0 OIT stages and unlocks inline temporal classify", () => {
-  const sepReq = baseSceneRequest({
-    hasTransparency: true,
-    hasOit: false,
-    hasSeparateTranslucency: true,
-    clouds: false
-  });
-  assert.equal(frameHasOit(sepReq), false);
-  assert.equal(frameHasSeparateTranslucency(sepReq), true);
-  assert.equal(frameUsesInlineTemporalClassification(sepReq), true);
-
-  const prog = buildFrameProgram(sepReq);
-  assert.equal(prog.stages.includes("transparency"), false);
-  assert.equal(prog.products.includes("transparency-accum"), false);
-  assert.equal(prog.products.includes("transparency-layers"), false);
-  assert.equal(prog.stages.includes("temporal-classification"), false);
-
-  const taaIdx = prog.stages.indexOf("native-taa");
-  const sepIdx = prog.stages.indexOf("separate-translucency");
-  const radIdx = prog.stages.indexOf("radiometry");
-  const bloomIdx = prog.stages.indexOf("bloom");
-  const presentIdx = prog.stages.indexOf("present");
-  assert.ok(taaIdx >= 0 && sepIdx > taaIdx && sepIdx < radIdx && radIdx < bloomIdx && bloomIdx < presentIdx);
-
-  // Explicit OIT request activates pre-TAA Layered OIT and disables inline temporal classify.
-  const oitReq = baseSceneRequest({
-    hasTransparency: true,
-    hasOit: true,
-    hasSeparateTranslucency: false,
-    clouds: false
-  });
-  assert.equal(frameHasOit(oitReq), true);
-  assert.equal(frameUsesInlineTemporalClassification(oitReq), false);
-  const oitProg = buildFrameProgram(oitReq);
-  assert.equal(oitProg.stages.includes("transparency"), true);
-  assert.equal(oitProg.stages.includes("separate-translucency"), false);
-  assert.equal(oitProg.products.includes("transparency-accum"), true);
 });
 
 test("Separate translucency compiles 1 Core rgba16float descriptor with front/back culling without float32-blendable", async () => {

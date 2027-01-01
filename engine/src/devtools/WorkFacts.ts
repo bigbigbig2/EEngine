@@ -2,18 +2,7 @@ import type { MetricDescriptor } from "./MetricCatalog.js";
 
 const FACTS = [
   ["fog.cells","FogView","cell","Camera column prefix cells; complex profiles also publish incident cells"],
-  ["refl.exactGeometryPending","HybridReflectionsRuntime","boolean","Exact world geometry is required but the current reflection world-query route is not encoded"],
-  ["refl.sharedTransportChunkSize","HybridReflectionsRuntime","lane","Effective lane capacity per reflection shared secondary transport chunk"],
-  ["refl.sharedTransportAllocatedChunkSize","HybridReflectionsRuntime","lane","Allocated lane capacity per reflection shared secondary transport chunk"],
-  ["refl.sharedTransportEncodedChunks","HybridReflectionsRuntime","chunk","Encoded reflection shared secondary transport chunks"],
-  ["refl.sharedTransportUnresolvedChunks","HybridReflectionsRuntime","chunk","Unresolved reflection shared secondary transport chunks"],
-  ["refl.sharedTransportColdSkippedChunks","HybridReflectionsRuntime","chunk","Cold-skipped reflection shared secondary transport chunks"],
-  ["refl.alphaGateEligible","HybridReflectionsRuntime","boolean","Reflection alpha continuation gate eligibility for the encoded frame"],
-  ["refl.alphaGateUsed","HybridReflectionsRuntime","boolean","Whether reflection alpha continuation gating was used"],
-  ["refl.alphaGateChunks","HybridReflectionsRuntime","chunk","Reflection alpha continuation chunks evaluated"],
-  ["refl.alphaResetDirectCommands","HybridReflectionsRuntime","dispatch","Direct reset commands issued for reflection alpha continuation"],
-  ["refl.alphaResetGatedCommands","HybridReflectionsRuntime","dispatch","Gated reset commands issued for reflection alpha continuation"],
-  ["fog.bytes","FogView","byte","View media records, current incident and camera joint prefix bytes"],
+  ["fog.bytes","FogView","byte","View media records and current camera joint prefix bytes"],
   [
     "transparency.routes",
     "NativeTransparency",
@@ -57,12 +46,6 @@ const FACTS = [
     "Published point/spot IDs admitted to this encoded work product, not visible lights or shading evaluations",
   ],
   [
-    "gi.active",
-    "GiRenderer",
-    "boolean",
-    "GI world, lighting owner and screen pipelines were live for the encoded frame (else neutral D)",
-  ],
-  [
     "temporal.historyInputValid",
     "NativeTemporalSeed",
     "boolean",
@@ -96,11 +79,6 @@ const FACTS = [
     "boolean",
     "Complete IBL publication staged; effective only on submit",
   ],
-  ["refl.currentScreenCurrentReady","HybridReflectionsRuntime","boolean","Current same-frame exact world route available independently of optional screen acceleration hint"],
-  ["refl.currentScreenCandidateReady","HybridReflectionsRuntime","boolean","Current real screen candidate identity accelerator can run; not a substitute for exact world route"],
-  ["refl.currentScreenFieldReady","HybridReflectionsRuntime","boolean","Current real screen winner and scene lighting field variant admitted; actual supported pixels remain GPU evidence"],
-  ["refl.adaptiveRepairConservativeLanes","HybridReflectionsRuntime","lane","Conservative bound for exact same-frame repair lanes of admitted reflection strata, not actual path count"],
-  ["refl.adaptiveRepairPlannedBatches","HybridReflectionsRuntime","chunk","Same-frame repair batches encoded to cover admitted reflection strata, not executed ray count"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

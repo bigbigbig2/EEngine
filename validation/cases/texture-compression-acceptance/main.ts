@@ -10,7 +10,7 @@ import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialText
 import { decodeFloat16 } from "../../../engine/src/core/Float16.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 import type { TextureResidencyEvidence } from "../../../engine/src/gpu/TextureResidency.ts";
-import { GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "../../../engine/src/gpu/GpuMaterialVisibilityAbi.ts";
+import { GPU_SAMPLER_CLASS as S } from "../../../engine/src/gpu/GpuSamplerAbi.ts";
 import type { NativeSurface, NativeSurfaceFrame } from "../../../engine/src/render/surface/NativeSurface.ts";
 import { createValidationController, attachGpuErrorCollection } from "../../harness/browser.ts";
 

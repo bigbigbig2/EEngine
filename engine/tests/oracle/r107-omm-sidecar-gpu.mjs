@@ -203,12 +203,11 @@ export async function runR107OmmSidecarGpu() {
         await drawN(view, 2);
         const world = renderer.worldStates?.get(scene);
         const queryReady = world?.worldQuery?.activeInlineQuery?.shadowInlineReady === true;
-        const oracleState = world?.gi?.oracleWorldState ?? null;
-        const mats = world?.worldQuery?.materials ?? oracleState?.materials ?? null;
-        const fineReady = world?.worldQuery?.generation?.tier === "fine";
+        const mats = world?.worldQuery?.materials ?? null;
+        const generationReady = world?.worldQuery?.generation !== null && world?.worldQuery?.generation !== undefined;
         const runtime = renderer.graphics.render_world.runtime(scene);
         const allResident = runtime?.nativeMaterials?.publication !== null && runtime?.nativeMaterials?.publication !== undefined;
-        if (queryReady && mats !== null && fineReady && allResident) {
+        if (queryReady && mats !== null && generationReady && allResident) {
           await drawN(view, 4);
           return { world, runtime, materials: mats, generation: world.worldQuery.generation };
         }
@@ -217,9 +216,9 @@ export async function runR107OmmSidecarGpu() {
       const runtime = renderer.graphics.render_world.runtime(scene);
       const gen = world?.worldQuery?.generation;
       throw new Error(
-        `R1.07 timed out waiting for fine-tier CWBVH-8 + Native materials readiness ` +
-        `(hasGi=${!!world?.gi}, hasWorldQuery=${!!world?.worldQuery}, queryReady=${!!world?.worldQuery?.activeInlineQuery?.shadowInlineReady}, ` +
-        `tier=${gen?.tier ?? "none"}, serial=${gen?.serial ?? -1}, ` +
+        `R1.07 timed out waiting for CWBVH-8 + Native materials readiness ` +
+        `(hasWorldQuery=${!!world?.worldQuery}, queryReady=${!!world?.worldQuery?.activeInlineQuery?.shadowInlineReady}, ` +
+        `scope=${gen?.support?.scope ?? "none"}, serial=${gen?.serial ?? -1}, ` +
         `hasMats=${!!world?.worldQuery?.materials}, ` +
         `hasPub=${!!runtime?.nativeMaterials?.publication}, slots=${runtime?.swOmmBySlot?.size ?? 0})`
       );
@@ -837,10 +836,10 @@ export async function runR107OmmSidecarGpu() {
       const keys = keyRecords(generation);
       const runtime = renderer.graphics.render_world.runtime(gateScene);
       const newKeys = keys.filter(rec=>!beforeKeys.some(old=>old.key.every((v,i)=>v===rec.key[i])));
-      lastObserved = { serial: generation.serial, tier: generation.tier, sameWorld: world === gateWorld,
+      lastObserved = { serial: generation.serial, scope: generation.support?.scope ?? null, sameWorld: world === gateWorld,
         keys, slots: runtime?.swOmmBySlot?.size ?? 0, newKeys, leases: generation.leases.map(lease=>
           ({ productTableSlot: lease.productTableSlot, productGeneration: lease.productGeneration, pages: lease.pages.length })) };
-      if (generation.tier !== "fine" || generation === priorGeneration || !generation.query.shadowInlineReady ||
+      if (generation === priorGeneration || !generation.query.shadowInlineReady ||
           newKeys.length !== 1 || lastObserved.slots !== 0) continue;
       const key = newKeys[0].key;
       const pages = pagesFor(generation, key);

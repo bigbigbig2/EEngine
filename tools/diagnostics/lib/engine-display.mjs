@@ -88,7 +88,7 @@ export async function engineDisplayTransform(repoRoot, state, mode = "standard")
   const lut = g.buildSdrDisplayLut(N, options);
   const exposure = state.fixedExposure * (state.displayExposure ?? 1);
   const ff = post.filmFinish ?? {};
-  // Mirror FrameProgramLowering.ts: rcasSharpness & rcasAtNative live on post.filmFinish (legacy fallback: cg).
+  // Mirror SceneFrameGraph.ts: rcasSharpness & rcasAtNative live on post.filmFinish (legacy fallback: cg).
   const rcasAtNative = ff.rcasAtNative ?? cg.rcasAtNative ?? false;
   const rcasAllowed =
     state.effective?.temporalBypass !== true &&

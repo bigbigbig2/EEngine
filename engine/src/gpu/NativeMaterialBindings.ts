@@ -17,7 +17,7 @@ import {
 import { VT_COMPACT_WORDS } from "./VirtualTextureAbi.js";
 import type { TextureBindingSet } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
-import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "./GpuMaterialVisibilityAbi.js";
+import { encodeSamplerClass, GPU_SAMPLER_CLASS as S } from "./GpuSamplerAbi.js";
 import {
   decodeGpuTextureRef,
   encodeGpuTextureRef,

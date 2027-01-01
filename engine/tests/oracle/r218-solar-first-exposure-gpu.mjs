@@ -213,7 +213,6 @@ export async function runR218SolarFirstExposureGpu(options={}){
   const take=async(force=false,stale=false)=>{
    capture=true;reset=force;inject=stale;route=null;
    try{const admission=await renderN();check(route,"actual solar temporal input unavailable "+JSON.stringify(lastOwner));route.admission=admission;
-    if(giEnabled)route.gi=renderer.globalIlluminationEvidence(scene);
     const products=[...renderer.viewStates.values()].at(-1).surface.lastProducts;
     const terms=products?.deferredLightingAudit?.lightingTerms;
     check(terms?.buffer&&terms.width===W&&terms.height===H,"real lighting terms unavailable");
@@ -235,54 +234,6 @@ export async function runR218SolarFirstExposureGpu(options={}){
    A();await renderN(warm);if(beforeEvent)await beforeEvent();B();if(stop)await renderN();const c=await take(true);
    const r=analyze(name,a,b,c);r.prior=a.route;r.F1=analyze(name,a,f1,f1);r.F2=analyze(name,a,f2,f2);return r;
   };
-  if(giEnabled){
-    let ready=false;for(let k=0;k<240;k++){const w=renderer.worldStates.get(scene)?.worldQuery?.currentSnapshot,e=renderer.globalIlluminationEvidence(scene);if(w?.coverageMaterials&&w.fullMaterials&&w.inlineReady&&e.worldReady&&e.worldUpdates>0){ready=true;break;}await renderN();}
-    check(ready,"actual GI and MASK query material warmup unavailable");
-    if(options.continuous===true){
-      const prior=await take(),slot=prior.route.materialAudit.rows.find(x=>x.query.id===4).query.slot,frames=[];
-      const native=renderer.graphics.render_world.runtime(scene).nativeMaterials,initialOptics=native.publication.shadowOpticsBuffer,initialBytes=native.evidence().allocatedBytes;
-      const beforePipelines=renderer.pipelinePreparationEvidence().totalEnqueued,prepare=native.prepareFrame;let opticalUploads=[];
-      native.prepareFrame=function(command,...args){
-        const upload=command.uploadRegions;
-        command.uploadRegions=function(regions){for(const r of regions)if(r.destination===initialOptics)opticalUploads.push({slot:r.destinationOffset/48,bytes:r.bytes.byteLength});return upload.call(this,regions);};
-        try{return prepare.call(this,command,...args);}finally{command.uploadRegions=upload;}
-      };
-      try{for(let index=0;index<8;index++){
-        const g=.25+.04*index,b=.15+.03*index;
-        glassmat.attenuation_color.set(1,g,b);
-        route=null;capture=true;opticalUploads=[];const before=renderer.frame_count;
-        const probe=()=>{const n=renderer.graphics.render_world.runtime(scene)?.nativeMaterials;return n?{dirty:n.dirty,onlyFast:n.onlyFastOpticalChanges,stale:n.staleTransparentLighting.size,active:n.active?.revision,candidate:n.candidate?.revision,candidateReady:n.candidate?.ready,activeReady:n.activeSnapshotReady,deferral:renderer._lastFrameDeferral}:null;};
-        const beforeState=probe();
-        try{
-          const encodeAt=performance.now();renderer.render(view);const accepted=renderer.frame_count===before+1;
-          const entry={index,accepted,g,b,frameBefore:before,frameAfter:renderer.frame_count,route:null,sigma:null,wrong:false,beforeState,afterState:probe(),encodeMs:performance.now()-encodeAt};
-          if(accepted){
-            await dev.queue.onSubmittedWorkDone();check(route&&materialSources&&route.world?.sameCommand,"accepted optical animation missing actual route");
-            const optical=new Float32Array(await read(dev,materialSources.optics));
-            entry.sigma=Array.from(optical.slice(slot*12,slot*12+3));entry.route={opticsEpoch:route.opticsEpoch,world:route.world,sameOpticsBuffer:materialSources.optics===initialOptics,materialBytes:native.evidence().allocatedBytes,opticalUploads:[...opticalUploads]};
-            entry.wrong=Math.abs(entry.sigma[1]+Math.log(g)/.18)>1e-5||Math.abs(entry.sigma[2]+Math.log(b)/.18)>1e-5||!route.world.coverage||!route.world.full;
-          }
-          frames.push(entry);
-        }finally{capture=false;}
-        // One real proposed animation frame per event, not wait/retry the old sample.
-        await new Promise(r=>setTimeout(r,17));
-      }}finally{native.prepareFrame=prepare;}
-      const afterPipelines=renderer.pipelinePreparationEvidence(),newJobs=afterPipelines.compilations.slice(beforePipelines).map(x=>({label:x.label,caller:x.caller,phase:x.phase,status:x.status}));
-      const materialJobs=newJobs.filter(x=>/AppearanceProgramRegistry|GpuNativeMaterialScene|WorldSceneQuery.syncMaterials|GiSceneMaterials|Native (?:forward|transparency)|native hit/i.test(x.label+' '+x.caller));
-      const result={ok:true,frames,accepted:frames.filter(x=>x.accepted).length,wrong:frames.filter(x=>x.wrong).length,initialBytes,actualPipelineJobsAdded:newJobs.length,newJobs,materialJobs,gpuErrors:errs};
-      console.log("R1.12 continuous optical F0 "+JSON.stringify(result));
-      check(result.accepted===frames.length&&result.wrong===0&&result.materialJobs.length===0&&frames.every(f=>f.route?.sameOpticsBuffer&&f.route.materialBytes===initialBytes&&f.route.opticalUploads.length===1&&f.route.opticalUploads[0].slot===slot&&f.route.opticalUploads[0].bytes===48),"continuous optical value edits starve, submit stale samples or rebuild unchanged ownership "+JSON.stringify(result));
-      return result;
-    }
-    const inPlace=await pair("gb-in-place-publication",()=>glassmat.attenuation_color.set(1,.02,.04),()=>glassmat.attenuation_color.set(1,.65,.35));
-    const evidence={ok:true,giEnabled,inPlace,gpuErrors:errs};console.log("R1.12 GI MASK optical F0 "+JSON.stringify(evidence));
-    const frames=[inPlace.prior,inPlace.actualF0,inPlace.F1.actualF0,inPlace.F2.actualF0];
-    check(frames[0].world.coverage&&frames[0].world.full&&frames[0].gi.worldReady,"GI/MASK real prior routes absent");
-    check(frames[1].opticsEpoch>frames[0].opticsEpoch&&frames.slice(1).every(q=>q.opticsEpoch===frames[1].opticsEpoch),"actual F0 optics epoch not published");
-    check(inPlace.gbOnly>0&&inPlace.rawTintChanged>0&&inPlace.groups.gbOnly?.maskGt32===0,"actual in-place RGB optical event mismatch");
-    check(frames.slice(1).every(q=>q.world?.sameCommand&&q.world.coverage&&q.world.full&&q.world.coverageLeaseCurrent&&q.world.fullLeaseCurrent&&q.gi.worldReady),"same-frame GI/MASK evaluator lost on optical value-only publication "+JSON.stringify(frames.map(q=>({world:q.world,gi:q.gi,admission:q.admission}))));
-    return evidence;
-  }
   const reports=[];
   reports.push(await pair("mover",()=>mover.position.set(2.6,1.2,-.8),()=>mover.position.set(.2,1.2,-.5)));
   const inPlace=await pair("gb-in-place-publication",()=>glassmat.attenuation_color.set(1,.02,.04),()=>glassmat.attenuation_color.set(1,.65,.35));
@@ -328,7 +279,3 @@ export async function runR218SolarFirstExposureGpu(options={}){
   return {ok:true,phase:PHASE,reports,moverSlow,inPlace,gbColored,injected,rodStable,gpuErrors:errs};
  }finally{setLightingTermsCapture(false);out?.destroy();outRef?.destroy();refMask?.destroy();for(const b of refBuffers.values())b.destroy();cfg?.destroy();target?.destroy();await renderer.shutdown();}
 }
-
-export function runR218SameSlotOpticsGiGpu(){return runR218SolarFirstExposureGpu({giEnabled:true});}
-
-export function runR218ContinuousOpticsGiGpu(){return runR218SolarFirstExposureGpu({giEnabled:true,continuous:true});}

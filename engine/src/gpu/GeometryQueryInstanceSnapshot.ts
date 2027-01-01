@@ -54,16 +54,6 @@ export class GeometryQueryInstanceSnapshot {
     return this.publishedRevision ?? this.contentRevision;
   }
 
-  /** Exact read-only journal over the currently published query source. A
-   * staged same-command source is visible; stale/aborted publication is not. */
-  opticalChangesSince(revision:number,command:GPUCommandContext):ReturnType<GpuScene["changesSince"]>|null {
-    if(!this.isCurrent(command)||!Number.isSafeInteger(revision)||revision<0||
-       revision>this.currentContentRevision||
-       this.scene.effectiveContentRevision(command)!==this.currentContentRevision)return null;
-    const journal=this.scene.changesSince(revision,command);
-    return journal.toRevision===this.currentContentRevision?journal:null;
-  }
-
   /** Compacted-ordinal -> GpuScene physical-slot mapping (length === this.count) for remapping physical-slot masks. */
   get physicalSlots(): Uint32Array {
     return this.domain.physicalSlots;
@@ -84,17 +74,16 @@ export class GeometryQueryInstanceSnapshot {
     private readonly accounting?: ResourceAccounting,
     private mutationCommand?: GPUCommandContext
   ) {
-    this.source = scene.queryBindings(mutationCommand);
-    const domain = scene.domain(world);
-    // Physical slots are immutable snapshot truth, not a view into a mutable scene entry.
-    this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
+    const capture = scene.captureQuerySource(world, mutationCommand);
+    this.source = capture.bindings;
+    this.domain = capture.domain;
     this.count = this.domain.count;
     this.domain.physicalSlots.forEach((slot, ordinal) => this.ordinalByPhysicalSlot.set(slot, ordinal));
-    this.geometryKeys = scene.queryGeometryKeys(world, mutationCommand);
-    this.instanceFlags = scene.queryInstanceFlags(world, mutationCommand);
+    this.geometryKeys = capture.geometryKeys;
+    this.instanceFlags = capture.instanceFlags;
     this.pendingCount=this.countPendingFlags(this.instanceFlags);
-    this.lifetimeGenerations = scene.queryInstanceLifetimeGenerations(world, mutationCommand);
-    this.contentRevision = scene.effectiveContentRevision(mutationCommand);
+    this.lifetimeGenerations = capture.lifetimeGenerations;
+    this.contentRevision = capture.contentRevision;
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (
       !Number.isSafeInteger(this.count) ||
@@ -334,6 +323,7 @@ export class GeometryQueryInstanceSnapshot {
         entry.kind !== "structural");
     const sparse = !GeometryQueryInstanceSnapshot.fullRefreshForComparison && this.canRefreshInPlace(command) && journalComplete &&
       typeof this.scene.geometryTraversalRecords === "function";
+    let nextCapture: ReturnType<GpuScene["captureQuerySource"]> | null = null;
     let nextFlags: Uint32Array | null = null;
     let sparseFlags: { ordinal: number; prior: number; next: number }[] = [];
     let ordinals: number[] | null = null;
@@ -385,13 +375,16 @@ export class GeometryQueryInstanceSnapshot {
       if (!proveMaterialRemap && !this.canRefreshInPlace(command)) return false;
       const same = (a: Uint32Array, b: Uint32Array): boolean =>
         a.length === b.length && a.every((value, i) => value === b[i]);
-      if (nextDomain.count !== this.count || !same(nextDomain.physicalSlots, this.domain.physicalSlots) ||
-          !same(this.scene.queryGeometryKeys(this.world, command), this.geometryKeys) ||
-          !same(this.scene.queryInstanceLifetimeGenerations(this.world, command), this.lifetimeGenerations)) return false;
-      nextFlags = this.scene.queryInstanceFlags(this.world, command);
+      if (nextDomain.count !== this.count || !same(nextDomain.physicalSlots, this.domain.physicalSlots)) return false;
+      nextCapture = this.scene.captureQuerySource(this.world, command);
+      if (nextCapture.contentRevision !== effectiveRev ||
+          !same(nextCapture.domain.physicalSlots, this.domain.physicalSlots) ||
+          !same(nextCapture.geometryKeys, this.geometryKeys) ||
+          !same(nextCapture.lifetimeGenerations, this.lifetimeGenerations)) return false;
+      nextFlags = nextCapture.instanceFlags;
       if (nextFlags.length !== this.instanceFlags.length) return false;
     }
-    const current = this.scene.queryBindings(command);
+    const current = nextCapture?.bindings ?? this.scene.queryBindings(command);
     const prevSource = this.source;
     const prevPublished = this.publishedRevision;
     const prevDomain = this.domain;
@@ -399,8 +392,7 @@ export class GeometryQueryInstanceSnapshot {
     const prevPendingCount=this.pendingCount;
     this.source = current;
     if (nextFlags !== null) {
-      const domain = this.scene.domain(this.world);
-      this.domain = { ...domain, physicalSlots: domain.physicalSlots.slice() };
+      this.domain = nextCapture!.domain;
       this.instanceFlags.set(nextFlags);
       this.pendingCount=this.countPendingFlags(nextFlags);
     }

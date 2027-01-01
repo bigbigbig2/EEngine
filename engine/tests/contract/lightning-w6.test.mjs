@@ -12,7 +12,6 @@ import {
 } from "../../.test-dist/render/environment/LightningDirector.js";
 import { LIGHTNING_BOLT_UNIFORM_BYTES } from "../../.test-dist/shaders/atmosphere/lightning_bolt.js";
 import { GPU_RADIOMETRY_WGSL } from "../../.test-dist/render/temporal/GpuRadiometryPass.js";
-import { buildFrameProgram } from "../../.test-dist/render/program/FrameProgram.js";
 import { NATIVE_SCOPE_CATALOG } from "../../.test-dist/devtools/NativeScopeCatalog.js";
 
 test("W6 LightningDirector deterministic seeded Poisson sequence and bolt geometry reproducibility", () => {
@@ -195,49 +194,4 @@ test("W6 WeatherController publishes 4-way slots without bumping opticalRevision
   assert.deepEqual(weatherOff.lightning.fogFlashRgb, [0, 0, 0]);
   assert.equal(envOff.weather.lightningIntensity, 0);
   assert.equal(envOff.celestial?.lightningSkyFlash, 0);
-});
-
-test("W6 FrameProgram places lightning-bolt after precipitation and before radiometry/bloom, omitted when silent", () => {
-  const baseRequest = {
-    kind: "scene",
-    intent: "present",
-    viewFamily: "main",
-    internalWidth: 1344,
-    internalHeight: 756,
-    outputWidth: 1920,
-    outputHeight: 1080,
-    outputFormat: "bgra8unorm",
-    capabilityProfile: "desktop",
-    virtualGeometry: false,
-    virtualBankCount: 0,
-    previousHzb: false,
-    currentHzbLateRecheck: false,
-    activeSets: [0],
-    hasLit: true,
-    physicalEnvironment: true,
-    clouds: true,
-    fog: true,
-    precipitationOcclusion: true,
-    precipitation: true,
-    environmentSource: "physical",
-    fsr3Enabled: true,
-    bloomEnabled: true,
-  };
-
-  const silent = buildFrameProgram({ ...baseRequest, lightningBolt: false });
-  assert.equal(silent.stages.includes("lightning-bolt"), false);
-
-  const active = buildFrameProgram({ ...baseRequest, lightningBolt: true });
-  const iPrecip = active.stages.indexOf("precipitation");
-  const iBolt = active.stages.indexOf("lightning-bolt");
-  const iRadio = active.stages.indexOf("radiometry");
-  const iBloom = active.stages.indexOf("bloom");
-
-  assert.ok(iPrecip >= 0 && iBolt === iPrecip + 1, "lightning-bolt must run right after precipitation");
-  assert.ok(iRadio === iBolt + 1, "radiometry must run immediately after lightning-bolt");
-  assert.ok(iBloom > iRadio, "bloom must run after lightning-bolt so HDR bolt drives bloom glow");
-
-  // Native scope 340 registered
-  const scope340 = NATIVE_SCOPE_CATALOG.find((s) => s.id === 340);
-  assert.ok(scope340 && scope340.owner === "LightningBoltPass");
 });

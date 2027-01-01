@@ -1,7 +1,7 @@
 import { authoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
 import { authoredEmitterPlacementIdentity } from "../light/InternalAuthoredEmitterBinding.js";
 import { GPU_INSTANCE_FLAGS } from "./GpuInstanceAbi.js";
-import { shadingGeometryProfileKey } from "./GpuShadingProgramAbi.js";
+import { shadingGeometryProfileKey } from "./GeometryShadingInputs.js";
 import { GeometryPublicationColumns } from "./GeometryPublicationColumns.js";
 import type { ModelInstanceContent } from "../scene/ModelInstance.js";
 import type { Scene } from "../scene/Scene.js";

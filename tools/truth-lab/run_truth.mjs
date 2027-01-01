@@ -45,8 +45,8 @@ async function waitSettled(page, { settle = 8, requireTerms = false, timeoutMs =
       if (!r || !window.__TRUTH_READY__) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
-      const gi = r.globalIlluminationEvidence(b.scene);
-      const requestedGi = r.globalIlluminationSettings.enabled;
+      const transport = r.transportAvailability(b.scene);
+      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const audit = r.inspectAuditProducts?.();
       const hasTerms = Boolean(audit?.surface?.deferredLightingAudit?.lightingTerms);
       const ready =
@@ -54,9 +54,9 @@ async function waitSettled(page, { settle = 8, requireTerms = false, timeoutMs =
         !bootstrap &&
         !queued &&
         !active &&
-        (!requestedGi || (gi?.worldReady === true && (gi?.screens ?? 0) > 0 && (gi?.worldUpdates ?? 0) > 0)) &&
+        transport.complete &&
         (!needTerms || hasTerms);
-      return { ready, frame: r.frame_count, failed, deviceLost: r.deviceLost, bootstrap, queued, active, hasTerms, gi };
+      return { ready, frame: r.frame_count, failed, deviceLost: r.deviceLost, bootstrap, queued, active, hasTerms, transport };
     }, requireTerms);
     if (st.failed || st.deviceLost) throw new Error("Truth-lab waitSettled failed: " + JSON.stringify(st));
     if (st.ready) {
@@ -142,14 +142,14 @@ try {
       if (!r || !window.__TRUTH_READY__) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
-      const gi = r.globalIlluminationEvidence(b.scene);
-      const requested = r.globalIlluminationSettings.enabled;
+      const transport = r.transportAvailability(b.scene);
+      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const ready =
         r.frame_count >= 8 &&
         !bootstrap &&
         !queued &&
         !active &&
-        (!requested || (gi?.worldReady === true && (gi?.screens ?? 0) > 0 && (gi?.worldUpdates ?? 0) > 0));
+        transport.complete;
       return {
         ready,
         frame: r.frame_count,
@@ -158,7 +158,7 @@ try {
         bootstrap,
         queued,
         active,
-        gi
+        transport
       };
     });
     if (readyStatus.failed || readyStatus.deviceLost || session.consoleErrors.length > 0) {
@@ -200,7 +200,7 @@ try {
 
   if (args.f0) {
     // Warm in-page reset; waitSettled may advance beyond two frames. Not a cold launch.
-    await session.ecp("visual", "reset_temporal_and_caches", { giCache: true, vsm: false, exposure: false });
+    await session.ecp("visual", "reset_temporal_and_caches", { vsm: false, exposure: false });
     await waitSettled(session.page, { settle: 2 });
     const f0Cap = await captureFrozen(session, ["physical_composite", "gi_irradiance"]);
     manifest.channels.f0_composite = saveChannel(outDir, "f0_composite.f32", f0Cap.physical_composite);

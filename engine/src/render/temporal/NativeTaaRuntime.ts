@@ -42,7 +42,6 @@ const EDGE_RCAS_UNIFORM_BYTES = 16;
 const FLAG_T2_PASSTHROUGH = 1 << 0;
 const FLAG_REVERT_UNIFIED = 1 << 1;
 const FLAG_REVERT_RESURRECTION = 1 << 2;
-const FLAG_REVERT_OPTICAL_VMOTION = 1 << 3;
 const FLAG_HAS_RESURRECTION = 1 << 4;
 const FLAG_RESURRECT_LINEAR = 1 << 5;
 const FLAG_HAS_SCENE_LUMA_STATS = 1 << 6;
@@ -73,8 +72,8 @@ export interface NativeTaaFrameInput {
   readonly hasPreviousDepth?: boolean;
   /** True when the scene has hashed alpha-tested geometry that can emit hashed-coverage pixels (defaults to `true`). */
   readonly hasHashedCoverage?: boolean;
-  /** True when M4 reflection or merged M4+M5 optical virtual motion texture is bound. */
-  readonly hasReflectionVirtualMotion?: boolean;
+  /** True when a current optical correspondence texture is available. */
+  readonly hasOpticalVirtualMotion?: boolean;
   /** Optional current unjittered ViewProjection (column-major 16 floats) for exact History Resurrection projection. */
   readonly unjitteredViewProj?: Float32Array | readonly number[] | null;
   /** Optional truly unjittered camera ViewProjection (without Halton jitter) for exact static-camera detection. */
@@ -99,9 +98,7 @@ export interface NativeTaaGraphInput {
   readonly reactiveMask?: ResourceId | null;
   readonly transparencyMask?: ResourceId | null;
   readonly transparentReceiver?: ResourceId;
-  /** Optional HybridReflectionsRuntime FrameGraph state dependency providing R9/R4 virtualMotion (0 B when off). */
-  readonly reflectionState?: ResourceId;
-  /** Optional merged M4+M5 optical virtual motion texture (`SolidGlassRefractionPass`, 0 B when no refractive glass). */
+  /** Optional current-frame optical correspondence texture produced by the actual transport. */
   readonly opticalVirtualMotion?: ResourceId | null;
   /** Optional runtime predicate returning true only when `opticalVirtualMotion` was populated this frame. */
   readonly isOpticalVirtualMotionPopulated?: () => boolean;
@@ -231,7 +228,7 @@ struct NativeTaaUniforms {
   frame_ring_slot: u32,          // frameIndex % 8u for 8-frame f16 block memory ring
   has_previous_depth: u32,       // 1u when valid previousDepth is bound
   previous_jitter_offset: vec2f, // previous frame raster pixel jitter offset
-  has_reflection_vmotion: u32,   // 1u when M4 reflection or merged M4+M5 optical virtual motion is bound
+  has_optical_vmotion: u32,   // 1u when current optical motion is bound
   flags: u32,                    // M6 control & revert flags
   snap_epochs: vec4u,            // valid epoch IDs (1..255) for the 4 resurrection ring slots (0 = empty)
   snap_meta: vec4u,              // (curr_write_epoch, newest_slot_idx, snap_width, snap_height)
@@ -241,7 +238,6 @@ struct NativeTaaUniforms {
 const FLAG_T2_PASSTHROUGH: u32 = ${FLAG_T2_PASSTHROUGH}u;
 const FLAG_REVERT_UNIFIED: u32 = ${FLAG_REVERT_UNIFIED}u;
 const FLAG_REVERT_RESURRECTION: u32 = ${FLAG_REVERT_RESURRECTION}u;
-const FLAG_REVERT_OPTICAL_VMOTION: u32 = ${FLAG_REVERT_OPTICAL_VMOTION}u;
 const FLAG_HAS_RESURRECTION: u32 = ${FLAG_HAS_RESURRECTION}u;
 const FLAG_RESURRECT_LINEAR: u32 = ${FLAG_RESURRECT_LINEAR}u;
 const FLAG_HAS_SCENE_LUMA_STATS: u32 = ${FLAG_HAS_SCENE_LUMA_STATS}u;
@@ -627,7 +623,7 @@ fn sample_history_catmull_rom_5tap_motion(uv: vec2f, delta_pre_exposure: f32) ->
 
 // Shared Prepare core (used identically by <1.0x Pass 1 Prepare and 1:1 Pass 2 Fused Prepare+Accumulate).
 // Assumes bindings: input_depth, previous_depth, temporal_seed, response_or_mask, current_identity,
-// previous_identity, transparent_receiver, transparency_mask, reflection_virtual_motion, linear_clamp,
+// previous_identity, transparent_receiver, transparency_mask, optical_virtual_motion, linear_clamp,
 // params, seed_view, instance_revs, source_instances, TILE_STRIDE, tile_depth[], load_tile_luma(), tile_is_hashed().
 const TEMPORAL_PREPARE_CORE_WGSL = /* wgsl */ `
 const TILE_BORDER: i32 = 1;
@@ -995,17 +991,16 @@ fn prepare_temporal_pixel(
     }
   }
 
-  // M6 §2.4: Unified M4 reflection + M5 solid/thin glass optical virtual motion contract (0 B when off).
+  // Optional true alternate optical correspondence. Never sourced from a retired effect owner.
   var virt_mv_blend = 0.0;
   if (
-    params.has_reflection_vmotion != 0u &&
-    (params.flags & FLAG_REVERT_OPTICAL_VMOTION) == 0u &&
+    params.has_optical_vmotion != 0u &&
     center_depth > 1e-6 &&
     !oit_overlay
   ) {
-    let vm_dim = textureDimensions(reflection_virtual_motion);
+    let vm_dim = textureDimensions(optical_virtual_motion);
     let vm_px = clamp(vec2i(uv * vec2f(vm_dim)), vec2i(0), vec2i(vm_dim) - vec2i(1));
-    let vm = textureLoad(reflection_virtual_motion, vm_px, 0);
+    let vm = textureLoad(optical_virtual_motion, vm_px, 0);
     // A reconstructed glass distribution is already scene-linear temporal
     // output. It has no single virtual endpoint; do not average that aggregate
     // a second time against unrelated final-HDR history.
@@ -1713,7 +1708,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(6) var previous_identity: texture_2d<u32>;
 @group(0) @binding(7) var transparent_receiver: texture_2d<f32>;
 @group(0) @binding(8) var transparency_mask: texture_2d<f32>;
-@group(0) @binding(9) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(9) var optical_virtual_motion: texture_2d<f32>;
 @group(0) @binding(10) var linear_clamp: sampler;
 @group(0) @binding(11) var<uniform> params: NativeTaaUniforms;
 @group(0) @binding(12) var<storage, read> pre_exposure: array<f32>;
@@ -2814,7 +2809,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(7) var previous_identity: texture_2d<u32>;
 @group(0) @binding(8) var transparent_receiver: texture_2d<f32>;
 @group(0) @binding(9) var transparency_mask: texture_2d<f32>;
-@group(0) @binding(10) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(10) var optical_virtual_motion: texture_2d<f32>;
 @group(0) @binding(11) var shading_change_tex: texture_2d<f32>;
 @group(0) @binding(12) var prev_convergence: texture_2d<f32>;
 @group(0) @binding(13) var linear_clamp: sampler;
@@ -3008,7 +3003,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(5) var previous_identity: texture_2d<u32>;
 @group(0) @binding(6) var transparent_receiver: texture_2d<f32>;
 @group(0) @binding(7) var transparency_mask: texture_2d<f32>;
-@group(0) @binding(8) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(8) var optical_virtual_motion: texture_2d<f32>;
 @group(0) @binding(9) var shading_change_tex: texture_2d<f32>;
 @group(0) @binding(10) var prev_convergence: texture_2d<f32>;
 @group(0) @binding(11) var linear_clamp: sampler;
@@ -3360,10 +3355,10 @@ fn main(
       }
     }
 
-    if (fast_ok && !is_sky && params.has_reflection_vmotion != 0u && (params.flags & FLAG_REVERT_OPTICAL_VMOTION) == 0u) {
-      let vm_dim = textureDimensions(reflection_virtual_motion);
+    if (fast_ok && !is_sky && params.has_optical_vmotion != 0u) {
+      let vm_dim = textureDimensions(optical_virtual_motion);
       let vm_px = clamp(vec2i(uv * vec2f(vm_dim)), vec2i(0), vec2i(vm_dim) - vec2i(1));
-      let vm = textureLoad(reflection_virtual_motion, vm_px, 0);
+      let vm = textureLoad(optical_virtual_motion, vm_px, 0);
       if (vm.z == -1.0 && vm.w == 1.0) {
         fast_passthrough = true;
       } else if (vm.z < 0.0) {
@@ -3601,7 +3596,7 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(7) var previous_identity: texture_2d<u32>;
 @group(0) @binding(8) var transparent_receiver: texture_2d<f32>;
 @group(0) @binding(9) var transparency_mask: texture_2d<f32>;
-@group(0) @binding(10) var reflection_virtual_motion: texture_2d<f32>;
+@group(0) @binding(10) var optical_virtual_motion: texture_2d<f32>;
 @group(0) @binding(11) var shading_change_tex: texture_2d<f32>;
 @group(0) @binding(12) var prev_convergence: texture_2d<f32>;
 @group(0) @binding(13) var linear_clamp: sampler;
@@ -4874,7 +4869,6 @@ export class NativeTaaRuntime {
     const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
     const revertUnified = captureAmortizationOff("revert.m6-unified-tsr");
     const revertResurrection = captureAmortizationOff("revert.m6-resurrection-history");
-    const revertOpticalVmotion = captureAmortizationOff("revert.m6-optical-vmotion");
 
     const hasAnySnapshot = this.snapSlotEpochs.some((e) => e > 0);
     const hasMatrices =
@@ -4923,7 +4917,6 @@ export class NativeTaaRuntime {
     if (t2Passthrough) flags |= FLAG_T2_PASSTHROUGH;
     if (revertUnified) flags |= FLAG_REVERT_UNIFIED;
     if (revertResurrection) flags |= FLAG_REVERT_RESURRECTION;
-    if (revertOpticalVmotion) flags |= FLAG_REVERT_OPTICAL_VMOTION;
     if (hasAnySnapshot && !revertResurrection && !t2Passthrough) flags |= FLAG_HAS_RESURRECTION;
     if (!hasMatrices) flags |= FLAG_RESURRECT_LINEAR;
     if (cameraStatic) flags |= FLAG_CAMERA_STATIC;
@@ -4960,7 +4953,7 @@ export class NativeTaaRuntime {
     this.uniformU32[27] = historyValid && (frame.hasPreviousDepth ?? true) ? 1 : 0;
     this.uniformF32[28] = previousJitter[0];
     this.uniformF32[29] = previousJitter[1];
-    this.uniformU32[30] = frame.hasReflectionVirtualMotion ? 1 : 0;
+    this.uniformU32[30] = frame.hasOpticalVirtualMotion ? 1 : 0;
     this.uniformU32[31] = flags >>> 0;
 
     // Words 32..35: valid snapshot epochs for reading in Accumulate
@@ -5220,7 +5213,6 @@ export class NativeTaaRuntime {
     const hasReceiver = input.transparentReceiver !== undefined;
     const hasTransparency = input.transparencyMask !== undefined && input.transparencyMask !== null;
     const hasPreviousDepth = input.previousDepth !== undefined && input.previousDepth !== null;
-    const hasReflectionState = input.reflectionState !== undefined;
     const hasOpticalVirtualMotion = input.opticalVirtualMotion !== undefined && input.opticalVirtualMotion !== null;
 
     const resolveOpticalVirtualMotionView = (
@@ -5233,15 +5225,7 @@ export class NativeTaaRuntime {
           return resolveTextureView(optTex);
         }
       }
-      if (!hasReflectionState) {
-        return runtime.dummyFloatView;
-      }
-      const owner = resources.get(input.reflectionState!) as {
-        readonly frame?: { readonly resolved?: { readonly virtualMotion?: GPUTexture } };
-        readonly lastProducts?: { readonly virtualMotion?: GPUTexture } | null;
-      } | null;
-      const tex = owner?.lastProducts?.virtualMotion ?? owner?.frame?.resolved?.virtualMotion ?? null;
-      return tex !== null ? resolveTextureView(tex) : runtime.dummyFloatView;
+      return runtime.dummyFloatView;
     };
 
     let identityId = input.identity;
@@ -5723,7 +5707,6 @@ export class NativeTaaRuntime {
       }
       if (hasReceiver) fusedPass.read(input.transparentReceiver!);
       if (hasTransparency) fusedPass.read(input.transparencyMask!);
-      if (hasReflectionState) fusedPass.read(input.reflectionState!);
       if (hasOpticalVirtualMotion) fusedPass.read(input.opticalVirtualMotion!);
       writtenHistory = fusedPass.write(currentHistory);
       writtenConvergence = fusedPass.write(currConvergence);
@@ -5862,7 +5845,6 @@ export class NativeTaaRuntime {
     }
     if (hasReceiver) preparePass.read(input.transparentReceiver!);
     if (hasTransparency) preparePass.read(input.transparencyMask!);
-    if (hasReflectionState) preparePass.read(input.reflectionState!);
     if (hasOpticalVirtualMotion) preparePass.read(input.opticalVirtualMotion!);
     dilatedVelocityId = preparePass.create("Temporal/NativeTSR dilated velocity", {
       kind: "transient_texture",

@@ -47,7 +47,8 @@ export async function runDistributionConsumer() {
     enableVsm: false,
     enablePhysicalEnvironment: false,
     ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: false }
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false }
   });
   const scene = new Scene();
   let model: ModelAsset | undefined;
@@ -146,38 +147,19 @@ export async function runDistributionConsumer() {
     check(Number(renderer.frame_count) === 3, "textured native frame must submit");
     await renderer.device.queue.onSubmittedWorkDone();
     check(errors.length === 0, errors.join("\n"));
-    // Installed-package GI exercises the mesh SDF world (clipmap composition
-    // and sphere trace), screen probes and the public settings API.
-    const giMaterial = new StandardMaterial();
-    giMaterial.diffuse_color.set(0.7, 0.3, 0.1, 1);
-    const giMesh = Mesh.from(new BoxGeometry(2, 2, 2), giMaterial);
-    giMesh.position.x = 1;
-    scene.add(giMesh);
+    // Explicitly request unfinished transport and require rejection instead of
+    // a successful frame backed by a retired implementation.
     renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
-    await renderer.prepare(scene);
-    const target = renderer.frame_count + 3;
-    // Frames never wait for the GI world; it becomes live in the background.
-    for (
-      let tries = 0;
-      tries < 3000 && (renderer.frame_count < target || renderer.globalIlluminationEvidence(scene)?.worldReady !== true);
-      tries++
-    ) {
-      renderer.render(scene, camera);
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-    check(renderer.frame_count >= target, "installed GI frame must submit");
-    await renderer.device.queue.onSubmittedWorkDone();
-    check(
-      renderer.globalIlluminationEvidence(scene)?.worldReady === true,
-      "installed GI world live"
-    );
+    const transport = renderer.transportAvailability(scene);
+    check(!transport.complete && transport.missing.length > 0, "unfinished transport is explicit");
+    renderer.setGlobalIlluminationSettings({ enabled: false });
     check(errors.length === 0, errors.join("\n"));
     return {
       frames: renderer.frame_count,
       workerProfiles: ["portable-single", "portable-pool", "isolated-pthreads"],
       dynamicWasm: true,
       imageGpu: true,
-      globalIllumination: true,
+      transportAvailability: transport,
       errors
     };
   } finally {

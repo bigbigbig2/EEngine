@@ -1040,6 +1040,9 @@ export class ViewGeometryExecution {
   #boundRevFullBuffer?: GPUBuffer;
   #boundRevDeltaSlots?: GPUBuffer;
   #boundRevDeltaBuffer?: GPUBuffer;
+  #boundRevInstances?: GPUBuffer;
+  #boundRevMaterials?: GPUBuffer;
+  #revHalfSyncedMaterials: [GPUBuffer | undefined, GPUBuffer | undefined] = [undefined, undefined];
   #revHalfSyncedRevision: [number, number] = [-1, -1];
   #revHalfSyncedBuffer: [GPUBuffer | undefined, GPUBuffer | undefined] = [undefined, undefined];
   #revHalfSyncedEpoch: [number, number] = [-1, -1];
@@ -1906,6 +1909,14 @@ export class ViewGeometryExecution {
     revBuffer: GPUBuffer,
     isFullActive: boolean
   ): GPUBindGroup {
+    const instances = this.scene.instances;
+    const materials = this.runtime.nativeMaterials!.publication.data;
+    if (instances !== this.#boundRevInstances || materials !== this.#boundRevMaterials) {
+      this.#revFullBindGroup = undefined;
+      this.#revDeltaBindGroup = undefined;
+      this.#boundRevInstances = instances;
+      this.#boundRevMaterials = materials;
+    }
     if (isFullActive) {
       if (
         this.#revFullBindGroup !== undefined &&
@@ -1920,9 +1931,9 @@ export class ViewGeometryExecution {
         layout: this.#pack.instanceLayout,
         entries: [
           this.#instanceSettings,
-          this.scene.instances,
+          instances,
           slotsBuffer,
-          this.runtime.nativeMaterials!.publication.data,
+          materials,
           revBuffer
         ].map((value, binding) => ({ binding, resource: { buffer: value } }))
       });
@@ -1941,9 +1952,9 @@ export class ViewGeometryExecution {
       layout: this.#pack.instanceLayout,
       entries: [
         this.#instanceSettings,
-        this.scene.instances,
+        instances,
         slotsBuffer,
-        this.runtime.nativeMaterials!.publication.data,
+        materials,
         revBuffer
       ].map((value, binding) => ({ binding, resource: { buffer: value } }))
     });
@@ -2976,16 +2987,20 @@ export class ViewGeometryExecution {
     let prevRevHalfRevision = -1;
     let prevRevHalfBuffer: GPUBuffer | undefined;
     let prevRevHalfEpoch = -1;
+    let prevRevHalfMaterials: GPUBuffer | undefined;
     if (this.raster && this.role === "opaque" && frame.temporalRevs !== undefined && frame.temporalRevs.capacity > 0) {
       const revs = frame.temporalRevs;
       revHalfIndex = revs.currBase === 0 ? 0 : 1;
       prevRevHalfRevision = this.#revHalfSyncedRevision[revHalfIndex]!;
       prevRevHalfBuffer = this.#revHalfSyncedBuffer[revHalfIndex];
       prevRevHalfEpoch = this.#revHalfSyncedEpoch[revHalfIndex]!;
+      prevRevHalfMaterials = this.#revHalfSyncedMaterials[revHalfIndex];
+      const materialData = this.runtime.nativeMaterials!.publication.data;
       const qb = this.graphics.gpu_scene.queryBindings(command);
       const sameTarget =
         prevRevHalfBuffer === revs.buffer &&
         prevRevHalfEpoch === qb.resourceEpoch &&
+        prevRevHalfMaterials === materialData &&
         prevRevHalfRevision >= 0;
       let deltaHandled = false;
       if (sameTarget) {
@@ -3021,6 +3036,7 @@ export class ViewGeometryExecution {
         this.#revHalfSyncedRevision[revHalfIndex] = this.graphics.gpu_scene.changesSince(0, command).toRevision;
         this.#revHalfSyncedBuffer[revHalfIndex] = revs.buffer;
         this.#revHalfSyncedEpoch[revHalfIndex] = qb.resourceEpoch;
+        this.#revHalfSyncedMaterials[revHalfIndex] = materialData;
       }
       if (revStampCount > 0) {
         this.#instanceWords[0] = revStampCount >>> 0;
@@ -3338,6 +3354,7 @@ export class ViewGeometryExecution {
           this.#revHalfSyncedRevision[revHalfIndex] = prevRevHalfRevision;
           this.#revHalfSyncedBuffer[revHalfIndex] = prevRevHalfBuffer;
           this.#revHalfSyncedEpoch[revHalfIndex] = prevRevHalfEpoch;
+          this.#revHalfSyncedMaterials[revHalfIndex] = prevRevHalfMaterials;
         }
       },
       failed: () => {}

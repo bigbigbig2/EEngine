@@ -134,7 +134,6 @@ export async function runQuadraticSmoothSampleGpuOracle(device) {
   const { setInternalLightRadiometry } = await import("../../.test-dist/light/InternalLightRadiometry.js");
   const { BinaryReader } = await import("../../.test-dist/loaders/BinaryReader.js");
   const { writeWgslValue } = await import("../../.test-dist/core/WgslBufferIO.js");
-  const {giBuildLightGridCpu,GI_LIGHT_GRID_RECORD_WORDS,GI_LIGHT_TYPE_RECT_AREA}=await import("../../.test-dist/render/gi/GiLightGrid.js");
   const q = [[.123,.456],[.75,.25],[.41,.97],[.03,.12],[.52,.68],[.81,.11],[.99,.47],[.19,.83]];
   const raw=new ArrayBuffer(25000*4),words=new Uint32Array(raw),writer=BinaryReader.fromArrayBuffer(raw);
   const pt=new PointLight(),sp=new SpotLight(),rect=new RectAreaLight();
@@ -149,12 +148,8 @@ export async function runQuadraticSmoothSampleGpuOracle(device) {
       writeWgslValue(pack(light),writer,d.type);
     }
   }
-  const g={id:1,type:GI_LIGHT_TYPE_RECT_AREA,posOrDir:[0,0,0],colorIntensity:[1,1,1],range:0,spotDir:[0,1,0],coneCos:0,penumbraCos:0,radius:1,rectRight:[1,0,0],rectHalfW:1.217,rectHalfH:.054,importance:1};
-  const grid=giBuildLightGridCpu([g,{...g,id:2,quadraticSmooth:Math.fround(.005)},{...g,id:3,quadraticSmooth:1}],[0,0,0],3);
-  const tags=[0,1,2].map(i=>grid.recordData[i*GI_LIGHT_GRID_RECORD_WORDS+3]);
-  new Float32Array(raw).set(grid.profileData,words.length-grid.profileData.length);
   const input=device.createBuffer({size:raw.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
-  const size=q.length*11*4,output=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),readback=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  const size=q.length*8*4,output=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),readback=device.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
   try{
     device.queue.writeBuffer(input,0,raw);
     const v=q.map(x=>"vec2f("+x[0]+","+x[1]+")").join(",");
@@ -172,13 +167,10 @@ const xis=array<vec2f,${q.length}>(${v});
  let d=p.position+light_sample_sphere_volume(light_sample_hash_vec2_to_vec3(xi))*p.radius-receiver;
  let r=${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&db,1u);
  let rd=r.position+r.right_half*(xi.x*2.0-1.0)+r.up_half*(xi.y*2.0-1.0)-receiver;
- let o=i*11u;out[o]=pa.emission.x;out[o+1u]=pb.emission.x;out[o+2u]=sa.emission.x;out[o+3u]=sb.emission.x;
+ let o=i*8u;out[o]=pa.emission.x;out[o+1u]=pb.emission.x;out[o+2u]=sa.emission.x;out[o+3u]=sb.emission.x;
  out[o+4u]=dot(d,d);out[o+5u]=dot(rd,rd);
  out[o+6u]=light_quadratic_smooth_factor(dot(rd,rd),r.quadratic_smooth);
  out[o+7u]=dot(pa.direction,pb.direction);
- out[o+8u]=light_grid_quadratic_smooth(&db,${tags[0]}.0);
- out[o+9u]=light_grid_quadratic_smooth(&db,${tags[1]}.0);
- out[o+10u]=light_grid_quadratic_smooth(&db,${tags[2]}.0);
 }`;
     const module=device.createShaderModule({code,label:"R0.30 shared actual emitter sampling"});
     const errors=(await module.getCompilationInfo()).messages.filter(x=>x.type==="error");if(errors.length)throw Error(JSON.stringify(errors));
@@ -187,11 +179,11 @@ const xis=array<vec2f,${q.length}>(${v});
     const enc=device.createCommandEncoder(),p=enc.beginComputePass();p.setPipeline(pipe);p.setBindGroup(0,group);p.dispatchWorkgroups(q.length);p.end();enc.copyBufferToBuffer(output,0,readback,0,size);device.queue.submit([enc.finish()]);
     await readback.mapAsync(GPUMapMode.READ);const a=Array.from(new Float32Array(readback.getMappedRange()));readback.unmap();
     const result=q.map((xi,i)=>{
-      const [p0,p1,s0,s1,d2,rd2,rf,dir,zero,rectProfile,pointProfile]=a.slice(i*11,i*11+11);
+      const [p0,p1,s0,s1,d2,rd2,rf,dir]=a.slice(i*8,i*8+8);
       const pf=d2/(d2+1),rectFactor=rd2/(rd2+Math.fround(.005));
       return {xi,actualPoint:p1/p0,actualSpot:s1/s0,actualPointSampleDist2:d2,actualRectSampleDist2:rd2,actualRect:rf,expectedPoint:pf,expectedRect:rectFactor,
-        centerPointFactor:.2,pointColorBaseline:p0,spotColorBaseline:s0,sameSampleDirection:dir,sparseProfileValues:[zero,rectProfile,pointProfile],packedTags:tags,
-        passed:p0>0&&s0>0&&Math.abs(p1/p0-pf)<1e-5&&Math.abs(s1/s0-pf)<1e-5&&Math.abs(rf-rectFactor)<1e-5&&Math.abs(dir-1)<1e-5&&zero===0&&rectProfile===Math.fround(.005)&&pointProfile===1};
+        centerPointFactor:.2,pointColorBaseline:p0,spotColorBaseline:s0,sameSampleDirection:dir,
+        passed:p0>0&&s0>0&&Math.abs(p1/p0-pf)<1e-5&&Math.abs(s1/s0-pf)<1e-5&&Math.abs(rf-rectFactor)<1e-5&&Math.abs(dir-1)<1e-5};
     });
     if(!result.every(x=>x.passed)||!result.some(x=>Math.abs(x.actualPoint-.2)>.02))throw Error("actual sample weighting mismatch "+JSON.stringify(result));
     return {passed:true,result,scope:"Actual shared finite point/spot sample shader and rect descriptor factor, not full demanded frame/analytic LTC"};

@@ -21,45 +21,6 @@ globalThis.GPUBufferUsage = { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 
 const { GpuNativeMaterialScene } = await import("../../.test-dist/gpu/GpuNativeMaterialScene.js");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-test("initial native reflection output is ready without an off-to-on candidate rebuild", async () => {
-  const f = fixture();
-  const material = new StandardMaterial();
-  material.clearcoat_factor = 0.5;
-  const upload = f.command();
-  const scene = new GpuNativeMaterialScene(
-    f.graphics,
-    [
-      {
-        materialSlot: 0,
-        material,
-        graph: compileAppearanceGraph(lowerStandardAppearanceGraph(material, [])),
-        textureBindingSetId: 0,
-        textureRefs: new Map()
-      }
-    ],
-    () => [{ id: 0, generation: 1, textureBanks: [], bankDescriptors: [] }],
-    new Map(),
-    new Map(),
-    upload,
-    true,
-    "base-coat"
-  );
-  try {
-    await scene.ready;
-    assert.equal(scene.reflectionProfile, "base-coat");
-    upload.onBeforeFinish.send1(upload);
-    upload.onFinished.send1(upload);
-    const active = scene.active;
-    scene.setReflectionProfile("base-coat");
-    assert.equal(scene.canPrepareFrame(), true);
-    assert.equal(scene.active, active);
-    assert.equal(scene.candidate, null);
-  } finally {
-    scene.destroy();
-    f.registry.destroy();
-  }
-});
-
 test("Surface has no alpha evaluator while coverage-only edits remain atomic and versioned", async () => {
   const f = fixture();
   const material = new StandardMaterial();
@@ -85,8 +46,7 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
     new Map(),
     new Map(),
     upload,
-    false,
-    "off"
+    false
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -94,29 +54,6 @@ test("Surface has no alpha evaluator while coverage-only edits remain atomic and
   let active = scene.active;
   assert.equal(scene.hasLit, true);
   const bound = scene.bindings[0];
-  scene.setReflectionProfile("base-coat");
-  assert.equal(scene.canPrepareFrame(), false);
-  await tick();
-  assert.equal(scene.canPrepareFrame(), true);
-  const reflectionCandidate = scene.candidate;
-  assert.equal(scene.reflectionProfile, "base");
-  assert.equal(reflectionCandidate.bindings[0], bound);
-  assert.equal(reflectionCandidate.publication.entries[0].signature, active.publication.entries[0].signature);
-  assert.equal(
-    reflectionCandidate.publication.entries[0].valueRevision,
-    active.publication.entries[0].valueRevision
-  );
-  const reflectionAbort = f.command();
-  assert.equal(scene.prepareFrame(reflectionAbort), false, "profile alone cannot invalidate MASK/VSM");
-  reflectionAbort.onAborted.send1(reflectionAbort);
-  assert.equal(scene.active, active);
-  scene.setReflectionProfile("off");
-  scene.canPrepareFrame();
-  await tick();
-  const reflectionOff = f.command();
-  scene.prepareFrame(reflectionOff);
-  reflectionOff.onFinished.send1(reflectionOff);
-  active = scene.active;
   assert.equal(bound.program.outputs.alpha, undefined);
   assert.equal(
     bound.program.inputs.some((input) => input.name === "opacity"),
@@ -238,7 +175,6 @@ test("bootstrap defers shadow dependencies and publishes full quality only after
     new Map(),
     upload,
     true,
-    "off",
     false,
     "stable-pcf",
     "off",
@@ -253,7 +189,6 @@ test("bootstrap defers shadow dependencies and publishes full quality only after
     const initial = scene.publication;
     assert.match(initial.descriptor(0).source, /native_physical_sun.sun_irradiance/);
     assert.equal(initial.descriptor(0).opaqueDirectional, undefined);
-    assert.equal(scene.reflectionProfile, "off");
     const failedPreparation = new Error("raster pipeline preparation failed");
     const prepareRasterPrograms = scene.prepareRasterPrograms.bind(scene);
     scene.prepareRasterPrograms = async () => {
@@ -312,7 +247,6 @@ test("bootstrap upgrade discards edits during compilation and releases pending r
     new Map(),
     upload,
     true,
-    "off",
     false,
     "stable-pcf",
     "off",
@@ -380,7 +314,6 @@ test("startup scene keeps post-upgrade material refresh asynchronous and atomic"
     new Map(),
     upload,
     true,
-    "off",
     false,
     "stable-pcf",
     "off",
@@ -439,8 +372,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     new Map(),
     upload,
-    false,
-    "off"
+    false
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -499,8 +431,7 @@ test("stable native Scene keeps code/bindings; numeric edits remain atomic acros
     new Map(),
     new Map(),
     replacementUpload,
-    false,
-    "off"
+    false
   );
   await replacement.ready;
   replacementUpload.onBeforeFinish.send1(replacementUpload);
@@ -667,8 +598,7 @@ test("VSM filter profile publishes native code atomically and reuses cached mode
     new Map(),
     new Map(),
     upload,
-    false,
-    "off"
+    false
   );
   try {
     await scene.ready;
@@ -740,7 +670,6 @@ test("new world reuses immutable material work but owns independent values and G
       new Map(),
       upload,
       false,
-      "off",
       true,
       "stable-pcf",
       "scalar",
@@ -796,8 +725,7 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
     new Map(),
     new Map(),
     upload,
-    false,
-    "off"
+    false
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);
@@ -852,7 +780,7 @@ test("transparent same-slot lighting words publish atomically before the first a
   material.attenuation_color.set(1,.02,.04);material.attenuation_distance=.18;material.thickness_factor=.2;
   const graph=compileAppearanceGraph(lowerStandardAppearanceGraph(material,[]));
   const upload=f.command(),set={id:0,generation:1,textureBanks:[],bankDescriptors:[]};
-  const scene=new GpuNativeMaterialScene(f.graphics,[{materialSlot:3,material,graph,textureBindingSetId:0,textureRefs:new Map()}],()=>[set],new Map(),new Map(),upload,true,"off",false,"stable-pcf","off",false,undefined,true);
+  const scene=new GpuNativeMaterialScene(f.graphics,[{materialSlot:3,material,graph,textureBindingSetId:0,textureRefs:new Map()}],()=>[set],new Map(),new Map(),upload,true,false,"stable-pcf","off",false,undefined,true);
   const opticalFrame=()=>{const c=f.command(),regions=[];c.uploadRegions=r=>{regions.push(...r.map(x=>({...x,bytes:x.bytes.slice()})));return {regions:r.length,copies:r.length,bytes:r.reduce((n,x)=>n+x.bytes.length,0)};};c.opticalRegions=regions;c.onFinished.addOne(()=>{for(const r of regions)new Uint8Array(r.destination.bytes).set(r.bytes,r.destinationOffset);});return c;};
   let releaseOldFence,oldEval;try{
     await scene.ready;upload.onBeforeFinish.send1(upload);upload.onFinished.send1(upload);

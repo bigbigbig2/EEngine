@@ -17,7 +17,6 @@ import {
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
-import type { GiBroadUncertainRiskResources } from "../gi/GiBroadUncertainRisk.js";
 import {
   packSunShadowResolveParams,
   SUN_SHADOW_FLAGS,
@@ -92,7 +91,6 @@ export interface SunShadowEncodeInputs {
   readonly contactThicknessM?: number;
   readonly transparentCasterBounds?: TransparentShadowCasterBounds | null;
   readonly shadowQuery?: GiSceneQuery | null;
-  readonly broadUncertainRisk?: GiBroadUncertainRiskResources | null;
 }
 
 export class SunShadowPass {

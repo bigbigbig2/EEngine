@@ -25,6 +25,9 @@ function makeHookAdapter(id, hook, defaultPage) {
           const phase = loading?.dataset.stage ?? document.getElementById("phase")?.textContent;
           const detail = loading?.querySelector(".els-detail")?.textContent;
           try {
+            const bridge = globalThis.__EENGINE_ECP__;
+            const transport = bridge?.renderer?.transportAvailability(bridge.scene);
+            if (transport && !transport.complete) return {failure: "EEngine transport unavailable: " + transport.missing.join(", ")};
             const report = lab.report();
             return { ready: report.ready, failure: report.failure, gpuErrors: report.gpuErrors, frame: report.frame, phase, detail };
           } catch (error) {
@@ -150,6 +153,7 @@ function makeHookAdapter(id, hook, defaultPage) {
       const deadline = Date.now() + timeoutMs;
       const productsReady = () => session.page.evaluate(() => {
         const r = globalThis.__EENGINE_ECP__?.renderer;
+        if (r) { const transport = r.transportAvailability(globalThis.__EENGINE_ECP__?.scene); if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", ")); }
         return !!r?.inspectAuditProducts?.() && (r._defaultViewState?.frameCount ?? 0) > 0;
       });
       const startCount = await session.page.evaluate(() => globalThis.__EENGINE_ECP__?.renderer?._defaultViewState?.frameCount ?? 0);
@@ -173,8 +177,8 @@ function makeHookAdapter(id, hook, defaultPage) {
     async report(session) {
       return call(session, ({ hook }) => globalThis[hook].report());
     },
-    async waitWorldSdfQuiet(session, opts = {}) {
-      return waitWorldSdfQuiet(session, this, opts);
+    async waitProductionQuiet(session, opts = {}) {
+      return waitProductionQuiet(session, this, opts);
     },
     async resetPoseState(session, opts = {}) {
       return resetPoseState(session, this, opts);
@@ -182,101 +186,46 @@ function makeHookAdapter(id, hook, defaultPage) {
   };
 }
 
-/**
- * Wait until the GI World SDF build backlog has stayed at 0 for `consecutiveFrames` (or GI is absent/disabled).
- * Eliminates streaming/brick-build ordering drift so subsequent in-page cache resets converge deterministically.
- */
-export async function waitWorldSdfQuiet(session, adapter, { consecutiveFrames = 30, maxFrames = 1500, stepBatch = 10 } = {}) {
+/** Wait for actual transport availability and stable geometry streaming before capture. */
+export async function waitProductionQuiet(session, adapter, { consecutiveFrames = 12, maxFrames = 1500, stepBatch = 10 } = {}) {
   let quiet = 0, waited = 0;
   const deadline = Date.now() + 90_000;
   while (quiet < consecutiveFrames && waited < maxFrames && Date.now() < deadline) {
     const status = await session.page.evaluate(() => {
-      const b = globalThis.__EENGINE_ECP__;
-      const r = b?.renderer;
-      const streamEv = b?.scene && typeof r?.geometryStreamingEvidence === "function"
-        ? r.geometryStreamingEvidence(b.scene)
-        : null;
-      const streamComplete =
-        !streamEv ||
-        (streamEv.feedback?.complete !== false &&
-          (streamEv.scheduler?.inFlightReads ?? 0) === 0 &&
-          (streamEv.scheduler?.queuedDemands ?? 0) === 0);
-      if (!r?.globalIlluminationSettings?.enabled) {
-        return { enabled: false, streamComplete };
-      }
-      const ev = r.globalIlluminationEvidence?.(b.scene);
-      const state = r.globalIlluminationOracleWorldState?.(b.scene);
-      const isPhysical = b.scene?.physical_environment?.source === "physical";
-      const scReadyForEnv = state?.surfaceCache?.isReadyFor ? Boolean(state.surfaceCache.isReadyFor(isPhysical)) : true;
-      const leaseTier = state?.lease?.generation?.tier ?? "fine";
-      const leaseFineReady = leaseTier !== "coarse" || Boolean(state?.lease?.coarseSufficient);
-      return {
-        enabled: true,
-        streamComplete,
-        worldReady: Boolean(ev?.worldReady) && scReadyForEnv && (ev?.screens ?? 0) > 0 && leaseFineReady,
-        tilesComposed: state?.worldSdf?.tilesComposed ?? null,
-        backlog: state?.worldSdf?.pendingBacklog ?? null,
-      };
+      const bridge = globalThis.__EENGINE_ECP__;
+      const renderer = bridge?.renderer;
+      if (!renderer) return { ready: false };
+      const transport = renderer.transportAvailability(bridge.scene);
+      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      const stream = renderer.geometryStreamingEvidence?.(bridge.scene);
+      const pipelines = renderer.pipelinePreparationEvidence();
+      const streamComplete = !stream || (stream.feedback?.complete !== false && (stream.scheduler?.inFlightReads ?? 0) === 0 && (stream.scheduler?.queuedDemands ?? 0) === 0);
+      return { ready: streamComplete && !pipelines.queued && !pipelines.active && !pipelines.failed && !renderer.sceneUsesBootstrapShading(bridge.scene) && !!renderer.inspectAuditProducts?.() };
     });
-    if (!status.enabled) {
-      if (status.streamComplete && waited >= 12) {
-        return { waitedFrames: waited, backlogQuiet: true, hasGiWorld: false };
-      }
-      await adapter.step(session, 2, 0);
-      await new Promise((r) => setTimeout(r, 25));
-      waited += 2;
-      continue;
-    }
-    if (status.streamComplete && status.worldReady && (status.tilesComposed===null||(status.tilesComposed>0&&status.backlog===0))) {
-      quiet += stepBatch;
-      if (quiet >= consecutiveFrames) break;
-    } else {
-      quiet = 0;
-      if (!status.worldReady || !status.streamComplete) {
-        // Yield briefly so background async WebGPU pipeline compilation & mapAsync page streaming finish.
-        await new Promise((r) => setTimeout(r, 60));
-      }
-    }
-    const stepNow = status.streamComplete ? stepBatch : 2;
-    await adapter.step(session, stepNow, 0);
-    waited += stepNow;
+    await adapter.step(session, status.ready ? stepBatch : 2, 0);
+    waited += status.ready ? stepBatch : 2;
+    quiet = status.ready ? quiet + stepBatch : 0;
+    if (!status.ready) await new Promise(resolve => setTimeout(resolve, 60));
   }
-  return { waitedFrames: waited, backlogQuiet: quiet >= consecutiveFrames, hasGiWorld: true };
+  if (quiet < consecutiveFrames) throw new Error("Production preparation did not become quiet before the capture deadline");
+  return { waitedFrames: waited, backlogQuiet: true };
 }
 
-/**
- * Atomically clear GI surface cache, temporal histories (TAA / FSR3 / SSSR / ContactAO / GI screen probes),
- * and optional VSM pages / exposure metering in-place, then step `flushFrames` (dt = 0) so GPU clears execute
- * before the next pose begins settling. Replaces 15 s cold page reloads with < 1 frame of deterministic reset.
- */
-export async function resetPoseState(session, adapter, { giCache = true, vsm = true, exposure = false, waitSdfQuiet = false, flushFrames = 2 } = {}) {
-  const sdf = waitSdfQuiet ? await waitWorldSdfQuiet(session, adapter) : null;
-  let reset;
-  try {
-    reset = await session.ecp("visual", "reset_temporal_and_caches", { giCache, vsm, exposure });
-  } catch {
-    reset = await session.page.evaluate(({ giCache, vsm, exposure }) => {
-      const b = globalThis.__EENGINE_ECP__;
-      const r = b?.renderer;
-      if (!r) return { giCacheCleared: false, vsmInvalidated: false, temporalInvalidated: false, exposureReset: false };
-      let giCacheCleared = false;
-      const state = r.globalIlluminationOracleWorldState?.(b.scene);
-      if (giCache && state?.resetDiagnosticState) {
-        state.resetDiagnosticState();
-        giCacheCleared = true;
-      } else if (giCache && state?.surfaceCache?.requestDiagnosticClear) {
-        state.surfaceCache.requestDiagnosticClear();
-        giCacheCleared = true;
-      }
-      if (vsm && typeof r.invalidateVsmPages === "function") r.invalidateVsmPages();
-      else r.invalidateTemporalHistory?.();
-      let exposureReset = false;
-      if (exposure && typeof r.resetExposure === "function") {
-        try { r.resetExposure(); exposureReset = true; } catch { /* ignore */ }
-      }
-      return { giCacheCleared, vsmInvalidated: !!vsm, temporalInvalidated: true, exposureReset };
-    }, { giCache, vsm, exposure });
-  }
+/** Reset real temporal, shadow and optional exposure state between poses. */
+export async function resetPoseState(session, adapter, { vsm = true, exposure = false, flushFrames = 2 } = {}) {
+  const reset = await session.page.evaluate(({ vsm, exposure }) => {
+    const bridge = globalThis.__EENGINE_ECP__;
+    const renderer = bridge?.renderer;
+    if (!renderer) throw new Error("renderer missing");
+    const transport = renderer.transportAvailability(bridge.scene);
+    if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+    const vsmInvalidated = vsm && typeof renderer.invalidateVsmPages === "function";
+    if (vsmInvalidated) renderer.invalidateVsmPages();
+    renderer.invalidateTemporalHistory();
+    const exposureReset = exposure && typeof renderer.resetExposure === "function";
+    if (exposureReset) renderer.resetExposure();
+    return { vsmInvalidated, temporalInvalidated: true, exposureReset };
+  }, { vsm, exposure });
   if (flushFrames > 0) await adapter.step(session, flushFrames, 0);
   // Drain any pose-specific lazy WebGPU PSO compilations triggered on the flush frames, then reset temporal
   // history once more so cold-PSO skipped frames never pollute the pose's temporal settle window.
@@ -287,7 +236,7 @@ export async function resetPoseState(session, adapter, { giCache = true, vsm = t
       r.invalidateTemporalHistory?.();
     }
   });
-  return { ...reset, sdf };
+  return reset;
 }
 
 export const giLabAdapter = makeHookAdapter("gi-lab", "giLab", "/modules/gi-lab/index.html");

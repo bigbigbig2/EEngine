@@ -34,7 +34,7 @@ export async function runAssetReleaseGpu(options = {}) {
     imageTextureKernels: { revision: identity.sources.spark.revision, scope: "local-evaluation", shaders },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    globalIllumination: { enabled: Boolean(options.gi) },
+    globalIllumination: { enabled: false },
     screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: false },
     autoExposure: false,
@@ -141,7 +141,7 @@ export async function runAssetReleaseGpu(options = {}) {
       capture,
       JSON.stringify({
         refinement: renderer.sceneRefinementEvidence(scene),
-        gi: renderer.globalIlluminationEvidence(scene),
+        transport: renderer.transportAvailability(scene),
         textures: renderer.graphics.texture_residency.evidence()
       })
     );
@@ -151,22 +151,8 @@ export async function runAssetReleaseGpu(options = {}) {
     capture.forEach((read) => read.unmap());
     assert.ok(queues.every((queue) => queue[1] > 0 && queue[4] + queue[6] === 0));
     const residency = renderer.graphics.texture_residency.evidence();
-    let gi = null;
-    if (options.gi) {
-      for (let frame = 0; frame < 12; frame++) {
-        renderer.render(scene, camera);
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      await renderer.device.queue.onSubmittedWorkDone();
-      gi = renderer.globalIlluminationEvidence(scene);
-      assert.ok(
-        gi !== null && (gi.prepare?.plans ?? 0) > 0,
-        "GI plans its world from the release geometry publication"
-      );
-      assert.ok(
-        residency.virtual && residency.virtual.residentBytes > 0,
-        "VT owner has real resident tail/pages"
-      );
+    if (options.vt) {
+      assert.ok(residency.virtual && residency.virtual.residentBytes > 0, "VT owner has real resident tail/pages");
     }
     const evidence = content.evidence();
     phase = "unload";
@@ -204,7 +190,7 @@ export async function runAssetReleaseGpu(options = {}) {
       qualityEvaluated: content.release.root.qualityEvaluated,
       release: evidence,
       residency,
-      gi,
+      transport: renderer.transportAvailability(scene),
       lifecycle: "load/unload/query lease/late activation/reload passed",
       limitations: ["Small complete textured source; no full-scene performance qualification"]
     };
@@ -219,7 +205,7 @@ export async function runAssetReleaseGpu(options = {}) {
   }
 }
 
-export const runAssetReleaseVtGpu = () => runAssetReleaseGpu({ gi: true });
+export const runAssetReleaseVtGpu = () => runAssetReleaseGpu({ vt: true });
 
 export async function runAssetReleaseDungeonGpu() {
   const { evaluationImageKernels } = await import("./texture-fixture.mjs");

@@ -35,15 +35,15 @@ async function waitReady(page, timeoutMs = 180000) {
       if (!r || !globalThis.eengineSceneHost) return { ready: false, frame: 0 };
       const { queued, active, failed } = r.pipelinePreparationEvidence();
       const bootstrap = r.sceneUsesBootstrapShading(b.scene);
-      const gi = r.globalIlluminationEvidence(b.scene);
-      const requested = r.globalIlluminationSettings.enabled;
+      const transport = r.transportAvailability(b.scene);
+      if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
       const demo = globalThis.blenderDemo?.report?.();
       const ready =
         r.frame_count >= 15 &&
         !bootstrap &&
         !queued &&
         !active &&
-        (!requested || (gi?.worldReady === true && (gi?.screens ?? 0) > 0 && (gi?.worldUpdates ?? 0) > 0));
+        transport.complete;
       return { ready, frame: r.frame_count, failed, gpuErrors: demo?.gpuErrors ?? [], demoFailure: demo?.failure ?? null, deviceLost: r.deviceLost };
     });
     if (st.failed || st.gpuErrors?.length || st.demoFailure || st.deviceLost) {
@@ -99,7 +99,6 @@ try {
       const canvas = session.page.locator("canvas").first();
       await canvas.screenshot({ path: join(outDir, `${id}.png`) });
       await session.ecp("visual", "reset_temporal_and_caches", {
-        giCache: true,
         vsm: false,
         exposure: false
       });

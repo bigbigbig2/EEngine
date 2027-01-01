@@ -1,4 +1,3 @@
-import {FOG_INCIDENT_READ_WGSL} from "./fog_incident.js";
 /**
  * Unified three-segment fog optical math:
  * - Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine physical Mie phase function
@@ -21,7 +20,6 @@ export const FOG_FLAG_SHADOWS = 1 << 4;
 export const FOG_FLAG_HISTORY_VALID = 1 << 5;
 export const FOG_FLAG_CLOUDS_BSM = 1 << 6;
 export const FOG_FLAG_SPATIAL_FILTER = 1 << 7;
-export const FOG_FLAG_REVERT_GI_OFF = 1 << 8;
 export const FOG_FLAG_REVERT_W4_CLOUD_FLOOR = 1 << 9;
 export const FOG_FLAG_OFFAXIS_ISOTROPIC=1<<10;
 
@@ -111,7 +109,6 @@ const FOG_FLAG_SHADOWS_BIT: u32 = 16u;
 const FOG_FLAG_HISTORY_VALID_BIT: u32 = 32u;
 const FOG_FLAG_CLOUDS_BSM_BIT: u32 = 64u;
 const FOG_FLAG_SPATIAL_FILTER_BIT: u32 = 128u;
-const FOG_FLAG_REVERT_GI_OFF_BIT: u32 = 256u;
 const FOG_FLAG_REVERT_W4_CLOUD_FLOOR_BIT: u32 = 512u;
 const FOG_FLAG_OFFAXIS_ISOTROPIC_BIT:u32=1024u;
 
@@ -797,8 +794,8 @@ fn fog_evaluate_unified_lit_rgb(screen_uv:vec2f,origin_world:vec3f,dir_world:vec
  * camera-conditioned scattering is never reused for another phase direction.
  * Isotropic froxel support is a sampled-field quadrature, not a full scene
  * radiative-transfer proof. Missing taps/segments remain explicit. */
-export function fogOffAxisQualifiedWgsl(rgbExtinction=false,directionalIncident=false):string {return /* wgsl */ `
-${directionalIncident?FOG_INCIDENT_READ_WGSL:""}
+export function fogOffAxisQualifiedWgsl(rgbExtinction=false):string {return /* wgsl */ `
+
 struct FogQualifiedSegment {optical:FogOpticalResult,valid:bool}
 // Authored exponential density integrated to true infinity. A ray that
 // does not rise into exponentially thinning medium has infinite path for any
@@ -840,19 +837,14 @@ fn fog_offaxis_grid_point(p:vec3f,vp:mat4x4f,fog:FogParameters)->FogOffAxisGridP
   let u=vec3f(uv,fog_froxel_depth_to_slice(z,near,far));
   return FogOffAxisGridPoint(u*fog.grid_dims_and_far.xyz,clip.w,all(u>=vec3f(0.0))&&all(u<=vec3f(1.0)));
 }
-fn fog_offaxis_field(grid:vec3f,direction:vec3f,${directionalIncident?"fog:FogParameters,env:PhysicalEnvironmentParameters,trans_lut:texture_2d<f32>,sky_view_lut:texture_2d<f32>,lut_sampler:sampler,":""}scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""})->FogOffAxisField {
+fn fog_offaxis_field(grid:vec3f,scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""})->FogOffAxisField {
   let dims=vec3i(textureDimensions(scatter_tex));let p=clamp(grid-vec3f(0.5),vec3f(0.0),vec3f(dims-vec3i(1)));
   let base=vec3i(floor(p));let frac=fract(p);var j=vec3f(0.0);var sigma=vec3f(0.0);
   for(var i=0u;i<8u;i++){
     let c=vec3u(i&1u,(i>>1u)&1u,(i>>2u)&1u);let w=select(vec3f(1.0)-frac,frac,c!=vec3u(0u));let weight=w.x*w.y*w.z;
     if weight>0.0 {
       let xyz=clamp(base+vec3i(c),vec3i(0),dims-vec3i(1));let sc=textureLoad(scatter_tex,xyz,0);
-${directionalIncident?`
-      let ev=fog_inc_eval(vec3u(xyz),vec3u(dims),direction,fog,env,trans_lut,sky_view_lut,lut_sampler);
-      if ev.a<=0.5{return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}
-      let o=fog_incident[2]+fog_inc_cell_id(vec3u(xyz),vec3u(dims))*16u;
-      sigma+=weight*fog_inc_read3(o+12u);j+=weight*ev.rgb;
-      `:`
+${`
       // Includes negative-zero pending and camera-occluded sentinel.
       if (bitcast<u32>(sc.a)&0x80000000u)!=0u||!all(sc>=vec4f(0.0))||!all(sc<=vec4f(65504.0)){return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}
       ${rgbExtinction?`let ext=textureLoad(extinction_tex,xyz,0);if !(ext.a>0.5)||!all(ext.rgb>=vec3f(0.0))||!all(ext.rgb<=vec3f(65504.0)){return FogOffAxisField(vec3f(0.0),vec3f(0.0),false);}sigma+=weight*ext.rgb;`:"sigma+=weight*vec3f(sc.a);"}
@@ -880,7 +872,7 @@ fn fog_evaluate_primary_finite_qualified(origin_r:vec3f,direction:vec3f,dist:f32
 }
 fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
     fog:FogParameters,env:PhysicalEnvironmentParameters,scatter_tex:texture_3d<f32>${rgbExtinction?",extinction_tex:texture_3d<f32>":""},
-    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,${directionalIncident?"sky_view_lut:texture_2d<f32>,":""}lut_sampler:sampler)->FogQualifiedSegment {
+    trans_lut:texture_2d<f32>,sky_irr_lut:texture_2d<f32>,lut_sampler:sampler)->FogQualifiedSegment {
   let clear=FogOpticalResult(vec3f(0.0),vec3f(1.0));
   if !fog_is_enabled(fog){return FogQualifiedSegment(clear,true);}
   let delta=hit_h-origin_r;let dist=length(delta);
@@ -892,7 +884,7 @@ fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
     let q=fog_evaluate_primary_finite_qualified(origin_r,direction,dist,fog,env,trans_lut,sky_irr_lut,lut_sampler);
     if q.valid{return q;}known=q.optical;
   }
-  if !fog_is_froxel_enabled(fog)||(!${directionalIncident}&&(fog.control_and_counts.x&FOG_FLAG_OFFAXIS_ISOTROPIC_BIT)==0u) {return FogQualifiedSegment(known,false);}
+  if !fog_is_froxel_enabled(fog)||(fog.control_and_counts.x&FOG_FLAG_OFFAXIS_ISOTROPIC_BIT)==0u {return FogQualifiedSegment(known,false);}
   let a=fog_offaxis_grid_point(origin_r,view_proj,fog);let b=fog_offaxis_grid_point(hit_h,view_proj,fog);
   if !a.valid||!b.valid{return FogQualifiedSegment(known,false);}
   let span=abs(b.grid-a.grid);let maxSpan=max(max(span.x,span.y),span.z);
@@ -904,7 +896,7 @@ fn fog_evaluate_off_axis_qualified(origin_r:vec3f,hit_h:vec3f,view_proj:mat4x4f,
   for(var i=0u;i<steps;i++){
     let q=fog_offaxis_grid_point(origin_r+direction*((f32(i)+0.5)*ds),view_proj,fog);
     if !q.valid{return FogQualifiedSegment(known,false);}
-    let field=fog_offaxis_field(q.grid,direction,${directionalIncident?"fog,env,trans_lut,sky_view_lut,lut_sampler,":""}scatter_tex${rgbExtinction?",extinction_tex":""});
+    let field=fog_offaxis_field(q.grid,scatter_tex${rgbExtinction?",extinction_tex":""});
     if !field.valid{return FogQualifiedSegment(known,false);}
     let tr=exp(-min(field.sigma*ds,vec3f(60.0)));
     let integ=select(vec3f(ds),(vec3f(1.0)-tr)/max(field.sigma,vec3f(1e-20)),field.sigma>vec3f(1e-5));

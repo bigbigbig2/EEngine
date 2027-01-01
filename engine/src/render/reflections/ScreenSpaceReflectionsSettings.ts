@@ -103,3 +103,21 @@ export function screenSpaceReflectionsHistoryKey(settings: ScreenSpaceReflection
     Math.fround(settings.temporalStability)
   ]);
 }
+
+/** Requested resource ceiling for the future directional-reflection solver; no allocation by itself. */
+export interface SssrMemorySettings {
+  readonly maxBytes?: number;
+  readonly ownerMaxBytes?: number;
+}
+
+export function resolveSssrMemorySettings(input: SssrMemorySettings = {}): Required<SssrMemorySettings> {
+  const maxBytes = input.maxBytes ?? Math.min(384 * 1024 * 1024, input.ownerMaxBytes ?? Infinity);
+  const ownerMaxBytes = input.ownerMaxBytes ?? 768 * 1024 * 1024;
+  if (
+    ![maxBytes, ownerMaxBytes].every((value) => Number.isSafeInteger(value) && value > 0) ||
+    ownerMaxBytes < maxBytes
+  ) {
+    throw new RangeError("SSSR memory ceilings must be positive safe integers, owner >= active");
+  }
+  return Object.freeze({ maxBytes, ownerMaxBytes });
+}

@@ -18,8 +18,8 @@ async function runRelease(name, directory, automatic = false, exactQuery = false
     imageTextureKernels: await evaluationImageKernels(),
     enableVsm: variant.effects === true,
     enablePhysicalEnvironment: true,
-    globalIllumination: { enabled: exactQuery },
-    screenSpaceReflections: { enabled: variant.effects === true },
+    globalIllumination: { enabled: false },
+    screenSpaceReflections: { enabled: false },
     ambientOcclusion: { enabled: variant.effects === true },
     autoExposure: false,
     fixedExposure: 1
@@ -159,11 +159,6 @@ async function runRelease(name, directory, automatic = false, exactQuery = false
     phase = "prepare";
     if (!automatic) await within(renderer.prepare(scene), "initial prepare");
     await draw(automatic ? "automatic-first" : "first");
-    if (exactQuery)
-      assert.ok(
-        renderer.globalIlluminationEvidence(scene) !== null,
-        "the production GI owner consumes the release geometry publication"
-      );
     const membership = scene.changeRevision;
     look(-1);
     await draw("turn");
@@ -290,8 +285,6 @@ export const runGeometryReconstructionVenice = () =>
   runRelease("Venice", "/.local/build/geometry-reconstruction/venice-20261107-01/release");
 export const runGeometryReconstructionDungeon = () =>
   runRelease("Dungeon", "/.local/virtual-geometry-rebuild-20261108-01/small-02/dungeon");
-export const runGeometryReconstructionDungeonEffects = () =>
-  runRelease("Dungeon AO/SSSR/VSM", "/.local/virtual-geometry-rebuild-20261108-01/small-02/dungeon", false, false, false, { effects: true });
 export const runGeometryReconstructionDungeonPortable = async () => {
   const adapter = await navigator.gpu.requestAdapter({ featureLevel: "core" });
   const device = await adapter.requestDevice({ requiredFeatures: ["core-features-and-limits", "indirect-first-instance",
@@ -310,13 +303,6 @@ export const runGeometryReconstructionDungeon1080 = () =>
     "Dungeon 1080p",
     "/.local/virtual-geometry-rebuild-20261108-01/small-02/dungeon",
     false,
-    false,
-    true
-  );
-export const runGeometryReconstructionCornellQuery = () =>
-  runRelease(
-    "Cornell exact Query/GI",
-    "/.local/virtual-geometry-rebuild-20261108-01/cornell-01/release",
     false,
     true
   );

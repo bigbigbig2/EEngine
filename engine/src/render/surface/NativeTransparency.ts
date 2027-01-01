@@ -33,12 +33,6 @@ import {
   SHARED_SHADOW_VOLUME_PARAMS_BYTES
 } from "../../shaders/lighting/shared_shadow_volume.js";
 
-interface NativeForwardIncidentDemand {
-  readonly enabled?: boolean;
-  readonly directQualified?: boolean;
-  readonly qualification?: (result: Promise<boolean>) => void;
-  readonly [key: string]: unknown;
-}
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
@@ -60,7 +54,7 @@ export interface NativeTransparencyFrame {
     readonly viewBuffer: GPUBuffer;
   };
   readonly lightingEntries: readonly GPUBindGroupEntry[];
-  readonly forwardIncident?:NativeForwardIncidentDemand;
+
   readonly virtualFeedback?: GPUBuffer;
 }
 export interface NativeSeparateTranslucencyFrame {
@@ -86,7 +80,7 @@ export interface NativeSeparateTranslucencyFrame {
   /** True for < 1.00x offscreen target (clears to [0,0,0,1]); false for 1.00x/bypass load-in-place. */
   readonly clearTarget: boolean;
   readonly lightingEntries: readonly GPUBindGroupEntry[];
-  readonly forwardIncident?:NativeForwardIncidentDemand;
+
   readonly virtualFeedback?: GPUBuffer;
 }
 
@@ -154,10 +148,10 @@ export class NativeTransparency {
   private lastFence: Promise<void> = Promise.resolve();
   private readonly retired = new Set<Allocation>();
   private stopped = false;
-  private disabledForwardHeads: GPUTexture | null = null;
-  private disabledForwardRecords: GPUTexture | null = null;
-  private disabledForwardResults: GPUTexture | null = null;
-  private disabledForwardEntries: readonly GPUBindGroupEntry[] | null = null;
+
+
+
+
   private oitDemand: {
     width: number;
     height: number;
@@ -445,67 +439,6 @@ export class NativeTransparency {
     return this.state!;
   }
 
-  private ensureDisabledForwardIncidentEntries(): readonly GPUBindGroupEntry[] {
-    if (this.disabledForwardEntries !== null) {
-      return this.disabledForwardEntries;
-    }
-    const device = this.graphics.device;
-    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-    this.disabledForwardHeads = device.createTexture({
-      label: "Transparency/disabled forward incident header",
-      size: [2, 1],
-      format: "rgba32uint",
-      usage
-    });
-    const initHeader = new Uint32Array([0x45464731, 1, 1, 1, 0, 0, 0, 1]);
-    device.queue.writeTexture(
-      { texture: this.disabledForwardHeads },
-      initHeader,
-      { bytesPerRow: 32, rowsPerImage: 1 },
-      [2, 1, 1]
-    );
-    this.disabledForwardRecords = device.createTexture({
-      label: "Transparency/disabled forward incident records",
-      size: [1, 1],
-      format: "rgba32uint",
-      usage
-    });
-    this.disabledForwardResults = device.createTexture({
-      label: "Transparency/disabled forward incident results",
-      size: [6, 1],
-      format: "rgba32float",
-      usage
-    });
-    this.disabledForwardEntries = [
-      { binding: 40, resource: this.disabledForwardHeads.createView() },
-      { binding: 41, resource: this.disabledForwardRecords.createView() },
-      { binding: 42, resource: this.disabledForwardResults.createView() }
-    ];
-    return this.disabledForwardEntries;
-  }
-
-  private prepareForwardReceivers(
-    _command: GPUCommandContext,
-    frame: NativeTransparencyFrame | NativeSeparateTranslucencyFrame,
-    _state: Allocation,
-    order: "oit" | "separate"
-  ): { compose: boolean; lightingEntries: readonly GPUBindGroupEntry[] } {
-    const baseEntries = frame.lightingEntries.filter(
-      (e) => e.binding !== 40 && e.binding !== 41 && e.binding !== 42
-    );
-    const routes = frame.publication.transparentRoutes.filter(
-      (route) => route.order === order && !route.refractive && !route.unlit
-    );
-    frame.forwardIncident?.qualification?.(Promise.resolve(true));
-    if (routes.length === 0) {
-      return { compose: false, lightingEntries: baseEntries };
-    }
-    return {
-      compose: false,
-      lightingEntries: [...baseEntries, ...this.ensureDisabledForwardIncidentEntries()]
-    };
-  }
-
   oitLayerBytes(width:number,height:number):number {
     const limits=this.graphics.device.limits,limit=Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize);
     const initial=nativeOitArenaLayout(width,height,limit);
@@ -627,7 +560,7 @@ export class NativeTransparency {
     const prepareClearPipeline = this.prepareClearLayers.requirePrepared();
     const clearPipeline = this.clearLayers.requirePrepared();
     let indirectDraws = 0;
-    const forward=this.prepareForwardReceivers(command,frame,state,"oit");
+
     const phases = frame.temporal ? ["insert", "shade", "temporal"] : ["insert", "shade"];
     for (const phase of phases) {
       const insertion = phase === "insert";
@@ -719,19 +652,19 @@ export class NativeTransparency {
           if (route.order !== "oit" || route.refractive) {
             continue;
           }
-          const compose=!temporal&&!insertion&&forward.compose&&route.receiverCompose!==undefined;
+
           const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
             ? frame.publication.insertionPipeline(bin)
-            : compose?frame.publication.receiverComposePipeline(bin):frame.publication.forwardPipeline(bin);
-          const hasSharedShadow = forward.lightingEntries.some(
+            : frame.publication.forwardPipeline(bin);
+          const hasSharedShadow = frame.lightingEntries.some(
             (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
           );
           const lightingEntries = [
-            ...forward.lightingEntries,
+            ...frame.lightingEntries,
             { binding: 4, resource: { buffer: state.shadingView } },
             ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
           ];
-          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : compose?route.receiverCompose!:route.descriptor;
+          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
           const lighting = descriptor.groups[1]!.map((layout) => {
             const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
             if (!entry) {
@@ -889,12 +822,11 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
 
-    const forward=this.prepareForwardReceivers(command,frame,state,"separate");
-    const hasSharedShadow = forward.lightingEntries.some(
+    const hasSharedShadow = frame.lightingEntries.some(
       (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
     );
     const lightingEntries = [
-      ...forward.lightingEntries,
+      ...frame.lightingEntries,
       { binding: 4, resource: { buffer: state.separateShadingView } },
       ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
     ];
@@ -995,9 +927,9 @@ export class NativeTransparency {
         if (first) {
           separateRoutes++;
         }
-        const compose=forward.compose&&route.receiverCompose!==undefined;
-        const compiled=compose?frame.publication.receiverComposePipeline(bin):frame.publication.forwardPipeline(bin);
-        const descriptor=compose?route.receiverCompose!:route.descriptor;
+
+        const compiled=frame.publication.forwardPipeline(bin);
+        const descriptor=route.descriptor;
         const lighting = descriptor.groups[1]!.map((layout) => {
           const entry = lightingEntries.find((candidate) => candidate.binding === layout.binding);
           if (!entry) {
@@ -1772,13 +1704,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     this.stopped = true;
-    this.disabledForwardHeads?.destroy();
-    this.disabledForwardRecords?.destroy();
-    this.disabledForwardResults?.destroy();
-    this.disabledForwardHeads = null;
-    this.disabledForwardRecords = null;
-    this.disabledForwardResults = null;
-    this.disabledForwardEntries = null;
+
+
+
+
+
+
+
     this.groups.clear();
     if (this.state) {
       this.release(this.state);

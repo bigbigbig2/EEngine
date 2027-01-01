@@ -8,10 +8,9 @@ import { nativeTransparencyDescriptor } from "../shaders/native/native_transpare
 import { sourceIndependentNeedsInstanceScale } from "../shaders/native/authored_source_closure.js";
 import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
-import type { SssrProfile } from "../render/reflections/SssrAbi.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
-import { appearanceCoatIsAbsent,appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
+import { appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
 import { evaluateAppearanceOperation } from "../material/AppearanceGraph.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
 import {
@@ -712,7 +711,6 @@ interface Snapshot {
   readonly surfaceWeather: boolean;
   readonly hasImpostors: boolean;
   readonly localLights: boolean;
-  readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
@@ -775,6 +773,17 @@ export class GpuNativeMaterialScene {
     }
   }
   private static nextIdentity = 1;
+  // The instance ABI now uses scene-local material slots. A new scene
+  // publication must never reuse an unrelated material's temporal value identity
+  // just because its dictionary index or program key happens to match.
+  private static nextValueRevision = 1;
+  private static allocateValueRevision(): number {
+    const revision = this.nextValueRevision++;
+    if (revision > 0xffffffff) {
+      throw new RangeError("Native material value revision exhausted");
+    }
+    return revision;
+  }
   readonly identity = GpuNativeMaterialScene.allocateIdentity();
   private static allocateIdentity(): number {
     if (!Number.isSafeInteger(this.nextIdentity)) {
@@ -872,7 +881,6 @@ export class GpuNativeMaterialScene {
   private readonly staleTransparentLighting=new Set<number>();
   private onlyFastOpticalChanges=false;
   private markFullDirty():void{this.dirty=true;this.onlyFastOpticalChanges=false;}
-  private reflections: SssrProfile = "off";
   private vsmFilter: VsmFilterMode = "stable-pcf";
   private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
   private readonly detachMutations: (() => void)[] = [];
@@ -898,7 +906,6 @@ export class GpuNativeMaterialScene {
     private readonly texturePublications: ReadonlyMap<Texture, TextureSurfacePublication>,
     command: GPUCommandContext,
     private readonly physicalSun: boolean,
-    initialReflectionProfile: SssrProfile = "off",
     private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
@@ -987,7 +994,6 @@ export class GpuNativeMaterialScene {
         )
       )
         this.detachMutations.push(residency.onPublicationChanged.subscribe(changed));
-      this.reflections = initialReflectionProfile;
       this.vsmFilter = initialVsmFilter;
       this.ambientOcclusion = initialAmbientOcclusion;
       let initial: Snapshot | undefined;
@@ -1631,7 +1637,6 @@ export class GpuNativeMaterialScene {
   }
   get hasDeferredIndependent():boolean {return this.deferredClosureSources.some(s=>s.raster?.independentSource===true);}
   get hasDeferredFractionalF90():boolean {return this.deferredClosureSources.some(s=>s.raster?.fractionalF90===true);}
-  get hasReflectionF90Lobes():boolean{return this.deferredClosureSources.some(s=>s.raster?.reflectionF90===true);}
   get hasDirectionalTransportSource():boolean{return this.deferredClosureSources.some(s=>s.surfaceSummary?.fractionalTransport!==undefined||s.surfaceSummary?.independentTransport!==undefined||s.surfaceSummary?.directionalTransport!==undefined);}
   get hasDeferredF90Tail():boolean{return this.deferredClosureSources.some(s=>s.raster?.fractionalF90Tail===true);}
   get hasDeferredEon():boolean {return this.deferredClosureSources.some(s=>s.raster?.extendedEon===true);}
@@ -1764,16 +1769,6 @@ export class GpuNativeMaterialScene {
     return snapshot.routes;
   }
 
-  setReflectionProfile(profile: SssrProfile): void {
-    if (this.prepared !== null) {
-      throw new Error("Native output profile changes require a frame boundary");
-    }
-    if (this.reflections !== profile) {
-      this.reflections = profile;
-      this.markFullDirty();
-    }
-  }
-
   setAmbientOcclusionProfile(profile: AmbientOcclusionConsumer): void {
     if (this.prepared !== null || this.stopped) {
       throw new Error("AO consumer profile changes require a live frame boundary");
@@ -1818,10 +1813,6 @@ export class GpuNativeMaterialScene {
     return snapshot!==null&&!snapshot.bootstrap&&snapshot.giContentRevision===this.giContentVersion*2+1;
   }
 
-  get reflectionProfile(): SssrProfile {
-    return (this.prepared ?? this.candidate ?? this.active)?.reflections ?? "off";
-  }
-
   get bootstrapShading(): boolean {
     return (this.prepared ?? this.candidate ?? this.active)?.bootstrap ?? false;
   }
@@ -1864,10 +1855,6 @@ export class GpuNativeMaterialScene {
 
   get committedRevision(): number {
     return this.active?.revision ?? 0;
-  }
-
-  get committedReflectionProfile(): SssrProfile {
-    return this.active?.reflections ?? "off";
   }
 
   get committedClouds(): boolean {
@@ -1978,13 +1965,10 @@ export class GpuNativeMaterialScene {
     }
     if(this.dirty&&this.tryPrepareImmediateLightingValues())return true;
     const current = this.candidate ?? this.active!;
-    const reflectionMismatch =
-      (this.reflections === "off") !== (current.reflections === "off") &&
-      (current.hasOpaqueLit || current.reflections !== "off");
     const aoMismatch = current.ambientOcclusion !== this.ambientOcclusion;
     const diagnosticMismatch = current.surfaceDiagnostic !== this.surfaceDiagnostic;
     const weatherMismatch = current.surfaceWeather !== this.surfaceWeather;
-    const structuralMismatch = reflectionMismatch || aoMismatch || diagnosticMismatch || weatherMismatch;
+    const structuralMismatch = aoMismatch || diagnosticMismatch || weatherMismatch;
     const staleLighting=this.staleTransparentLighting.size>0;
     if(this.refresh)return !structuralMismatch&&!staleLighting;
     if(!this.dirty&&staleLighting&&current===this.active)this.dirty=true;
@@ -2121,15 +2105,12 @@ export class GpuNativeMaterialScene {
           bootstrap,
           compact: true,
           clouds: this.clouds && !diagnosticTrim,
-          reflections: this.reflections,
-          reflectionF90:previous.sources.some(s=>s.raster?.reflectionF90===true),
           unlit: profileMeta.unlit,
           reactive: true,
           finalPixel: true,
           deferredLighting,
           surfaceWeather: this.surfaceWeather && !diagnosticTrim,
           foliageOptics,
-          globalIllumination: !bootstrap && !diagnosticTrim,
           localLights: this.localLights,
           localShadows,
           localContactShadows,
@@ -2486,12 +2467,6 @@ export class GpuNativeMaterialScene {
       const mat = this.materialSources[sourceIndex]!.material;
       return mat.translucency_weight > 0.01 || mat.appearance_inputs.get("translucencyWeight") !== undefined;
     };
-    const reflectionF90=!bootstrap&&!this.surfaceDiagnostic&&this.reflections!=="off"&&this.materialSources.some((src,index)=>{
-      const mp=this.materialProfiles[index]!;
-      if(mp.transparent||mp.unlit)return false;
-      const d=nativeDeferredClosureDemand(src);
-      return d.fractionalF90||(d.trans&&foliageOpticsFor(index));
-    });
     const uberCandidates = this.materialSources.map((source, sourceIndex) => {
       const mp = this.materialProfiles[sourceIndex]!;
       const set = bindingSets.find((s) => s.id === source.textureBindingSetId);
@@ -2609,7 +2584,6 @@ export class GpuNativeMaterialScene {
         deferredLighting,
         surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
         foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(sourceIndex),
-        globalIllumination: !bootstrap && !diagnosticTrim,
         ambientOcclusion: bootstrap || diagnosticTrim ? "off" : this.ambientOcclusion,
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
@@ -2822,10 +2796,7 @@ export class GpuNativeMaterialScene {
         previous!.values[oldIndex]!.length === data.length &&
         previous!.values[oldIndex]!.every((value, index) => Object.is(value, data[index]))&&
         sameNativeLightingRecord(previous!.lightingRecords[oldIndex],lightingRecord);
-      const valueRevision = unchanged ? old!.valueRevision! : (old?.valueRevision ?? 0) + 1;
-      if (valueRevision > 0xffffffff) {
-        throw new RangeError("Native material revision exhausted; republish the scene");
-      }
+      const valueRevision = unchanged ? old!.valueRevision! : GpuNativeMaterialScene.allocateValueRevision();
       const mat = source.material;
       const foliageOptics = foliageOpticsFor(sourceIndex);
       const isDeferredMrtCandidate =
@@ -2917,7 +2888,6 @@ export class GpuNativeMaterialScene {
           hasEmissiveTexture: mp.emissive,
           wind: mp.wind,
           unlit: mp.unlit,
-          reflectionF90,
           ...(isExtendedMrt && !mp.transparent && !mp.unlit
             ? {
                 extendedEon: hasEon,
@@ -2944,7 +2914,6 @@ export class GpuNativeMaterialScene {
                   ? { hasSlab2, tileFlagsHint: extTileFlagsHint }
                   : {}),
                 surfaceWeather: this.surfaceWeather,
-                reflectionF90,
                 foliageOptics,
                 physicalSun: this.physicalSun,
                 layoutEntries: bound.layoutEntries,
@@ -2958,26 +2927,6 @@ export class GpuNativeMaterialScene {
       (_source, sourceIndex) =>
         !this.materialProfiles[sourceIndex]!.unlit && !this.materialProfiles[sourceIndex]!.transparent
     );
-    const reflections =
-      bootstrap || !hasOpaqueLit || this.reflections === "off"
-        ? "off"
-        : this.materialSources.some((source, sourceIndex) => {
-              if (
-                this.materialProfiles[sourceIndex]!.transparent ||
-                this.materialProfiles[sourceIndex]!.unlit
-              ) {
-                return false;
-              }
-              const standard = standardAppearanceParameters(source.material);
-              return !appearanceCoatIsAbsent(
-                source.graph,
-                (name) => source.material.appearance_inputs.get(name)?.[0] ?? standard.get(name)
-              );
-            })
-          ? "base-coat"
-          : this.surfaceWeather
-            ? "base-coat"
-            : "base";
     const sameNonLighting=
       previous !== undefined &&
       previous.bootstrap === bootstrap &&
@@ -2988,7 +2937,6 @@ export class GpuNativeMaterialScene {
       previous.surfaceWeather === this.surfaceWeather &&
       previous.hasImpostors === this.hasImpostors &&
       previous.localLights === this.localLights &&
-      previous.reflections === reflections &&
       previous.vsmFilter === this.vsmFilter &&
       previous.ambientOcclusion === this.ambientOcclusion &&
       previous.bindings.length === bindings.length &&
@@ -3129,18 +3077,6 @@ export class GpuNativeMaterialScene {
                 sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
-              ...(!this.materialProfiles[index]!.unlit ? {
-                receiver:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
-                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
-                  layers:"shade",receiverMode:"capture",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
-                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
-                }),
-                receiverCompose:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
-                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
-                  layers:"shade",receiverMode:"compose",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
-                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
-                })
-              } : {}),
               insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
                 indirectFirstInstance,
                 unlit: true,
@@ -3180,18 +3116,6 @@ export class GpuNativeMaterialScene {
                 sharedShadowVolume: this.physicalSun,
                 bankCount: this.geometryBankCount
               }),
-              ...(!this.materialProfiles[index]!.unlit ? {
-                receiver:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
-                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
-                  layers:"separate",receiverMode:"capture",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
-                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
-                }),
-                receiverCompose:this.transparencyDescriptorBuilder(source.program,bindings[index]!.layoutEntries,{
-                  indirectFirstInstance,unlit:false,physical:this.physicalSun,vsmFilter:this.vsmFilter,
-                  layers:"separate",receiverMode:"compose",clouds:this.clouds,fog:this.fog,fogRgbExtinction:this.fogRgbExtinction,
-                  sharedShadowVolume:this.physicalSun,bankCount:this.geometryBankCount
-                })
-              } : {}),
               materialEntries: bindings[index]!.entries,
               unlit: this.materialProfiles[index]!.unlit
             }
@@ -3226,16 +3150,12 @@ export class GpuNativeMaterialScene {
         bootstrap,
         compact: true,
         clouds: !bootstrap && this.clouds && !diagnosticTrim,
-        reflections,
-        reflectionF90,
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
         deferredLighting,
         surfaceWeather: !bootstrap && this.surfaceWeather && !diagnosticTrim,
         foliageOptics: !bootstrap && !diagnosticTrim && foliageOpticsFor(index),
-        // Always compiled outside bootstrap/VT-diagnostic (W6 S7): GI on/off only swaps D.
-        globalIllumination: !bootstrap && !diagnosticTrim,
         localLights: !bootstrap && this.localLights,
         localShadows,
         localContactShadows,
@@ -3320,7 +3240,6 @@ export class GpuNativeMaterialScene {
       surfaceWeather: this.surfaceWeather,
       hasImpostors: this.hasImpostors,
       localLights: this.localLights,
-      reflections,
       vsmFilter: this.vsmFilter,
       ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
       publication,

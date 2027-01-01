@@ -845,14 +845,8 @@ export class EngineAgentBridge {
       warnings.push(`DevTools failure: ${renderer.devtoolsFailure}`);
     }
     const vsm = null;
-    const giEv = this.scene ? renderer.globalIlluminationEvidence(this.scene) : null;
-    const gi = {
-      enabled: renderer.globalIlluminationSettings.enabled,
-      worldReady: Boolean(giEv?.worldReady),
-      screens: Number(giEv?.screens ?? 0),
-      probesPerUpdate: Number(giEv?.probesPerUpdate ?? 0),
-      worldUpdates: Number(giEv?.worldUpdates ?? 0)
-    };
+    const transport=renderer.transportAvailability(this.scene??undefined);
+    if(!transport.complete)warnings.push("Unimplemented transport: "+transport.missing.join("; "));
     const acct = renderer.graphics.resource_accounting.snapshot(true);
     const liveCount = acct.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = acct.resources.reduce((acc, row) => acc + row.retiredCount, 0);
@@ -864,7 +858,7 @@ export class EngineAgentBridge {
       devtoolsFailure: renderer.devtoolsFailure,
       frameCount: renderer.frame_count,
       vsm,
-      gi,
+      transport,
       resources: {
         liveBytes: acct.liveBytes,
         retiredBytes: acct.retiredBytes,
@@ -2143,45 +2137,12 @@ export class EngineAgentBridge {
         return setLightingTermsCapture(args.on !== false);
       }
       case "reset_temporal_and_caches": {
-        // Capture-only fast in-page pose isolation: clears GI surface cache + temporal histories + optional VSM/exposure
-        // without paying a cold page reload, eliminating cross-pose cache contamination on shared sessions.
-        const scene = this.scene ?? null;
-        const clearGi = args.giCache !== false;
-        const clearVsm = args.vsm === true;
-        const clearExposure = args.exposure === true;
-        let giCacheCleared = false;
-        let worldSdfPendingBacklog: number | null = null;
-        if (scene) {
-          const giState = renderer.globalIlluminationOracleWorldState(scene);
-          worldSdfPendingBacklog = (giState?.worldSdf as { pendingBacklog?: number } | undefined)?.pendingBacklog ?? null;
-          if (clearGi && giState) {
-            if (typeof giState.resetDiagnosticState === "function") {
-              giState.resetDiagnosticState();
-              giCacheCleared = true;
-            }
-          }
-        }
-        if (clearVsm) {
-          renderer.invalidateVsmPages(); // also calls invalidateTemporalHistory()
-        } else {
-          renderer.invalidateTemporalHistory();
-        }
-        let exposureReset = false;
-        if (clearExposure) {
-          try {
-            renderer.resetExposure();
-            exposureReset = true;
-          } catch {
-            // Default view may not have rendered yet.
-          }
-        }
-        return {
-          giCacheCleared,
-          vsmInvalidated: clearVsm,
-          temporalInvalidated: true,
-          exposureReset,
-          worldSdfPendingBacklog
-        };
+        const clearVsm=args.vsm===true;
+        const clearExposure=args.exposure===true;
+        if(clearVsm)renderer.invalidateVsmPages(); else renderer.invalidateTemporalHistory();
+        let exposureReset=false;
+        if(clearExposure){renderer.resetExposure();exposureReset=true;}
+        return {vsmInvalidated:clearVsm,temporalInvalidated:true,exposureReset};
       }
       case "scan_anomalies": {
         return this.scanHdrAnomalies(args);

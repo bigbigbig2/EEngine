@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { ADAPTERS, resetPoseState, waitProductionQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, openSession } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, distanceFadeWarnings, exportSceneForCycles, loadT1, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { canonicalKey, displayKey } from "./lib/reference-cache.mjs";
@@ -534,13 +534,13 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
   const bootPage = async () => {
     session = await startSession({ viewport: caseDef.viewport });
     await configurePage(session, caseDef, wantSky);
-    return waitWorldSdfQuiet(session, adapter);
+    return waitProductionQuiet(session, adapter);
   };
   try {
-    let sdfQuiet = null;
+    let productionQuiet = null;
     if (!args.coldPoses) {
-      sdfQuiet = await bootPage();
-      log("session", { origin: session.origin, out: outRoot, isolation: "fast-in-page-reset", sdfQuiet });
+      productionQuiet = await bootPage();
+      log("session", { origin: session.origin, out: outRoot, isolation: "fast-in-page-reset", productionQuiet });
     }
     for (const id of poseIds) {
       const pose = caseDef.poses.find((p) => p.id === id);
@@ -551,7 +551,7 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
         const previous = session;
         session = undefined;
         await previous?.close();
-        sdfQuiet = await bootPage();
+        productionQuiet = await bootPage();
       }
       if (pose.lighting) {
         await adapter.setLighting(session, pose.lighting);
@@ -559,7 +559,7 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
       await adapter.setPose(session, pose);
       const dir = join(outRoot, id);
       mkdirSync(dir, { recursive: true });
-      const reset = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+      const reset = await resetPoseState(session, adapter, { vsm: true, flushFrames: 2 });
       // Ensure any pose-specific lazy deferred/MegaLightsV2/LocalVSM PSOs triggered ONLY once the camera
       // faces this pose's lights finish compiling BEFORE the settle window starts (prevents cold-PSO black frames!).
       await session.page.evaluate(async () => {
@@ -629,7 +629,7 @@ async function capturePoses(caseDef, args, poseIds, outRoot, startSession) {
         warnings.push(`pose '${id}' GI/temporal tail drift = ${drift} over last ${convergence.tailWindowFrames} frames (> 1.5 %; consider larger --pose-settle)`);
       }
       writeFileSync(join(dir, "export-warnings.json"), JSON.stringify(warnings, null, 2));
-      const isolation = { mode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", giCacheCleared: !!reset.giCacheCleared, vsmInvalidated: !!reset.vsmInvalidated, sdfQuiet };
+      const isolation = { mode: args.coldPoses ? "cold-reload" : "fast-in-page-reset", vsmInvalidated: !!reset.vsmInvalidated, productionQuiet };
       captured.push({ id, dir, width, height, camera, engineHdr, physicalHdr, signals, hdrChannel, depth, exported, environmentMap, skyInfo, warnings, display, convergence, isolation });
       log("captured", { id, drift, converged: convergence.converged, settleFrames: settle });
     }

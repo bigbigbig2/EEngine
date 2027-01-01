@@ -1,4 +1,4 @@
-import type { PreExposureContract } from "./pipeline/FrameProducts.js";
+import type { PreExposureContract } from "./RadiometryContract.js";
 
 export type TemporalHistoryInvalidationReason =
   | "initial"

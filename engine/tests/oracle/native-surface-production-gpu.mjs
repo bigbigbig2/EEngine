@@ -291,7 +291,6 @@ export async function runNativeSurfaceProductionGpuOracle(
   productGeometry = false,
   authoredEnvironment = false,
   filterPerformance = false,
-  frontendClosure = false,
   geometryCurrent = false
 ) {
   const phase = (name) => console.info(`native-surface-production: ${name}`);
@@ -393,7 +392,6 @@ export async function runNativeSurfaceProductionGpuOracle(
   const buffers = [];
   let capture = null;
   let residentRasterReadback = null;
-  let counterfactual = null;
   let fail = false;
   let actualFrame = null;
   let hdrSnapshot = null;
@@ -429,7 +427,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     const deferred = surface.encodeDeferredResolve.bind(surface);
     let combinedEncode=false;
     const captureEncoded = (encoder, frame) => {
-      counterfactual?.encode(encoder, frame);
       const pitch = Math.ceil((frame.width * 8) / 256) * 256;
       const keyPitch = Math.ceil((frame.width * 8) / 256) * 256;
       const make = (size) => {
@@ -746,35 +743,11 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick();
     const first = await inspect();
     phase("first inspected");
-    if (frontendClosure || geometryCurrent) {
-      let exactProducts, pcssExactProducts;
-      if (frontendClosure) {
-      const { createNativeSurfaceCounterfactual } = await import("./native-surface-counterfactual.mjs");
-      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
-      await tick();
-      exactProducts = await counterfactual.compare();
+    if (geometryCurrent) {
       camera.position.x += 0.1;
       camera.update();
-      await tick();
-      exactProducts.push(...(await counterfactual.compare()));
-      await counterfactual.destroy();
-      counterfactual = null;
       renderer.setVsmSettings({ filterMode: "soft-pcss" });
       await tick();
-      counterfactual = await createNativeSurfaceCounterfactual(renderer, scene);
-      await tick();
-      pcssExactProducts = await counterfactual.compare();
-      await counterfactual.destroy();
-      counterfactual = null;
-      } else {
-        // The old inline transport/temporal reference imports a retired
-        // nativeTemporalSeedWgsl. Leave that historical test untouched; the
-        // current geometry product instead exercises the real renderer.
-        camera.position.x += 0.1;
-        camera.update();
-        renderer.setVsmSettings({ filterMode: "soft-pcss" });
-        await tick();
-      }
       renderer.worldStates.get(scene).generation.invalidate();
       await tick();
       const shadow = await inspectVsm();
@@ -828,10 +801,7 @@ export async function runNativeSurfaceProductionGpuOracle(
         moved,
         retried,
         resized,
-        ...(geometryCurrent ? {
-          geometryCurrent:true,
-          omittedHistoricalCounterfactual:"retired inline transport/temporal nativeTemporalSeedWgsl; not a geometry or quality PASS"
-        } : {exactProducts,pcssExactProducts}),
+        geometryCurrent: true,
         nearClip,
         abortRetainedSeed: true,
         errors
@@ -1841,7 +1811,6 @@ export async function runNativeSurfaceProductionGpuOracle(
     };
   } finally {
     globalThis.Worker = WorkerClass;
-    await counterfactual?.destroy();
     renderer.destroy();
     await device.queue.onSubmittedWorkDone();
     buffers.forEach((buffer) => buffer.destroy());
@@ -1853,11 +1822,8 @@ export async function runNativeSurfaceProductProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, true);
 }
 
-export const runNativeSurfaceFrontendProductionGpuOracle = (device) =>
-  runNativeSurfaceProductionGpuOracle(device, false, false, false, true);
-
 export const runCoreGvNativeCurrentGpuOracle = (device) =>
-  runNativeSurfaceProductionGpuOracle(device, false, false, false, false, true);
+  runNativeSurfaceProductionGpuOracle(device, false, false, false, true);
 
 export async function runNativeSurfaceAuthoredIblProductionGpuOracle(device) {
   return runNativeSurfaceProductionGpuOracle(device, false, true);

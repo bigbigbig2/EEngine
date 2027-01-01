@@ -28,14 +28,12 @@ import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
 import { GpuAssetStore, type GpuAssetStoreOptions } from "./GpuAssetStore.js";
 import { GpuScene } from "./GpuScene.js";
 import { GpuRenderWorld } from "./GpuRenderWorld.js";
-import { GpuMaterialStore } from "./GpuMaterialStore.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import { AppearanceStaticResidency } from "./AppearanceStaticResidency.js";
 import { TextureResidency } from "./TextureResidency.js";
 import { ImageTextureTranscoder, type ImageKernelSource } from "./ImageTextureTranscoder.js";
 import { geometryProductGpuBudgetEvidence } from "./GeometryProductGpuBudget.js";
 import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
-import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
 import { GpuVramGovernor, type GpuVramGovernorEvidence, type GpuVramGovernorOptions } from "./GpuVramGovernor.js";
 import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
@@ -64,7 +62,6 @@ export interface GraphicsOwnerCreationEvidence {
     readonly assetStoreCreated: boolean;
     readonly instanceTableCreated: boolean;
     readonly sceneRegistryCreated: boolean;
-    readonly materialStoreCreated: boolean;
     readonly textureResidencyCreated: boolean;
     readonly baseTextureBankCreated: boolean;
     readonly highResolutionTextureBankCreated: boolean;
@@ -97,7 +94,6 @@ export class GraphicsContext {
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
-  private materialStoreValue: GpuMaterialStore | undefined;
   private appearanceProgramsValue: AppearanceProgramRegistry | undefined;
   private appearanceStaticValue: AppearanceStaticResidency | undefined;
   private textureResidencyValue: TextureResidency | undefined;
@@ -219,7 +215,6 @@ export class GraphicsContext {
         assetStoreCreated: this.assetStoreValue !== undefined,
         instanceTableCreated: this.gpuSceneValue !== undefined,
         sceneRegistryCreated: this.renderWorldValue !== undefined,
-        materialStoreCreated: this.materialStoreValue !== undefined,
         textureResidencyCreated: this.textureResidencyValue !== undefined,
         baseTextureBankCreated: this.textureResidencyValue !== undefined,
         highResolutionTextureBankCreated: textureResidency?.highResolutionArrayAllocated ?? false
@@ -257,12 +252,6 @@ export class GraphicsContext {
     return this.renderWorldValue;
   }
 
-  /** Lazily creates the stable MaterialRecord owner. */
-  get material_store(): GpuMaterialStore {
-    this.materialStoreValue ??= new GpuMaterialStore(this.device);
-    return this.materialStoreValue;
-  }
-
   /** Publication-time async PSOs; never requested from the frame draw path. */
   get appearance_programs(): AppearanceProgramRegistry {
     this.appearanceProgramsValue ??= new AppearanceProgramRegistry(this.device);
@@ -288,10 +277,6 @@ export class GraphicsContext {
     let live = true;
     return () => { if (live) { live = false; this.viewGeometryBytes -= bytes; } };
   }
-  get material_store_if_created(): GpuMaterialStore | undefined {
-    return this.materialStoreValue;
-  }
-
   /** Lazily creates the independent texture residency owner. */
   get texture_residency(): TextureResidency {
     this.textureResidencyValue ??= new TextureResidency(this, this.virtualTextureSettings);
@@ -440,7 +425,6 @@ export class GraphicsContext {
       (this.renderWorldValue?.evidence().flatWorkBytes ?? 0) +
       (this.renderWorldValue?.appearanceMemoryEvidence().allocatedBytes ?? 0) +
       (this.appearanceStaticValue?.evidence().allocatedBytes ?? 0) +
-      (this.materialStoreValue?.evidence().allocatedBytes ?? 0) +
       (this.textureResidencyValue?.evidence().allocatedBytes ?? 0) +
       (this.textureResidencyValue?.virtualTextures?.evidence().allocatedBytes ?? 0) +
       this.imageEncodingAllocatedBytes() +
@@ -485,7 +469,6 @@ export class GraphicsContext {
   memoryEvidence(): GraphicsMemoryEvidence {
     const assets = this.assetStoreValue?.evidence();
     const scene = this.gpuSceneValue?.evidence();
-    const materials = this.materialStoreValue?.evidence();
     const appearance = this.renderWorldValue?.appearanceMemoryEvidence();
     const staticAppearance = this.appearanceStaticValue?.evidence();
     const textureResidency = this.textureResidencyValue?.evidence();
@@ -493,22 +476,15 @@ export class GraphicsContext {
     const geometryProducts = geometryProductGpuBudgetEvidence(this.device);
     const buffers = this.buffer_allocator_main.evidence();
     const textures = this.allocator_textures.evidence();
-    const residentMaterialBytes =
-      materials === undefined
-        ? 0
-        : materials.residentMaterialSlotCount * GPU_MATERIAL_VISIBILITY_RECORD_STRIDE +
-          (textureResidency?.logicalResidentBytes ?? 0);
-    const retiringMaterialBytes =
-      materials === undefined
-        ? 0
-        : materials.retiringMaterialSlotCount * GPU_MATERIAL_VISIBILITY_RECORD_STRIDE +
-          (textureResidency?.retiringTextureBytes ?? 0);
+    // Native material publications are accounted by appearance; TextureResidency
+    // is a distinct, shared physical image owner.
+    const residentTextureBytes = textureResidency?.logicalResidentBytes ?? 0;
+    const retiringTextureBytes = textureResidency?.retiringTextureBytes ?? 0;
     const longLivedAllocatedBytes =
       (assets?.allocatedBytes ?? 0) +
       (scene?.allocatedBytes ?? 0) +
       (appearance?.allocatedBytes ?? 0) +
       (staticAppearance?.allocatedBytes ?? 0) +
-      (materials?.allocatedBytes ?? 0) +
       (textureResidency?.allocatedBytes ?? 0) +
       (virtualTextures?.allocatedBytes ?? 0) +
       0;
@@ -517,14 +493,14 @@ export class GraphicsContext {
       (scene?.residentBytes ?? 0) +
       (appearance?.residentBytes ?? 0) +
       (staticAppearance?.residentBytes ?? 0) +
-      residentMaterialBytes +
+      residentTextureBytes +
       (virtualTextures?.residentBytes ?? 0);
     const retiringBytes =
       (assets?.retiringBytes ?? 0) +
       (scene?.retiringBytes ?? 0) +
       (appearance?.retiringBytes ?? 0) +
       (staticAppearance?.retiringBytes ?? 0) +
-      retiringMaterialBytes;
+      retiringTextureBytes;
     const reclaimableBytes =
       (assets?.reclaimableBytes ?? 0) +
       (scene?.reclaimableBytes ?? 0) +
@@ -581,10 +557,10 @@ export class GraphicsContext {
           retiringBytes: scene?.retiringBytes ?? 0,
           reclaimableBytes: scene?.reclaimableBytes ?? 0
         }),
-        materials: Object.freeze({
-          allocatedBytes: (materials?.allocatedBytes ?? 0) + (textureResidency?.physicalAllocatedBytes ?? 0),
-          residentLogicalBytes: residentMaterialBytes,
-          retiringBytes: retiringMaterialBytes,
+        textures: Object.freeze({
+          allocatedBytes: textureResidency?.physicalAllocatedBytes ?? 0,
+          residentLogicalBytes: residentTextureBytes,
+          retiringBytes: retiringTextureBytes,
           residentTextures: textureResidency?.residentTextureCount ?? 0,
           allocatedPeakBytes: textureResidency?.allocatedPeakBytes ?? 0,
           allocatedBankCount: textureResidency?.segmentCount ?? 0
@@ -626,8 +602,6 @@ export class GraphicsContext {
     this.appearanceProgramsValue = undefined;
     this.appearanceStaticValue?.destroy();
     this.appearanceStaticValue = undefined;
-    this.materialStoreValue?.destroy();
-    this.materialStoreValue = undefined;
     this.textureResidencyValue?.destroy();
     void this.imageTranscoderValue?.then(
       (transcoder) => transcoder.dispose(),

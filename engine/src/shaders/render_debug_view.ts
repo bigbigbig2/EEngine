@@ -6,17 +6,13 @@ import { NATIVE_SURFACE_DEBUG_MODE as DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL as
  * 输出为 rgba16float；输出尺寸可与内部渲染尺寸不同，坐标按整数比例映射。
  */
 
-import { GPU_SHADING_MATERIAL_WGSL } from "../gpu/GpuShadingMaterialAbi.js";
+import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
 import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_SHADING_SURFACE_LITE_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
 import { GPU_HDR_FORMAT } from "../gpu/GpuHdrAbi.js";
 import { GPU_COMPUTE_MATERIAL_ABI_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
-import {
-  GPU_VISIBILITY_DEBUG_COLORS,
-  GPU_VISIBILITY_DEBUG_STATUS_WGSL
-} from "../gpu/GpuVisibilityDebugResolve.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VIS_MESH_CLEAR_SENTINEL } from "../render/VisibilityBufferContract.js";
 import {
@@ -344,14 +340,14 @@ ${GPU_VISIBILITY_KEY_WGSL}
 ${RESIDENT_CLUSTER_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
-${GPU_SHADING_MATERIAL_WGSL}
+${NATIVE_RASTER_DIRECTORY_WGSL}
 struct R5DebugSettings {
   output_size: vec2u, meshlet_record_count: u32, instance_record_count: u32,
   geometry_record_count: u32, material_capacity: u32, debug_mode: u32, instance_generation: u32,
 }
 @group(0) @binding(0) var visibility_keys: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read> descriptors: array<u32>;
-@group(0) @binding(2) var<storage, read> materials: array<EEngineShadingMaterialRecord>;
+@group(0) @binding(2) var<storage, read> materials: array<NativeRasterDirectoryEntry>;
 @group(0) @binding(3) var<uniform> settings: R5DebugSettings;
 @group(0) @binding(4) var<storage, read> instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var<storage, read> frame: ViewClusterQueueRead;
@@ -375,7 +371,7 @@ ${DEBUG_HASH_WGSL}
   var hash = avalanche_hash(key.x ^ avalanche_hash(cold_cluster_product(c_meta)) ^ avalanche_hash(c_meta.cluster_id) ^ avalanche_hash(decoded.local_primitive));
   if settings.debug_mode == 1u {
     if material >= min(settings.material_capacity, arrayLength(&materials)) { return vec4f(0.5, 0.0, 1.0, 1.0); }
-    if (materials[material].payload.flags & EENGINE_MATERIAL_VISIBILITY_VALID) == 0u { return vec4f(1.0); }
+    if (materials[material].valid & 1u) == 0u { return vec4f(1.0); }
     hash = avalanche_hash(material);
   }
   return vec4f(0.15 + vec3f(f32(hash & 255u), f32((hash >> 8u) & 255u), f32((hash >> 16u) & 255u)) / 255.0 * 0.65, 1.0);

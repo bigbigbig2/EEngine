@@ -62,11 +62,11 @@ test("hotswap planner: shared lighting WGSL automatically discovers BOTH native-
     "engine/src/shaders/native/native_surface_lighting.ts": [
       "engine/src/shaders/native/native_surface.ts",
       "engine/src/shaders/opaque_deferred_lighting.ts",
-      "engine/src/render/program/FrameProgramLowering.ts"
+      "engine/src/render/program/SceneFrameGraph.ts"
     ],
     "engine/src/shaders/opaque_deferred_lighting.ts": [
       "engine/src/render/lighting/OpaqueDeferredLightingPass.ts",
-      "engine/src/render/program/FrameProgramLowering.ts",
+      "engine/src/render/program/SceneFrameGraph.ts",
       "engine/src/render/surface/NativeSurface.ts"
     ]
   });

@@ -40,19 +40,14 @@ export type EcpAovChannel =
   | "post_taa_hdr"
   | "physical_composite"
   | "post_translucency_hdr"
-  | "pre_taa_hdr_legacy"
+
   | "albedo"
   | "normal"
   | "geo_normal"
   | "roughness_metallic"
   | "emissive"
   | "local_direct"
-  | "indirect_diffuse"
-  | "gi_irradiance"
-  | "gi_sky_vis"
-  | "indirect_specular"
-  | "sssr_raw"
-  | "sssr_trace"
+
   | "ao"
   | "sun_shadow"
   | "sun_shadow_probe"
@@ -71,9 +66,9 @@ export type EcpAovChannel =
   | "term_sun_diff"
   | "term_sun_spec"
   | "term_env_diff"
-  | "term_gi_diff"
+
   | "term_env_spec"
-  | "term_gi_spec"
+
   | "term_media"
   | "term_transmission";
 
@@ -96,14 +91,14 @@ const LIGHTING_TERM_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_ambient_fill: 27
 });
 
-/** Card E extended RGB sub-term channels -> first f16 in the 18-half (9 u32 word, 36 B/px) extBuffer record. */
+/** Extended RGB lighting term channels -> first f16 in the packed 12-half record. */
 const LIGHTING_TERM_EXT_SLOT: Readonly<Record<string, number>> = Object.freeze({
   term_sun_diff: 0,
   term_sun_spec: 3,
   term_env_diff: 6,
-  term_gi_diff: 9,
-  term_env_spec: 12,
-  term_gi_spec: 15
+
+  term_env_spec: 9,
+
 });
 
 export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
@@ -112,19 +107,14 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "post_taa_hdr",
   "physical_composite",
   "post_translucency_hdr",
-  "pre_taa_hdr_legacy",
+
   "albedo",
   "normal",
   "geo_normal",
   "roughness_metallic",
   "emissive",
   "local_direct",
-  "indirect_diffuse",
-  "gi_irradiance",
-  "gi_sky_vis",
-  "indirect_specular",
-  "sssr_raw",
-  "sssr_trace",
+
   "ao",
   "sun_shadow",
   "sun_shadow_probe",
@@ -143,9 +133,9 @@ export const ECP_AOV_CHANNELS: readonly EcpAovChannel[] = Object.freeze([
   "term_sun_diff",
   "term_sun_spec",
   "term_env_diff",
-  "term_gi_diff",
+
   "term_env_spec",
-  "term_gi_spec",
+
   "term_media",
   "term_transmission"
 ]);
@@ -173,33 +163,28 @@ const TERM = (channel: EcpAovChannel, what: string): EcpProductDescriptor =>
   D({
     channel,
     owner: "native-surface",
-    producer: "OpaqueDeferredLightingPass env-gi lighting-term buffer (same statements as the HDR pixel)",
+    producer: "OpaqueDeferredLightingPass environment lighting-term buffer (same statements as the HDR pixel)",
     components: `rgb = ${what}, a = 1 for deferred pixels the terms cover (0: background / non-deferred bins)`,
     units: "linear Rec.709, pre-exposure removed (f16 storage)",
-    invalid: "unavailable unless visual.set_lighting_terms is armed and the env-gi pass ran on the last frame",
+    invalid: "unavailable unless visual.set_lighting_terms is armed and the environment pass ran on the last frame",
     resolution: "internal",
     alteredWorkload: true,
     note: "capture-only shader variant; production WGSL unchanged. emit + sun + local + diff_ind + spec_ind == term_total (same frame, before environment-resolve / transparency / TAA). Full resolution only (maxWidth ignored)"
   });
 export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescriptor>> = Object.freeze({
   physical_composite: D({ channel: "physical_composite", owner: "composition", producer: "physical.composite after separate translucency, before edge RCAS, precipitation, lightning and lens effects", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "requires a committed physical.composite tap", resolution: "output", alteredWorkload: true }),
-  linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "NativeTaa/FSR3 output (falls back to NativeSurface HDR)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
-  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient (kept as pre_taa_hdr_legacy for the negative control). Armed tap = one copyTextureToTexture per frame, no shader change" }),
+  linear_hdr: D({ channel: "linear_hdr", owner: "temporal", producer: "Current NativeTaa output or committed present.input capture", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "background = sky radiance", resolution: "output", alteredWorkload: false }),
+  pre_taa_hdr: D({ channel: "pre_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.input: in-pass copy of the NativeTaa / Native TSR colour input (the real reconstruction input, jittered, after environment / OIT)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.input and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "internal", alteredWorkload: true, note: "plan V2 §2.2 step 3 (A2): replaces the post-frame read of a recycled frame-graph transient . Armed tap = one copyTextureToTexture per frame, no shader change" }),
   post_taa_hdr: D({ channel: "post_taa_hdr", owner: "temporal", producer: "CaptureTaps taa.output: in-pass copy of the NativeTaa / Native TSR reconstructed linear HDR output before SeparateTranslucency, Bloom, tone-mapping, and SurfacePresentPass RCAS", components: "rgb, a=lock confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed taa.output and a frame committed since; stale when the tap frame != the committed TAA frame", resolution: "output", alteredWorkload: true, note: "TSR-a1 (a0): isolates pure temporal reconstruction output from downstream SeparateTranslucency, Bloom, and Present RCAS. Armed tap = one copyTextureToTexture per frame, zero shader change" }),
   post_translucency_hdr: D({ channel: "post_translucency_hdr", owner: "present", producer: "CaptureTaps present.input: in-pass copy of the exact linear HDR input to SurfacePresentPass (post-TAA/TSR, post-SeparateTranslucency, post-Precipitation/Lightning/DoF/MotionBlur, pre-tonemap/UI)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable unless visual.set_capture_taps armed present.input and a frame committed since; stale when the tap frame != committed view frame - 1", resolution: "output", alteredWorkload: true, note: "M0 G-6 unified display-domain HDR tap: matches on-screen display across both opaque and transparent surfaces (zero transparent-mask exclusion needed). Armed tap = one copyTextureToTexture per frame, zero shader change" }),
-  pre_taa_hdr_legacy: D({ channel: "pre_taa_hdr_legacy", owner: "temporal", producer: "NativeTaa lastInputTex read after submit (frame-graph transient, recycled)", components: "rgb, a=raw alpha", units: "linear Rec.709, pre-exposure removed", invalid: "content is whatever reused the slot; negative control only, never evidence", resolution: "internal", alteredWorkload: false }),
+
   albedo: D({ channel: "albedo", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709 reflectance", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   normal: D({ channel: "normal", owner: "native-surface", producer: GBUF, components: "xyz shading normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   geo_normal: D({ channel: "geo_normal", owner: "native-surface", producer: GBUF, components: "xyz geometric (triangle) normal", units: "world unit vector", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   roughness_metallic: D({ channel: "roughness_metallic", owner: "native-surface", producer: GBUF, components: "r=roughness, g=metallic", units: "linear scalar", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   emissive: D({ channel: "emissive", owner: "native-surface", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
   local_direct: D({ channel: "local_direct", owner: "local-lights", producer: "OpaqueDeferredLightingPass deferredLocalDirect", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when no local lights ran", resolution: "internal", alteredWorkload: false }),
-  indirect_diffuse: D({ channel: "indirect_diffuse", owner: "gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "0 on background", resolution: "internal", alteredWorkload: false }),
-  gi_irradiance: D({ channel: "gi_irradiance", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI diffuse", components: "rgb", units: "irradiance / pi (camera pre-exposure storage scale removed)", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
-  gi_sky_vis: D({ channel: "gi_sky_vis", owner: "gi", producer: "OpaqueDeferredLightingPass half-res GI specular alpha", components: "r=sky visibility", units: "0..1", invalid: "unavailable when GI inactive", resolution: "half-internal", alteredWorkload: false }),
-  indirect_specular: D({ channel: "indirect_specular", owner: "sssr+gi", producer: GBUF, components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when neither SSSR nor GI specular ran", resolution: "internal", alteredWorkload: false }),
-  sssr_raw: D({ channel: "sssr_raw", owner: "sssr", producer: "HybridReflectionsRuntime denoised radiance", components: "rgb", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when HybridReflections inactive", resolution: "internal", alteredWorkload: false }),
-  sssr_trace: D({ channel: "sssr_trace", owner: "sssr", producer: "HybridReflectionsRuntime raw trace+shade product (64-Bin Classify -> HiZ/CWBVH-8/WorldSDF TraceGeometry -> ShadeHits, before Refl/Denoise)", components: "rgb, a=hit confidence", units: "linear Rec.709, pre-exposure removed", invalid: "unavailable when HybridReflections inactive", resolution: "internal", alteredWorkload: false, note: "stage split (plan V2 §2.2 step 3): sssr_trace = trace+shade, sssr_raw = denoise/temporal resolve, term_spec_ind = composed x BSDF (split into term_env_spec sky vs term_gi_spec bounce via sky_frac). Work resolution: map to the same pixel domain before masking" }),
+
   ao: D({ channel: "ao", owner: "ao", producer: "32-bit VBAO one-shot diagnostic capture", components: "r=visibility", units: "0..1", invalid: "unavailable when AO disabled", resolution: "ao-native", alteredWorkload: true, note: "renders one fresh VBAO frame so all channels stay frame-aligned" }),
   sun_shadow: D({ channel: "sun_shadow", owner: "vsm+hybrid-rt", producer: "SunShadowPass hybrid sun shadow mask (VSM + CWBVH-8/HZB contact + SIGMA-Pyramid)", components: "r=visibility (rgb = debug colour when a VSM debug view is active)", units: "0..1 unitless (raw texel)", invalid: "1 on background and invalid pixels", resolution: "internal", alteredWorkload: false }),
   sun_shadow_probe: D({ channel: "sun_shadow_probe", owner: "vsm", producer: "opaqueDeferredSunShadowProbeWgsl re-evaluated on the last frame's sun-shadow inputs", components: "uint32x4: x=f32 VSM filtered, y=f32 VSM production point-mode visibility (incl. clip transition blend), z=f32 reserved (1.0), w=SUN_SHADOW_PROBE_FLAGS", units: "0..1 unitless", invalid: "w status 7 (not queried) on background, invalid and non-receiver pixels", resolution: "internal", alteredWorkload: false, note: "full resolution only (maxWidth ignored)" }),
@@ -209,8 +194,8 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_emit: TERM("term_emit", "surface emission"),
   term_sun: TERM("term_sun", "physical sun / moon direct (diffuse + specular + coat + subsurface)"),
   term_local: TERM("term_local", "local-light direct incl. folded rect-light ambient fill"),
-  term_diff_ind: TERM("term_diff_ind", "indirect diffuse (GI / sky IBL, incl. translucency back-lighting)"),
-  term_spec_ind: TERM("term_spec_ind", "indirect specular (reflections / GI specular / sky IBL, base + coat)")
+  term_diff_ind: TERM("term_diff_ind", "analytical environment diffuse and authored IBL, incl. surface subsurface lobe"),
+  term_spec_ind: TERM("term_spec_ind", "analytical environment specular IBL, base + coat")
   ,
   term_total: TERM("term_total", "the composition's own total (direct + env) of the same pixel: closure reference"),
   term_local_diff: TERM("term_local_diff", "RGB DIFFUSE lobe of term_local (Direct + ReSTIR Mode A/B local diffuse + ambient-fill diffuse); sub-term: term_local_diff + term_local_spec == term_local"),
@@ -218,10 +203,10 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_ambient_fill: TERM("term_ambient_fill", "RGB authored rect-light ambient-fill contribution inside term_local (subset of term_local_diff + term_local_spec)"),
   term_sun_diff: TERM("term_sun_diff", "RGB DIFFUSE + subsurface lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
   term_sun_spec: TERM("term_sun_spec", "RGB SPECULAR (base GGX + coat) lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
-  term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
-  term_gi_diff: TERM("term_gi_diff", "RGB finite-distance MultiBounce GI portion of term_diff_ind; sub-term: term_env_diff + term_gi_diff == term_diff_ind"),
-  term_env_spec: TERM("term_env_spec", "RGB 0-frame environment direct (SkyCloudIBL / IBL) portion of term_spec_ind; sub-term: term_env_spec + term_gi_spec == term_spec_ind"),
-  term_gi_spec: TERM("term_gi_spec", "RGB finite-distance MultiBounce GI + HybridReflections scene-hit portion of term_spec_ind (sky escapes routed to term_env_spec via sky_frac); sub-term: term_env_spec + term_gi_spec == term_spec_ind"),
+  term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff == term_diff_ind in the current analytical environment path"),
+
+  term_env_spec: TERM("term_env_spec", "RGB 0-frame environment direct (SkyCloudIBL / IBL) portion of term_spec_ind; sub-term: term_env_spec == term_spec_ind in the current analytical environment path"),
+
   term_media: D({
     channel: "term_media",
     owner: "environment-resolve",
@@ -283,7 +268,7 @@ ${LINEAR_REC2020_TO_REC709_WGSL}
 struct Params {
   dst_width: u32,
   dst_height: u32,
-  mode: u32, // 0 = Rec2020 * preExposure -> Rec709, 1 = raw Rec709 linear, 2 = GI half-res / 256, 3 = GI sky vis (spec.a), 4 = clamped mode 0, 5 = raw texel (unitless products, e.g. visibility)
+  mode: u32, // 0 = Rec2020 * preExposure -> Rec709, 1 = raw Rec709 linear, 4 = clamped mode 0, 5 = raw texel (unitless products, e.g. visibility)
   pad0: u32,
 }
 
@@ -303,68 +288,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sc = clamp(vec2i(i32(floor(u * f32(src_dims.x))), i32(floor(v * f32(src_dims.y)))), vec2i(0), max(src_dims - vec2i(1), vec2i(0)));
   let raw = textureLoad(src_tex, sc, 0);
   let pre_exp = max(exposure_buf[0], 1.0e-20);
-  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
+
   var out_val = raw;
   if (params.mode == 0u) {
     out_val = vec4f(eengine_linear_rec2020_to_rec709(raw.rgb) / pre_exp, raw.a);
   } else if (params.mode == 1u) {
     out_val = vec4f(raw.rgb / pre_exp, raw.a);
-  } else if (params.mode == 2u) {
-    out_val = vec4f(raw.rgb / gi_scale, raw.a);
-  } else if (params.mode == 3u) {
-    out_val = vec4f(raw.a, raw.rgb / gi_scale);
   } else if (params.mode == 4u) {
     out_val = vec4f(max(eengine_linear_rec2020_to_rec709(raw.rgb) / pre_exp, vec3f(0.0)), raw.a);
   }
   out_f32[gid.y * params.dst_width + gid.x] = out_val;
-}
-`;
-
-const AOV_HDR_UINT_RGB9E5_WGSL = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
-${LINEAR_REC2020_TO_REC709_WGSL}
-
-struct Params {
-  dst_width: u32,
-  dst_height: u32,
-  mode: u32,
-  pad0: u32,
-}
-
-@group(0) @binding(0) var src_tex: texture_2d<u32>;
-@group(0) @binding(1) var<storage, read> exposure_buf: array<f32>;
-@group(0) @binding(2) var<uniform> params: Params;
-@group(0) @binding(3) var<storage, read_write> out_f32: array<vec4f>;
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.dst_width || gid.y >= params.dst_height) {
-    return;
-  }
-  let src_dims = vec2i(textureDimensions(src_tex));
-  let u = (f32(gid.x) + 0.5) / f32(params.dst_width);
-  let v = (f32(gid.y) + 0.5) / f32(params.dst_height);
-  let sc = clamp(vec2i(i32(floor(u * f32(src_dims.x))), i32(floor(v * f32(src_dims.y)))), vec2i(0), max(src_dims - vec2i(1), vec2i(0)));
-  let tex = textureLoad(src_tex, sc, 0);
-  let pre_exp = max(exposure_buf[0], 1.0e-20);
-  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
-  if (params.mode == 1u) {
-    let valid = select(0.0, 1.0, tex.w != 0u);
-    let diff = select(vec3f(0.0), deferred_unpack_rgb9e5(tex.x) / gi_scale, tex.w != 0u);
-    out_f32[gid.y * params.dst_width + gid.x] = vec4f(diff, valid);
-    return;
-  }
-  if (params.mode == 2u) {
-    let sky = select(0.0, unpack4x8unorm(tex.z).z, tex.w != 0u);
-    let spec = select(vec3f(0.0), deferred_unpack_rgb9e5(tex.y) / gi_scale, tex.w != 0u);
-    out_f32[gid.y * params.dst_width + gid.x] = vec4f(sky, spec);
-    return;
-  }
-  let packed = tex.x;
-  let conf = select(0.0, 1.0, packed != 0u);
-  let raw_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(packed), packed != 0u);
-  let rgb_709 = max(eengine_linear_rec2020_to_rec709(raw_rgb) / pre_exp, vec3f(0.0));
-  out_f32[gid.y * params.dst_width + gid.x] = vec4f(rgb_709, conf);
 }
 `;
 
@@ -376,22 +309,16 @@ ${LINEAR_REC2020_TO_REC709_WGSL}
 struct Params {
   dst_width: u32,
   dst_height: u32,
-  mode: u32, // 0=albedo, 1=shading_normal, 2=geo_normal, 3=roughness_metallic, 4=emissive, 5=indirect_diffuse, 6=indirect_specular
-  flags: u32, // bit0=has_gi, bit1=has_sssr
-  inv_pre_exp: f32,
-  sssr_max_alpha: f32,
-  sssr_strength: f32,
-  pad1: f32,
+  mode: u32, // 0=albedo, 1=shading_normal, 2=geo_normal, 3=roughness_metallic, 4=emissive
+  pad0: u32,
 }
 
 @group(0) @binding(0) var rt0_tex: texture_2d<f32>;
 @group(0) @binding(1) var rt1_tex: texture_2d<f32>;
 @group(0) @binding(2) var rt2_tex: texture_2d<u32>;
 @group(0) @binding(3) var<storage, read> deferred_closure_pool: array<vec4u>;
-@group(0) @binding(4) var gi_packed_tex: texture_2d<u32>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read_write> out_f32: array<vec4f>;
-@group(0) @binding(7) var sssr_rad_tex: texture_2d<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -432,40 +359,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     } else {
       out_val = vec4f(0.0, 0.0, 0.0, 0.0);
     }
-  } else if (params.mode == 5u) {
-    let gdims = vec2i(textureDimensions(gi_packed_tex));
-    let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
-    let gp = textureLoad(gi_packed_tex, gc, 0);
-    let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
-    let gi_valid = select(0.0, 1.0, gp.w != 0u);
-    let gi_irrad = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) * inv_gi_scale, gp.w != 0u);
-    out_val = vec4f(gi_irrad * diffuse * valid, gi_valid * valid);
-  } else if (params.mode == 6u) {
-    let alpha = roughness * roughness;
-    var spec_rad = vec3f(0.0);
-    var sssr_conf = 0.0;
-    if ((params.flags & 1u) != 0u) {
-      let gdims = vec2i(textureDimensions(gi_packed_tex));
-      let gc = clamp(vec2i(i32(floor(u * f32(gdims.x))), i32(floor(v * f32(gdims.y)))), vec2i(0), max(gdims - vec2i(1), vec2i(0)));
-      let gp = textureLoad(gi_packed_tex, gc, 0);
-      let inv_gi_scale = clamp(params.inv_pre_exp, 1.0e-4, 1.0e4);
-      let gi_spec = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.y) * inv_gi_scale, gp.w != 0u);
-      let gi_diff = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) * inv_gi_scale, gp.w != 0u);
-      spec_rad = mix(gi_spec, gi_diff, alpha);
-    }
-    if ((params.flags & 2u) != 0u && alpha < params.sssr_max_alpha && params.sssr_strength > 0.0) {
-      let sdims = vec2i(textureDimensions(sssr_rad_tex));
-      let sc_s = clamp(vec2i(i32(floor(u * f32(sdims.x))), i32(floor(v * f32(sdims.y)))), vec2i(0), max(sdims - vec2i(1), vec2i(0)));
-      let s_packed = textureLoad(sssr_rad_tex, sc_s, 0).x;
-      sssr_conf = select(0.0, 1.0, s_packed != 0u);
-      let s_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(s_packed), s_packed != 0u);
-      let s_709 = max(eengine_linear_rec2020_to_rec709(s_rgb) * params.inv_pre_exp, vec3f(0.0));
-      let route_w = (1.0 - smoothstep(params.sssr_max_alpha * 0.64, params.sssr_max_alpha, alpha)) * params.sssr_strength;
-      let eff_conf = sssr_conf * route_w;
-      spec_rad = mix(spec_rad, s_709, eff_conf);
-    }
-    let f_env = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * 0.12;
-    out_val = vec4f(max(spec_rad * f_env * valid, vec3f(0.0)), sssr_conf * valid);
   }
   out_f32[gid.y * params.dst_width + gid.x] = out_val;
 }
@@ -618,7 +511,7 @@ struct ProbeParams {
   py: u32,
   width: u32,
   height: u32,
-  flags: u32, // bit0=hasGbuf, bit1=hasRt3, bit2=hasLocalDirect, bit3=hasHalfGi, bit4=hasSssr, bit5=hasTaa, bit6=hasSunShadow, bit7=hasInstanceId
+  flags: u32, // bit0=hasGbuf, bit1=hasRt3, bit2=hasLocalDirect, bit5=hasTaa, bit6=hasSunShadow, bit7=hasInstanceId
   pad0: u32,
   pad1: u32,
   pad2: u32,
@@ -633,8 +526,6 @@ struct ProbeParams {
 @group(0) @binding(6) var rt2_tex: texture_2d<u32>;
 @group(0) @binding(7) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(8) var local_direct_tex: texture_2d<f32>;
-@group(0) @binding(9) var gi_packed_tex: texture_2d<u32>;
-@group(0) @binding(10) var sssr_tex: texture_2d<u32>;
 @group(0) @binding(11) var sun_shadow_tex: texture_2d<f32>;
 @group(0) @binding(12) var inst_tex: texture_2d<u32>;
 @group(0) @binding(13) var<storage, read> exposure_buf: array<f32>;
@@ -727,38 +618,12 @@ fn main() {
   out_words[34] = bitcast<u32>(ld_phys.b);
   out_words[35] = bitcast<u32>(ld.a);
 
-  // 36..43: GI irradiance / gi_scale + gi_valid & GI spec / gi_scale + gi_sky (fused rgba32uint)
-  let gi_scale = clamp(pre_exp, 1.0e-4, 1.0e4);
-  let gp = textureLoad(gi_packed_tex, scaled_coord(u, v, vec2i(textureDimensions(gi_packed_tex))), 0);
-  let gi_valid = select(0.0, 1.0, gp.w != 0u);
-  let gi_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.x) / gi_scale, gp.w != 0u);
-  out_words[36] = bitcast<u32>(gi_rgb.r);
-  out_words[37] = bitcast<u32>(gi_rgb.g);
-  out_words[38] = bitcast<u32>(gi_rgb.b);
-  out_words[39] = bitcast<u32>(gi_valid);
-
-  let gs_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(gp.y) / gi_scale, gp.w != 0u);
-  let gi_sky = select(0.0, unpack4x8unorm(gp.z).z, gp.w != 0u);
-  out_words[40] = bitcast<u32>(gs_rgb.r);
-  out_words[41] = bitcast<u32>(gs_rgb.g);
-  out_words[42] = bitcast<u32>(gs_rgb.b);
-  out_words[43] = bitcast<u32>(gi_sky);
-
-  // 44..47: SSSR Rec709 / preExposure + confidence (M4 packed RGB9E5 r32uint, 0u = invalid)
-  let sr_packed = textureLoad(sssr_tex, scaled_coord(u, v, vec2i(textureDimensions(sssr_tex))), 0).x;
-  let sr_conf = select(0.0, 1.0, sr_packed != 0u);
-  let sr_rgb = select(vec3f(0.0), deferred_unpack_rgb9e5(sr_packed), sr_packed != 0u);
-  let sr_709 = eengine_linear_rec2020_to_rec709(sr_rgb) / pre_exp;
-  out_words[44] = bitcast<u32>(sr_709.r);
-  out_words[45] = bitcast<u32>(sr_709.g);
-  out_words[46] = bitcast<u32>(sr_709.b);
-  out_words[47] = bitcast<u32>(sr_conf);
-
-  // 48: sun shadow mask, 49: instance_id
+  // Current sun shadow and instance identity.
+  // 36: sun shadow mask, 37: instance identity
   let ss = textureLoad(sun_shadow_tex, scaled_coord(u, v, vec2i(textureDimensions(sun_shadow_tex))), 0);
-  out_words[48] = bitcast<u32>(ss.r);
+  out_words[36] = bitcast<u32>(ss.r);
   let iid = textureLoad(inst_tex, scaled_coord(u, v, vec2i(textureDimensions(inst_tex))), 0);
-  out_words[49] = iid.x;
+  out_words[37] = iid.x;
 }
 `;
 
@@ -911,8 +776,6 @@ interface LazyPipelines {
   readonly device: GPUDevice;
   readonly hdrLayout: GPUBindGroupLayout;
   readonly hdrPipeline: GPUComputePipeline;
-  readonly hdrUintRgb9e5Layout: GPUBindGroupLayout;
-  readonly hdrUintRgb9e5Pipeline: GPUComputePipeline;
   readonly gbufLayout: GPUBindGroupLayout;
   readonly gbufPipeline: GPUComputePipeline;
   readonly depthVelLayout: GPUBindGroupLayout;
@@ -932,7 +795,7 @@ export class EcpAuditReadback {
   private cache: LazyPipelines | null = null;
   private readonly sunProbePipelines = new Map<string, { device: GPUDevice; pipeline: GPUComputePipeline; layouts: GPUBindGroupLayout[] } | { device: GPUDevice; error: string }>();
   /**
-   * One lighting-term channel (M0 / C0 / Card B): streams the env-gi pass's capture-only 60 B/px term buffer
+   * One lighting-term channel (M0 / C0 / Card B): streams the environment pass's capture-only 60 B/px term buffer
    * in <=16 MiB row strips directly from WebGPU's mapped range (zero 124 MiB `ArrayBuffer.slice(0)` allocation in
    * COOP/COEP PartitionAlloc) and decodes one term's f16 triplet per pixel. a = 1 where attributed.
    */
@@ -948,7 +811,7 @@ export class EcpAuditReadback {
       return {
         channel: ch,
         available: false,
-        reason: "lighting terms not armed (visual.set_lighting_terms) or the deferred env-gi pass did not run on the last frame"
+        reason: "lighting terms not armed (visual.set_lighting_terms) or the deferred environment pass did not run on the last frame"
       };
     }
     const { width: w, height: h } = terms;
@@ -967,7 +830,7 @@ export class EcpAuditReadback {
     const n = w * h;
     const out = new Float32Array(n * 4);
     const rowBytes = w * 60;
-    const extRowBytes = w * 36;
+    const extRowBytes = w * 24;
     const stripRows = Math.max(1, Math.min(h, Math.floor((16 * 1024 * 1024) / Math.max(rowBytes, 60))));
     const maxStripBytes = stripRows * rowBytes;
     const read = device.createBuffer({
@@ -1011,7 +874,7 @@ export class EcpAuditReadback {
             };
             const o = (dstBasePixel + lp) * 4;
             if (useExt && extWords !== null) {
-              const eBase = lp * 9;
+              const eBase = lp * 6;
               const extHalfAt = (j: number): number => {
                 const word = extWords[eBase + (j >> 1)]!;
                 return float16BitsToFloat32((j & 1) === 0 ? word & 0xffff : word >>> 16);
@@ -1276,24 +1139,6 @@ export class EcpAuditReadback {
       }
     });
 
-    const hdrUintRgb9e5Layout = device.createBindGroupLayout({
-      label: "ECP2/aov-hdr-uint-rgb9e5-layout",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-      ]
-    });
-    const hdrUintRgb9e5Pipeline = device.createComputePipeline({
-      label: "ECP2/aov-hdr-uint-rgb9e5-pipeline",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [hdrUintRgb9e5Layout] }),
-      compute: {
-        module: device.createShaderModule({ label: "ECP2/aov-hdr-uint-rgb9e5-wgsl", code: AOV_HDR_UINT_RGB9E5_WGSL }),
-        entryPoint: "main"
-      }
-    });
-
     const gbufLayout = device.createBindGroupLayout({
       label: "ECP2/aov-gbuf-layout",
       entries: [
@@ -1301,10 +1146,10 @@ export class EcpAuditReadback {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } }
+
       ]
     });
     const gbufPipeline = device.createComputePipeline({
@@ -1367,8 +1212,8 @@ export class EcpAuditReadback {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
-        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+
+
         { binding: 11, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
@@ -1419,8 +1264,8 @@ export class EcpAuditReadback {
       device,
       hdrLayout,
       hdrPipeline,
-      hdrUintRgb9e5Layout,
-      hdrUintRgb9e5Pipeline,
+
+
       gbufLayout,
       gbufPipeline,
       depthVelLayout,
@@ -1514,7 +1359,7 @@ export class EcpAuditReadback {
       strength: audit.aoSettings.strength,
       finalValuePower: audit.aoSettings.finalValuePower,
       noiseIndex: audit.frameIndex & 63,
-      giActive: audit.giActive,
+      giActive: false,
       mode: aoMode,
       revertVbaoFixes: revertVbao
     });
@@ -1603,14 +1448,17 @@ export class EcpAuditReadback {
             "albedo",
             "normal",
             "roughness_metallic",
-            "indirect_diffuse",
-            "indirect_specular",
+
             "ao",
             "depth_linear"
           ];
     const requested = requestedRaw.filter((c): c is EcpAovChannel =>
       (ECP_AOV_CHANNELS as readonly string[]).includes(c)
     );
+    if (requested.length !== requestedRaw.length) {
+      const unsupported = requestedRaw.filter(c => !(ECP_AOV_CHANNELS as readonly string[]).includes(c));
+      throw new Error(`Unavailable or unsupported AOV channels: ${unsupported.join(", ")}`);
+    }
     if (requested.length === 0) {
       throw new Error(`No valid AOV channels requested. Supported: ${ECP_AOV_CHANNELS.join(", ")}`);
     }
@@ -1691,6 +1539,7 @@ export class EcpAuditReadback {
     return {
       protocol: "ecp-aov-v2",
       viewFrame: audit.frameIndex,
+      transport: audit.transport,
       taaFrame: audit.seed.jitterDelta?.frameIndex ?? null,
       lightingSerial: audit.surface.deferredLightingAudit.lightingTerms?.frame ?? null,
       mediumSerial: audit.multiDomainTerms?.frame ?? null,
@@ -1734,7 +1583,7 @@ export class EcpAuditReadback {
   ): Promise<EcpAovChannelResult> {
     const surface = audit.surface;
     const gbuf = surface.deferredGbuf;
-    const halfGi = surface.deferredLightingAudit;
+    const lightingAudit = surface.deferredLightingAudit;
 
     const runHdrLike = async (
       srcTex: GPUTexture | null,
@@ -1800,86 +1649,18 @@ export class EcpAuditReadback {
       }
     };
 
-    const runUintRgb9e5HdrLike = async (
-      srcTex: GPUTexture | null,
-      colorSpace: string,
-      components: number,
-      useF32: boolean,
-      missingReason: string,
-      mode = 0
-    ): Promise<EcpAovChannelResult> => {
-      if (!srcTex) {
-        return { channel: ch, available: false, reason: missingReason };
-      }
-      const [w, h] = this.resolveTargetSize(srcTex.width, srcTex.height, maxWidth);
-      const byteLength = w * h * 16;
-      const paramBuf = device.createBuffer({
-        label: `ECP2/params-${ch}`,
-        size: 16,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      });
-      const outBuf = device.createBuffer({
-        label: `ECP2/out-${ch}`,
-        size: byteLength,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-      });
-      try {
-        device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w, h, mode, 0]));
-        const bg = device.createBindGroup({
-          label: `ECP2/bg-${ch}`,
-          layout: pipes.hdrUintRgb9e5Layout,
-          entries: [
-            { binding: 0, resource: srcTex.createView() },
-            { binding: 1, resource: { buffer: expBuf } },
-            { binding: 2, resource: { buffer: paramBuf } },
-            { binding: 3, resource: { buffer: outBuf } }
-          ]
-        });
-        const raw = await this.runComputeReadback(device, pipes.hdrUintRgb9e5Pipeline, bg, outBuf, byteLength, w, h);
-        const f32 = new Float32Array(raw);
-        const stats = computeFloat4Stats(f32, components);
-        const dtype = useF32 || forceFloat32 ? "float32" : "float16";
-        return {
-          channel: ch,
-          available: true,
-          width: w,
-          height: h,
-          components: 4,
-          dtype,
-          colorSpace,
-          preExposure: roundNum(preExposure, 6),
-          stats,
-          ...(includeBinary
-            ? {
-                dataBase64:
-                  dtype === "float32"
-                    ? bytesToBase64(new Uint8Array(raw))
-                    : encodeFloat32AsFloat16Base64(f32)
-              }
-            : {})
-        };
-      } finally {
-        paramBuf.destroy();
-        outBuf.destroy();
-      }
-    };
-
     const runGbufLike = async (
       mode: number,
-      colorSpace: string,
-      requireGi: boolean
+      colorSpace: string
     ): Promise<EcpAovChannelResult> => {
       if (!gbuf) {
         return { channel: ch, available: false, reason: "Deferred GBuffer is inactive on this frame" };
-      }
-      if (requireGi && !halfGi.halfGiPacked) {
-        return { channel: ch, available: false, reason: "Half-res GI product is inactive" };
       }
       const [w, h] = this.resolveTargetSize(gbuf.rt0.width, gbuf.rt0.height, maxWidth);
       const byteLength = w * h * 16;
       const paramBuf = device.createBuffer({
         label: `ECP2/gbuf-params-${ch}`,
-        size: 32,
+        size: 16,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
       const outBuf = device.createBuffer({
@@ -1888,20 +1669,7 @@ export class EcpAuditReadback {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       });
       try {
-        const pBuf = new ArrayBuffer(32);
-        const pU32 = new Uint32Array(pBuf);
-        const pF32 = new Float32Array(pBuf);
-        const hasGi = Boolean(halfGi.halfGiPacked);
-        const hasSssr = Boolean(audit.sssr?.radiance);
-        pU32[0] = w;
-        pU32[1] = h;
-        pU32[2] = mode;
-        pU32[3] = (hasGi ? 1 : 0) | (hasSssr ? 2 : 0);
-        pF32[4] = 1.0 / Math.max(preExposure, 1e-20);
-        pF32[5] = audit.sssr?.maxAlpha ?? 0.1225;
-        pF32[6] = audit.sssr?.strength ?? 0.0;
-        pF32[7] = 0.0;
-        device.queue.writeBuffer(paramBuf, 0, pBuf);
+        device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w,h,mode,0]));
         const bg = device.createBindGroup({
           label: `ECP2/gbuf-bg-${ch}`,
           layout: pipes.gbufLayout,
@@ -1910,10 +1678,10 @@ export class EcpAuditReadback {
             { binding: 1, resource: gbuf.rt1.createView() },
             { binding: 2, resource: gbuf.rt2.createView() },
             { binding: 3, resource: { buffer: gbuf.closurePool ?? pipes.dummyStorageBuf } },
-            { binding: 4, resource: (halfGi.halfGiPacked ?? pipes.dummyUintTex).createView() },
+
             { binding: 5, resource: { buffer: paramBuf } },
             { binding: 6, resource: { buffer: outBuf } },
-            { binding: 7, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() }
+
           ]
         });
         const raw = await this.runComputeReadback(device, pipes.gbufPipeline, bg, outBuf, byteLength, w, h);
@@ -1958,22 +1726,19 @@ export class EcpAuditReadback {
       case "term_sun_diff":
       case "term_sun_spec":
       case "term_env_diff":
-      case "term_gi_diff":
+
       case "term_env_spec":
-      case "term_gi_spec":
-        return this.extractLightingTerm(device, halfGi.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
+
+        return this.extractLightingTerm(device, lightingAudit.lightingTerms, ch, preExposure, includeBinary, forceFloat32);
       case "term_media":
       case "term_transmission":
         return this.extractMultiDomainTerm(device, audit.multiDomainTerms, ch, preExposure, includeBinary, forceFloat32);
-      case "linear_hdr":
-        return runHdrLike(
-          audit.taaHdr ?? surface.hdr,
-          0,
-          "linear-rec709-cdm2",
-          3,
-          false,
-          "No linear HDR texture available"
-        );
+      case "linear_hdr": {
+        const committed = captureTapRecord("present.input").record;
+        const present = committed && committed.ownerFrame === audit.frameIndex - 1 ? committed.texture : null;
+        return runHdrLike(audit.taaHdr ?? present, 0, "linear-rec709-cdm2", 3, false,
+          "No current persistent linear output or committed present.input capture available");
+      }
       case "pre_taa_hdr": {
         // Real write domain only (A2): no fallback to the transient or to surface.hdr.
         const { record, reason } = captureTapRecord("taa.input");
@@ -2053,27 +1818,16 @@ export class EcpAuditReadback {
           }
         };
       }
-      case "pre_taa_hdr_legacy":
-        return runHdrLike(
-          (audit as { preTaaHdr?: GPUTexture | null }).preTaaHdr ?? null,
-          0,
-          "linear-rec709-cdm2",
-          3,
-          false,
-          "NativeTaa has not recorded an input texture"
-        );
       case "albedo":
-        return runGbufLike(0, "linear-rec709", false);
+        return runGbufLike(0, "linear-rec709");
       case "normal":
-        return runGbufLike(1, "world-unit-xyz", false);
+        return runGbufLike(1, "world-unit-xyz");
       case "geo_normal":
-        return runGbufLike(2, "world-unit-xyz", false);
+        return runGbufLike(2, "world-unit-xyz");
       case "roughness_metallic":
-        return runGbufLike(3, "linear-scalar", false);
+        return runGbufLike(3, "linear-scalar");
       case "emissive":
-        return runGbufLike(4, "linear-rec709-cdm2", false);
-      case "indirect_diffuse":
-        return runGbufLike(5, "linear-rec709-cdm2", true);
+        return runGbufLike(4, "linear-rec709-cdm2");
       case "local_direct":
         return runHdrLike(
           surface.deferredLocalDirect,
@@ -2083,50 +1837,13 @@ export class EcpAuditReadback {
           false,
           "No deferred local_direct texture on this frame"
         );
-      case "gi_irradiance":
-        return runUintRgb9e5HdrLike(
-          halfGi.halfGiPacked,
-          "linear-rec709-irradiance-over-pi",
-          3,
-          false,
-          "Half-res GI diffuse product is inactive",
-          1
-        );
-      case "gi_sky_vis":
-        return runUintRgb9e5HdrLike(
-          halfGi.halfGiPacked,
-          "linear-scalar-sky-vis",
-          1,
-          false,
-          "Half-res GI specular/sky product is inactive",
-          2
-        );
-      case "indirect_specular":
-        if (!audit.sssr?.radiance && !halfGi.halfGiPacked) {
-          return { channel: ch, available: false, reason: "Neither SSSR nor GI specular product is active" };
-        }
-        return runGbufLike(6, "linear-rec709-cdm2", false);
-      case "sssr_trace":
-        return {
-          channel: ch,
-          available: false,
-          reason: "M4 aliases pre-denoise trace scratch in-place for zero-VRAM À-Trous ping-pong; read sssr_raw for denoised reflections"
-        };
-      case "sssr_raw":
-        return runUintRgb9e5HdrLike(
-          audit.sssr?.radiance ?? null,
-          "linear-rec709-cdm2",
-          3,
-          false,
-          "SSSR reflection product is inactive"
-        );
       case "sun_shadow_probe":
-        return this.captureSunShadowProbe(device, halfGi.sunShadowInputs, surface.depth.width, surface.depth.height, includeBinary);
+        return this.captureSunShadowProbe(device, lightingAudit.sunShadowInputs, surface.depth.width, surface.depth.height, includeBinary);
       case "sun_shadow":
         // Unitless 0..1 visibility (rgba8unorm): read the raw texel. Dividing by pre-exposure (mode 1) scaled
         // fully lit pixels to 1/preExposure and made every consumer of this channel misread lit as shadowed.
         return runHdrLike(
-          halfGi.sunShadowMask,
+          lightingAudit.sunShadowMask,
           5,
           "linear-scalar-01",
           1,
@@ -2351,7 +2068,7 @@ export class EcpAuditReadback {
     const pipes = this.ensurePipelines(device);
     const surface = audit.surface;
     const gbuf = surface.deferredGbuf;
-    const halfGi = surface.deferredLightingAudit;
+    const lightingAudit = surface.deferredLightingAudit;
     const width = surface.depth.width;
     const height = surface.depth.height;
 
@@ -2367,17 +2084,19 @@ export class EcpAuditReadback {
       py = Math.max(0, Math.min(height - 1, Math.floor(Math.max(0, Math.min(1, vIn)) * height)));
     }
 
+    const inputTap = captureTapRecord("taa.input").record;
+    const committedFrame = audit.seed.jitterDelta?.frameIndex;
+    const inputHdr = inputTap && inputTap.ownerFrame === committedFrame ? inputTap.texture : null;
     const flags =
       (gbuf ? 1 : 0) |
       (gbuf?.closurePool ? 2 : 0) |
       (surface.deferredLocalDirect ? 4 : 0) |
-      (halfGi.halfGiPacked ? 8 : 0) |
-      (audit.sssr ? 16 : 0) |
       (audit.taaHdr ? 32 : 0) |
-      (halfGi.sunShadowMask ? 64 : 0) |
-      (audit.seed.identity ? 128 : 0);
+      (lightingAudit.sunShadowMask ? 64 : 0) |
+      (audit.seed.identity ? 128 : 0) |
+      (inputHdr ? 256 : 0);
 
-    const outBytes = 64 * 4;
+    const outBytes = 40 * 4;
     const paramBuf = device.createBuffer({
       label: "ECP2/full-probe-params",
       size: 32,
@@ -2402,16 +2121,16 @@ export class EcpAuditReadback {
         entries: [
           { binding: 0, resource: surface.depth.createView({ aspect: "depth-only" }) },
           { binding: 1, resource: surface.visibility.createView() },
-          { binding: 2, resource: surface.hdr.createView() },
-          { binding: 3, resource: (audit.taaHdr ?? surface.hdr).createView() },
+          { binding: 2, resource: (inputHdr ?? pipes.dummyFloatTex).createView() },
+          { binding: 3, resource: (audit.taaHdr ?? pipes.dummyFloatTex).createView() },
           { binding: 4, resource: (gbuf?.rt0 ?? pipes.dummyFloatTex).createView() },
           { binding: 5, resource: (gbuf?.rt1 ?? pipes.dummyFloatTex).createView() },
           { binding: 6, resource: (gbuf?.rt2 ?? pipes.dummyUintTex).createView() },
           { binding: 7, resource: { buffer: gbuf?.closurePool ?? pipes.dummyStorageBuf } },
           { binding: 8, resource: (surface.deferredLocalDirect ?? pipes.dummyFloatTex).createView() },
-          { binding: 9, resource: (halfGi.halfGiPacked ?? pipes.dummyUintTex).createView() },
-          { binding: 10, resource: (audit.sssr?.radiance ?? pipes.dummyUintTex).createView() },
-          { binding: 11, resource: (halfGi.sunShadowMask ?? pipes.dummyFloatTex).createView() },
+
+
+          { binding: 11, resource: (lightingAudit.sunShadowMask ?? pipes.dummyFloatTex).createView() },
           { binding: 12, resource: (audit.seed.identity ?? pipes.dummyUintTex).createView() },
           { binding: 13, resource: { buffer: audit.exposureBuffer ?? pipes.dummyExposureBuf } },
           { binding: 14, resource: { buffer: paramBuf } },
@@ -2455,12 +2174,6 @@ export class EcpAuditReadback {
       ];
 
       const albedo = vec3(14);
-      const giIrrad = vec3(36);
-      const giDiffuse = [
-        roundNum(albedo[0]! * giIrrad[0]!, 6),
-        roundNum(albedo[1]! * giIrrad[1]!, 6),
-        roundNum(albedo[2]! * giIrrad[2]!, 6)
-      ];
       const f0 = vec3(18);
       const f0Max = Math.max(f0[0]!, f0[1]!, f0[2]!);
       const metallicEst = roundNum(Math.max(0, Math.min(1, (f0Max - 0.04) / 0.96)), 4);
@@ -2473,7 +2186,7 @@ export class EcpAuditReadback {
         linearDistance: unproj.linearDistance !== null ? roundNum(unproj.linearDistance, 4) : null,
         worldPos: unproj.worldPos ? unproj.worldPos.map((n) => roundNum(n, 4)) : null,
         preExposure: roundNum(f32[5]!, 6),
-        hdrPreTaaRec709CdM2: vec4(6),
+        hdrPreTaaRec709CdM2: (flags & 256) !== 0 ? vec4(6) : null,
         hdrPostTaaRec709CdM2: (flags & 32) !== 0 ? vec4(10) : null,
         gbuffer:
           (flags & 1) !== 0
@@ -2491,25 +2204,8 @@ export class EcpAuditReadback {
               }
             : null,
         localDirectRec709CdM2: (flags & 4) !== 0 ? vec3(32) : null,
-        gi:
-          (flags & 8) !== 0
-            ? {
-                irradianceOverPi: giIrrad,
-                indirectDiffuseCdM2: giDiffuse,
-                valid: roundNum(f32[39]!, 4),
-                localSpecRadiance: vec3(40),
-                skyVisibility: roundNum(f32[43]!, 4)
-              }
-            : null,
-        sssr:
-          (flags & 16) !== 0
-            ? {
-                indirectSpecularRec709CdM2: vec3(44),
-                confidence: roundNum(f32[47]!, 4)
-              }
-            : null,
-        sunShadow: (flags & 64) !== 0 ? roundNum(f32[48]!, 5) : null,
-        instanceId: (flags & 128) !== 0 ? u32[49]! : null,
+        sunShadow: (flags & 64) !== 0 ? roundNum(f32[36]!, 5) : null,
+        instanceId: (flags & 128) !== 0 ? u32[37]! : null,
         visibility: vis,
         mesh: identity?.mesh ?? null,
         material: identity?.material ?? null
@@ -2594,8 +2290,7 @@ export class EcpAuditReadback {
         deadOrSingleUseResourceCount: deadResources.length,
         historyStormCount: historyStorms.length
       },
-      programFacts: fg.program.facts,
-      programStages: fg.program.stages,
+      shape: fg.shape,
       passes: livePasses,
       culledPasses: culledPasses.map((p) => p.name),
       deadOrSingleUseResources: deadResources.slice(0, 40),

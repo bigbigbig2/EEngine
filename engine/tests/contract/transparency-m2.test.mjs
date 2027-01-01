@@ -10,7 +10,6 @@ import { nativeSurfaceMaterialGraph } from "../../.test-dist/shaders/native/nati
 import { nativeTransparencyDescriptor } from "../../.test-dist/shaders/native/native_transparency.js";
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { transparentActivationSource } from "../../.test-dist/gpu/GpuModelResidency.js";
-import { buildFrameProgram } from "../../.test-dist/render/program/FrameProgram.js";
 import { environmentResolveWgsl } from "../../.test-dist/render/passes/EnvironmentResolvePass.js";
 
 globalThis.GPUBufferUsage = { STORAGE: 128 };
@@ -319,45 +318,6 @@ test("BLEND selects alpha plus radiance, with exact source pages admitted throug
   exact.release();
   assert.equal(releases, 1);
   f.registry.destroy();
-});
-
-test("FrameProgram has real OIT and final FSR products even without an environment", () => {
-  const input = {
-    kind: "scene",
-    intent: "present",
-    viewFamily: "main",
-    outputWidth: 64,
-    outputHeight: 64,
-    internalWidth: 64,
-    internalHeight: 64,
-    outputFormat: "rgba8unorm",
-    capabilityProfile: "1",
-    virtualGeometry: false,
-    virtualBankCount: 0,
-    previousHzb: false,
-    currentHzbLateRecheck: false,
-    activeSets: [0],
-    hasLit: false,
-    hasTransparency: true,
-    physicalEnvironment: false,
-    environmentSource: "none",
-    aoProfile: "off",
-    shadowProfile: "off",
-  };
-  const program = buildFrameProgram(input);
-  assert.ok(program.stages.indexOf("transparency") < program.stages.indexOf("environment-resolve"));
-  for (const product of [
-    "transparency-accum",
-    "transparency-reveal",
-    "transparency-near",
-    "transparency-layers",
-    "final-temporal-mask",
-    "final-transparency-mask",
-  ])
-    assert.ok(program.products.includes(product));
-  const opaque = buildFrameProgram({ ...input, hasTransparency: false });
-  assert.ok(!opaque.products.includes("transparency-accum"));
-  assert.notEqual(program.key, opaque.key);
 });
 
 test("OIT insert uses depth-only targets, temporal omits oit_layers, and Resolve early-outs opaque pixels", () => {

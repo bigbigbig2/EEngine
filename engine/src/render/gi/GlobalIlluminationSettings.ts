@@ -1,32 +1,14 @@
-import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
-import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
-
-/** Public GI settings (scheme S). `performance` is the default and the only
- * profile measured for production; `quality` exists for comparison only. */
+/** User request schema; a request is not evidence of a live implementation. */
 export type GlobalIlluminationProfile = "performance" | "quality";
-
-/** Distance band (metres) where GI-coupled Short-Range AO smoothly widens back to the
- * user's full XeGTAO radius for far direct-light micro-shadowing once sub-voxel 0.35 m
- * crevices subside below 1 px. (M2 C3 removed the separate 34..40 m GI diffuse far fade.) */
-export const GI_SHORT_RANGE_AO_FAR_START_METERS = 24;
-export const GI_SHORT_RANGE_AO_FAR_END_METERS = 31;
 
 export interface GlobalIlluminationSettings {
   readonly enabled: boolean;
   readonly profile: GlobalIlluminationProfile;
-  /** 0..1 opt-in weight of short-range screen AO (XeGTAO) combined via `min(mat_occ, ...)`
-   * with authored material AO on GI diffuse. M2 C1 default = 0: GI screen + World SDF rays
-   * already resolve macroscopic and contact occlusion, so GI replaces SSAO directly without
-   * double-darkening corners or normal-mapped walls. Shading-only: never rebuilds GI. */
+  /** Requested tuning; unsupported until the new indirect solver exists. */
   readonly contactOcclusion: number;
-  /** Near-field XeGTAO radius ceiling (metres) while GI is active (0.35 m sub-probe / sub-voxel
-   * micro-crevice ceiling, architecture review §3.3 Q7/Q11; previously 1.2 m exceeded the 1.0 m
-   * default AO radius and never narrowed). Beyond 24..31 m XeGTAO widens back to the user's
-   * full radius. 0 disables narrowing. */
+  /** Requested near-field tuning; not a production algorithm constraint. */
   readonly shortRangeAoRadiusMeters: number;
-  /** Active SSSR perceptual roughness ceiling while GI is active (0.35 default).
-   * Surfaces rougher than this skip noisy redundant SSSR screen tracing and
-   * transition smoothly into GI octahedral/SH-L1 specular. 0 disables capping. */
+  /** Requested directional roughness tuning; not used to truncate contributions. */
   readonly sssrMaxRoughness: number;
 }
 
@@ -78,45 +60,4 @@ export function globalIlluminationSettings(
     throw new RangeError("globalIllumination.sssrMaxRoughness must be within [0, 1]");
   }
   return Object.freeze(value);
-}
-
-/** Computes effective near/far XeGTAO radii (metres) under active GI Short-Range AO coupling. */
-export function giEffectiveAoRadiusMeters(
-  userRadiusMeters: number,
-  giActive: boolean,
-  gi: GlobalIlluminationSettings
-): { readonly radiusMeters: number; readonly farRadiusMeters: number } {
-  if (
-    !giActive ||
-    gi.shortRangeAoRadiusMeters <= 0 ||
-    userRadiusMeters <= gi.shortRangeAoRadiusMeters
-  ) {
-    return { radiusMeters: userRadiusMeters, farRadiusMeters: 0 };
-  }
-  return {
-    radiusMeters: gi.shortRangeAoRadiusMeters,
-    farRadiusMeters: userRadiusMeters
-  };
-}
-
-/** Caps SSSR perceptual roughness ceiling when GI is active so rough surfaces route directly
- * to GI directional specular without wasting SSSR tiles/rays. Returns `sssr` unchanged when idle. */
-export function giEffectiveSssrSettings(
-  sssr: Readonly<ScreenSpaceReflectionsSettings>,
-  giActive: boolean,
-  gi: GlobalIlluminationSettings
-): Readonly<ScreenSpaceReflectionsSettings> {
-  if (!giActive || !sssr.enabled || gi.sssrMaxRoughness <= 0) {
-    return sssr;
-  }
-  const effectiveCap = captureAmortizationOff("revert.m4-gi-roughness-cap")
-    ? Math.min(gi.sssrMaxRoughness, 0.35)
-    : gi.sssrMaxRoughness;
-  if (sssr.maxRoughness <= effectiveCap) {
-    return sssr;
-  }
-  return Object.freeze({
-    ...sssr,
-    maxRoughness: effectiveCap
-  });
 }

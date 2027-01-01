@@ -1,8 +1,8 @@
 # EEngine 全引擎架构重构总设计书
 
-**版本：全局架构重置 v1.1（源码复审修订稿，2027-01-01）**
-**性质：唯一现役全引擎重构设计；不是已实现架构、性能报告或开工授权。**
-**真实源码基线：** `dd65c417c881bc9f129342499ccfcefed43e6ba9`，用户指定工作区 `D:\code\EEngine - 副本`，当前 master，审查时工作树干净。此前两轮治理未修改生产 `engine/src`。
+**版本：全局架构设计 v1.2（第一段结构切换源码修订版）**
+**性质：唯一现役全引擎重构设计及第一段实际源码状态；不是性能/产品准出报告或下一阶段授权。**
+**源码起点：** `70e3bb917`（第一段开工前 master）；第2节仍记录原 `dd65c417c` 源码与历史实际证据，第9节为切换前迁移设计。现役结构以第0.1节和生产源为准。
 **来源：** 用户母稿 [全局架构重置 v1.0 原文](archive/architecture-mother-2027-01-01.md) 完整保留，99,270 字节。它是历史原始输入、不是另一份生效施工合同；其中旧快照和旧工程入口以本文复审为准。旧 v1.3、DART、五张大卡及已退役试验只作历史研究，不恢复其资格机。产品约束唯一见 [PRODUCT](PRODUCT.md)，工程纪律见根 [AGENTS](../AGENTS.md)，开发/按需验证命令见 [README](../README.md)。
 
 ## 0. 给施工 Agent 的总命令
@@ -14,6 +14,43 @@
 设计内部实现可被更好的实际证据推翻；不要把本文的研究候选变成强制算法或新的门槛体系。以少量完整工作块组织施工；根因一次处理全链。遵守用户当前授权，在此文档审定后等待正式开工。详细施工边界见第 10 节。
 
 ---
+
+### 0.1 第一段实际生产结构与算法状态
+
+这是一次真实代码切换，而非最终渲染交付。旧普通 GI、旧 SSR/玻璃完整求解及其 GPU 生产管线退出。保留可独立使用的几何、材质、直接照明、环境、大气、介质、成像与执行基础；新全光学生产求解尚未实现。禁止把基础路径视为完整产品或同品质性能证据。
+
+```text
+Scene / RenderSource / Asset products
+  → ScenePublication: source registration, candidate/active lease
+  → GpuRenderWorld / GpuScene: instance geometry, material facts, residency
+    → WorldSceneQuery: one shared exact geometry/source interface
+    → GpuNativeMaterialScene: canonical material publication
+    → LightDatabase / UnifiedShadowSystem / PhysicalEnvironmentRuntime
+  → RendererCore: one frame transaction, world publication + per-view bindings
+    → SceneFrameShape (topology/layout) → SceneFrameGraph → FrameGraph
+    → ViewGeometryExecution: visibility/HZB/actual Native surface
+    → SceneTransportFrame: borrow world light/geometry/environment and view light work
+    → NativeSurface / OpaqueDeferredLighting / NativeTransparency / FogView
+    → TemporalFabric / NativeTaa / exposure / imaging / present
+```
+
+| 现役职责 | 真实代码所有权和边界 |
+|---|---|
+| 场景与资产事实 | `ScenePublication` 发布实例、资产和候选生命周期；`GpuRenderWorld`、`GpuScene` 管理真实 GPU 世界资源。保留 cook/VT/VG、页面租约、动态更新，不另建世界管理器。 |
+| 几何/可见性 | `ViewGeometryExecution` 生产真实 raster visibility、深度及 Native 表面输入；`WorldSceneQuery` 统一 finite visibility、closest surface、独立精确 batch 和 coverage/full material 需求，借同一真实 Core8/Alpha/OMM 数据。覆盖不足明确 Unknown；完整几何直接发布，不再生成冗余逐产品 GPU 工作集或回读。 |
+| 材质与光源 | `GpuNativeMaterialScene` / `GpuNativeMaterialPublication` 消费 canonical appearance、同一场景材质字典与纹理事实；旧 MaterialStore、其两套 GPU 表及独立映射已删除。真实查询评价器借同一 Native publication/lease。`LightDatabase` 发布真实光源；视图 `LocalLightWorkGenerator` / `FinalPixelLightingPublication` 给真实表面直接光工作。 |
+| 统一帧与资源 | `SceneFrameShape` 只描述实际图形态及 layout；`SceneFrameBindings` 拿实际当帧资源；`SceneFrameGraph` 直接编译实际节点，旧 FrameProgram/Bindings/Lowering 的逻辑产品证明不再执行。`FrameGraph`、`GPUCommandContext`、FrameCoordinator 仍负责真实依赖、提交、transient/retire；每 scene 的 query 直到共同批提交后的 view 消费完成才退休。 |
+| 光传输共同输入 | `render/transport/SceneTransportFrame.ts` 是实际视图借用：同一世界 `GPULightCollection`、`WorldSceneQuerySnapshot`、真实环境源和视图直接光工作/最终像素光目录。没有额外场、资源 owner 或 cache。直射、阴影和雾已沿该输入使用对应真实资源；世界查询没有需求时明确为空，不把空当几何逃逸。 |
+| 介质与成像 | `PhysicalEnvironmentRuntime`、`FogView` 继续产生实际大气/消光/直接体积照明；已删除其旧粗 GI/SDF 耦合和私有诊断状态。`TemporalFabric` / `NativeTaa` 使用真实表面/运动/曝光与提交身份，保留未来真实光学 virtual motion 的边界，不再读取退役镜面历史。 |
+| 未实施完整通用光学 | `Renderer.transportAvailability(scene)` 明确报告已请求但尚无生产求解器的 GI/方向反射、真实折射传输和焦散，以及旧光学调试请求；`render` 在完整链缺失时拒绝，而不是把旧算法、常数、天空或零当结果。诊断也查询此真实状态；该 API 只报告已知请求算法是否不可用，不是设备资格或物理品质证明。 |
+
+**下一段的实际物理接口要求（不定义无消费者 GPU 缓冲区）：**
+
+- 真实几何查询产出有限区间的当前命中/source/尺度、几何和材质版本、真实逃逸或 Unknown。真实表面与可见性独立存在；任何普通光学估计器不能把代理空间或未命中状态重新定义成天空。
+- 普通低频入射/源辐射应从当前真实 Native 源/遮挡/光源事实生产，由漫反射、宽瓣等接收者按各自 BRDF 及贡献语义消费；方向、时空支撑、估计权重、动态有效性应随真实 producer 确定。不能直接复用最终显示 RGB 充当任意方向辐射。待证明算法后才选择数据结构/更新预算。
+- 高精度光学（窄瓣镜面、实际折射界面和出射方向、透射、介质入射耦合）借共同查询、真实材质和光源；只按真实需求生成必要余项。色散/TIR/真实界面、层遮挡、焦散、运动历史不可删作性能优化。实际精确 Core8/Alpha/Native 数学保留作后续生产基础。
+- 最终线性合成必须消费真实直接、间接、透射与体积各自贡献，不能重复乘遮挡；不完整光学信号不可写入完整帧历史。真正光学生产者建立后，才发布对应当前深度/身份、virtual motion、信号有效性等真实输入到既有 TemporalFabric，不能用长期历史掩盖未知。
+- 当前 `standard` 请求的完整生产不可用；显式关闭尚未实现功能的基础/最小模式只用于观察仍有真实消费者的基础系统。保持资源 pending 与永久未实现的区别。结构阶段不作真实整帧/画质证明。
 
 ## 1. 产品目标及现实边界
 
@@ -32,9 +69,9 @@
 
 结构不是算法完成，算法局部通过不是产品完成，文档修订更不是产品进展。
 
-## 2. 真正的当前生产引擎和根因
+## 2. 结构切换前的生产引擎和根因（历史源码证据）
 
-### 2.1 源码事实，不按旧母稿推定
+### 2.1 切换前源码事实，不按旧母稿推定
 
 本轮复审以本机 git 跟踪目录与实际构造/prepare/encode/readResources/binding 调用为依据，核对公开入口、资产、GPU world、几何、材质、灯、GI、反射、玻璃、雾、时域、图及设备治理。现有 `engine/src` 为 769 个 Git 跟踪条目（含源码以外文件，不是纯手写文件数）；`RendererCore.ts` 8,284 行、FrameProgram 1,459、Lowering 4,220、FrameGraph 2,070、GpuScene 3,829、Native 材质 Scene 3,733、NativeTaaRuntime 6,396（仅定位复杂职责，不据行数断言 GPU 花费）。行号为本轮固定 Git 快照。事实来自源码，但本轮未执行 GPU、全仓测试、构建或产品重构。
 
@@ -501,7 +538,7 @@ NetGPU = useful shading & traversal + update/prepare + queue/bin/scan
 
 ---
 
-## 9. 源码落地账：真实迁移与退役面
+## 9. 结构切换设计依据：切换前迁移与退役面
 
 以下不是强制新目录或机器任务表，而是结构施工时一次性检查的**实际所有权/消费者**。路径名按当前 `engine/src` 定位；从 import、construct、prepare、encode、shader generator、bind/resource、retire 与实际调用追真实责任。不要为了让测试继续依赖旧内部接口而制造桥。历史源码仍可从 Git 获取。
 
@@ -537,7 +574,7 @@ NetGPU = useful shading & traversal + update/prepare + queue/bin/scan
 
 ## 10. 最少实际施工阶段：结构先行，算法后置，最后集成
 
-这是一次整体工程重构，不再用历史 stage/card/C/P/X 体系驱动。三段足够；内部依赖以实际源为准。当前仅完成设计融合，正式启动及每个用户复审节点按用户指令。
+这是一次整体工程重构，不再用历史 stage/card/C/P/X 体系驱动。三段足够；内部依赖以实际源为准。第一段现已进行源码结构切换，现役实现和未完成能力以第0.1节为准。以下是各阶段的施工边界；第二段须待用户独立源码复审和明确授权。
 
 ### 第一段：整个生产结构 clean cut（首个交付）
 

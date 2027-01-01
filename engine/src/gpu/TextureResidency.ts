@@ -31,7 +31,7 @@ import {
 } from "./TextureHandleAbi.js";
 import type { ResourceHandle } from "./ResourceAccounting.js";
 import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
-import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER } from "./GpuMaterialVisibilityAbi.js";
+import { encodeSamplerClass, GPU_SAMPLER_CLASS } from "./GpuSamplerAbi.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { TransparencyMode } from "../material/enums.js";
 
@@ -219,9 +219,9 @@ export class TextureResidency {
     const sampler = encodeSamplerClass(texture).value;
     const address = (value: number) =>
       value === 0 ? "clamp-to-edge" : value === 2 ? "mirror-repeat" : "repeat";
-    const expectedU = address(sampler & GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask);
+    const expectedU = address(sampler & GPU_SAMPLER_CLASS.AddressMask);
     const expectedV = address(
-      (sampler >> GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) & GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask
+      (sampler >> GPU_SAMPLER_CLASS.AddressVBits) & GPU_SAMPLER_CLASS.AddressMask
     );
     const plane = source.directory.planes[0]!;
     if (plane.addressU !== expectedU || plane.addressV !== expectedV) {
@@ -1052,10 +1052,10 @@ export class TextureResidency {
         samplers.add(
           String(
             sampler.value &
-              (GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask |
-                (GPU_MATERIAL_VISIBILITY_SAMPLER.AddressMask <<
-                  GPU_MATERIAL_VISIBILITY_SAMPLER.AddressVBits) |
-                GPU_MATERIAL_VISIBILITY_SAMPLER.LinearBit)
+              (GPU_SAMPLER_CLASS.AddressMask |
+                (GPU_SAMPLER_CLASS.AddressMask <<
+                  GPU_SAMPLER_CLASS.AddressVBits) |
+                GPU_SAMPLER_CLASS.LinearBit)
           )
         );
       }

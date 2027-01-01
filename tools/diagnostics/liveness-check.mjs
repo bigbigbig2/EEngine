@@ -25,7 +25,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { ADAPTERS, resetPoseState, waitProductionQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { exitCodeFor } from "./verdict.mjs";
 
@@ -61,7 +61,6 @@ export function parseLivenessArgs(argv) {
     warmup: 128,
     settle: 28, // + 2 flushFrames + 4 avgFrames -> aligned to 16-frame Halton period
     avgFrames: 4,
-    resetGi: null, // auto: true for GI overrides/effects, false otherwise (keeps GI cache warm -> ultra-low null floor)
     threshold: 1e-4,
     pixelEpsilon: 1e-5,
     minSignalToNull: 2.5,
@@ -91,10 +90,6 @@ export function parseLivenessArgs(argv) {
       o.settle = Math.max(1, Number(argv[++i]));
     } else if (a === "--avg-frames") {
       o.avgFrames = Math.max(1, Math.min(16, Math.floor(Number(argv[++i]))));
-    } else if (a === "--reset-gi") {
-      o.resetGi = true;
-    } else if (a === "--no-reset-gi") {
-      o.resetGi = false;
     } else if (a === "--threshold") {
       o.threshold = Math.max(0, Number(argv[++i]));
     } else if (a === "--pixel-epsilon") {
@@ -399,7 +394,7 @@ async function main() {
     if (pose.lighting) await adapter.setLighting(session, pose.lighting);
     if (caseDef.compare?.dynamicsOff) await adapter.setDynamics(session, caseDef.compare.dynamicsOff);
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring scene");
-    await waitWorldSdfQuiet(session, adapter);
+    await waitProductionQuiet(session, adapter);
     await adapter.setPose(session, pose);
 
     let g6Armed = false;
@@ -410,28 +405,24 @@ async function main() {
       g6Armed = false;
     }
 
-    const autoResetGi =
-      args.overrides.some((id) => id.includes("gi-") || id.includes("sharc")) ||
-      Object.prototype.hasOwnProperty.call(args.effects, "gi");
-    const resetGiBetweenArms = args.resetGi ?? autoResetGi;
     const resetVsmBetweenArms =
       args.overrides.some((id) => id.includes("vsm") || id.includes("direct-local")) ||
       Object.prototype.hasOwnProperty.call(args.effects, "shadows");
 
     // Initial one-time warmup so GI surface cache and VSM converge before A1 / A2 / B comparison.
     await session.ecp("visual", "clear_capture_overrides", {});
-    await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: FLUSH_FRAMES });
+    await resetPoseState(session, adapter, { vsm: true, flushFrames: FLUSH_FRAMES });
     if (args.warmup > 0) {
       await adapter.step(session, args.warmup, 1 / 60);
     }
 
     // Arm A1: clean production baseline.
-    await resetPoseState(session, adapter, { giCache: resetGiBetweenArms, vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
+    await resetPoseState(session, adapter, { vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
     await adapter.step(session, alignedSettle, 1 / 60);
     const armA1 = await grabAveragedArm(session, adapter, g6Armed, args.avgFrames);
 
     // Arm A2: identical baseline repetition on exact same jitter phase -> empirical null noise floor.
-    await resetPoseState(session, adapter, { giCache: resetGiBetweenArms, vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
+    await resetPoseState(session, adapter, { vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
     await adapter.step(session, alignedSettle, 1 / 60);
     const armA2 = await grabAveragedArm(session, adapter, g6Armed, args.avgFrames);
     if (armA2.frameCount <= armA1.frameCount) {
@@ -472,7 +463,7 @@ async function main() {
         throw new Error("Arm B did not resume rendering after perf.set_effects");
       }
     }
-    await resetPoseState(session, adapter, { giCache: resetGiBetweenArms, vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
+    await resetPoseState(session, adapter, { vsm: resetVsmBetweenArms, flushFrames: FLUSH_FRAMES });
     await adapter.step(session, alignedSettle, 1 / 60);
     const armB = await grabAveragedArm(session, adapter, g6Armed, args.avgFrames);
     if (armB.frameCount <= armA2.frameCount) {

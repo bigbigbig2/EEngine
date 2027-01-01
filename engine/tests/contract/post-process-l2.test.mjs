@@ -23,7 +23,6 @@ globalThis.GPUBufferUsage ??= {
 };
 
 const { FrameGraph } = await import("../../.test-dist/framegraph/FrameGraph.js");
-const { buildFrameProgram } = await import("../../.test-dist/render/program/FrameProgram.js");
 const {
   DEFAULT_DEPTH_OF_FIELD_SETTINGS,
   DEFAULT_MOTION_BLUR_SETTINGS
@@ -170,34 +169,4 @@ describe("PP3 L2 Post-Process Contracts (Diaphragm DoF + McGuire Motion Blur)", 
     assert.equal(graph.compile().dump().passes.length, 0);
   });
 
-  it("includes depthOfFieldEnabled and motionBlurEnabled in FrameProgram structural key", () => {
-    const baseReq = {
-      kind: "scene",
-      intent: "present",
-      viewFamily: "main",
-      outputWidth: 1920,
-      outputHeight: 1080,
-      outputFormat: "bgra8unorm",
-      capabilityProfile: "test-1",
-      internalWidth: 1920,
-      internalHeight: 1080,
-      virtualGeometry: false,
-      virtualBankCount: 0,
-      previousHzb: false,
-      currentHzbLateRecheck: false,
-      activeSets: [0],
-      hasLit: true,
-      physicalEnvironment: false,
-      environmentSource: "authored"
-    };
-    const pOff = buildFrameProgram(baseReq);
-    const pDof = buildFrameProgram({ ...baseReq, depthOfFieldEnabled: true });
-    const pMb = buildFrameProgram({ ...baseReq, motionBlurEnabled: true });
-    const pBoth = buildFrameProgram({ ...baseReq, depthOfFieldEnabled: true, motionBlurEnabled: true });
-
-    assert.notEqual(pOff.key, pDof.key);
-    assert.notEqual(pOff.key, pMb.key);
-    assert.notEqual(pDof.key, pBoth.key);
-    assert.notEqual(pMb.key, pBoth.key);
-  });
 });

@@ -318,13 +318,9 @@ export {
   type ScreenSpaceReflectionsSettings,
   type ScreenSpaceReflectionResolution,
 } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
-export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
+export type { SssrMemorySettings } from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export {
   GLOBAL_ILLUMINATION_DEFAULTS,
-  GI_SHORT_RANGE_AO_FAR_START_METERS,
-  GI_SHORT_RANGE_AO_FAR_END_METERS,
-  giEffectiveAoRadiusMeters,
-  giEffectiveSssrSettings,
   globalIlluminationSettings,
   type GlobalIlluminationProfile,
   type GlobalIlluminationSettings,
@@ -355,10 +351,7 @@ export {
   type SharedShadowVolumeVsmInputs,
   type SharedShadowVolumeCloudInputs,
 } from "./render/lighting/SharedShadowVolumePass.js";
-export {
-  SolidGlassRefractionPass,
-  type SolidGlassRefractionEncodeInput,
-} from "./render/lighting/SolidGlassRefractionPass.js";
+export type { SolidGlassPunctualLightInput, SolidGlassRefractiveBox } from "./render/lighting/OpticalSurface.js";
 export {
   LOCAL_EXPOSURE_GRID_X,
   LOCAL_EXPOSURE_GRID_Y,

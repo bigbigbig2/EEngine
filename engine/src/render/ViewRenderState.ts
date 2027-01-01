@@ -8,7 +8,6 @@ import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { SharedShadowVolumePass } from "./lighting/SharedShadowVolumePass.js";
-import { SolidGlassRefractionPass } from "./lighting/SolidGlassRefractionPass.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import {
@@ -25,31 +24,9 @@ import { NativeTemporalSeed } from "./temporal/NativeTemporalSeed.js";
 import { NativeTaaRuntime } from "./temporal/NativeTaaRuntime.js";
 import { GpuRadiometryPass } from "./temporal/GpuRadiometryPass.js";
 import { NativeSurface } from "./surface/NativeSurface.js";
-import type { HybridReflectionsRuntime } from "./reflections/HybridReflectionsRuntime.js";
 import type { View } from "./View.js";
-import type { RenderDebugView } from "../debug/RenderDebugView.js";
 
 let nextStateIdentity = 1;
-
-/** Snapshot of the last hot-toggle configuration whose pipelines & material publication
- * were completely ready on this View, allowing zero-freeze fallback rendering while a
- * toggled feature compiles new PSOs asynchronously. */
-export interface ReadyHotToggleSnapshot {
-  readonly runtimeHandle: unknown;
-  readonly worldIdentity: number;
-  readonly format: GPUTextureFormat;
-  readonly debug: RenderDebugView;
-  readonly cloudsEnabled: boolean;
-  readonly fogEnabled: boolean;
-  readonly froxelFogActive: boolean;
-  readonly fogShadows: boolean;
-  readonly fogLocalLighting: boolean;
-  readonly reflectionEnabled: boolean;
-  readonly surfaceDiagnostic: boolean;
-  readonly surfaceWeather: boolean;
-  readonly ambientOcclusion: string;
-  readonly vsmFilter: string;
-}
 
 /** Private mutable observation state. Programs/layouts are borrowed from the
  * device's first state, while histories, uniforms and attachments never alias. */
@@ -73,14 +50,7 @@ export class ViewRenderState {
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   readonly sharedShadowVolume: SharedShadowVolumePass;
-  readonly solidGlassRefraction: SolidGlassRefractionPass;
-  reflection: HybridReflectionsRuntime | null = null;
-  reflectionReady: Promise<void> | null = null;
   reflectionInitialization = 0;
-  reflectionRetirement: Promise<void> | null = null;
-  reflectionError: unknown;
-  reflectionColorKey: string | null = null;
-  reflectionAdmission: Readonly<{ width: number; height: number; requested: string; overrideRevision: number; rate: 1 | 2 | 4 }> | null = null;
   bootstrapShading = false;
   lastLightningFlashActive = false;
   lightningEpoch = 0;
@@ -113,8 +83,6 @@ export class ViewRenderState {
   renderScale = 1;
   temporalEnabled = true;
   stopped = false;
-  lastReadyHotToggles: ReadyHotToggleSnapshot | null = null;
-  activeFallbackHotToggles: ReadyHotToggleSnapshot | null = null;
 
   constructor(
     graphics: GraphicsContext,
@@ -150,7 +118,6 @@ export class ViewRenderState {
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.sharedShadowVolume = new SharedShadowVolumePass(device, graphics.resource_accounting);
-    this.solidGlassRefraction = new SolidGlassRefractionPass(device, graphics.resource_accounting);
     this.targets.initializeDepth(graphics.textures, 1, 1);
   }
 
@@ -160,7 +127,6 @@ export class ViewRenderState {
     this.temporal.invalidate();
     this.nativeTaa.invalidate();
     this.seed.invalidate();
-    this.reflection?.invalidate();
     this.fog.resetHistory();
     this.sharedShadowVolume.invalidate();
     this.precipitationOcclusion.invalidate();
@@ -201,8 +167,6 @@ export class ViewRenderState {
       return;
     }
     this.stopped = true;
-    this.lastReadyHotToggles = null;
-    this.activeFallbackHotToggles = null;
     this.nativeTaa.destroy();
     this.seed.destroy();
     this.surface.destroy();
@@ -217,8 +181,6 @@ export class ViewRenderState {
     this.lighting.destroy();
     this.localLights.destroy();
     this.sharedShadowVolume.destroy();
-    this.solidGlassRefraction.destroy();
-    this.reflection?.destroy();
     this.targets.destroy();
     for (const output of this.retiredOutputs) {
       this.destroyOutput(output);

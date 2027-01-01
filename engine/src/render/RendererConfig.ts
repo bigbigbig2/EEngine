@@ -3,7 +3,7 @@ import {
   resolveScreenSpaceReflectionsSettings,
   type ScreenSpaceReflectionsSettings
 } from "./reflections/ScreenSpaceReflectionsSettings.js";
-import { resolveSssrMemorySettings, type SssrMemorySettings } from "./reflections/SssrAbi.js";
+import { resolveSssrMemorySettings, type SssrMemorySettings } from "./reflections/ScreenSpaceReflectionsSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "./temporal/ExposureSettings.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "./vsm/VsmSettings.js";
 import {

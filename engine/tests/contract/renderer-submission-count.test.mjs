@@ -139,19 +139,3 @@ test("frame admission defers before observation capture or any history mutation"
   assert.equal(deferred, 1);
   assert.equal(renderer._lastFrameDeferral, "gpu-completion");
 });
-
-test("world GI diagnostics never report a different Scene's cache", () => {
-  const renderer = new Renderer(),
-    a = {},
-    b = {};
-  const first = { scene: "a" },
-    second = { scene: "b" };
-  renderer.worldStates.set(a, { gi: { cost: first } });
-  renderer.worldStates.set(b, { gi: { cost: second } });
-  assert.equal(renderer.globalIlluminationEvidence(), null);
-  assert.equal(renderer.globalIlluminationEvidence(a), first);
-  renderer.defaultView = { scene: b };
-  assert.equal(renderer.globalIlluminationEvidence(), second);
-  renderer.worldStates.delete(b);
-  assert.equal(renderer.globalIlluminationEvidence(), null);
-});

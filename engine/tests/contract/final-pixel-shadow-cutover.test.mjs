@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "../webgpu-test-globals.mjs";
-import { FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
 import { nativeSurfacePublicationDescriptors } from "../../.test-dist/shaders/native/native_surface.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -109,46 +108,6 @@ test("final lighting frame pool retains three fences, rolls back abort and relea
   assert.equal(owner.allocatedBytes, 0);
   assert.ok(buffers.every((buffer) => buffer.destroyed));
   assert.throws(() => owner.prepare(24, 260, makeCommand()), /live frame/);
-});
-
-test("Opaque directional demand consumes finalized VSM and disappears for transparent-only lighting", () => {
-  const cache = new FrameProgramCache();
-  const request = {
-    kind: "scene",
-    intent: "present",
-    viewFamily: "main",
-    outputWidth: 1920,
-    outputHeight: 1080,
-    outputFormat: "bgra8unorm",
-    capabilityProfile: "1",
-    internalWidth: 1920,
-    internalHeight: 1080,
-    virtualGeometry: true,
-    virtualBankCount: 4,
-    previousHzb: false,
-    currentHzbLateRecheck: false,
-    activeSets: [0],
-    hasLit: true,
-    physicalEnvironment: true,
-    environmentSource: "physical",
-    shadowProfile: "vsm-directional-high"
-  };
-  const plan = cache.getOrCreate(request);
-  assert.ok(!plan.products.includes("shadow-visibility"));
-  const sampling = plan.facts.find((fact) => fact.product === "shadow-sampling");
-  assert.ok(sampling);
-  assert.equal(sampling.format, "structured-buffer");
-  assert.equal(sampling.domain, "gpu-work");
-  assert.equal(sampling.extent, null);
-  assert.ok(sampling.consumers.includes("surface"));
-  const directional = plan.facts.find((fact) => fact.product === "opaque-directional");
-  assert.equal(directional?.format, "rgba16float");
-  assert.deepEqual(directional.extent, [1920, 1080]);
-  assert.ok(directional.consumers.includes("surface"));
-  const transparentOnly = cache.getOrCreate({ ...request, hasOpaqueLit: false, hasTransparency: true });
-  assert.ok(!transparentOnly.products.includes("opaque-directional"));
-  assert.ok(transparentOnly.products.includes("shadow-sampling"));
-  assert.notEqual(transparentOnly.key, plan.key);
 });
 
 test("ordinary lit Native uses one legal complete Sun invocation at the minimum sampled limit", () => {

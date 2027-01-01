@@ -1710,7 +1710,8 @@ export class GiSceneQuery extends GiGpuOwner {
       needTrace: needStandaloneTrace && device.limits.maxStorageBuffersPerShaderStage >= giCwbvh8TraceStorageBindings(bankCount),
       partial:index.missingSubtreeCount>0,
       withWpo:(membership?.size??0)>0,
-      withSourceHeight:source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0)===true,
+      // Visibility-only world queries never consume source-height hit context.
+      withSourceHeight:needStandaloneTrace && source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0)===true,
       stackDepth
     });
     const membershipKey=membership===null?"":[...membership].sort().join("|");
@@ -1750,36 +1751,6 @@ export class GiSceneQuery extends GiGpuOwner {
   /** Multi-wave QueryHeader arena buffer (first `queryHeaderWaveCount * 64` bytes hold `QueryHeader[0..maxWaves-1]`). */
   get physicalOrdinalBuffer():GPUBuffer {return this.physToOrdinal;}
   private rasterSpawnRowsCache:GPUBuffer|null|undefined;
-  private sceneSurfaceRowsCache:Uint32Array|null=null;
-  private sceneSurfaceMissingAssetsCache:ReadonlySet<string>|null=null;
-  private sceneSurfaceGridCompleteAssetsCache:ReadonlySet<string>|null=null;
-  /** Full actual current cut coverage, not merely the existence of a fine
-   * source row. Coarse/ambiguous/omitted cluster identities or missing asset
-   * groups remain independent world-query debt. */
-  get sceneSurfaceGridCompleteAssets():ReadonlySet<string>|null {
-    if(!this.valid||!this.leasesValid)return null;
-    void this.rasterSpawnRows;
-    return this.sceneSurfaceGridCompleteAssetsCache;
-  }
-  /** Actual missing exact-cut source asset identity, not whole-scene partial flag. */
-  get sceneSurfaceMissingAssets():ReadonlySet<string>|null {
-    if(!this.valid||!this.leasesValid)return null;
-    if(this.sceneSurfaceMissingAssetsCache)return this.sceneSurfaceMissingAssetsCache;
-    const assets=new Set<string>();
-    for(const lease of this.leases){const index=geometryQueryIndex(lease.cut.descriptor);
-      for(const group of lease.cut.missingGroups??[]){if(group<0||group>=index.groupCount)return null;
-        const local=index.view.getUint32(index.groups+group*GEOMETRY_QUERY_GROUP_BYTES+4,true);
-        assets.add(lease.productTableSlot+":"+lease.productGeneration+":"+(lease.assetReferenceBegin+local));
-      }
-    }
-    if(this.hasMissingSubtrees&&assets.size===0)return null;
-    this.sceneSurfaceMissingAssetsCache=assets;return assets;
-  }
-  /** Same immutable retained exact-cut row truth as rasterSpawnRows. No geometry decode/readback. */
-  get sceneSurfaceRows():Uint32Array|null {
-    if(!this.valid||!this.leasesValid)return null;
-    void this.rasterSpawnRows;return this.sceneSurfaceRowsCache;
-  }
   /** One immutable actual exact cut map, built only on first certified
    * reflection spawn demand. No raster descriptor slot is used as a query
    * address. Coarse/missing/ambiguous rows are never certified. */
@@ -1794,7 +1765,6 @@ export class GiSceneQuery extends GiGpuOwner {
       const k=this.index.leafWords[i*stride]+":"+this.index.leafWords[i*stride+1];
       actualLeaves.set(k,actualLeaves.has(k)?0xffffffff:i);
     }    const rows:number[][]=[];let ci=0;
-    const expected=new Map<string,number>();
     for(const lease of this.leases){
       const ix=geometryQueryIndex(lease.cut.descriptor);let begin=0;
       for(const segment of lease.segments){
@@ -1804,8 +1774,6 @@ export class GiSceneQuery extends GiGpuOwner {
           const cluster=lease.cut.clusters[begin+row]!,at=ix.clusters+cluster*GEOMETRY_QUERY_CLUSTER_BYTES;
           const group=ix.groups+geometryQueryClusterGroup(ix,cluster)*GEOMETRY_QUERY_GROUP_BYTES;
           const asset=ix.view.getUint32(group+4,true);
-          const key=lease.productTableSlot+":"+lease.productGeneration+":"+(lease.assetReferenceBegin+asset);
-          expected.set(key,(expected.get(key)??0)+1);
           if(ix.view.getUint32(at,true)!==0xffffffff)continue;
           const count=ix.view.getUint32(at+4,true)&65535;
           const word=(copy.offset+GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES+row*GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES)/4;
@@ -1822,16 +1790,8 @@ export class GiSceneQuery extends GiGpuOwner {
     // previous triangle; reject the entire duplicated key rather than guess.
     const same=(a:number[],b:number[])=>a[0]===b[0]&&a[1]===b[1]&&a[2]===b[2];
     const unique=rows.filter((r,i)=>(i===0||!same(r,rows[i-1]!))&&(i+1===rows.length||!same(r,rows[i+1]!)));
-    const complete=new Set<string>();const actual=new Map<string,number>();
-    for(const row of unique)if(row[7]!==0xffffffff){
-      const key=row[0]+":"+row[1]+":"+row[3];actual.set(key,(actual.get(key)??0)+1);
-    }
-    const missing=this.sceneSurfaceMissingAssets;
-    if(missing!==null)for(const [key,count] of expected)if(actual.get(key)===count&&!missing.has(key))complete.add(key);
-    this.sceneSurfaceGridCompleteAssetsCache=complete;
     const data=new Uint32Array(Math.max(8,unique.length*8));data.fill(0xffffffff);
     for(let i=0;i<unique.length;i++)data.set(unique[i]!,i*8);
-    this.sceneSurfaceRowsCache=data.subarray(0,unique.length*8);
     if(data.byteLength>Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize)||this.byteLength+data.byteLength>this.maximumBytes)return null;
     const buffer=this.allocate("actual raster to exact query source rows",data.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
     this.device.queue.writeBuffer(buffer,0,data);this.rasterSpawnRowsCache=buffer;return buffer;
@@ -1906,7 +1866,12 @@ export class GiSceneQuery extends GiGpuOwner {
               await this.prepareProductionIndirectTrace(pipe,false,priority);
             }
           })
-    ).finally(() => {
+    ).then(async () => {
+      if (this.valid && this.standaloneTraceReady &&
+          this.source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0)) {
+        await this.prepareSourceHeightContext();
+      }
+    }).finally(() => {
       if (this.standaloneTracePending === task) {
         this.standaloneTracePending = null;
       }
@@ -1969,7 +1934,7 @@ export class GiSceneQuery extends GiGpuOwner {
   /** Current same-command source copy. Pure handle changes do not touch AS. */
   refreshInstanceSource(delta: GeometryQueryInstanceDelta | null,command?:GPUCommandContext): void {
     if (delta?.ordinals?.length === 0) return;
-    if(!this.sourceHeightContextReady&&this.source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0))
+    if(this.standaloneTraceReady&&!this.sourceHeightContextReady&&this.source.instanceFlags?.some(f=>(f&GPU_INSTANCE_FLAGS.AuthoredSourceHeight)!==0))
       void this.prepareSourceHeightContext().catch(()=>{this.sourceHeightAttributesPending=null;});
     if((delta===null||delta.wpoMembershipChanged)&&this.source.geometryKeys!==undefined&&this.source.instanceFlags!==undefined){
       const prior=this.wpoMembershipMatches;

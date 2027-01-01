@@ -793,7 +793,7 @@ function setupPanel(): void {
     const mem = r.memoryEvidence();
     const owners = mem.owners;
     const vtBytes = owners.virtualTextures?.allocatedBytes ?? 0;
-    const matBytes = owners.materials?.allocatedBytes ?? 0;
+    const matBytes = owners.textures?.allocatedBytes ?? 0;
     const geoBytes = (owners.geometryProducts?.allocatedBytes ?? 0) + (owners.assets?.allocatedBytes ?? 0);
     const sceneBytes =
       (owners.scene?.allocatedBytes ?? 0) +

@@ -35,7 +35,6 @@ export interface TemporalFabricFrame {
 export class TemporalFabric {
   readonly histories: TemporalHistoryRegistry;
   readonly jitter = new TemporalJitterController();
-  private activeFrame: number | null = null;
 
   constructor(
     descriptors: readonly TemporalHistoryDescriptor[] = [
@@ -63,12 +62,9 @@ export class TemporalFabric {
   }
 
   begin(frame: TemporalFabricFrame): readonly [number, number] {
-    if (this.activeFrame !== null) throw new Error("Temporal fabric frame is already active");
     if (frame.output[0] < 1 || frame.output[1] < 1 || frame.internal[0] < 1 || frame.internal[1] < 1) {
       throw new RangeError("Temporal fabric resolutions must be positive");
     }
-    this.jitter.jitter_sequence_size = fsr3JitterPhaseCount(frame.internal[0], frame.output[0]);
-    this.jitter.frame_index = frame.jitterFrameIndex ?? frame.frameIndex;
     const revision: TemporalHistoryRevision = {
       outputWidth: frame.output[0],
       outputHeight: frame.output[1],
@@ -89,7 +85,8 @@ export class TemporalFabric {
     // are same-frame transient facts, not phantom ping-pong histories.
     const activeNames = frame.temporalEnabled ? ["color", "identity"] : ["identity"];
     this.histories.beginFrame(frame.frameIndex, revision, activeNames, frame.preExposure);
-    this.activeFrame = frame.frameIndex;
+    this.jitter.jitter_sequence_size = fsr3JitterPhaseCount(frame.internal[0], frame.output[0]);
+    this.jitter.frame_index = frame.jitterFrameIndex ?? frame.frameIndex;
     return resolveFrameJitter(
       frame.temporalEnabled,
       frame.nssEnabled,
@@ -102,19 +99,12 @@ export class TemporalFabric {
     this.histories.markProduced(name);
   }
   commit(frameIndex: number): boolean {
-    this.assertFrame(frameIndex);
-    this.activeFrame = null;
     return this.histories.commitFrame(frameIndex);
   }
   abort(frameIndex: number): void {
-    this.assertFrame(frameIndex);
     this.histories.abortFrame(frameIndex);
-    this.activeFrame = null;
   }
   invalidate(): void {
     this.histories.invalidate("explicit");
-  }
-  private assertFrame(frameIndex: number): void {
-    if (this.activeFrame !== frameIndex) throw new Error("Temporal fabric frame mismatch");
   }
 }

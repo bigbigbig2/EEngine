@@ -10,12 +10,6 @@ import {
   RECT_AREA_LIGHT_DESCRIPTOR,
   packRectAreaLightRecord,
 } from "../../.test-dist/gpu/LightDatabase.js";
-import {
-  GI_LIGHT_TYPE_RECT_AREA,
-  giBuildLightGridCpu,
-  giDiffLightSnapshots,
-  giExtractLightRecords,
-} from "../../.test-dist/render/gi/GiLightGrid.js";
 import { volumetricFogInjectScatterWgsl } from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import {
@@ -91,49 +85,6 @@ test("packRectAreaLightRecord produces orthonormal axes and exact Lambertian rad
   assert.ok(Math.abs(rec.color[0] - expectedRadiance) < 1e-3);
   assert.equal(rec.flags, LIGHT_FLAG_CASTS_SHADOW | LIGHT_FLAG_TWO_SIDED | LIGHT_FLAG_SOURCE_SHADOW);
   assert.equal(rec.shadow_id, 3);
-});
-
-test("GiLightGrid extracts, packs, bins, and diffs RectAreaLight records", () => {
-  const rect = new RectAreaLight();
-  rect.position.set(4, 7.3, 4);
-  rect.quaternion.set(Math.SQRT1_2, 0, 0, Math.SQRT1_2);
-  rect.updateMatrices();
-  if (rect.forward.y > -0.9) {
-    rect.quaternion.set(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
-    rect.updateMatrices();
-  }
-  rect.width = 6;
-  rect.height = 4;
-  rect.intensity = 6500;
-  rect.distance = 20;
-  rect.twoSided = false;
-
-  const extracted = giExtractLightRecords({ source: { elements: [rect] } });
-  assert.equal(extracted.length, 1);
-  assert.equal(extracted[0].type, GI_LIGHT_TYPE_RECT_AREA);
-  assert.equal(extracted[0].rectHalfW, 3);
-  assert.equal(extracted[0].rectHalfH, 2);
-
-  const built = giBuildLightGridCpu(extracted, [1, 2, 1]);
-  assert.equal(built.lightCount, 1);
-  assert.equal(built.globalCount, 0);
-  // Record layout: [cx, cy, cz, 3, fluxR, fluxG, fluxB, range, dirX, dirY, dirZ, +halfW, rightX, rightY, rightZ, halfH]
-  assert.equal(built.recordData[3], GI_LIGHT_TYPE_RECT_AREA);
-  assert.ok(Math.abs(built.recordData[11] - 3) < 1e-5);
-  assert.ok(Math.abs(built.recordData[15] - 2) < 1e-5);
-
-  let nonEmptyPages = 0;
-  for (let i = 0; i < built.pageCounts.length; i++) {
-    if (built.pageCounts[i] > 0) nonEmptyPages++;
-  }
-  assert.ok(nonEmptyPages > 0, "finite-range RectAreaLight must bin into coarse GI pages");
-
-  // Mutating width must trigger dirty box invalidation (not full reset)
-  rect.width = 8;
-  const nextExtracted = giExtractLightRecords({ source: { elements: [rect] } });
-  const diff = giDiffLightSnapshots(extracted, nextExtracted);
-  assert.equal(diff.fullReset, false);
-  assert.ok(diff.dirtyBoxes.length > 0);
 });
 
 test("volumetric fog local-light kernel fuses RectAreaLight area floor with finite-froxel kernel", () => {

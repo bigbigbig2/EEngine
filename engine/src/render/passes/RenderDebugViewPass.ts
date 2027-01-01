@@ -15,7 +15,6 @@ import {
   type GpuShadingSurfaceLiteProfile,
   gpuShadingSurfaceNormalPipelineConstants
 } from "../../gpu/GpuComputeMaterialAbi.js";
-import { GPU_VISIBILITY_DEBUG_SETTINGS_SIZE } from "../../gpu/GpuVisibilityDebugResolve.js";
 import {
   NATIVE_TEMPORAL_IDENTITY_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
@@ -75,7 +74,7 @@ export class RenderDebugViewPass {
     const candidates = new Set<CachedRenderPipelineDescriptor>();
     candidates.add(this.selectPipeline(view, ambientOcclusion, true, aoConsumer));
     if (view === RenderDebugViewValue.AmbientOcclusion) {
-      // FrameProgramLowering inline-VBAO paths bind `ambientOcclusion: null` ("Screen AO inactive"),
+      // SceneFrameGraph inline-VBAO paths bind `ambientOcclusion: null` ("Screen AO inactive"),
       // while standalone / directional / scalar AO tests bind float or uint visibility textures.
       // Prepare all three lightweight fullscreen variants so runtime selection never throws unprepared PSO.
       candidates.add(this.inactiveAmbientOcclusionPipeline);
@@ -322,7 +321,7 @@ export class RenderDebugViewPass {
         uintTextureEntry(0),
         storageBufferEntry(1),
         storageBufferEntry(2),
-        uniformEntry(3, GPU_VISIBILITY_DEBUG_SETTINGS_SIZE),
+        uniformEntry(3, 8 * Uint32Array.BYTES_PER_ELEMENT),
         storageBufferEntry(4), storageBufferEntry(5)
       ],
       surfaceProfile

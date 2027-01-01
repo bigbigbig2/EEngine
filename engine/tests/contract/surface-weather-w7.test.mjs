@@ -23,7 +23,6 @@ import {
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK,
-  GPU_INSTANCE_SHADING_BIN_MASK,
 } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {
   PRECIPITATION_OCCLUSION_PACKED_BYTES,
@@ -145,7 +144,6 @@ test("W7 ABI: SurfaceWeatherUniform 64 B alignment and 512x512 u16 packed occlus
 test("W7 instance shield flag NoSurfaceWeather has zero bit collision and propagates from StandardMaterial", () => {
   const bit = GPU_INSTANCE_FLAGS.NoSurfaceWeather;
   assert.equal(bit, 1 << 17);
-  assert.equal(bit & GPU_INSTANCE_SHADING_BIN_MASK, 0);
   assert.equal(bit & GPU_INSTANCE_FLAGS.Unlit, 0);
   assert.equal(bit & GPU_INSTANCE_FLAGS.WindAnimated, 0);
   assert.equal(bit & GPU_INSTANCE_FLAGS.GeometryPending, 0);

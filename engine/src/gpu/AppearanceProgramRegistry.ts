@@ -10,16 +10,12 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly sunShadows?: boolean;
   readonly vsmFilter?: "point" | "stable-pcf" | "soft-pcss";
   readonly clouds?: boolean;
-  readonly globalIllumination: boolean;
   readonly localLights: boolean;
   readonly localShadows: boolean;
   readonly localContactShadows: boolean;
   /** M2 Roofline specialization: when false (punctual-only scenes), strips LTC LUT + rect shader path. */
   readonly hasRectAreaLights?: boolean;
   readonly ambientOcclusion: "off" | "scalar" | "directional";
-  readonly reflections: "off" | "base" | "base-coat";
-  /** True only when HybridReflections runs at half rate (rate === 2); rate === 1 compiles out 864 B LDS & 18 VGPRs. */
-  readonly reflHalfRate?: boolean;
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
   /** When false, compiles out Slab2/ThinFilm/Aniso/Fuzz/F82 branches from Pass 2B extended path. */
@@ -31,13 +27,13 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   /** Routing only: actual local authored radiometry requires sampled light evaluation. */
   readonly hasAuthoredSourceRadiometry?: boolean;
   readonly ambientFill?: boolean;
-  /** Wave 4.8H-3: Fuses opaque aerial perspective directly into Pass 2B env-gi (skips full-screen ROP blend in EnvironmentResolvePass). */
+  /** Wave 4.8H-3: Fuses opaque aerial perspective directly into environment resolve (skips full-screen ROP blend in EnvironmentResolvePass). */
   readonly inlineAerial?: boolean;
-  /** Wave 4.8H-6B: Fuses precomputed analytic height fog alongside inline aerial directly into Pass 2B env-gi. */
+  /** Wave 4.8H-6B: Fuses precomputed analytic height fog alongside inline aerial directly into environment resolve. */
   readonly inlineAnalyticFog?: boolean;
   readonly debugView?: boolean;
   /**
-   * Capture-only (M0 / C0): the env-gi pass also writes each pixel's lighting terms (emit, sun, local incl. folded
+   * Capture-only (M0 / C0): the environment resolve also writes each pixel's lighting terms (emit, sun, local incl. folded
    * rect fill, diffInd, specInd) to a storage buffer. Armed only by the ECP diagnostic capture
    * (`LightingTermsCapture`); production profiles never set it and compile byte-identical WGSL.
    */

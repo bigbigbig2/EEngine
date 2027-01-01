@@ -46,9 +46,14 @@ function fixture() {
     domain: () => Object.freeze({ ...domain }),
     hasDomain: () => true,
     effectiveContentRevision: () => binding.contentRevision,
-    queryGeometryKeys: () => keys.slice(),
-    queryInstanceFlags: () => flags.slice(),
-    queryInstanceLifetimeGenerations: () => lifetimes.slice()
+    captureQuerySource: (_handle, owner) => Object.freeze({
+      bindings: scene.queryBindings(owner),
+      domain: { ...domain, physicalSlots: domain.physicalSlots.slice() },
+      geometryKeys: keys.slice(),
+      instanceFlags: flags.slice(),
+      lifetimeGenerations: lifetimes.slice(),
+      contentRevision: binding.contentRevision
+    })
   };
   const command = () => ({
     device,

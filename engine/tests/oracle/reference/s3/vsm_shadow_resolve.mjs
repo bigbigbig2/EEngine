@@ -1,6 +1,6 @@
 // Frozen S3/reference at 9f305c4128b0355614ececbe2be890582d6e8f2d.
 // Test only; preserve numeric and quality reference independently of production cutover.
-import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_SHADING_BIN_SHIFT, GPU_INSTANCE_SHADING_BIN_MASK, } from "../../../../.test-dist/gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, } from "../../../../.test-dist/gpu/GpuInstanceAbi.js";
 import { surfaceGeometryCompletionWgsl } from "../../../../.test-dist/shaders/surface_geometry_completion.js";
 import { VSM_SAMPLING_WGSL } from "../../fixtures/vsm-sampling-s3.mjs";
 import { PACKED_CAMERA_TYPE } from "../../../../.test-dist/shaders/packed_camera.js";
@@ -161,7 +161,7 @@ fn shadow_receiver(pixel: vec2u) -> ShadowReceiver {
   if (instance.generation != settings.dimensions.w ||
     (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u ||
     (instance.source.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u ||
-    ((instance.source.flags & ${GPU_INSTANCE_SHADING_BIN_MASK}u) >> ${GPU_INSTANCE_SHADING_BIN_SHIFT}u) < 4u) {
+    (instance.source.flags & ${GPU_INSTANCE_FLAGS.Unlit}u) != 0u) {
     return result;
   }
   // The committed frame directory validates the primitive and generation.

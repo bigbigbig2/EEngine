@@ -1072,7 +1072,7 @@ export class UnifiedShadowSystem {
       }
     }
 
-    // Pack 480-byte SunCsmConstants (exact layout shared by vsm_sampling.ts, SunShadowPass, WorldRadianceField).
+    // Pack 480-byte SunCsmConstants (exact layout shared by vsm_sampling.ts and SunShadowPass).
     const f = this.sunConstantsF32;
     f.fill(0);
     const invAtlas = 1.0 / UNIFIED_SHADOW_ATLAS_SIZE;

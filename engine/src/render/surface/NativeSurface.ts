@@ -10,7 +10,6 @@ import {
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { worldHotInstanceGeneration } from "../../gpu/GpuFrameInstanceAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import type { SssrResolvedProduct } from "../reflections/HybridReflectionsRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -47,7 +46,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type HalfResGiSparseReflDispatch, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -123,9 +122,9 @@ export interface NativeSurfaceFrame {
   /** Selected lobe only; reuses the existing view uniform, not a sidecar. */
   readonly lightingDiagnostic?: PhysicalLightingDiagnostic;
   /** 0..1 screen-AO weight on GI diffuse (settings word 5); 0 or absent = none. */
-  readonly giContactOcclusion?: number;
-  readonly giWorldCandidate?: boolean;
-  readonly giFade?: number;
+
+
+
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -157,7 +156,7 @@ export interface NativeSurfaceFrame {
   /** Whether temporal anti-aliasing / reconstruction is active this frame. */
   readonly temporalActive?: boolean;
   /** When true, disables provisional sub-probe GI gap fill (unresolved_gap_sky) so unresolved sub-probe pixels remain zero. */
-  readonly disableProvisionalGiGapFill?: boolean;
+
   /** Texture LOD bias in mips (`log2(s) - 0.25` when converged, `0` under `t2.mip-bias-zero`):
    * materials pick the mip of the output pixel footprint, not the internal one. */
   readonly mipBias?: number;
@@ -227,7 +226,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasDirectionalLights?: boolean;
   readonly admittedLocalLightCount?: number;
   readonly localLightsOverlapTransparentCasters?: boolean;
-  readonly broadUncertainRisk?: import("../gi/GiBroadUncertainRisk.js").GiBroadUncertainRiskResources | null;
+
   readonly hasMovingInstances?: boolean;
   readonly autoExposureEnabled?: boolean;
   readonly cameraUnjitteredViewProj?: ArrayLike<number>;
@@ -242,13 +241,13 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly previousDepth?: GPUTexture;
   readonly shadowQuery?: GiSceneQuery | null;
   readonly command?: GPUCommandContext;
-  readonly reflectionResolved?: SssrResolvedProduct;
-  readonly hasActiveGlobalIllumination?: boolean;
-  readonly giOctFiltered?: GPUTexture;
-  readonly giProbeGeometry?: GPUBuffer;
-  readonly giEnvDiffuse?: GPUTexture;
-  readonly giEnvVisibility?: GPUTexture;
-  readonly disableProvisionalGiGapFill?: boolean;
+
+
+
+
+
+
+
   readonly vbaoParams?: InlineVbaoParamsInput;
   readonly inlineAerial?: Readonly<{
     readonly transmittance: GPUTextureView;
@@ -423,8 +422,8 @@ export class NativeSurface {
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentVbaoParams: InlineVbaoParamsInput | undefined;
-  private currentGiWorldCandidate = false;
-  private currentGiFade: number | undefined;
+
+
   private currentSunShadowMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
@@ -521,7 +520,7 @@ export class NativeSurface {
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
   /** Activation bits actually packed into the current prepared settings upload. */
   /** Ready, matching deferred OFF consumer using the committed material publication. */
-  canUseReflectionOffFallback(): boolean { return this.deferredLighting.canUseReflectionOffFallback(); }
+
 
   get preparedGiFadeWord(): number {
     return this.preparedState ? this.settingsWords[NATIVE_SURFACE_DEBUG_WORDS.borders]! >>> 16 : 0;
@@ -1696,12 +1695,12 @@ export class NativeSurface {
               physicalSun: true,
               sunShadows: false,
               clouds: false,
-              globalIllumination: false,
+
               localLights: true,
               localShadows: false,
               localContactShadows: false,
               ambientOcclusion: "scalar",
-              reflections: "off"
+
             })
           );
         }
@@ -1769,7 +1768,7 @@ export class NativeSurface {
   private readonly settingsFloats = new Float32Array(this.settingsData);
   private readonly shadingViewWords = new Uint32Array(4);
   private readonly routeZeroOffset = new Uint32Array(2);
-  private currentDisableProvisionalGiGapFill = false;
+
 
   constructor(
     private readonly device: GPUDevice,
@@ -2103,11 +2102,11 @@ export class NativeSurface {
     }> | null;
     deferredLocalDirect: GPUTexture | null;
     deferredLightingAudit: Readonly<{
-      halfGiPacked: GPUTexture | null;
+
       sunShadowMask: GPUTexture | null;
       sunShadowMaskUnaliased: boolean;
       sunShadowInputs: Readonly<SunShadowProbeInputs>;
-      lightingTerms: Readonly<{ buffer: GPUBuffer; width: number; height: number; frame: number }> | null;
+      lightingTerms: Readonly<{ buffer: GPUBuffer; extBuffer: GPUBuffer | null; width: number; height: number; frame: number }> | null;
       megaLightsV2RayReq: GPUBuffer | null;
     }>;
   }> | null {
@@ -2445,13 +2444,7 @@ export class NativeSurface {
           state.routes.length > 0 &&
           state.deferredGbuf === undefined
       );
-      const disableProvisionalGiGapFill =
-        frame.disableProvisionalGiGapFill === true ||
-        captureAmortizationOff("transport.disable-provisional-gi-gap");
-      this.currentDisableProvisionalGiGapFill = disableProvisionalGiGapFill;
-      words[3] =
-        Number(frame.temporalActive ?? false) |
-        (Number(disableProvisionalGiGapFill) << 1);
+      words[3] = Number(frame.temporalActive ?? false);
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
       this.currentHasDeferredCoat = frame.hasDeferredCoat ?? true;
       this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
@@ -2462,8 +2455,8 @@ export class NativeSurface {
       this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentVbaoParams = frame.vbaoParams;
-      this.currentGiWorldCandidate = frame.giWorldCandidate === true;
-      this.currentGiFade = frame.giFade;
+
+
       this.currentSunShadowMask = frame.sunShadowMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
@@ -2472,44 +2465,19 @@ export class NativeSurface {
       this.currentHasActiveRectAreaLights = frame.hasActiveRectAreaLights ?? true;
       this.currentMicroDispatch = frame.microDispatch;
       floats[0] = frame.mipBias ?? 0;
-      const giFadeBits =
-        frame.giWorldCandidate === true
-          ? (Math.max(1, Math.min(65535, Math.round((frame.giFade ?? 1) * 65535))) << 16) >>> 0
-          : 0;
       const vbaoCbX = (frame.vbaoParams?.noiseIndex ?? 0) & 1;
       const vbaoCbY = ((frame.vbaoParams?.noiseIndex ?? 0) >> 1) & 1;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
         (Number(frame.diagnostic?.borders ?? false) |
-          (Number(frame.giWorldCandidate === true) << 1) |
-          // bit 2: M1 2026-12-11 revert of the exact-at-geometric-normal SH irradiance rescale (half-res GI).
-          (Number(captureAmortizationOff("revert.gi-sh-exact")) << 2) |
-          // bit 3: M2 C1 2026-12-11 revert of single-occlusion GI AO contract (restores gi_mat_occ * gi_contact).
-          (Number(captureAmortizationOff("revert.comp-single-ao")) << 3) |
-          // bit 4: M2 C3 2026-12-11 revert of single-source diffInd (restores 34..40 m far-fade & IBL fallback mix).
-          (Number(captureAmortizationOff("revert.comp-single-diff")) << 4) |
-          // bit 5: M2 C1 2026-12-11 revert of dielectric-only F0 in diffuse IBL/GI energy conservation.
           (Number(captureAmortizationOff("revert.comp-dielectric-energy")) << 5) |
-          // bit 6: M4 C2 2026-12-11 revert of single convex specInd & dominant-GGX SH-L1 specular.
           (Number(captureAmortizationOff("revert.comp-single-spec")) << 6) |
-          // bit 7: Card F6 revert of half-res GI & reflection 3D point-to-plane bilateral upsample + foreground quad rep.
-          (Number(captureAmortizationOff("revert.half-gi-plane-upsample-f6")) << 7) |
-          // bit 8: M1 revert of OpenPBR 1.1 full closure pool (EON / F82-Tint / Thin-Film / coat_tint+ior+darkening / Fuzz / Aniso).
           (Number(captureAmortizationOff("revert.m1-openpbr-closure")) << 8) |
-          // bit 9: M1 revert of Kaplanyan/Toksvig alpha^2 = r^4 Specular AA (restores legacy sqrt(r^2 + var)).
           (Number(captureAmortizationOff("revert.m1-spec-aa")) << 9) |
-          // bit 10: M1 revert of dielectric-only KHR_materials_specular (restores legacy metallic multiplication).
           (Number(captureAmortizationOff("revert.m1-khr-specular")) << 10) |
-          // bits 11..12: M3 32-bit VBAO 2x2 checkerboard subpixel phase (cb.x, cb.y).
           (vbaoCbX << 11) |
           (vbaoCbY << 12) |
-          // bit 13: M3 revert of 32-bit VBAO checkerboard alignment + surf_oct4 normal rejection + real coat roughness.
-          (Number(captureAmortizationOff("revert.m3-vbao-fixes")) << 13) |
-          // bit 14: M3 revert of multi-bounce GI energy conservation (analytical SH completion + per-channel exact diff).
-          (Number(captureAmortizationOff("revert.m3-gi-energy-conservation")) << 14) |
-          // bit 15: M3 revert of GI Roofline split & half-res LDS probe tile cache.
-          (Number(captureAmortizationOff("revert.m3-gi-roofline-split")) << 15) |
-          giFadeBits) >>> 0;
-      floats[5] = frame.giContactOcclusion ?? 0;
+          (Number(captureAmortizationOff("revert.m3-vbao-fixes")) << 13)) >>> 0;
+      floats[5] = 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;
@@ -3468,7 +3436,6 @@ export class NativeSurface {
       throw new Error("NativeSurface.encodeGBuffer requires one encoding of a prepared frame");
     }
     const state = this.preparedState;
-    this.deferredLighting.clearPrepassHalfResGi();
     this.tiles.assertEncoded();
     if (state.deferredGbuf !== undefined) {
       this.initializeReflectionLobes(encoder, state.deferredGbuf);
@@ -3730,48 +3697,7 @@ export class NativeSurface {
     }
   }
 
-  /** Zero-overhead HalfResGI prepass invoked directly inside `reflectionPass` to emit sparse reflective tiles. */
-  encodeHalfResGiPrepass(
-    encoder: GPUCommandEncoder,
-    input: Readonly<{
-      readonly lightingEntries: readonly GPUBindGroupEntry[];
-      readonly giOctFiltered?: GPUTexture;
-      readonly giProbeGeometry?: GPUBuffer;
-      readonly maxAlpha: number;
-      readonly allowCoat: boolean;
-    }>
-  ): HalfResGiSparseReflDispatch | null {
-    if (!this.prepared || !this.gbufferEncoded || this.encoded || this.preparedState === null) {
-      return null;
-    }
-    const state = this.preparedState;
-    if (
-      state.deferredProfile === undefined ||
-      state.deferredGbuf === undefined ||
-      !state.deferredProfile.globalIllumination ||
-      state.deferredProfile.reflections === "off"
-    ) {
-      return null;
-    }
-    const merged = [
-      ...input.lightingEntries.filter((entry) => entry.binding !== 4),
-      { binding: 4, resource: { buffer: state.shadingView } }
-    ];
-    return this.deferredLighting.encodeHalfResGiPrepass(encoder, {
-      width: state.width,
-      height: state.height,
-      settings: state.settings,
-      deferredGbuf: state.deferredGbuf,
-      depth: state.depth,
-      lightingEntries: merged,
-      giOctFiltered: input.giOctFiltered,
-      giProbeGeometry: input.giProbeGeometry,
-      maxAlpha: input.maxAlpha,
-      allowCoat: input.allowCoat
-    });
-  }
-
-  /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/Reflections. */
+  /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + IBL + ContactAO -> HDR/Reactive; indirect and reflected transport require a new solver. */
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
     resolve?: NativeSurfaceDeferredResolveInput
@@ -3815,7 +3741,10 @@ export class NativeSurface {
       }
       const deferredGbuf=state.deferredGbuf;
       const finish=(spillCtx:OpaqueDeferredWaveSpillContext|null):OpaqueDeferredWaveSpillContext|null=>{
-      if (spillCtx !== null && deferredGbuf.closurePoolPlan.maxWaves > 1) {
+      if (spillCtx === null) {
+        throw new Error("Required deferred lighting pipeline is not ready; frame must not be presented as complete");
+      }
+      if (deferredGbuf.closurePoolPlan.maxWaves > 1) {
         this.encodeClosureWaves(
           encoder,
           state,
@@ -3825,7 +3754,7 @@ export class NativeSurface {
           spillCtx.replayEnvironment ? 0 : 1
         );
       }
-      if (spillCtx !== null) this.observeClosureCapacity(encoder, deferredGbuf, resolve?.command, this.currentFrameIndex);
+      this.observeClosureCapacity(encoder, deferredGbuf, resolve?.command, this.currentFrameIndex);
         this.encoded=true;
         recordNativeFact(encoder,"surface.programRoutes",state.routes.length);
         recordNativeFact(encoder,"surface.dispatchCommands",state.routes.length);
@@ -3863,7 +3792,7 @@ export class NativeSurface {
         hasDirectionalLights: resolve?.hasDirectionalLights,
         admittedLocalLightCount: resolve?.admittedLocalLightCount,
         localLightsOverlapTransparentCasters: resolve?.localLightsOverlapTransparentCasters,
-        broadUncertainRisk: resolve?.broadUncertainRisk,
+
         hasMovingInstances: resolve?.hasMovingInstances,
         autoExposureEnabled: resolve?.autoExposureEnabled,
         cameraUnjitteredViewProj: resolve?.cameraUnjitteredViewProj,
@@ -3885,16 +3814,6 @@ export class NativeSurface {
         hasThinFilm: state.deferredGbuf.closurePool !== null && this.currentHasDeferredThinFilm,
         hasAmbientFill: this.currentHasAmbientFill,
         hasDebugView: this.currentHasDebugView,
-        reflectionResolved: resolve?.reflectionResolved,
-        hasActiveGlobalIllumination: resolve?.hasActiveGlobalIllumination,
-        giOctFiltered: resolve?.giOctFiltered,
-        giProbeGeometry: resolve?.giProbeGeometry,
-        giEnvDiffuse: resolve?.giEnvDiffuse,
-        giEnvVisibility: resolve?.giEnvVisibility,
-        disableProvisionalGiGapFill:
-          resolve?.disableProvisionalGiGapFill ?? this.currentDisableProvisionalGiGapFill,
-        giWorldCandidate: this.currentGiWorldCandidate,
-        giFade: this.currentGiFade,
         vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         inlineAerial:
           resolve?.inlineAerial !== undefined && !state.routes.some((route) => route.unlit)

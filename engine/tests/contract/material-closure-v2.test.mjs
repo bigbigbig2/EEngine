@@ -5,17 +5,12 @@ import {
   compileCanonicalMaterial,
   MATERIAL_CLOSURE_FAMILY
 } from "../../.test-dist/material/CanonicalMaterial.js";
-import {
-  packGpuClosureMaterial,
-  GPU_CLOSURE_MATERIAL_STRIDE
-} from "../../.test-dist/gpu/GpuClosureMaterialAbi.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { TextureImage } from "../../.test-dist/texture/TextureImage.js";
 import { Sampler2D } from "../../.test-dist/texture/Sampler2D.js";
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 import { fixtureImageSource } from "../oracle/texture-fixture.mjs";
 import { materialTextureLeaves } from "../../.test-dist/assets/PcMaterialTextures.js";
-import { GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE } from "../../.test-dist/gpu/GpuMaterialVisibilityAbi.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 
 function texture() {
@@ -88,14 +83,6 @@ test("glTF specular, IOR and clearcoat retain factors, channels and independent 
   assert.equal(canonical.samples.find((sample) => sample.role === "specularColor").colorDecode, "srgb-rgb");
   assert.equal(canonical.samples.find((sample) => sample.role === "coatNormal").colorDecode, "linear-rgb");
 
-  const refs = new Map(textures.map((value, index) => [value, index + 10]));
-  const bytes = packGpuClosureMaterial(material, canonical, refs);
-  assert.equal(bytes.byteLength, GPU_CLOSURE_MATERIAL_STRIDE);
-  const view = new DataView(bytes.buffer);
-  assert.equal(view.getUint32(32, true), 10);
-  assert.equal(view.getUint32(32 + 48 * 4, true), 14);
-  assert.equal(view.getUint32(32 + 48 * 4 + 4, true), 2);
-  assert.ok(Math.abs(view.getFloat32(16 + 12, true) - 0.7) < 1e-6);
 });
 
 test("zero coat preserves live texture dependencies and nonzero transmission requires its own provider", () => {
@@ -110,9 +97,6 @@ test("zero coat preserves live texture dependencies and nonzero transmission req
   const canonical = compileCanonicalMaterial(material);
   assert.equal(canonical.family, MATERIAL_CLOSURE_FAMILY.Standard);
   assert.ok(canonical.samples.some((sample) => sample.role === "coat"));
-  assert.throws(() => packGpuClosureMaterial(material, canonical, new Map()), /coat is not resident/);
-  const zeroCoat = packGpuClosureMaterial(material, canonical, new Map([[material.texture_clearcoat, 23]]));
-  assert.equal(new DataView(zeroCoat.buffer).getUint32(32 + 48 * 2, true), 23);
   const context = {
     inputs: { vertexColor: [1, 1, 1], uv0: [0, 0] },
     sample: () => [0.5, 0.5, 1, 1]
@@ -149,11 +133,6 @@ test("constant Image5 specular roles publish without residency while native valu
     material.texture_specular_color = constant;
     const canonical = compileCanonicalMaterial(material);
     assert.deepEqual(materialTextureLeaves(material), []);
-    const bytes = packGpuClosureMaterial(material, canonical, new Map());
-    assert.equal(
-      new DataView(bytes.buffer).getUint32(32 + 48, true),
-      GPU_MATERIAL_VISIBILITY_INVALID_TEXTURE
-    );
     const context = {
       inputs: { vertexColor: [1, 1, 1], uv0: [0.2, 0.3] },
       sample: () => assert.fail("Constant role must not sample")
@@ -168,14 +147,8 @@ test("constant Image5 specular roles publish without residency while native valu
     );
     material.specular_color_factor.set(0.25, 0.5, 0.75, 1);
     const changed = compileCanonicalMaterial(material);
-    packGpuClosureMaterial(material, changed, new Map());
     const edited = evaluateCompiledAppearance(changed.appearance, context).specularColor;
     assert.ok(Math.abs(edited[0] - 0.25 * linear(64)) < 1e-7);
-    material.texture_specular_color = texture();
-    assert.throws(
-      () => packGpuClosureMaterial(material, compileCanonicalMaterial(material), new Map()),
-      /specularColor is not resident/
-    );
   } finally {
     source.close();
     preparation.dispose();

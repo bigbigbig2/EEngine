@@ -229,7 +229,7 @@ export class PackedVisibilityPass {
     // Admission runs while G5 activation and material compilation are pending.
     // Only CPU facts are available here; the actual route/bank limits are
     // checked by ViewGeometryExecution before any of its resources are made.
-    const bins = Math.max(1, runtime.materialDictionaryCount) * 2;
+    const bins = Math.max(1, runtime.materials.length) * 2;
     const minCap = viewGeometryCapacity(128, bins);
     const limit = Math.min(
       frameBudget?.maxBytes ?? 128 * 1024 ** 2,
@@ -766,18 +766,24 @@ export class PackedVisibilityPass {
   }
   private debugSource(job: PackedVisibilityJob): PackedVisibilityDebugSource {
     return Object.freeze({
-      resolve: () => ({
-        instances: job.prepared.execution.instances,
-        meshlets: job.assets.meshletRecords,
-        meshletWork: job.prepared.execution.refs,
-        residentClusters: job.prepared.execution.resident,
-        materials: job.runtime.materialResources.materialRecords,
-        instanceCount: job.scene.highWaterCount,
-        geometryRecordCount: job.assets.highWaterCounts.geometryRecords,
-        meshletRecordCount: job.assets.highWaterCounts.meshletRecords,
-        materialCapacity: job.runtime.materialResources.materialCapacity,
-        meshletWorkCapacity: job.prepared.execution.capacity.refs
-      })
+      resolve: () => {
+        const publication = job.runtime.nativeMaterials?.publication;
+        if (publication === undefined) {
+          throw new Error("Visibility diagnostics require a prepared Native material publication");
+        }
+        return {
+          instances: job.prepared.execution.instances,
+          meshlets: job.assets.meshletRecords,
+          meshletWork: job.prepared.execution.refs,
+          residentClusters: job.prepared.execution.resident,
+          materials: publication.rasterDirectory,
+          instanceCount: job.scene.highWaterCount,
+          geometryRecordCount: job.assets.highWaterCounts.geometryRecords,
+          meshletRecordCount: job.assets.highWaterCounts.meshletRecords,
+          materialCapacity: publication.materialSlotCount,
+          meshletWorkCapacity: job.prepared.execution.capacity.refs
+        };
+      }
     });
   }
   publicationChanged(_runtime: GpuRenderWorldRuntime, _command: GPUCommandContext): void {}

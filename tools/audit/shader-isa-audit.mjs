@@ -240,17 +240,6 @@ async function collectCoreShaders() {
     deferredMod.opaqueDeferredEnvGiWgsl({ ...baseProfile, ambientOcclusion: "off" }, "", true)
   );
 
-  // 3. Card H/M7 HybridReflectionsRuntime (Decoupled 64-Bin Classify/Sort + Pure Geometry Trace + Coherent Shade + R9 Denoise)
-  const sssrInt = await importEngineModule("shaders/sssr/sssr_intersect.js");
-  const sssrTmp = await importEngineModule("shaders/sssr/sssr_temporal.js");
-  await safeAdd("refl_classify_bin_hist", "reflections", () => sssrInt.reflClassifyBinHistWgsl());
-  await safeAdd("refl_prefix_64", "reflections", () => sssrInt.reflPrefix64Wgsl());
-  await safeAdd("refl_bin_scatter", "reflections", () => sssrInt.reflBinScatterWgsl());
-  await safeAdd("refl_trace_hiz_geom", "reflections", () => sssrInt.reflTraceHizGeomWgsl());
-  await safeAdd("refl_shade_screen", "reflections", () => sssrInt.reflShadeScreenWgsl(true, true, true));
-  await safeAdd("refl_shade_screen_air", "reflections", () => sssrInt.reflShadeScreenWgsl(true, false, true));
-  await safeAdd("refl_denoise", "reflections", () => sssrTmp.SSSR_TEMPORAL_WGSL);
-
   // 4. Temporal TAA / TSR & Seed & Radiometry
   const taaMod = await importEngineModule("render/temporal/NativeTaaRuntime.js");
   const seedMod = await importEngineModule("shaders/native/native_temporal_seed.js");
@@ -272,32 +261,7 @@ async function collectCoreShaders() {
   await safeAdd("temporal_seed_classify", "temporal", () => seedMod.NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL);
   await safeAdd("radiometry_histogram_reduce", "temporal", () => radMod.GPU_RADIOMETRY_WGSL);
 
-  // 5. GI World SDF, Surface Cache, Scene Query & Screen Probes
-  const giSdf = await importEngineModule("shaders/gi/gi_world_sdf.js");
-  const giProbe = await importEngineModule("shaders/gi/gi_screen_probe.js");
-  const giSurf = await importEngineModule("shaders/gi/gi_surface_cache.js");
-  const giQuery = await importEngineModule("shaders/gi/gi_scene_query.js");
-  await safeAdd("gi_world_sdf_compose", "gi", () => giSdf.giWorldSdfComposeWgsl());
-  await safeAdd(
-    "gi_world_sdf_local_instances",
-    "gi",
-    () => giSdf.giWorldSdfLocalInstancesWgsl(),
-    "gi_world_sdf_build_local_instances"
-  );
-  await safeAdd("gi_world_sdf_table_patch", "gi", () => giSdf.giWorldSdfTablePatchWgsl());
-  await safeAdd("gi_surface_cache_owner", "gi", () => giSurf.giSurfaceCacheOwnerWgsl(true));
-  await safeAdd(
-    "gi_surface_cache_update_trace",
-    "gi",
-    () => giSurf.giSurfaceCacheOwnerWgsl(true, false,true),
-    "gi_surface_cache_update_trace"
-  );
-  await safeAdd(
-    "gi_surface_cache_apply",
-    "gi",
-    () => giSurf.giSurfaceCacheOwnerWgsl(true, true),
-    "gi_surface_cache_apply"
-  );
+  // Shared exact world geometry and material queries.
   const giCwbvh8 = await importEngineModule("shaders/gi/gi_cwbvh8.js");
   await safeAdd("gi_cwbvh8_trace_cached", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(true, 1, false), "gi_cwbvh8_trace");
   await safeAdd("gi_cwbvh8_trace_cached_sorted", "gi", () => giCwbvh8.giCwbvh8TraceWgsl(true, 1, true), "gi_cwbvh8_trace");
@@ -307,13 +271,6 @@ async function collectCoreShaders() {
   await safeAdd("gi_cwbvh8_shadow_trace", "gi", () => giCwbvh8.GI_CWBVH8_SHADOW_TRACE_WGSL, "gi_cwbvh8_shadow_trace");
   await safeAdd("gi_cwbvh8_refit_quantize", "gi", () => giCwbvh8.GI_CWBVH8_REFIT_QUANTIZE_WGSL, "gi_cwbvh8_refit_quantize");
   await safeAdd("gi_cwbvh8_sort_hist", "gi", () => giCwbvh8.GI_CWBVH8_SORT_RAYS_WGSL, "gi_cwbvh8_sort_hist");
-  await safeAdd("gi_screen_probe_place", "gi", () => giProbe.giScreenProbePlaceWgsl());
-  await safeAdd("gi_screen_probe_screen_trace", "gi", () => giProbe.giScreenProbeScreenTraceWgsl(false, 4));
-  await safeAdd("gi_screen_probe_world_trace", "gi", () => giProbe.giScreenProbeWorldTraceWgsl(true));
-  await safeAdd("gi_screen_probe_oct_temporal", "gi", () => giProbe.giScreenProbeOctTemporalWgsl(4));
-  await safeAdd("gi_screen_probe_oct_spatial_sh", "gi", () => giProbe.giScreenProbeOctSpatialShWgsl(4));
-  await safeAdd("gi_screen_probe_sh_spatial", "gi", () => giProbe.giScreenProbeShSpatialWgsl(1));
-  await safeAdd("gi_edge_stabilize", "gi", () => giProbe.giEdgeStabilizeWgsl());
 
   // 6. VSM 2.0 Shadows & Cull Aux (Card H2; BendSSS retired & deleted)
   const vsmDemand = await importEngineModule("shaders/vsm/vsm_receiver_demand.js");
@@ -329,40 +286,9 @@ async function collectCoreShaders() {
   await safeAdd("vsm_cull_aux_dilate_smrt", "shadows", () => vsmCullAux.VSM_CULL_AUX_BUILD_WGSL, "dilate_smrt_receiver_mask");
   await safeAdd("vsm_cull_aux_page_hzb", "shadows", () => vsmCullAux.VSM_PAGE_HZB_BUILD_WGSL, "build_page_hzb");
 
-  // 7. Card I/M6 Volumetric Media GI Coupling, Solid Glass Refraction & Refractive Caustics
+  // Current shared direct-light volumetric injection.
   const volFog = await importEngineModule("shaders/atmosphere/volumetric_fog.js");
-  const solidGlass = await importEngineModule("shaders/lighting/solid_glass_refraction.js");
-  const caustics = await importEngineModule("shaders/lighting/refractive_caustics.js");
-  await safeAdd(
-    "volumetric_fog_gi_coupled",
-    "atmosphere",
-    () => volFog.volumetricFogInjectScatterWgsl(false, true, true, true),
-    "main"
-  );
-  await safeAdd(
-    "solid_glass_trace",
-    "transparency",
-    () => solidGlass.solidGlassTraceWgsl(),
-    "main"
-  );
-  await safeAdd(
-    "solid_glass_refraction",
-    "transparency",
-    () => solidGlass.solidGlassRefractionWgsl(true, true, false, true),
-    "main"
-  );
-  await safeAdd(
-    "refractive_caustics_splat",
-    "transparency",
-    () => caustics.refractiveCausticsSplatWgsl(),
-    "main"
-  );
-  await safeAdd(
-    "refractive_caustics_resolve",
-    "transparency",
-    () => caustics.REFRACTIVE_CAUSTICS_RESOLVE_WGSL,
-    "main"
-  );
+  await safeAdd("volumetric_fog_inject", "atmosphere", () => volFog.volumetricFogInjectScatterWgsl(false, true, true), "main");
 
   return shaders;
 }

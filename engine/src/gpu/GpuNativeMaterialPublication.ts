@@ -39,8 +39,6 @@ export interface NativeMaterialPublicationSource {
     descriptor: AppearanceRenderDescriptor;
     insertion?: AppearanceRenderDescriptor;
     temporal?: AppearanceRenderDescriptor;
-    receiver?: AppearanceRenderDescriptor;
-    receiverCompose?: AppearanceRenderDescriptor;
     refractiveClosure?: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
@@ -297,8 +295,6 @@ export interface NativeTransparentRoute {
   readonly lease: AppearanceRenderLease;
   readonly insertion?: AppearanceRenderDescriptor;
   readonly temporal?: AppearanceRenderDescriptor;
-  readonly receiver?: AppearanceRenderDescriptor;
-  readonly receiverCompose?: AppearanceRenderDescriptor;
   readonly refractiveClosure?:AppearanceRenderDescriptor;
 }
 
@@ -374,7 +370,6 @@ export class GpuNativeMaterialPublication {
   private renderPipelines: readonly Awaited<AppearanceRenderLease["ready"]>[] = [];
   private readonly renderLeases: AppearanceRenderLease[] = [];
   private readonly renderRouteIndices: number[] = [];
-  private readonly receiverRouteIndices: Array<readonly [number,number]> = [];
   private readonly refractiveClosureRouteIndices:number[]=[];
   private readonly descriptors: AppearanceProgramDescriptor[] = [];
   private readonly primaryLeaseIndices: number[] = [];
@@ -762,8 +757,6 @@ export class GpuNativeMaterialPublication {
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
-              JSON.stringify(candidate.receiver) === JSON.stringify(forward.receiver) &&
-              JSON.stringify(candidate.receiverCompose) === JSON.stringify(forward.receiverCompose) &&
               JSON.stringify(candidate.refractiveClosure)===JSON.stringify(forward.refractiveClosure) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
@@ -782,15 +775,6 @@ export class GpuNativeMaterialPublication {
               this.renderLeases.push(registry.acquireRender(forward.insertion!));
               this.renderLeases.push(registry.acquireRender(forward.temporal!));
             }
-            if((forward.receiver===undefined)!==(forward.receiverCompose===undefined))
-              throw new Error("Native forward receiver publication requires capture and compose together");
-            if(forward.receiver&&forward.receiverCompose){
-              const captureIndex=this.renderLeases.length;
-              this.renderLeases.push(registry.acquireRender(forward.receiver));
-              const composeIndex=this.renderLeases.length;
-              this.renderLeases.push(registry.acquireRender(forward.receiverCompose));
-              this.receiverRouteIndices.push([captureIndex,composeIndex]);
-            }else this.receiverRouteIndices.push([-1,-1]);
             this.refractiveClosureRouteIndices.push(forward.refractiveClosure?this.renderLeases.length:-1);
             if(forward.refractiveClosure)this.renderLeases.push(registry.acquireRender(forward.refractiveClosure));
             transparentRoutes.push(
@@ -801,8 +785,6 @@ export class GpuNativeMaterialPublication {
                 descriptor: structuredClone(forward.descriptor),
                 ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
                 ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
-                ...(forward.receiver ? {receiver:structuredClone(forward.receiver)} : {}),
-                ...(forward.receiverCompose ? {receiverCompose:structuredClone(forward.receiverCompose)} : {}),
                 ...(forward.refractiveClosure ? {refractiveClosure:structuredClone(forward.refractiveClosure)} : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 unlit: forward.unlit,
@@ -1121,23 +1103,7 @@ export class GpuNativeMaterialPublication {
     return result;
   }
 
-  /** Actual lit receiver uses its paired capture/compose pipelines from the
-   * same immutable material publication and lifetime. */
-  receiverPipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
-    this.forwardPipeline(route);
-    const index=this.receiverRouteIndices[route]?.[0]??-1;
-    const result=this.renderPipelines[index];
-    if(!result)throw new Error("Native forward receiver capture is not available");
-    return result;
-  }
 
-  receiverComposePipeline(route:number):Awaited<AppearanceRenderLease["ready"]> {
-    this.forwardPipeline(route);
-    const index=this.receiverRouteIndices[route]?.[1]??-1;
-    const result=this.renderPipelines[index];
-    if(!result)throw new Error("Native forward receiver compose is not available");
-    return result;
-  }
 
   insertionPipeline(route: number): Awaited<AppearanceRenderLease["ready"]> {
     this.forwardPipeline(route);

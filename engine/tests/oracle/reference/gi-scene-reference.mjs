@@ -1,14 +1,12 @@
 // Shared helpers for GI effect oracles: an independent RGB CPU path tracer over
-// analytic boxes (sky + directional sun with next-event estimation), D/world/ray
-// readbacks of the production GI, and small scene builders. The tracer shares no
+// analytic boxes (sky + directional sun with next-event estimation) and small
+// scene builders. The tracer shares no
 // code with the engine; it only mirrors the lighting definitions:
 //   D = E/pi of indirect light (sky + bounces), receiver direct sun excluded.
 import { Mesh } from "../../../.test-dist/scene/Mesh.js";
 import { StandardMaterial } from "../../../.test-dist/material/StandardMaterial.js";
 import { Color } from "../../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../../.test-dist/texture/Texture.js";
-// B1 readbacks (D, World evidence) live in gi-b1-evidence.mjs; re-exported for existing callers.
-export { readD, worldEvidence } from "./gi-b1-evidence.mjs";
 
 export const luminance = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 const rgb = (v) => (Array.isArray(v) ? v : [v, v, v]);

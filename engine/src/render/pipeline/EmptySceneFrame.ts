@@ -2,7 +2,7 @@ import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 // Zero-geometry (empty scene) view frame: environment, temporal and present only.
 // Moved from Renderer (RendererCore.ts); Renderer owns all state and builds the context per call.
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
-import { frameTemporalPolicy } from "../program/FrameProgram.js";
+import { frameTemporalPolicy } from "../program/SceneFrameShape.js";
 import { localLightPublication } from "../lighting/LocalLightWorkGenerator.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -33,7 +33,6 @@ export interface EmptySceneFrameContext {
   readonly displayToneMapping: import("../post/PostProcessSettings.js").ToneMappingMode;
   observationOutput(observation: ViewObservation, batch: ViewFrameBatch): GPUTexture;
   presentFor(format: GPUTextureFormat): SurfacePresentPass;
-  retireReflections(fence: Promise<void>, state: ViewRenderState): void;
 }
 
 export function renderEmptySceneFrame(
@@ -251,7 +250,6 @@ export function renderEmptySceneFrame(
     state.resetPending = false;
     state.temporalPolicy = policy;
     state.aoKey = null;
-    state.reflectionColorKey = null;
     state.bootstrapShading = false;
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
@@ -269,7 +267,6 @@ export function renderEmptySceneFrame(
     state.lightningBolt.release(fence);
     state.localLights.releaseFrameResources();
     state.lighting.releaseFrameResources();
-    ctx.retireReflections(fence, state);
     state.lastFence = fence;
     world.lastFence = fence;
     state.frameCount++;

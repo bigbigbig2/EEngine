@@ -570,18 +570,12 @@ async function runStage2GiLab(outDir, viteUrl, opts) {
         return { ok: true, report: window.giLab.report() };
       });
       if (!applied.ok) throw new Error(`gi-lab automation failed: ${applied.reason}`);
-      // Wait for GI World SDF + SurfaceCache + async GiScreenProbes pipelines + initial updates before View #1!
-      await page.waitForFunction(() => {
-        const rep = window.giLab?.report?.();
-        const gi = rep?.gi;
-        return Boolean(
-          gi &&
-          (gi.worldReady || gi.worldSdf?.ready) &&
-          Number(gi.probesPerUpdate ?? 0) > 0 &&
-          Number(gi.screens ?? 0) > 0 &&
-          Number(gi.worldUpdates ?? 0) >= 32
-        );
-      }, { timeout: 90_000 }).catch(() => {});
+      await page.evaluate(() => {
+        const bridge = globalThis.__EENGINE_ECP__;
+        if (!bridge?.renderer) throw new Error("EEngine renderer unavailable");
+        const transport = bridge.renderer.transportAvailability(bridge.scene);
+        if (!transport.complete) throw new Error("EEngine transport unavailable: " + transport.missing.join(", "));
+      });
       await ecp(page, "visual", "wait_settle", { frames: 64 });
 
       const aovChannels = [

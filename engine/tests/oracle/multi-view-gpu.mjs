@@ -38,6 +38,7 @@ export async function runMultiViewGpu() {
     autoExposure: false,
     fixedExposure: 1,
     screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false },
     ambientOcclusion: { enabled: false }
   });
   const scene = new Scene();
@@ -184,29 +185,11 @@ export async function runMultiViewGpu() {
         "repeated View resizing must not accumulate fence-complete attachments"
       );
     }
-    renderer.setGlobalIlluminationSettings({ enabled: true });
-    let gi = null;
-    for (const giDeadline = performance.now() + 60000; performance.now() < giDeadline; ) {
-      await draw([a, b]);
-      gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.worldReady && gi.screens === 2) break;
-      await new Promise((resolve) => setTimeout(resolve, 8));
-    }
-    check(gi !== null && gi.views === 2 && gi.screens === 2,
-      `one Scene GI world serves both Views with independent screen probe owners: ${JSON.stringify(gi)}`);
-    const giOwner = renderer.worldStates.get(scene).gi;
+    const worldOwner = renderer.worldStates.get(scene);
     for (const views of [[b, a], [a, b]]) {
       await draw(views);
-      check(renderer.worldStates.get(scene).gi === giOwner && renderer.globalIlluminationEvidence(scene).screens === 2,
-        "View ordering retains the GI owner and both screen owners");
+      check(renderer.worldStates.get(scene) === worldOwner, "View ordering retains the shared Scene owner");
     }
-    renderer.setScreenSpaceReflectionsSettings({ enabled: true });
-    await draw([a, b]);
-    await draw([a, b]);
-    check(
-      renderer.viewStates.get(a).reflection !== renderer.viewStates.get(b).reflection,
-      "SSSR history must have an independent View owner"
-    );
     const tiledTarget = target(96, 48);
     const left = renderer.createView({
       scene,
@@ -382,7 +365,7 @@ export async function runMultiViewGpu() {
       temporalIsolation: true,
       giWorldShared: true,
       giScreenIsolated: true,
-      reflections: true,
+      sharedWorld: true,
       abortRetry: true,
       sharedTargetViewports: true,
       offscreenCanvases: true,

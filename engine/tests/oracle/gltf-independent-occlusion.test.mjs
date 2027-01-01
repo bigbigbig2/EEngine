@@ -4,10 +4,6 @@ import test from "node:test";
 import "../webgpu-test-globals.mjs";
 
 import { parseGltfMaterial } from "../../.test-dist/loaders/gltf/gltfMaterials.js";
-import {
-  GPU_MATERIAL_VISIBILITY_FLAGS,
-  materialVisibilitySource
-} from "../../.test-dist/gpu/GpuMaterialVisibilityAbi.js";
 
 const textures = Object.freeze([
   { image: { width: 4, height: 4, depth: 1 }, wrapS: 1, wrapT: 1, magFilter: 1, minFilter: 1 },
@@ -37,11 +33,6 @@ test("glTF AO-only material retains its independent texture, UV set, transform a
   assert.deepEqual(material.occlusion_uv_scale, [2, 3]);
   assert.equal(material.occlusion_uv_rotation, 0.4);
   assert.equal(material.ambient_factors.a, 0.35);
-  const source = materialVisibilitySource(material, { occlusion: 17 }, 0, 2);
-  assert.ok((source.packed.flags & GPU_MATERIAL_VISIBILITY_FLAGS.HasOcclusionTexture) !== 0);
-  assert.equal(source.packed.occlusionTextureRef, 17);
-  assert.equal(source.packed.occlusionUvSet, 1);
-  assert.deepEqual(source.packed.occlusionUvOffset, [0.25, 0.5]);
 });
 
 test("glTF separate MR and AO textures preserve independent textureInfo contracts", () => {

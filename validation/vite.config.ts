@@ -156,7 +156,7 @@ function formalAssetPlugin() {
   };
 }
 
-export default defineConfig(({ mode }): UserConfig => ({
+export default defineConfig((): UserConfig => ({
   root,
   plugins: [formalAssetPlugin(), imageWorkerAssets(), imageKernelsPlugin(resolve(root, "../examples"))],
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
@@ -175,10 +175,7 @@ export default defineConfig(({ mode }): UserConfig => ({
     outDir: resolve(root, "dist"),
     emptyOutDir: true,
     rollupOptions: {
-      input: mode === "transparency-environment" ? {
-        "transparency-environment": resolve(root, "cases/transparency-environment/index.html")
-      } : {
-        "transparency-environment": resolve(root, "cases/transparency-environment/index.html"),
+      input: {
         "protocol-self-test": resolve(root, "cases/protocol-self-test/index.html"),
         "webgpu-component": resolve(root, "cases/webgpu-component/index.html"),
         "oegpack-v4-component": resolve(root, "cases/oegpack-v4-component/index.html"),

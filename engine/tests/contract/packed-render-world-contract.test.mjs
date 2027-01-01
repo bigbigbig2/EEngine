@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
-import { updateAppearanceFieldVersions } from "../../.test-dist/material/AppearanceFieldIdentity.js";
 import { AppearanceProgramRegistry } from "../../.test-dist/gpu/AppearanceProgramRegistry.js";
 
 installWebGpuConstants();
@@ -19,7 +17,7 @@ const [
   { textureBindingSetPolicy },
   { StandardMaterial },
   { DrawSide, TransparencyMode },
-  { GPU_INSTANCE_FLAGS, decodeInstanceShadingBinId },
+  { GPU_INSTANCE_FLAGS },
   { Texture, TextureImage },
   { BoxGeometry },
   { Mesh },
@@ -235,28 +233,13 @@ test("GPU Render World publishes stage and release only when their command commi
 
   const runtime = fixture.registry.runtime(fixture.scene);
   assert.equal(runtime?.handle, handle);
-  assert.equal(runtime.activeShadingSummary.binRefCounts[4], 1);
-  assert.equal(runtime.activeShadingSummary.standardSetRefCounts[0], 1);
-  assert.equal(runtime.activeShadingSummary.coatedSetRefCounts[0], 0);
-  assert.equal(runtime.activeShadingSummary.activeBinMaskLo, 1 << 4);
-  assert.equal(runtime.activeShadingSummary.opaqueLitReceiverCount, 1);
-  const shadingPublication = runtime.shadingPublication;
-  assert.equal(shadingPublication.schemaVersion, 1);
-  assert.equal(shadingPublication.revision, 1);
-  assert.strictEqual(shadingPublication.summary, runtime.activeShadingSummary);
-  assert.equal(shadingPublication.materialGeneration, runtime.materialGeneration);
-  assert.equal(shadingPublication.textureGeneration, runtime.textureGeneration);
-  assert.equal(shadingPublication.materialPublicationRevision, runtime.materialPublicationRevision);
-  assert.equal(Object.isFrozen(shadingPublication), true);
-  assert.equal(decodeInstanceShadingBinId(fixture.calls.instanceSources[0].flags[0]), 4);
   assert.equal(fixture.registry.evidence().sceneCount, 1);
   assert.equal(fixture.registry.evidence().instanceCount, 1);
-  assert.deepEqual(fixture.calls.stages, ["texture", "material", "instance"]);
+  assert.deepEqual(fixture.calls.stages, ["texture", "instance"]);
 
   const stable = new FakeCommand("packed-stable-frame");
   assert.equal(fixture.registry.encodePendingPatch(fixture.scene, stable), null);
   stable.finish();
-  assert.strictEqual(runtime.shadingPublication, shadingPublication);
   assert.equal(fixture.registry.evidence().sceneCount, 1);
   assert.equal(fixture.registry.evidence().privateSubmitCount, 0);
 
@@ -268,7 +251,7 @@ test("GPU Render World publishes stage and release only when their command commi
 
   assert.equal(fixture.registry.runtime(fixture.scene), null);
   assert.equal(fixture.registry.evidence().sceneCount, 0);
-  assert.deepEqual(fixture.calls.releases, ["material", "texture", "instance"]);
+  assert.deepEqual(fixture.calls.releases, ["texture", "instance"]);
   assert.equal(runtime.counterSink.destroyed, true);
 });
 
@@ -292,7 +275,7 @@ test("binding-independent world preparation defers geometry and instances until 
   stage(aborted);
   aborted.abort(new Error("cancel during compilation"));
   assert.equal(bindingsRead, 0);
-  assert.deepEqual(fixture.calls.stages, ["texture", "material", "texture-abort", "material-abort"]);
+  assert.deepEqual(fixture.calls.stages, ["texture", "texture-abort"]);
   const command = new FakeCommand("deferred-finish");
   const handle = stage(command);
   const runtime = fixture.registry.previewStagedRuntime(handle);
@@ -460,7 +443,7 @@ test("Unified Product reconciliation keeps the instance handle across abort, com
   assert.equal(current.counterSink.destroyed, true);
 });
 
-test("GPU Render World publishes distinct material slots for geometry-dependent programs", () => {
+test("GPU Render World shares scene material identity across geometry-dependent shader bins", () => {
   const fixture = createPackedRegistryFixture();
   const unlit = fixture.manifest.source.materials[0];
   unlit.is_unlit = true;
@@ -488,22 +471,9 @@ test("GPU Render World publishes distinct material slots for geometry-dependent 
   );
   command.finish();
 
-  assert.deepEqual(
-    fixture.calls.materialAssociations[0].map(({ programId, textureBindingSetId }) => [
-      programId,
-      textureBindingSetId
-    ]),
-    [
-      [1, 0],
-      [0, 0]
-    ]
-  );
-  assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [7, 8]);
-  assert.deepEqual([...fixture.calls.instanceSources[0].flags].map(decodeInstanceShadingBinId), [1, 0]);
+  assert.equal(fixture.registry.runtime(fixture.scene).appearancePrograms.length, 1);
+  assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [0, 0]);
   const summary = fixture.registry.runtime(fixture.scene).activeShadingSummary;
-  assert.equal(summary.binRefCounts[0], 1);
-  assert.equal(summary.binRefCounts[1], 1);
-  assert.equal(summary.opaqueUnlitReceiverCount, 2);
 });
 
 test("GPU Render World skips unused cross-UV pairs while publishing valid UV0 and UV1 associations", () => {
@@ -536,14 +506,8 @@ test("GPU Render World skips unused cross-UV pairs while publishing valid UV0 an
   );
   command.finish();
 
-  assert.deepEqual(
-    fixture.calls.materialAssociations[0].map(({ material, programId }) => [material.name, programId]),
-    [
-      ["association-uv0", 5],
-      ["association-uv1", 5]
-    ]
-  );
-  assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [7, 8]);
+  assert.equal(fixture.registry.runtime(fixture.scene).appearancePrograms.length, 2);
+  assert.deepEqual([...fixture.calls.instanceSources[0].materialHandles], [0, 1]);
 });
 
 test("GPU Render World abort leaves no published scene and release abort preserves ownership", () => {
@@ -639,8 +603,7 @@ test("Packed material patch commits classification and restores the queued patch
   stage.finish();
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 0);
   const initialSummary = fixture.registry.runtime(fixture.scene).activeShadingSummary;
-  const initialPublication = fixture.registry.runtime(fixture.scene).shadingPublication;
-  assert.equal(initialSummary.binRefCounts[4], 1);
+  assert.equal(initialSummary.textureSetRefCounts[0], 1);
 
   fixture.registry.queuePatch(fixture.scene, {
     frameId: 11,
@@ -652,20 +615,12 @@ test("Packed material patch commits classification and restores the queued patch
   const aborted = new FakeCommand("packed-material-patch-abort");
   const abortedResult = fixture.registry.encodePendingPatch(fixture.scene, aborted);
   assert.equal(abortedResult?.patchedMaterials, 1);
-  assert.deepEqual([...fixture.calls.patches[0].materials.materialHandles], [8]);
+  assert.deepEqual([...fixture.calls.patches[0].materials.materialHandles], [1]);
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 1);
-  assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.activeBinMaskLo, 0);
-  assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.transparentLitReceiverCount, 1);
-  const abortedPublication = fixture.registry.runtime(fixture.scene).shadingPublication;
-  assert.equal(abortedPublication.revision, 2);
-  assert.strictEqual(
-    abortedPublication.summary,
-    fixture.registry.runtime(fixture.scene).activeShadingSummary
-  );
+  assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.revision, 2);
   aborted.abort(new Error("injected material patch failure"));
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 0);
   assert.strictEqual(fixture.registry.runtime(fixture.scene).activeShadingSummary, initialSummary);
-  assert.strictEqual(fixture.registry.runtime(fixture.scene).shadingPublication, initialPublication);
 
   const retry = new FakeCommand("packed-material-patch-retry");
   const committedResult = fixture.registry.encodePendingPatch(fixture.scene, retry);
@@ -673,46 +628,7 @@ test("Packed material patch commits classification and restores the queued patch
   retry.finish();
   assert.equal(fixture.registry.transparentInstanceCount(fixture.scene), 1);
   assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.revision, 2);
-  assert.equal(fixture.registry.runtime(fixture.scene).shadingPublication.revision, 2);
-  assert.notStrictEqual(fixture.registry.runtime(fixture.scene).shadingPublication, abortedPublication);
   assert.equal(fixture.calls.patches.length, 2);
-});
-
-test("Packed material family counts use the prior instance classification during candidate encoding and abort", () => {
-  const fixture = createPackedRegistryFixture();
-  const stage = new FakeCommand("packed-family-stage");
-  fixture.registry.stagePublication(
-    fixture.scene,
-    publicationSource(fixture),
-    { productTableSlot: 2, productGeneration: 1 },
-    new Int32Array(fixture.manifest.source.count).fill(-1),
-    0,
-    stage
-  );
-  stage.finish();
-  const initial = fixture.registry.runtime(fixture.scene).activeShadingSummary;
-  const setId = 4 >> 4;
-  assert.equal(initial.standardSetRefCounts[setId], 1);
-  assert.equal(initial.coatedSetRefCounts[setId], 0);
-
-  fixture.manifest.source.materials[0].clearcoat_factor = 1;
-  fixture.registry.queuePatch(fixture.scene, {
-    frameId: 13,
-    materials: { indices: new Uint32Array([0]), materialIndices: new Uint32Array([0]) }
-  });
-  const aborted = new FakeCommand("packed-family-abort");
-  fixture.registry.encodePendingPatch(fixture.scene, aborted);
-  const pending = fixture.registry.runtime(fixture.scene).activeShadingSummary;
-  assert.equal(pending.standardSetRefCounts[setId], 0);
-  assert.equal(pending.coatedSetRefCounts[setId], 1);
-  aborted.abort(new Error("injected family patch failure"));
-  assert.strictEqual(fixture.registry.runtime(fixture.scene).activeShadingSummary, initial);
-  const retry = new FakeCommand("packed-family-retry");
-  fixture.registry.encodePendingPatch(fixture.scene, retry);
-  retry.finish();
-  const committed = fixture.registry.runtime(fixture.scene).activeShadingSummary;
-  assert.equal(committed.standardSetRefCounts[setId], 0);
-  assert.equal(committed.coatedSetRefCounts[setId], 1);
 });
 
 test("Packed visibility patch updates ActiveShadingSummary once and abort restores its immutable revision", () => {
@@ -728,6 +644,7 @@ test("Packed visibility patch updates ActiveShadingSummary once and abort restor
   );
   stage.finish();
   const initialSummary = fixture.registry.runtime(fixture.scene).activeShadingSummary;
+  assert.equal(initialSummary.textureSetRefCounts[0], 1);
 
   fixture.registry.queuePatch(fixture.scene, {
     frameId: 12,
@@ -740,9 +657,7 @@ test("Packed visibility patch updates ActiveShadingSummary once and abort restor
   fixture.registry.encodePendingPatch(fixture.scene, aborted);
   const inactive = fixture.registry.runtime(fixture.scene).activeShadingSummary;
   assert.equal(inactive.revision, 2);
-  assert.equal(inactive.activeBinMaskLo, 0);
-  assert.equal(inactive.opaqueLitReceiverCount, 0);
-  assert.equal(inactive.dependencyMask, 0);
+  assert.equal(inactive.textureSetRefCounts[0], 0);
   aborted.abort(new Error("injected visibility patch failure"));
   assert.strictEqual(fixture.registry.runtime(fixture.scene).activeShadingSummary, initialSummary);
 
@@ -750,7 +665,6 @@ test("Packed visibility patch updates ActiveShadingSummary once and abort restor
   fixture.registry.encodePendingPatch(fixture.scene, retry);
   retry.finish();
   assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.revision, 2);
-  assert.equal(fixture.registry.runtime(fixture.scene).activeShadingSummary.activeBinMaskLo, 0);
 });
 
 function publicationSource(fixture) {
@@ -784,8 +698,7 @@ function createPackedRegistryFixture() {
     releases: [],
     patches: [],
     instanceSources: [],
-    appends: [],
-    materialAssociations: []
+    appends: []
   };
   const dummyBuffer = {};
   const dummyView = {};
@@ -871,36 +784,6 @@ function createPackedRegistryFixture() {
       release(_materials, command) {
         calls.releases.push("texture");
         command.onAborted.addOne(() => calls.releases.push("texture-release-abort"));
-      }
-    },
-    material_store: {
-      stage(associations, _textureRefs, command) {
-        calls.stages.push("material");
-        calls.materialAssociations.push(associations);
-        command.onAborted.addOne(() => calls.stages.push("material-abort"));
-        return {
-          handle: {},
-          bindings: {
-            abiVersion: 1,
-            materialCapacity: 8192,
-            materialRecords: dummyBuffer,
-            textureRouteRecords: dummyBuffer
-          },
-          associationSlots: associations.map((_association, index) => 7 + index),
-          appearancePrograms: associations.map(
-            (association) => compileCanonicalMaterial(association.material).appearance
-          ),
-          appearanceFieldVersions: associations.map((association) =>
-            updateAppearanceFieldVersions(compileCanonicalMaterial(association.material).appearance)
-          ),
-          materialGeneration: 1,
-          textureGeneration: 1,
-          publicationRevision: 1
-        };
-      },
-      release(_publication, command) {
-        calls.releases.push("material");
-        command.onAborted.addOne(() => calls.releases.push("material-release-abort"));
       }
     },
     gpu_scene: {

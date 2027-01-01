@@ -1,6 +1,5 @@
 import { mat4 } from "gl-matrix";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../core/InstanceShadowSemantics.js";
-import { GPU_SHADING_BIN_COUNT } from "./GpuShadingProgramAbi.js";
 
 export const GPU_INSTANCE_ABI_VERSION = 10;
 export const GPU_INSTANCE_STATIC_RECORD_STRIDE = 64;
@@ -11,9 +10,8 @@ export const GPU_INSTANCE_FALLBACK_RECORD_INDEX = 0;
 /** GpuScene owns this immutable lineage beside physical instance records. */
 export const GPU_INSTANCE_IDENTITY_STRIDE = 16;
 export const GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON = 1e-8;
-/** ADR-0013 compile-time ShadingBinId copied unchanged into MeshletWork. */
-export const GPU_INSTANCE_SHADING_BIN_SHIFT = 8;
-export const GPU_INSTANCE_SHADING_BIN_MASK = (GPU_SHADING_BIN_COUNT - 1) << GPU_INSTANCE_SHADING_BIN_SHIFT;
+/** Reserved material flag bits. Do not retain old per-instance shader IDs. */
+const GPU_INSTANCE_RESERVED_MATERIAL_BITS = 0xf << 8;
 
 export const GPU_INSTANCE_FLAGS = Object.freeze({
   Active: 1 << 0,
@@ -72,7 +70,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.NonBlockingTransparentShadow |
   GPU_INSTANCE_FLAGS.AuthoredSourceObjectPosition |
   GPU_INSTANCE_FLAGS.AuthoredSourceHeight |
-  GPU_INSTANCE_SHADING_BIN_MASK;
+  GPU_INSTANCE_RESERVED_MATERIAL_BITS;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */
 export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
@@ -221,28 +219,7 @@ fn eengine_instance_product_table_slot(instance: EEngineInstanceRecord) -> u32 {
   return instance.product_table_slot;
 }
 
-fn eengine_instance_shading_bin_id(flags: u32) -> u32 {
-  return (flags >> ${GPU_INSTANCE_SHADING_BIN_SHIFT}u) &
-    ${GPU_INSTANCE_SHADING_BIN_MASK >>> GPU_INSTANCE_SHADING_BIN_SHIFT}u;
-}
 `;
-
-export function encodeInstanceShadingBinId(flags: number, binId: number): number {
-  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) {
-    throw new RangeError("Instance flags must be a u32");
-  }
-  if (!Number.isInteger(binId) || binId < 0 || binId >= GPU_SHADING_BIN_COUNT) {
-    throw new RangeError(`Instance ShadingBinId must be in [0, ${GPU_SHADING_BIN_COUNT - 1}]`);
-  }
-  return ((flags & ~GPU_INSTANCE_SHADING_BIN_MASK) | (binId << GPU_INSTANCE_SHADING_BIN_SHIFT)) >>> 0;
-}
-
-export function decodeInstanceShadingBinId(flags: number): number {
-  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) {
-    throw new RangeError("Instance flags must be a u32");
-  }
-  return (flags & GPU_INSTANCE_SHADING_BIN_MASK) >>> GPU_INSTANCE_SHADING_BIN_SHIFT;
-}
 
 export function packGpuInstanceRecord(record: GpuInstanceRecordCpu): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(GPU_INSTANCE_RECORD_STRIDE);

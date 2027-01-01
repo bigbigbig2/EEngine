@@ -2611,69 +2611,43 @@ export class GpuScene {
     });
   }
 
-  /** Low-frequency query topology capture from the same admitted CPU records
-   * as queryBindings(command). Never a GPU readback or visible-work decision. */
-  queryGeometryKeys(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
-    this.queryBindings(command);
-    const entry = this.requireEntry(
-      handle,
-      "pending",
-      "resident",
-      "pending-patch",
-      "pending-append",
-      "pending-remove",
-      "pending-reconcile"
-    );
-    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
-    const count = domain === entry ? entry.count : domain.physicalSlots.length;
-    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
-    const keys = new Uint32Array(count * 3);
-    for (let index = 0; index < count; index++) {
-      const at = index * GPU_INSTANCE_RECORD_STRIDE;
-      keys[index * 3] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot, true);
-      keys[index * 3 + 1] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation, true);
-      keys[index * 3 + 2] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true);
-    }
-    return keys;
-  }
-
-  /** Low-frequency CPU flag capture parallel to `queryGeometryKeys` for material-class auditing (0 GPU readback). */
-  queryInstanceFlags(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
-    this.queryBindings(command);
-    const entry = this.requireEntry(
-      handle,
-      "pending",
-      "resident",
-      "pending-patch",
-      "pending-append",
-      "pending-remove",
-      "pending-reconcile"
-    );
-    const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
-    const count = domain === entry ? entry.count : domain.physicalSlots.length;
-    const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
-    const flags = new Uint32Array(count);
-    for (let index = 0; index < count; index++) {
-      flags[index] = view.getUint32(index * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
-    }
-    return flags;
-  }
-
-  /** Non-ABA identity proof for a material-only remap of an existing query.
-   * Reads the same frame-admitted CPU instance records as the geometry keys. */
-  queryInstanceLifetimeGenerations(handle: InstanceSetHandle, command?: GPUCommandContext): Uint32Array {
-    this.queryBindings(command);
+  /** Immutable query identity columns from one admitted CPU/GPU publication.
+   * Exact geometry and non-ABA instance lineage are captured together. Never
+   * read back the GPU, and do not use this as a camera visibility decision. */
+  captureQuerySource(handle: InstanceSetHandle, command?: GPUCommandContext): Readonly<{
+    bindings: GpuSceneQueryBindings;
+    domain: Readonly<{ activeSlots: GPUBuffer; physicalSlots: Uint32Array; count: number }>;
+    geometryKeys: Uint32Array;
+    instanceFlags: Uint32Array;
+    lifetimeGenerations: Uint32Array;
+    contentRevision: number;
+  }> {
+    const bindings = this.queryBindings(command);
     const entry = this.requireEntry(
       handle, "pending", "resident", "pending-patch", "pending-append", "pending-remove", "pending-reconcile"
     );
     const domain = this.candidateDomain?.handle === handle ? this.candidateDomain : entry;
     const count = domain === entry ? entry.count : domain.physicalSlots.length;
     const view = new DataView(domain.bytes.buffer, domain.bytes.byteOffset, domain.bytes.byteLength);
-    const generations = new Uint32Array(count);
+    const geometryKeys = new Uint32Array(count * 3);
+    const instanceFlags = new Uint32Array(count);
+    const lifetimeGenerations = new Uint32Array(count);
     for (let i = 0; i < count; i++) {
-      generations[i] = view.getUint32(i * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation, true);
+      const at = i * GPU_INSTANCE_RECORD_STRIDE;
+      geometryKeys[i * 3] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot, true);
+      geometryKeys[i * 3 + 1] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation, true);
+      geometryKeys[i * 3 + 2] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true);
+      instanceFlags[i] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
+      lifetimeGenerations[i] = view.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.instance_lifetime_generation, true);
     }
-    return generations;
+    return Object.freeze({
+      bindings,
+      domain: Object.freeze({ activeSlots: domain.activeSlots, physicalSlots: domain.physicalSlots.slice(0,count), count }),
+      geometryKeys,
+      instanceFlags,
+      lifetimeGenerations,
+      contentRevision: this.effectiveContentRevision(command)
+    });
   }
 
   hasDomain(handle: InstanceSetHandle): boolean {

@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { ADAPTERS, waitProductionQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { captureDisplayState, engineDisplayTransform } from "./lib/engine-display.mjs";
 import { encodePng } from "./lib/png.mjs";
@@ -275,7 +275,7 @@ async function main() {
     }
     await adapter.setDynamics(session, OFF);
     if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
-    await waitWorldSdfQuiet(session, adapter);
+    await waitProductionQuiet(session, adapter);
     const isSubScale = Math.abs(args.renderScale - 1.0) > 1e-4;
     const usePreTaaTap = usePreTaa && isSubScale;
     if (usePreTaa) {

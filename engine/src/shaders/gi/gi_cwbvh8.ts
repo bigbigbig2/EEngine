@@ -5247,7 +5247,7 @@ fn sh_trace_shadow_ray(
 
 /**
  * Card I/M6 Shared Arbitrary-Triangle-Mesh Closest-Hit Inline CWBVH-8 Traversal
- * (`SolidGlassRefractionPass` dual-interface exit + TIR AND `RefractiveCausticsPass` entry/exit/receiver).
+ * (exact dual-interface exit, TIR and caustic entry/exit/receiver queries).
  *
  * ZERO primitive hacks (no sphere/cylinder hardcoding!): intersects exact quantized CWBVH-8 triangles,
  * returns exact world-space geometric normal `(worldToObject_3x3)^T * cross(e1, e2)` oriented against the

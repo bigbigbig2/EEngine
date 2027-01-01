@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Scene } from "../../.test-dist/scene/Scene.js";
-import { buildFrameProgram } from "../../.test-dist/render/program/FrameProgram.js";
 import {
   computePrecipitationOcclusionAnchor,
   packSurfaceWeatherUniform,
@@ -135,53 +134,6 @@ test("Precipitation quality tiers are strictly monotonic across capacities and V
   assert.ok(perf.maxParticles < bal.maxParticles && bal.maxParticles < qual.maxParticles);
   assert.ok(perf.particleBufferBytes < bal.particleBufferBytes && bal.particleBufferBytes < qual.particleBufferBytes);
   assert.ok(perf.indexBufferBytes < bal.indexBufferBytes && bal.indexBufferBytes < qual.indexBufferBytes);
-});
-
-test("FrameProgram places precipitation-occlusion before surface and precipitation after FSR3/TAA & before bloom", () => {
-  const baseReq = {
-    kind: "scene",
-    intent: "present",
-    viewFamily: "main",
-    outputWidth: 1920,
-    outputHeight: 1080,
-    outputFormat: "bgra8unorm",
-    capabilityProfile: "device-1",
-    internalWidth: 1344,
-    internalHeight: 756,
-    virtualGeometry: true,
-    virtualBankCount: 1,
-    previousHzb: true,
-    currentHzbLateRecheck: false,
-    activeSets: [0],
-    hasLit: true,
-    physicalEnvironment: true,
-    environmentSource: "physical",
-  };
-  const off = buildFrameProgram(baseReq);
-  assert.equal(off.stages.includes("precipitation-occlusion"), false);
-  assert.equal(off.stages.includes("precipitation"), false);
-
-  const on = buildFrameProgram({
-    ...baseReq,
-    precipitationOcclusion: true,
-    precipitation: true,
-  });
-  assert.notEqual(off.key, on.key);
-  assert.ok(on.stages.indexOf("visibility") < on.stages.indexOf("precipitation-occlusion"));
-  assert.ok(on.stages.indexOf("precipitation-occlusion") < on.stages.indexOf("surface"));
-  assert.ok(on.stages.indexOf("fsr3") < on.stages.indexOf("precipitation"));
-  assert.ok(on.stages.indexOf("precipitation") < on.stages.indexOf("radiometry"));
-  assert.ok(on.stages.indexOf("precipitation") < on.stages.indexOf("bloom"));
-
-  assert.throws(
-    () =>
-      buildFrameProgram({
-        ...baseReq,
-        bootstrapShading: true,
-        precipitation: true,
-      }),
-    /Bootstrap Frame Program/
-  );
 });
 
 test("WeatherController drives rain/snow, cloud virga absorption, and A5 zero-intensity release", () => {

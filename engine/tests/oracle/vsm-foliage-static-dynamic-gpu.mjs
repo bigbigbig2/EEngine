@@ -471,7 +471,6 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
     const statusA = settledA.status;
     assert.equal(statusA.dirtyCount, 0, `Phase A cold backlog did not settle to 0 dirty pages: ${JSON.stringify(statusA)}`);
     assert.equal(statusA.staticAtlasBytes, 0, `VSM 2.0 single pool retires second _staticAtlasDepth, got ${statusA.staticAtlasBytes}`);
-    if(l2Audit&&giEnabled){for(let i=0;i<90&&!renderer.globalIlluminationEvidence(scene)?.worldReady;i++)await renderN();assert.ok(renderer.globalIlluminationEvidence(scene)?.worldReady,"GI actual world query not ready");}
     const shadowT0=await readShadow(),shadowAudits=[];
     const frameT0 = await readTextureRgba8(renderer.device, target, W, H);
     images.push({ name: "m4-vsm-wind-t0", png: await encodePngBase64(frameT0, W, H) });
@@ -646,7 +645,7 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
     if(l2Audit){assert.ok(shadowAudits.some(x=>x.stableReceivers>0&&x.changed>0&&x.producerConsumerMismatch===0),"real WPO produced no changed shadow on same receiver");auditWanted=false;setSunShadowAuditCapture(false);
       scene.wind.configure({speed:14,gust:2.6,timeSeconds:0});await renderN(4);const ordinary=await captureActiveWind(false);
       scene.wind.configure({timeSeconds:0});await renderN(4);const work=await captureActiveWind(true);
-      l2={filter:fullFilter?"stable-pcf":"point",giEnabled:renderer.globalIlluminationSettings.enabled,gi:renderer.globalIlluminationEvidence(scene),shadowAudits,ordinary,work};}
+      l2={filter:fullFilter?"stable-pcf":"point",giEnabled:renderer.globalIlluminationSettings.enabled,transport:renderer.transportAvailability(scene),shadowAudits,ordinary,work};}
     let overlayEvidence=null;
     if(overlayAudit){
       const legs=[],locked={};
@@ -707,27 +706,6 @@ export async function runVsmFoliageStaticDynamicGpu({giEnabled=false,l2Audit=fal
     renderer.destroy();
   }
 }
-
-/** Same authored tree geometry, sun, camera, wind phases and native consumer
- * with GI off/on. Ordinary timestamps and separate work receipts retained. */
-export async function runR219WindGiGpu() {
-  const off=await runVsmFoliageStaticDynamicGpu({giEnabled:false,l2Audit:true});
-  const on=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true});
-  assert.equal(off.l2.giEnabled,false);assert.equal(on.l2.giEnabled,true);
-  assert.ok(on.l2.gi?.worldReady,"GI true label is not an actual ready world");
-  const strip=({images,...x})=>x;
-  return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-gi-on"}))]};
-}
-/** Ordinary production soft Sun filtering (not the original point-only VSM
- * isolation), exactly the same wind scene and GI-on/off options within a leg. */
-export async function runR219WindFullGiGpu() {
-  const off=await runVsmFoliageStaticDynamicGpu({giEnabled:false,l2Audit:true,fullFilter:true});
-  const on=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true,fullFilter:true});
-  assert.equal(off.l2.giEnabled,false);assert.equal(on.l2.giEnabled,true);assert.ok(on.l2.gi?.worldReady);
-  const strip=({images,...x})=>x;
-  return {passed:true,off:strip(off),on:strip(on),images:[...off.images.map(x=>({...x,name:x.name+"-full-gi-off"})),...on.images.map(x=>({...x,name:x.name+"-full-gi-on"}))]};
-}
-export async function runR208RealWindOverlayGpu(){const result=await runVsmFoliageStaticDynamicGpu({giEnabled:true,l2Audit:true,fullFilter:true,overlayAudit:true});return result;}
 
 /** GV-002 full-amplitude physical WPO: actual Native view and directional
  * shadow both consume the same authored geometry across the retired 35 m

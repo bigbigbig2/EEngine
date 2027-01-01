@@ -17,8 +17,8 @@
 //   trans      transmission (M6 physical glass) Cycles transDirect + transIndirect (included in Cycles closure)
 //
 // Isolation (2026-12-11 upgrade):
-// - Default `--fast-reset`: loads the page once, waits for World SDF build quiescence (`waitWorldSdfQuiet`), and clears
-//   GI surface cache + VSM pages + all temporal histories in-place (`resetPoseState`) before each pose (~10x faster
+// - Default `--fast-reset`: loads the page once, waits for production streaming and pipeline quiescence (`waitProductionQuiet`), and clears
+//   VSM pages and temporal histories in-place (`resetPoseState`) before each pose (~10x faster
 //   startup than per-pose cold page reloads while eliminating the 7-8 % shared-page GI cache contamination).
 // - `--cold-poses`: forces a full page reload per pose.
 // - `--shared-page`: disables cache reset between poses (legacy contamination reproduction only).
@@ -26,7 +26,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { acquireGpuLock } from "../ecp/gpu-lock.mjs";
-import { ADAPTERS, resetPoseState, waitWorldSdfQuiet } from "./browser/adapters.mjs";
+import { ADAPTERS, resetPoseState, waitProductionQuiet } from "./browser/adapters.mjs";
 import { REPO_ROOT, captureChannels, openSession, pick } from "./browser/session.mjs";
 import { T1_DEFAULTS, T1_JUDGE, blenderExe, combineT1SeedEnsemble, exportSceneForCycles, renderT1 } from "./oracles/t1-cycles/index.mjs";
 import { validateTermBatch } from "./lib/signal-identity.mjs";
@@ -182,7 +182,7 @@ async function capturePoseTerms(session, adapter, pose, args, dir) {
   await adapter.setPose(session, pose);
   let resetInfo = null;
   if (args.isolation === "fast-reset") {
-    resetInfo = await resetPoseState(session, adapter, { giCache: true, vsm: true, flushFrames: 2 });
+    resetInfo = await resetPoseState(session, adapter, { vsm: true, flushFrames: 2 });
   }
   const settleTotal = Math.max(args.poseSettle, pose.settleFrames ?? 160);
   await adapter.step(session, settleTotal - DRIFT_GAP);
@@ -355,7 +355,7 @@ async function main() {
         if (dynamicsOff) await adapter.setDynamics(session, dynamicsOff);
         if (args.override.length) await session.ecp("visual", "set_capture_overrides", { off: args.override });
         if (!(await adapter.waitForFrames(session)).ready) throw new Error("no frame after configuring the scene");
-        if (args.isolation === "fast-reset") await waitWorldSdfQuiet(session, adapter);
+        if (args.isolation === "fast-reset") await waitProductionQuiet(session, adapter);
       };
       const loadScene = async () => {
         for (let attempt = 1; ; attempt++) {
