@@ -1,30 +1,38 @@
 import {
-  DEFERRED_OCT_CODEC_WGSL,
+  DEFERRED_OCT_CODEC_WGSL,DEFERRED_CODEC_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
 } from "../deferred_surface_read.js";
+import {SPARSE_CLOSURE_POOL_READ_WGSL} from "../../gpu/SparseTileClosurePoolAbi.js";
+import {PRIMARY_SURFACE_LOOKUP_WGSL} from "./primary_surface_lookup.js";
+import {giCwbvh8RefractTraceCore8InlineWgsl} from "./gi_cwbvh8.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { giWorldEnvironmentAtlasWgsl, giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 import { WRF_COMMON_WGSL, wrfDdaHelpersWgsl } from "./world_radiance_field.js";
 
-/**
- * Unified Screen-Space Radiance Probe GI (`ScreenProbeGi`).
- *
- * Replaces the 15-pass, 3,400-line multi-cascade CWBVH-8 SRC-GI stack with 4 clean compute passes
- * (ZERO software BVH triangle tracing per frame, ZERO static-camera freeze cheats):
- *   1. `screen_probe_place`      : Surface-anchored 16x16 probe placement (depth-median anti-Lego selection)
- *   2. `screen_probe_trace`      : Fused history reproject + Hi-Z near-field screen trace + seamless 3-cascade
- *                                  WRF occupancy-mip DDA (64 dirs on F0/disocclusion, 32 coherent full-warp
- *                                  dirs/probe steady/motion -> full 64-dir refresh every 2 frames!)
- *   3. `screen_probe_project_sh` : 5-tap coplanar directional gather + half-LDS 8x8 reduction to SH-L1
- *                                  (local bounce SH0/SH1 + 0-frame sky env SH0/SH1 + octFiltered)
- *   4. `screen_probe_atrous_sh`  : 2-pass coplanar bilateral SH-L1 wavelet filter (step 1, 2)
- *
- * Produces the exact consumer ABI consumed by `OpaqueDeferredLightingPass` and rough reflections.
+/** Surface-anchored low-frequency illumination estimator. Current visible
+ * source incidence is physically independent of the primary outgoing view.
+ * Eight full-support angular strata supply real geometric samples; a retained
+ * connection can be re-evaluated without tracing when its receiver and swept
+ * scene geometry are unchanged. Unknown geometry never implies sky escape.
+ * Spatial SH reconstruction is a signal estimator, not reduced output geometry.
  */
-
 export const SCREEN_PROBE_TILE_SIZE = 16;
 export const SCREEN_PROBE_OCT_SIZE = 8;
+/** Exact spherical solid angles of the existing octahedral hemisphere cells. */
+export function probeOctSolidAngles():number[]{
+  const normalize=(x:number,y:number):number[]=>{const a=(x+y)*.5,b=(x-y)*.5,c=Math.max(0,1-Math.abs(a)-Math.abs(b)),l=Math.hypot(a,b,c);return [a/l,b/l,c/l];};
+  const dot=(a:number[],b:number[])=>a[0]!*b[0]!+a[1]!*b[1]!+a[2]!*b[2]!;
+  const tri=(a:number[],b:number[],c:number[])=>2*Math.atan2(Math.abs(a[0]!*(b[1]!*c[2]!-b[2]!*c[1]!)+a[1]!*(b[2]!*c[0]!-b[0]!*c[2]!)+a[2]!*(b[0]!*c[1]!-b[1]!*c[0]!)),1+dot(a,b)+dot(b,c)+dot(c,a));
+  // The octahedron is piecewise planar along e.x=+/-e.y. Split each quadrilateral
+  // through its centre and four edge midpoints to respect the folds exactly.
+  const out:number[]=[];
+  for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+    const lo=[x*.25-1,y*.25-1],cx=lo[0]!+.125,cy=lo[1]!+.125,c=normalize(cx,cy);
+    const a=[[0,0],[.125,0],[.25,0],[.25,.125],[.25,.25],[.125,.25],[0,.25],[0,.125]].map(v=>normalize(lo[0]!+v[0]!,lo[1]!+v[1]!));
+    out.push(a.reduce((v,k,i)=>v+tri(c,k,a[(i+1)%8]!),0));
+  }return out;
+}
 export const SCREEN_PROBE_GEOMETRY_BYTES = 32;
 export const SCREEN_PROBE_PARAMS_BYTES = 160;
 
@@ -95,6 +103,29 @@ fn sp_hemi_oct_decode(e: vec2f) -> vec3f {
 }
 
 const SP_OCT_INVALID: u32 = 0xffffffffu;
+fn sp_stratum(lid:u32)->u32 {let p=vec2u(lid&7u,lid>>3u);return (p.x>>1u)+(p.y>>2u)*4u;}
+fn sp_sample_bin(stratum:u32,probe:u32,frame:u32)->u32 {
+  let phase=((frame&3u)*2u+(frame>>2u)+sp_hash32((probe*0x9e3779b9u)^(stratum*0x85ebca6bu)))&7u;
+  let x=(stratum&3u)*2u+(phase&1u);let y=(stratum>>2u)*4u+(phase>>1u);return x+y*8u;
+}
+fn sp_hash32(input:u32)->u32{var h=input;h=(h^(h>>16u))*0x7feb352du;h=(h^(h>>15u))*0x846ca68bu;return h^(h>>16u);}
+fn sp_sample_local_direction(lid:u32,coord:vec2u,frame:u32)->vec3f{
+  let xy=vec2u(lid&7u,lid>>3u);
+  let seed=sp_hash32(coord.x*0x9e3779b9u+coord.y*0x85ebca6bu+lid*0xc2b2ae35u+frame*0x27d4eb2du);
+  // Uniform sample of the ENTIRE angular cell, with its actual Jacobian in projection.
+  let xi=vec2f(f32(sp_hash32(seed)>>8u),f32(sp_hash32(seed^0x68bc21ebu)>>8u))*(1.0/16777216.0);
+  return sp_hemi_oct_decode(((vec2f(xy)+xi)/8.0)*2.0-1.0);
+}
+fn sp_sample_direction(lid:u32,probe:ScreenProbeGeometry,coord:vec2u,frame:u32)->vec3f {
+  return normalize(sp_probe_basis(probe.normalValid.xyz)*sp_sample_local_direction(lid,coord,frame));
+}
+// One compact observed radiance sample and its actual geometric connection.
+// The connection is independently invalidated; no radiometric qualification
+// ever forces another identical geometric query.
+struct ScreenProbeSample{color:u32,packedAux:u32,direction:u32,px:u32,py:u32,pz:u32,normalKind:u32,identity:u32,emission:u32}
+fn sp_missing_sample()->ScreenProbeSample{return ScreenProbeSample(SP_OCT_INVALID,0u,0u,0u,0u,0u,0u,0u,0u);}
+fn sp_sample_pos(s:ScreenProbeSample)->vec3f{return bitcast<vec3f>(vec3u(s.px,s.py,s.pz));}
+fn sp_sample_kind(s:ScreenProbeSample)->u32{return s.normalKind>>16u;}
 
 fn sp_pack_rgb9e5(rgbIn: vec3f) -> u32 {
   let rgb = clamp(max(rgbIn, vec3f(0.0)), vec3f(0.0), vec3f(65408.0));
@@ -320,10 +351,27 @@ ${SCREEN_PROBE_COMMON_WGSL}
 @group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
 @group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
 @group(0) @binding(2) var prev_meta_tex: texture_2d<f32>;
-@group(0) @binding(3) var<storage, read> prev_oct_buf: array<vec2u>;
-@group(0) @binding(4) var<storage, read_write> out_oct_buf: array<vec2u>;
+@group(0) @binding(3) var<storage, read> prev_oct_buf: array<ScreenProbeSample>;
+@group(0) @binding(4) var<storage, read_write> out_oct_buf: array<ScreenProbeSample>;
 @group(0) @binding(5) var<storage, read_write> active_probes: array<u32>;
 @group(0) @binding(6) var<storage, read_write> active_args: array<atomic<u32>>;
+@group(0) @binding(7) var<storage,read> previous_probe_geometry:array<ScreenProbeGeometry>;
+struct ProbeDirtyGeometry { ctrl:vec4u,bounds:array<vec4f,64> }
+@group(0) @binding(8) var<uniform> dirty:ProbeDirtyGeometry;
+fn sp_segment_dirty(a:vec3f,b:vec3f)->bool{
+ if dirty.ctrl.y!=0u{return true;}
+ let d=b-a;
+ for(var k=0u;k<dirty.ctrl.x;k++){
+   let lo=dirty.bounds[2u*k].xyz;let hi=dirty.bounds[2u*k+1u].xyz;
+   var t0=0.0;var t1=1.0;
+   for(var i=0u;i<3u;i++){
+     if abs(d[i])<1e-12{if a[i]<lo[i]||a[i]>hi[i]{t0=2.0;}}
+     else{let x=(lo[i]-a[i])/d[i];let y=(hi[i]-a[i])/d[i];t0=max(t0,min(x,y));t1=min(t1,max(x,y));}
+   }
+   if t0<=t1{return true;}
+ }
+ return false;
+}
 
 var<workgroup> wg_hist_pc: array<u32, 4>;
 var<workgroup> wg_hist_w: array<f32, 4>;
@@ -347,7 +395,7 @@ fn screen_probe_reproject_compact(
   let probeValid = inBounds && probe.normalValid.w > 0.5;
   let p0 = probe.positionDepth.xyz;
   let n0 = probe.normalValid.xyz;
-  let resetHist = sp_params.flags.w != 0u || sp_params.flags.z == 1u;
+  let resetHist = sp_params.flags.w != 0u || dirty.ctrl.y!=0u;
 
   if (lid < 4u) {
     wg_hist_w[lid] = 0.0;
@@ -416,7 +464,7 @@ fn screen_probe_reproject_compact(
     return;
   }
   if (!probeValid) {
-    out_oct_buf[cellIdx] = vec2u(SP_OCT_INVALID, 0u);
+    out_oct_buf[cellIdx] = sp_missing_sample();
     return;
   }
 
@@ -425,7 +473,7 @@ fn screen_probe_reproject_compact(
   var histRad = vec3f(0.0);
   var histSky = 0.0;
   var histNear = 0.0;
-  var histW = 0.0;
+  var histW = 0.0;var histConf=0.0;var histSample=sp_missing_sample();var histSource=probe;
   if (wg_hist_any != 0u) {
     let expRatio = preExp / max(sp_params.exposureCtrl.y, 1.0e-5);
     for (var k = 0u; k < 4u; k++) {
@@ -434,44 +482,49 @@ fn screen_probe_reproject_compact(
         continue;
       }
       let packed = prev_oct_buf[wg_hist_pc[k] + lid];
-      if (packed.x == SP_OCT_INVALID) {
-        continue;
-      }
-      let poRad = sp_unpack_rgb9e5(packed.x);
-      let poMeta = unpack4x8unorm(packed.y);
-      histRad += (poRad * expRatio) * w;
-      histSky += poMeta.x * w;
-      histNear += poMeta.y * w;
-      histW += w;
+      if packed.color==SP_OCT_INVALID||w<=histW{continue;}
+      let poMeta=unpack4x8unorm(packed.packedAux);
+      histRad=sp_unpack_rgb9e5(packed.color)*expRatio;histSky=poMeta.x;histNear=poMeta.y;histW=w;histConf=poMeta.z;histSample=packed;histSource=previous_probe_geometry[wg_hist_pc[k]/64u];
     }
   }
-  let hasHist = histW > 1.0e-3;
-  let invHistW = 1.0 / max(histW, 1.0e-5);
-  let hRad = select(vec3f(0.0), histRad * invHistW, hasHist);
-  let hSky = select(0.0, histSky * invHistW, hasHist);
-  let hNear = select(1.0, histNear * invHistW, hasHist);
+  let kind=sp_sample_kind(histSample);
+  let oldOrigin=histSource.positionDepth.xyz;
+  let oldDir=normalize(sp_probe_basis(histSource.normalValid.xyz)*sp_oct_decode(unpack2x16snorm(histSample.direction)));
+  let endpoint=select(sp_sample_pos(histSample),oldOrigin+oldDir*1e6,kind==3u);
+  let sameOrigin=length(oldOrigin-p0)<=max(.0001,length(p0)*1e-7)&&dot(histSource.normalValid.xyz,n0)>.99999;
+  let changedGeometry=(kind==0u&&dirty.ctrl.x>0u)||sp_segment_dirty(oldOrigin,endpoint)||sp_segment_dirty(p0,endpoint);
+  let hasHist=histW>1e-3&&sameOrigin&&!changedGeometry&&(!isImpulse||kind>0u);
+  if !sameOrigin{histSample.normalKind=0u;}
+  let hRad = select(vec3f(0.0), histRad, hasHist);
+  let hSky = select(0.0, histSky, hasHist);
+  let hNear = select(1.0, histNear, hasHist);
 
   let fIdx = sp_params.flags.x;
   let probeActiveThisFrame =
     ((pCoord.x & 1u) == (fIdx & 1u)) &&
     ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
-  let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
+  let selected=sp_sample_bin(sp_stratum(lid),probeIdx,fIdx)==lid;
+  let needsGeometry=selected&&(!hasHist||resetHist||(!isImpulse&&probeActiveThisFrame));
+  if needsGeometry{atomicOr(&wg_any_trace,1u<<sp_stratum(lid));}
+  let geometryMask=workgroupUniformLoad(&wg_any_trace);
+  let anyGeometry=geometryMask!=0u;
+  // Lighting-only changes activate radiometric re-evaluation of retained facts,
+  // never require a fresh geometric traversal of those facts.
+  let anyTrace=anyGeometry||isImpulse;
 
-  if (traceThisRay) {
-    atomicStore(&wg_any_trace, 1u);
-  }
-  let anyTrace = workgroupUniformLoad(&wg_any_trace) != 0u;
-
-  let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
+  let realHistConf=select(0.0,min(histConf,select(.25,1.0,sameOrigin)),hasHist);
   let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
   // Active probes carry per-lane histW in .w for Pass 2b; inactive probes carry final reactivity in .w.
   let outW = select(realHistRej, select(0.0, clamp(histW, 1.0 / 255.0, 1.0), hasHist), anyTrace);
-  out_oct_buf[cellIdx] = sp_pack_oct_cell(hRad, hSky, hNear, realHistConf, outW);
+  out_oct_buf[cellIdx]=sp_missing_sample();
+  if hasHist&&!resetHist{
+    let packed=sp_pack_oct_cell(hRad,hSky,hNear,realHistConf,outW);histSample.color=packed.x;histSample.packedAux=packed.y;out_oct_buf[cellIdx]=histSample;
+  }
 
   if (anyTrace && lid == 0u) {
     let slot = atomicAdd(&active_args[0], 1u);
     if (slot < arrayLength(&active_probes)) {
-      active_probes[slot] = (pCoord.x & 0xffffu) | ((pCoord.y & 0xffffu) << 16u);
+      active_probes[slot]=(pCoord.x&4095u)|((pCoord.y&4095u)<<12u)|(geometryMask<<24u);
     }
   }
 }
@@ -484,226 +537,150 @@ fn screen_probe_reproject_compact(
  * into LDS, and uses merged 8 B/cell `oct_buf`.
  * Storage buffers: 3 (Group 0) + 2 (Group 1) = 5 (<= 8 WebGPU Core limit).
  */
-export function screenProbeTraceActiveWgsl(useSubgroups = false): string {
-  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
+/** One true geometric sample in each of eight angular strata of an active probe.
+ * Four probes per warp; fixed eight actual requests, not sixty-four world rays.
+ * Hit facts are consumed by the separate radiance pass, never another traversal.
+ */
+export function screenProbeGeometryWgsl(withWpo=false):string{return /* wgsl */ `
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${GI_SCREEN_TRACE_WGSL}
 ${SCREEN_PROBE_COMMON_WGSL}
+${giCwbvh8RefractTraceCore8InlineWgsl(32,1,8,false,withWpo)}
+@group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
+@group(0) @binding(1) var<uniform> sp_camera:CommandEncoder;
+@group(0) @binding(2) var<storage,read> sp_probes:array<ScreenProbeGeometry>;
+@group(0) @binding(3) var<storage,read> active_probes:array<u32>;
+@group(0) @binding(4) var<storage,read> active_args:array<u32>;
+@group(0) @binding(5) var sp_depth:texture_depth_2d;
+@group(0) @binding(6) var sp_nearest:texture_2d<f32>;
+@group(0) @binding(7) var sp_rt2:texture_2d<u32>;
+@group(0) @binding(8) var sp_identity:texture_2d<u32>;
+struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u}
+@group(0) @binding(9) var<storage,read_write> ray_facts:array<ProbeRayFact>;
+fn sp_screen_key(pixel:vec2i)->u32{return u32(pixel.x)|(u32(pixel.y)<<16u);}
+@compute @workgroup_size(32)
+fn main(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32){
+  let activeIndex=wg.x*4u+(lid>>3u);let stratum=lid&7u;
+  if activeIndex>=active_args[0]||activeIndex>=arrayLength(&active_probes){return;}
+  let pc=active_probes[activeIndex];let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
+  let probe=sp_probes[pi];let bin=sp_sample_bin(stratum,pi,sp_params.flags.x);let at=activeIndex*8u+stratum;
+  var fact=ProbeRayFact(vec4u(0u,bin,0u,0u),vec4u(0u),vec4u(0u));
+  if ((pc>>24u)&(1u<<stratum))==0u{fact.key.y=0xffffffffu;ray_facts[at]=fact;return;}
+  if probe.normalValid.w<=0.5{ray_facts[at]=fact;return;}
+  let dir=sp_sample_direction(bin,probe,xy,sp_params.flags.x);
+  let origin=probe.positionDepth.xyz+probe.normalValid.xyz*max(0.0001,probe.positionDepth.w*0.00001);
+  let row=vec3f(sp_camera.view_matrix[0].z,sp_camera.view_matrix[1].z,sp_camera.view_matrix[2].z);
+  if dot(row,dir)<=0.0{
+    let scr=gi_screen_trace(origin,dir,110.0,sp_params.dims.xy,i32(sp_params.flags.y),sp_camera.view_matrix,sp_camera.view_projection_matrix,sp_camera.view_projection_matrix_inverse,sp_camera.projection_matrix_inverse,sp_depth,sp_nearest,false);
+    if scr.hit{
+      let rr=textureLoad(sp_rt2,scr.hitPixel,0).xy;
+      let n=deferred_unpack_oct8((rr.y>>8u)&65535u);
+      if deferred_is_valid_pixel(rr.y,u32(sp_params.exposureCtrl.z))&&dot(n,dir)<0.0{
+        let pos=gi_screen_unproject((vec2f(scr.hitPixel)+.5)/vec2f(sp_params.dims.xy),scr.hitZ,sp_camera.view_projection_matrix_inverse);
+        let t=length(pos-origin);
+        if t>max(.001,probe.positionDepth.w*.00004){
+          fact.key=vec4u(5u,bin,pack2x16snorm(deferred_oct_encode(n)),sp_screen_key(scr.hitPixel));fact.data.x=bitcast<u32>(t);fact.data.y=bitcast<u32>(scr.hitZ);fact.data.w=textureLoad(sp_identity,scr.hitPixel,0).x;fact.position=vec4u(bitcast<vec3u>(pos),0u);ray_facts[at]=fact;return;
+        }
+      }
+    }
+  }
+  // An absent screen sample is not escaped sky. Exactly one necessary world geometry query.
+  fact.position.w=1u;
+  let q=rfr_trace_with_alpha_candidate(origin,dir,.0001,1e6,7u,0xffffffffu,false,false,false,lid,vec3u(0u));
+  if q.status==RFR_QUERY_MISS{fact.key.x=3u;ray_facts[at]=fact;return;}
+  if q.status!=RFR_QUERY_HIT{ray_facts[at]=fact;return;}
+  let h=rfr_decode_hit_with_bary_opts(rfr_pack_compact(q,1e6),dir,q.barycentric,false,false);
+  if !h.hit||h.matSlot>=shi_optics_count(){ray_facts[at]=fact;return;}
+  let n=select(h.worldGeomNormal,-h.worldGeomNormal,dot(h.worldGeomNormal,dir)>0.0);
+  let pos=origin+dir*h.hitT;let opt=shi_load_optics(h.matSlot);
+  fact.key=vec4u(2u,bin,pack2x16snorm(deferred_oct_encode(n)),0u);fact.data=vec4u(bitcast<u32>(h.hitT),0u,opt.surfaceMeta.y,0u);fact.position=vec4u(bitcast<vec3u>(pos),1u);
+  if bitcast<f32>(opt.optMeta.w)>0.0{fact.key.x=4u;ray_facts[at]=fact;return;}
+  let clip=sp_camera.view_projection_matrix*vec4f(pos,1.0);
+  if clip.w>0.0{
+    let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
+    if all(uv>=vec2f(0.0))&&all(uv<vec2f(1.0)){
+      let px=vec2i(uv*vec2f(sp_params.dims.xy));let z=textureLoad(sp_depth,px,0);let id=textureLoad(sp_identity,px,0).x;
+      let rr=textureLoad(sp_rt2,px,0).xy;let exactN=deferred_unpack_oct8((rr.y>>8u)&65535u);
+      if z>0.0&&id>0u&&id!=0xffffffffu&&shi_phys_to_ord(id-1u)==h.ordinal&&deferred_is_valid_pixel(rr.y,u32(sp_params.exposureCtrl.z))&&dot(n,exactN)>.97{
+        let p=gi_screen_unproject((vec2f(px)+.5)/vec2f(sp_params.dims.xy),z,sp_camera.view_projection_matrix_inverse);
+        if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){fact.key.x=1u;fact.key.w=sp_screen_key(px);fact.data.y=bitcast<u32>(z);fact.data.w=id;}
+      }
+    }
+  }
+  ray_facts[at]=fact;
+}
+`;}
+
+export function screenProbeTraceActiveWgsl(_useSubgroups=false):string{return /* wgsl */ `
+${DEFERRED_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${GI_SCREEN_TRACE_WGSL}
+${SCREEN_PROBE_COMMON_WGSL}
 ${WRF_COMMON_WGSL}
-
-@group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
-@group(0) @binding(1) var<uniform> sp_camera: CommandEncoder;
-@group(0) @binding(2) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
-@group(0) @binding(3) var<storage, read> active_probes: array<u32>;
-@group(0) @binding(4) var sp_depth: texture_depth_2d;
-@group(0) @binding(5) var sp_nearest: texture_2d<f32>;
-@group(0) @binding(6) var sp_gbuf_rt2: texture_2d<u32>;
-@group(0) @binding(7) var<storage, read_write> out_oct_buf: array<vec2u>;
-
-@group(1) @binding(0) var<uniform> wrf_params: WrfParams;
-@group(1) @binding(1) var<storage, read> wrf_occ: array<u32>;
-@group(1) @binding(2) var<storage, read> wrf_total: array<u32>;
-
-${wrfDdaHelpersWgsl("wrf_occ", "wrf_total")}
-
-var<workgroup> wg_dda_base: vec4f;
-var<workgroup> wg_view_row2: vec3f;
-var<workgroup> wg_probe_t: vec3f;
-var<workgroup> wg_probe_b: vec3f;
-var<workgroup> wg_rad_sum: array<vec3f, ${useSubgroups ? 16 : 64}>;
-
-@compute @workgroup_size(8, 8, 1)
-fn screen_probe_trace_active(
-  @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u${useSubgroups ? ",\n  @builtin(subgroup_invocation_id) sgLane: u32,\n  @builtin(subgroup_size) sgSize: u32" : ""}
-) {
-  let activeIdx = wgId.x;
-  if (activeIdx >= arrayLength(&active_probes)) {
-    return;
-  }
-  let packedCoord = active_probes[activeIdx];
-  let pCoord = vec2u(packedCoord & 0xffffu, (packedCoord >> 16u) & 0xffffu);
-  let probeDims = sp_params.dims.zw;
-  if (any(pCoord >= probeDims)) {
-    return;
-  }
-  let lid = localId.y * 8u + localId.x;
-  let probeIdx = pCoord.y * probeDims.x + pCoord.x;
-  let cellIdx = probeIdx * 64u + lid;
-
-  let probe = sp_probes[probeIdx];
-  let p0 = probe.positionDepth.xyz;
-  let viewDepth = probe.positionDepth.w;
-  let n0 = probe.normalValid.xyz;
-
-  if (lid == 0u) {
-    wg_dda_base = wrf_safe_dda_base(p0, n0);
-    wg_view_row2 = vec3f(sp_camera.view_matrix[0].z, sp_camera.view_matrix[1].z, sp_camera.view_matrix[2].z);
-    let basis0 = sp_probe_basis(n0);
-    wg_probe_t = basis0[0];
-    wg_probe_b = basis0[1];
-  }
-  workgroupBarrier();
-
-  let preExp = sp_params.exposureCtrl.x;
-  let resetHist = sp_params.flags.w != 0u || sp_params.flags.z == 1u;
-  let isImpulse = sp_params.flags.z != 0u;
-  let fIdx = sp_params.flags.x;
-  let probeActiveThisFrame =
-    ((pCoord.x & 1u) == (fIdx & 1u)) &&
-    ((pCoord.y & 1u) == ((fIdx >> 1u) & 1u));
-
-  let prevPacked = out_oct_buf[cellIdx];
-  let hRad = sp_unpack_rgb9e5(prevPacked.x);
-  let hMeta = unpack4x8unorm(prevPacked.y);
-  let histW = hMeta.w;
-  let hasHist = histW > 0.0;
-  let hSky = hMeta.x;
-  let hNear = hMeta.y;
-  let traceThisRay = !hasHist || resetHist || isImpulse || probeActiveThisFrame;
-
-  var outRad = clamp(hRad, vec3f(0.0), vec3f(65000.0));
-  var outSky = hSky;
-  var outNear = hNear;
-
-  if (traceThisRay) {
-    let r2Idx = (sp_params.flags.x + localId.x * 7u + localId.y * 13u + pCoord.x * 3u + pCoord.y * 5u) & 31u;
-    let jitter = (fract(vec2f(0.754877666, 0.569840291) * f32(r2Idx) + vec2f(0.5)) - vec2f(0.5)) * 0.88;
-    let octE = ((vec2f(localId.xy) + vec2f(0.5) + jitter) * (1.0 / ${SCREEN_PROBE_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
-    let localDir = sp_hemi_oct_decode(clamp(octE, vec2f(-0.995), vec2f(0.995)));
-    let dir = wg_probe_t * localDir.x + wg_probe_b * localDir.y + n0 * localDir.z;
-
-    var radLocal = vec3f(0.0);
-    var skyVis = 1.0;
-    var nearVis = 1.0;
-    var resolved = false;
-    var tSafe = 0.0;
-
-    // Stage 1: Near-field Hi-Z screen trace (0.025 .. 1.2 m) ONLY for away-from-camera rays at <= 14 m
-    // (toward-camera rays strictly reject hits in gi_screen_trace; beyond 14 m WRF C0/C1 covers directly).
-    if (viewDepth <= 14.0 && dot(wg_view_row2, dir) <= 0.05) {
-      let scrOrigin = p0 + n0 * max(0.025, viewDepth * 0.008) + dir * max(0.02, viewDepth * 0.004);
-      let scrHit = gi_screen_trace(
-        scrOrigin,
-        dir,
-        1.2,
-        sp_params.dims.xy,
-        i32(sp_params.flags.y),
-        sp_camera.view_matrix,
-        sp_camera.view_projection_matrix,
-        sp_camera.view_projection_matrix_inverse,
-        sp_camera.projection_matrix_inverse,
-        sp_depth,
-        sp_nearest,
-        false
-      );
-      if (scrHit.hit) {
-        let hitUv = (vec2f(scrHit.hitPixel) + vec2f(0.5)) / vec2f(sp_params.dims.xy);
-        let pHit = gi_screen_unproject(hitUv, scrHit.hitZ, sp_camera.view_projection_matrix_inverse);
-        let evalDist = length(pHit - p0);
-        if (evalDist > max(0.04, viewDepth * 0.015)) {
-          var nHit = vec3f(0.0);
-          if (sp_params.exposureCtrl.w > 0.5) {
-            let rt2 = textureLoad(sp_gbuf_rt2, scrHit.hitPixel, 0).xy;
-            if (deferred_is_valid_pixel(rt2.y, u32(sp_params.exposureCtrl.z))) {
-              nHit = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
-            }
-          }
-          if (dot(nHit, nHit) < 0.5) {
-            nHit = normalize(sp_params.cameraWorld.xyz - pHit);
-          }
-          if (dot(nHit, dir) < -0.05) {
-            let lookup = wrf_lookup_surface_radiance(pHit, nHit);
-            if (lookup.w > 0.5) {
-              nearVis = clamp(evalDist / 0.45, 0.0, 1.0);
-              skyVis = 0.0;
-              radLocal = lookup.rgb;
-              resolved = true;
-            }
+@group(0) @binding(0) var<uniform> sp_params:ScreenProbeParams;
+@group(0) @binding(1) var<uniform> sp_camera:CommandEncoder;
+@group(0) @binding(2) var<storage,read> sp_probes:array<ScreenProbeGeometry>;
+@group(0) @binding(3) var<storage,read> active_probes:array<u32>;
+@group(0) @binding(4) var sp_depth:texture_depth_2d;
+@group(0) @binding(6) var sp_gbuf_rt2:texture_2d<u32>;
+@group(0) @binding(7) var<storage,read_write> out_oct_buf:array<ScreenProbeSample>;
+struct ProbeRayFact{key:vec4u,data:vec4u,position:vec4u}
+@group(0) @binding(8) var<storage,read> ray_facts:array<ProbeRayFact>;
+@group(1) @binding(0) var<uniform> wrf_params:WrfParams;
+@group(1) @binding(1) var<storage,read> wrf_occ:array<u32>;
+@group(1) @binding(2) var<storage,read> wrf_total:array<u32>;
+@group(1) @binding(3) var<storage,read> wrf_direct:array<u32>;
+@group(2) @binding(0) var primary_incident:texture_2d<f32>;
+@group(2) @binding(1) var primary_source_rt0:texture_2d<f32>;
+@group(2) @binding(2) var primary_source_identity:texture_2d<u32>;
+@group(2) @binding(3) var<storage,read> deferred_closure_pool:array<vec4u>;
+${SPARSE_CLOSURE_POOL_READ_WGSL}
+${wrfDdaHelpersWgsl("wrf_occ","wrf_total",false,"wrf_direct")}
+${PRIMARY_SURFACE_LOOKUP_WGSL.replaceAll("primary_source_depth","sp_depth").replaceAll("primary_source_rt2","sp_gbuf_rt2")}
+@compute @workgroup_size(8,8)
+fn screen_probe_trace_active(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lid:u32){
+  let activeIndex=wg.x;if activeIndex>=arrayLength(&active_probes){return;}
+  let pc=active_probes[activeIndex];let xy=vec2u(pc&4095u,(pc>>12u)&4095u);let pi=xy.y*sp_params.dims.z+xy.x;
+  let probe=sp_probes[pi];let idx=pi*64u+lid;let fact=ray_facts[activeIndex*8u+sp_stratum(lid)];
+  var obs=out_oct_buf[idx];let selected=fact.key.y==lid;
+  if selected{
+    let sd=sp_sample_local_direction(lid,xy,sp_params.flags.x);
+    let norm8=deferred_pack_oct8(deferred_oct_decode(unpack2x16snorm(fact.key.z)));
+    obs=ScreenProbeSample(0u,0u,pack2x16snorm(sp_oct_encode(sd)),fact.position.x,fact.position.y,fact.position.z,(fact.key.x<<16u)|norm8,fact.data.w,fact.data.z);
+  }else if obs.color==SP_OCT_INVALID||sp_sample_kind(obs)==0u{return;}
+  let status=sp_sample_kind(obs);var rad=vec3f(0.0);var sky=0.0;var nearV=1.0;var conf=0.0;
+  if status==3u{sky=1.0;conf=1.0;}
+  else if status==1u||status==2u||status==5u{
+    let n=deferred_unpack_oct8(obs.normalKind&65535u);let pos=sp_sample_pos(obs);
+    nearV=clamp(length(pos-probe.positionDepth.xyz)/.45,0.0,1.0);
+    var source=vec4f(0.0);
+    if obs.identity>0u&&obs.identity!=0xffffffffu{
+      let clip=sp_camera.view_projection_matrix*vec4f(pos,1.0);
+      if clip.w>0.0{
+        let uv=clip.xy/clip.w*vec2f(.5,-.5)+.5;
+        if all(uv>=vec2f(0.0))&&all(uv<vec2f(1.0))&&all(textureDimensions(primary_source_identity)==sp_params.dims.xy){
+          let px=vec2i(uv*vec2f(sp_params.dims.xy));let z=textureLoad(sp_depth,px,0);
+          if z>0.0&&textureLoad(primary_source_identity,px,0).x==obs.identity{
+            let p=gi_screen_unproject((vec2f(px)+.5)/vec2f(sp_params.dims.xy),z,sp_camera.view_projection_matrix_inverse);
+            if length(p-pos)<max(.001,length(pos-sp_params.cameraWorld.xyz)*.0015){source=primary_source_at_pixel(px,p,n,sp_camera.view_projection_matrix_inverse,sp_params.dims.xy,u32(sp_params.exposureCtrl.z));}
           }
         }
-      } else {
-        tSafe = max(0.0, length(scrHit.safeWorldOrigin - scrOrigin) * 0.65);
       }
     }
-
-    // Stage 2: Seamless 3-cascade hierarchical bitmask DDA starting at C0 so boundary probes whose
-    // normal-offset origin steps into C0 never skip fine 0.25 m geometry (e.g. window blinds/mullions).
-    if (!resolved) {
-      let ddaBase = wg_dda_base;
-      let ddaOrigin = ddaBase.xyz + dir * max(0.06 * ddaBase.w, tSafe);
-      let ddaHit = wrf_trace_dda(ddaOrigin, dir, 0.0, 110.0, 0u, false, false);
-      if (ddaHit.hit) {
-        let totalDist = ddaHit.t + tSafe;
-        nearVis = clamp(totalDist / 0.45, 0.0, 1.0);
-        skyVis = 0.0;
-        radLocal = ddaHit.radiance;
-      } else {
-        nearVis = 1.0;
-        skyVis = 1.0;
-        radLocal = vec3f(0.0);
-      }
-    }
-
-    outRad = clamp(radLocal * preExp, vec3f(0.0), vec3f(65000.0));
-    outSky = skyVis;
-    outNear = nearVis;
-  }
-
-  // Workgroup mean firefly suppression (preserves sunlit patches while rejecting isolated spikes).
-${
-  useSubgroups
-    ? `  let sgRad = subgroupAdd(outRad);
-  let sgIdx = lid / sgSize;
-  if (sgLane == 0u && sgIdx < 16u) {
-    wg_rad_sum[sgIdx] = sgRad;
-  }
-  workgroupBarrier();
-  let numSg = min((64u + sgSize - 1u) / sgSize, 16u);
-  var totalRad = vec3f(0.0);
-  for (var s = 0u; s < numSg; s++) {
-    totalRad += wg_rad_sum[s];
-  }
-  let probeMeanRad = totalRad * (1.0 / 64.0);`
-    : `  wg_rad_sum[lid] = outRad;
-  workgroupBarrier();
-  for (var rStride = 32u; rStride > 0u; rStride >>= 1u) {
-    if (lid < rStride) {
-      wg_rad_sum[lid] += wg_rad_sum[lid + rStride];
-    }
-    workgroupBarrier();
-  }
-  let probeMeanRad = wg_rad_sum[0] * (1.0 / 64.0);`
+    let indirect=wrf_lookup_surface_indirect(pos,n);let total=wrf_lookup_surface_radiance(pos,n);
+    if source.a>0.0{rad=source.rgb+indirect.rgb;conf=select(.25,select(.5,.375,status==5u),indirect.a>0.0);}
+    else if total.a>0.0{rad=total.rgb;conf=.25;}
+    else if source.a<0.0{rad=source.rgb;conf=.125;}
+    else{rad=wrf_unpack_rgb9e5(obs.emission);}
+  }else if status==4u{rad=wrf_unpack_rgb9e5(obs.emission);}
+  // The cached connection contains a true captured hit or an actual world
+  // escape. Re-evaluating its current incident light needs no new traversal.
+  let packed=sp_pack_oct_cell(rad*sp_params.exposureCtrl.x,sky,nearV,conf,1.0-conf);obs.color=packed.x;obs.packedAux=packed.y;out_oct_buf[idx]=obs;
 }
-  outRad = min(outRad, probeMeanRad * 28.0 + vec3f(4.0));
+`;}
 
-  if (traceThisRay && hasHist) {
-    let steadyAlpha = mix(0.38, 0.22, clamp(histW, 0.0, 1.0));
-    let alpha = select(steadyAlpha, 0.65, isImpulse);
-    let maxHistoryRgb = select(
-      max(outRad * 4.0, probeMeanRad * 24.0) + vec3f(2.0),
-      outRad * 3.5 + vec3f(0.5),
-      isImpulse
-    );
-    outRad = mix(min(hRad, maxHistoryRgb), outRad, alpha);
-    outSky = mix(hSky, outSky, alpha);
-    outNear = mix(hNear, outNear, alpha);
-  }
-
-  let realHistConf = select(0.5, clamp(max(histW, 0.5), 0.0, 1.0), hasHist && !isImpulse && !resetHist);
-  let realHistRej = select(1.0 - realHistConf, 0.5, !hasHist || isImpulse || resetHist);
-  out_oct_buf[cellIdx] = sp_pack_oct_cell(outRad, outSky, outNear, realHistConf, realHistRej);
-}
-`;
-}
-
-/**
- * Pass 3: Single-probe coalesced octahedral projection to SH-L1 + 1-tap hardware-bilinear baked sky
- * atlas SH-L1 projection (skips env reduction & extra barriers completely when probe sees zero sky).
- * By linearity of SH-L1, spatial coplanar smoothing is performed once at 8,160-probe granularity in
- * Pass 4 (`screen_probe_atrous_sh`), slashing DRAM bandwidth 5x (`20.9 MB -> 4.18 MB/frame`).
- */
 export function screenProbeProjectShWgsl(
   mode: "atlas" | "phys-fallback" | boolean,
   useSubgroups = false,
@@ -720,7 +697,7 @@ ${envWgsl}
 
 @group(0) @binding(0) var<uniform> sp_params: ScreenProbeParams;
 @group(0) @binding(1) var<storage, read> sp_probes: array<ScreenProbeGeometry>;
-@group(0) @binding(2) var<storage, read> cur_oct_buf: array<vec2u>;
+@group(0) @binding(2) var<storage, read> cur_oct_buf: array<ScreenProbeSample>;
 @group(0) @binding(3) var out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(4) var out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(5) var out_oct_filtered: texture_storage_2d<rgba16float, write>;${
@@ -740,7 +717,8 @@ var<workgroup> wg_probe_pos: vec3f;
 var<workgroup> wg_probe_t: vec3f;
 var<workgroup> wg_probe_b: vec3f;
 var<workgroup> wg_probe_n: vec3f;
-var<workgroup> wg_probe_valid: u32;${fused ? "" : "\nvar<workgroup> wg_any_sky: atomic<u32>;"}
+var<workgroup> wg_probe_valid: u32;
+var<workgroup> wg_stratum_count:array<atomic<u32>,8>;var<workgroup> wg_confidence_sum:atomic<u32>;${fused ? "" : "\nvar<workgroup> wg_any_sky: atomic<u32>;"}
 
 @compute @workgroup_size(8, 8, 1)
 fn screen_probe_project_sh(
@@ -754,6 +732,8 @@ fn screen_probe_project_sh(
   let probeIdx = select(0u, wgId.y * probeDims.x + wgId.x, inBounds);
   let octOutCoord = probeCoord * ${SCREEN_PROBE_OCT_SIZE} + vec2i(localId.xy);
 
+  if(lid<8u){atomicStore(&wg_stratum_count[lid],0u);}
+  if lid==0u{atomicStore(&wg_confidence_sum,0u);}
   if (lid == 0u) {
     let cGeom = sp_probes[probeIdx];
     let pValid = inBounds && cGeom.normalValid.w > 0.5;
@@ -769,6 +749,10 @@ fn screen_probe_project_sh(
   workgroupBarrier();
 
   let probeValid = wg_probe_valid != 0u;
+  let actualTap=cur_oct_buf[probeIdx*64u+lid];
+  if probeValid&&actualTap.color!=SP_OCT_INVALID{atomicAdd(&wg_stratum_count[sp_stratum(lid)],1u);atomicAdd(&wg_confidence_sum,(actualTap.packedAux>>16u)&255u);}
+  workgroupBarrier();
+  let stratumCount=atomicLoad(&wg_stratum_count[sp_stratum(lid)]);
   var octOutVal = vec4f(0.0, 0.0, 0.0, -1.0);
   var dCenter = vec3f(0.0, 1.0, 0.0);
   var diffSky = 0.0;
@@ -777,18 +761,22 @@ fn screen_probe_project_sh(
   var myShB = vec4f(0.0);
   var myAux = vec4f(0.0);
   var centerMeta = vec4f(0.0, 1.0, 0.5, 0.5);
-  let dOmega = (6.28318530718 / 64.0);
+  let actualLocalDir=sp_oct_decode(unpack2x16snorm(actualTap.direction));
+  let l1=abs(actualLocalDir.x)+abs(actualLocalDir.y)+abs(actualLocalDir.z);
+  let dOmega=(l1*l1*l1/32.0)*8.0/max(f32(stratumCount),1.0);
 
   if (probeValid) {
     let octE = ((vec2f(localId.xy) + vec2f(0.5)) * (1.0 / ${SCREEN_PROBE_OCT_SIZE}.0)) * 2.0 - vec2f(1.0);
-    let localDir = sp_hemi_oct_decode(octE);
-    dCenter = normalize(wg_probe_t * localDir.x + wg_probe_b * localDir.y + wg_probe_n * localDir.z);
+    let localDir=actualLocalDir;
+    dCenter=normalize(wg_probe_t*localDir.x+wg_probe_b*localDir.y+wg_probe_n*localDir.z);
 
     // Single coalesced 8-byte read per lane (512-byte contiguous burst per probe workgroup).
     let tapPacked = cur_oct_buf[probeIdx * 64u + lid];
-    if (tapPacked.x != SP_OCT_INVALID) {
-      centerMeta = unpack4x8unorm(tapPacked.y);
-      let diffRad = clamp(sp_unpack_rgb9e5(tapPacked.x), vec3f(0.0), vec3f(65000.0));
+    if (tapPacked.color != SP_OCT_INVALID) {
+      centerMeta = unpack4x8unorm(tapPacked.packedAux);
+      let sampleKind=sp_sample_kind(tapPacked);
+      let resolved=(sampleKind==1u||sampleKind==2u||sampleKind==3u||sampleKind==5u)&&centerMeta.z>0.0;
+      let diffRad = clamp(sp_unpack_rgb9e5(tapPacked.color), vec3f(0.0), vec3f(65000.0));
       diffSky = clamp(centerMeta.x, 0.0, 1.0);${
         fused
           ? `
@@ -797,27 +785,27 @@ fn screen_probe_project_sh(
         let myEnvRad = max(gi_environment(wg_probe_pos, dCenter), vec3f(0.0)) * (diffSky * sp_params.exposureCtrl.x);
         totRad = min(diffRad + myEnvRad, vec3f(65000.0));
       }
-      octOutVal = vec4f(totRad, diffSky);
+      octOutVal=select(vec4f(0.0,0.0,0.0,-1.0),vec4f(totRad,diffSky),resolved);
       let myWorldMom = dCenter * dOmega;
       let cosW = max(localDir.z, 0.0) * dOmega;
       myShR = vec4f(totRad.r * dOmega, totRad.r * myWorldMom);
       myShG = vec4f(totRad.g * dOmega, totRad.g * myWorldMom);
       myShB = vec4f(totRad.b * dOmega, totRad.b * myWorldMom);
-      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);`
+      myAux=vec4f(diffSky*dOmega,select(0.0,dOmega,resolved),select(0.0,centerMeta.y*cosW,resolved),select(0.0,cosW,resolved));`
           : `
       if (diffSky > 1.0e-4) {
         atomicStore(&wg_any_sky, 1u);
       }
-      octOutVal = vec4f(diffRad, diffSky);
+      octOutVal=select(vec4f(0.0,0.0,0.0,-1.0),vec4f(diffRad,diffSky),resolved);
       let myWorldMom = dCenter * dOmega;
       let cosW = max(localDir.z, 0.0) * dOmega;
       myShR = vec4f(diffRad.r * dOmega, diffRad.r * myWorldMom);
       myShG = vec4f(diffRad.g * dOmega, diffRad.g * myWorldMom);
       myShB = vec4f(diffRad.b * dOmega, diffRad.b * myWorldMom);
-      myAux = vec4f(diffSky * dOmega, dOmega, centerMeta.y * cosW, cosW);`
+      myAux=vec4f(diffSky*dOmega,select(0.0,dOmega,resolved),select(0.0,centerMeta.y*cosW,resolved),select(0.0,cosW,resolved));`
       }
     } else {
-      octOutVal = vec4f(0.0, 0.0, 0.0, 1.0);
+      octOutVal = vec4f(0.0, 0.0, 0.0, -1.0);
     }
   }
 
@@ -974,8 +962,11 @@ ${
     let shR = sumShR * (inv4Pi * invPreExp);
     let shG = sumShG * (inv4Pi * invPreExp);
     let shB = sumShB * (inv4Pi * invPreExp);
-    let skyVis = clamp(localAux.x / 6.28318530718, 0.0, 1.0);
-    let confidence = clamp(max(centerMeta.z, 0.5), 0.0, 1.0);
+    // Known sky contribution uses the predetermined probability measure; unresolved
+    // samples do not qualify the missing support nor increase sky visibility.
+    let skyVis=clamp(localAux.x/6.28318530718,0.0,1.0);
+    var observed=0u;for(var k=0u;k<8u;k++){observed+=atomicLoad(&wg_stratum_count[k]);}
+    let confidence=clamp(f32(atomicLoad(&wg_confidence_sum))/max(f32(observed)*255.0,1.0),0.0,1.0 )*sqrt(f32(observed)/64.0)*clamp(localAux.y/6.28318530718,0.0,1.0);
     let reactivity = clamp(max(centerMeta.w, select(0.0, 0.35, sp_params.flags.z == 1u)), 0.0, 1.0);
     let rawLocal = sp_pack_sh1(shB, skyVis, confidence, reactivity, confidence);
     textureStore(out_sh0, probeCoord, sp_pack_sh0(shR, shG));
@@ -990,7 +981,7 @@ ${
     let probeNearVis = select(1.0, clamp(localAux.z / localAux.w, 0.0, 1.0), localAux.w > 1.0e-4);
     if (envOutIdx < arrayLength(&out_env_sh0_buf)) {
       // Every valid probe has immediate Frame-0 directional sky visibility -> envConfidence = 1.0.
-      let rawEnv = sp_pack_sh1(envB, skyVis, 1.0, probeNearVis, 1.0);
+      let rawEnv = sp_pack_sh1(envB,skyVis,confidence,probeNearVis,confidence);
       out_env_sh0_buf[envOutIdx] = sp_pack_sh0(envR, envG);
       out_env_sh1_buf[envOutIdx] = vec4u(rawEnv.xyz, rawEnv.w | 0x80000000u);
     }`

@@ -193,7 +193,7 @@ fn wrf_cascade_info(c: u32) -> vec4f {
 
 `;
 
-function wrfFaceSampleHelpersWgsl(occBuf: string, radBuf: string, radIsAtomic = false): string {
+function wrfFaceSampleHelpersWgsl(occBuf: string, radBuf: string, radIsAtomic = false, directRadBuf?:string): string {
   const loadRad = (idxExpr: string): string =>
     radIsAtomic ? `atomicLoad(&${radBuf}[${idxExpr}])` : `${radBuf}[${idxExpr}]`;
   return /* wgsl */ `
@@ -202,7 +202,12 @@ fn wrf_is_solid_fast(c: u32, vx: u32, vy: u32, vz: u32) -> bool {
   return (mw & (1u << wrf_mask_bit(vx, vy, vz))) != 0u;
 }
 
-fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
+fn wrf_face_radiance_for_component(idx:u32,indirectOnly:bool)->vec3f {
+  let total=wrf_unpack_rgb9e5(${loadRad("idx")});
+  ${directRadBuf!==undefined?`if indirectOnly {return max(total-wrf_unpack_rgb9e5(${directRadBuf}[idx]),vec3f(0.0));}`:""}
+  return total;
+}
+fn wrf_sample_voxel_component(vIdx:u32,occ:u32,outDir:vec3f,indirectOnly:bool)->vec3f {
   let fx = select(1u, 0u, outDir.x >= 0.0);
   let fy = select(3u, 2u, outDir.y >= 0.0);
   let fz = select(5u, 4u, outDir.z >= 0.0);
@@ -211,15 +216,15 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   var sum = vec3f(0.0);
   var wSum = 0.0;
   if ((occ & (1u << fx)) != 0u && wRaw.x > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${loadRad("base + fx")}) * wRaw.x;
+    sum += wrf_face_radiance_for_component(base + fx,indirectOnly) * wRaw.x;
     wSum += wRaw.x;
   }
   if ((occ & (1u << fy)) != 0u && wRaw.y > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${loadRad("base + fy")}) * wRaw.y;
+    sum += wrf_face_radiance_for_component(base + fy,indirectOnly) * wRaw.y;
     wSum += wRaw.y;
   }
   if ((occ & (1u << fz)) != 0u && wRaw.z > 1.0e-5) {
-    sum += wrf_unpack_rgb9e5(${loadRad("base + fz")}) * wRaw.z;
+    sum += wrf_face_radiance_for_component(base + fz,indirectOnly) * wRaw.z;
     wSum += wRaw.z;
   }
   if (wSum > 1.0e-5) {
@@ -229,12 +234,13 @@ fn wrf_sample_voxel_dir(vIdx: u32, occ: u32, outDir: vec3f) -> vec3f {
   var anyCount = 0.0;
   for (var f = 0u; f < 6u; f++) {
     if ((occ & (1u << f)) != 0u) {
-      anySum += wrf_unpack_rgb9e5(${loadRad("base + f")});
+      anySum += wrf_face_radiance_for_component(base + f,indirectOnly);
       anyCount += 1.0;
     }
   }
   return select(vec3f(0.0), anySum / max(anyCount, 1.0), anyCount > 0.0);
 }
+fn wrf_sample_voxel_dir(vIdx:u32,occ:u32,outDir:vec3f)->vec3f{return wrf_sample_voxel_component(vIdx,occ,outDir,false);}
 `;
 }
 
@@ -250,10 +256,10 @@ export function wrfSurfaceLookupHelpersWgsl(occBuf: string, radBuf: string): str
 export function wrfDdaHelpersWgsl(
   occBuf: string,
   radBuf: string | null,
-  radIsAtomic = false
+  radIsAtomic = false,directRadBuf?:string
 ): string {
   const sampleFaceFn = radBuf !== null
-    ? wrfFaceSampleHelpersWgsl(occBuf, radBuf, radIsAtomic) + /* wgsl */ `
+    ? wrfFaceSampleHelpersWgsl(occBuf, radBuf, radIsAtomic,directRadBuf) + /* wgsl */ `
 fn wrf_voxel_size_at(worldPos: vec3f) -> f32 {
   let dimF = vec3f(f32(WRF_DIM_X), f32(WRF_DIM_Y), f32(WRF_DIM_Z));
   for (var c = 0u; c < WRF_CASCADES; c++) {
@@ -310,7 +316,7 @@ fn wrf_safe_dda_origin(p0: vec3f, n0: vec3f, dir: vec3f, tSafe: f32) -> vec3f {
   return b.xyz + dir * max(0.06 * b.w, tSafe);
 }
 
-fn wrf_lookup_surface_radiance(worldPos: vec3f, normal: vec3f) -> vec4f {
+fn wrf_lookup_surface_component(worldPos:vec3f,normal:vec3f,indirectOnly:bool)->vec4f {
   // Query finest cascade containing worldPos using L1-cached 1-bit mask before reading wrf_occ/wrf_total.
   for (var c = 0u; c < WRF_CASCADES; c++) {
     let info = wrf_cascade_info(c);
@@ -327,13 +333,15 @@ fn wrf_lookup_surface_radiance(worldPos: vec3f, normal: vec3f) -> vec4f {
         if (wrf_is_solid_fast(c, ux, uy, uz)) {
           let vIdx = wrf_voxel_index(c, ux, uy, uz);
           let occ = ${occBuf}[vIdx];
-          return vec4f(wrf_sample_voxel_dir(vIdx, occ, normal), 1.0);
+          return vec4f(wrf_sample_voxel_component(vIdx,occ,normal,indirectOnly),1.0);
         }
       }
     }
   }
   return vec4f(0.0);
 }
+fn wrf_lookup_surface_radiance(worldPos:vec3f,normal:vec3f)->vec4f{return wrf_lookup_surface_component(worldPos,normal,false);}
+${directRadBuf!==undefined?`fn wrf_lookup_surface_indirect(worldPos:vec3f,normal:vec3f)->vec4f{return wrf_lookup_surface_component(worldPos,normal,true);}`:""}
 `
     : "";
 

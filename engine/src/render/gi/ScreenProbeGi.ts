@@ -21,9 +21,11 @@ import {
   screenProbePlaceWgsl,
   screenProbeProjectShWgsl,
   screenProbeReprojectCompactWgsl,
-  screenProbeTraceActiveWgsl,
+  screenProbeTraceActiveWgsl,screenProbeGeometryWgsl,
   type ScreenProbeGridDims,
 } from "../../shaders/gi/screen_probe_gi.js";
+import { primarySurfaceIncidentWgsl } from "../../shaders/gi/primary_surface_incident.js";
+import type { GiSceneQuery } from "./GiSceneQuery.js";
 import type { WorldRadianceField } from "./WorldRadianceField.js";
 
 export interface ScreenProbePreparedViewOutput {
@@ -36,6 +38,17 @@ export interface ScreenProbePreparedViewOutput {
   readonly envVisibility: GPUTexture;
 }
 
+export interface PrimaryIncidentEncodeInput {
+  readonly view:GPUViewContext;
+  readonly width:number;readonly height:number;readonly frameIndex:number;
+  readonly camera:GPUBuffer;readonly depth:GPUTexture;readonly rt0:GPUTexture;readonly rt2:GPUTexture;
+  readonly output:GPUTexture;
+  readonly localVisibility:GPUTextureView|null;readonly sunVisibility:GPUTextureView|null;
+  readonly lightEntries:readonly GPUBindGroupEntry[];
+  readonly sunDirection:readonly [number,number,number];readonly sunIrradiance:readonly [number,number,number];
+  readonly sunRequiresVisibility:boolean;readonly solarRadius?:number;
+  readonly physical:PhysicalEnvironmentView|null;
+}
 export interface ScreenProbeEncodeInput {
   readonly view: GPUViewContext;
   readonly width: number;
@@ -49,8 +62,11 @@ export interface ScreenProbeEncodeInput {
   readonly nearest: GPUTexture;
   readonly camera: GPUBuffer;
   readonly gbufRt2?: GPUTexture;
+  readonly gbufRt0?: GPUTexture;readonly instanceId?:GPUTexture;
+  readonly primaryIncident?:GPUTexture;readonly closurePool?:GPUBuffer;
   readonly gbufFrameIndex?: number;
-  readonly worldField: WorldRadianceField;
+  readonly worldField: WorldRadianceField;readonly query:GiSceneQuery;
+  readonly geometryDirty?:{readonly full:boolean;readonly boxes:readonly {min:readonly number[];max:readonly number[]}[]};
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly preExposure?: number;
@@ -63,9 +79,10 @@ interface ScreenProbeSharedPipelines {
   readonly placeG0: GPUBindGroupLayout;
   readonly reproject: GPUComputePipeline;
   readonly reprojectG0: GPUBindGroupLayout;
-  readonly trace: GPUComputePipeline;
+  readonly trace: GPUComputePipeline;readonly geometry:GPUComputePipeline;readonly geometryWpo:GPUComputePipeline;readonly geometryFinalize:GPUComputePipeline;
   readonly traceG0: GPUBindGroupLayout;
-  readonly traceG1: GPUBindGroupLayout;
+  readonly traceG1: GPUBindGroupLayout;readonly traceG2:GPUBindGroupLayout;
+  readonly primaryAuthored:GPUComputePipeline;readonly primaryPhysical:GPUComputePipeline;
   readonly atrousFused: GPUComputePipeline;
   readonly atrousFusedG0: GPUBindGroupLayout;
   readonly atrousSplit: GPUComputePipeline;
@@ -95,12 +112,12 @@ interface ScreenProbeViewResources {
   readonly octBufPingPong: readonly [GPUBuffer, GPUBuffer];
   readonly probeGeometry: GPUBuffer;
   readonly activeProbesBuf: GPUBuffer;
-  readonly activeArgsBuf: GPUBuffer;
+  readonly activeArgsBuf: GPUBuffer;readonly rayFacts:GPUBuffer;readonly previousProbeGeometry:GPUBuffer;readonly dirtyGeometryParams:GPUBuffer;
   readonly envSh0Buf: GPUBuffer;
   readonly envSh1Buf: GPUBuffer;
   readonly envSh0ScratchBuf: GPUBuffer;
   readonly envSh1ScratchBuf: GPUBuffer;
-  readonly paramsBuf: GPUBuffer;
+  readonly paramsBuf: GPUBuffer;readonly primaryParamsBuf:GPUBuffer;
   readonly handles: ResourceHandle[];
   readonly prevViewProj: Float32Array;
   prevPreExposure: number;
@@ -139,6 +156,11 @@ function compileSharedPipelines(
       label: "ScreenProbeGi/traceActive",
       code: screenProbeTraceActiveWgsl(useSubgroups),
     }));
+    const geometryMod=lazyPipelineShaderModule(device,()=>({label:"GI/sparse actual screen/world geometry",code:screenProbeGeometryWgsl(false)}));
+    const geometryWpoMod=lazyPipelineShaderModule(device,()=>({label:"GI/sparse actual screen/world geometry WPO",code:screenProbeGeometryWgsl(true)}));
+    const geometryFinalizeMod=lazyPipelineShaderModule(device,()=>({label:"GI/actual probe ray dispatch",code:`@group(0) @binding(0) var<storage,read_write> args:array<u32>; @compute @workgroup_size(1) fn main(){args[4]=(args[0]+3u)/4u;args[5]=1u;args[6]=1u;args[7]=0u;}`}));
+    const primaryAuthoredMod=lazyPipelineShaderModule(device,()=>({label:"GI/current primary incident",code:primarySurfaceIncidentWgsl(false)}));
+    const primaryPhysicalMod=lazyPipelineShaderModule(device,()=>({label:"GI/current primary incident physical",code:primarySurfaceIncidentWgsl(true)}));
     const atrousFusedMod = lazyPipelineShaderModule(device, () => ({
       label: "ScreenProbeGi/atrousFused",
       code: screenProbeAtrousShWgsl(true),
@@ -162,16 +184,19 @@ function compileSharedPipelines(
       run("ScreenProbeGi/place", placeMod, "screen_probe_place"),
       run("ScreenProbeGi/reprojectCompact", reprojectMod, "screen_probe_reproject_compact"),
       run("ScreenProbeGi/traceActive", traceMod, "screen_probe_trace_active"),
+      run("GI/sparse actual screen/world geometry",geometryMod,"main"),run("GI/sparse actual screen/world geometry WPO",geometryWpoMod,"main"),
+      run("GI/actual probe ray dispatch",geometryFinalizeMod,"main"),run("GI/current primary incident",primaryAuthoredMod,"main"),
+      run("GI/current primary incident physical",primaryPhysicalMod,"main"),
       run("ScreenProbeGi/atrousFused", atrousFusedMod, "screen_probe_atrous_sh"),
       run("ScreenProbeGi/atrousSplit", atrousSplitMod, "screen_probe_atrous_sh"),
-    ]).then(([place, reproject, trace, atrousFused, atrousSplit]) => ({
+    ]).then(([place, reproject, trace,geometry,geometryWpo,geometryFinalize,primaryAuthored,primaryPhysical,atrousFused, atrousSplit]) => ({
       place,
       placeG0: place.getBindGroupLayout(0),
       reproject,
       reprojectG0: reproject.getBindGroupLayout(0),
-      trace,
+      trace,geometry,geometryWpo,geometryFinalize,
       traceG0: trace.getBindGroupLayout(0),
-      traceG1: trace.getBindGroupLayout(1),
+      traceG1: trace.getBindGroupLayout(1),traceG2:trace.getBindGroupLayout(2),primaryAuthored,primaryPhysical,
       atrousFused,
       atrousFusedG0: atrousFused.getBindGroupLayout(0),
       atrousSplit,
@@ -231,7 +256,7 @@ function compileProjectPipeline(
 
 const ATROUS_STEP_1 = new Uint32Array([1, 0, 0, 0]);
 const ATROUS_STEP_2 = new Uint32Array([2, 0, 0, 0]);
-const ACTIVE_ARGS_RESET = new Uint32Array([0, 1, 1, 0]);
+const ACTIVE_ARGS_RESET = new Uint32Array([0,1,1,0,0,1,1,0]);
 
 /**
  * Unified Screen-Space Radiance Probe GI owner backed by `WorldRadianceField`.
@@ -247,6 +272,7 @@ export class ScreenProbeGi {
 
   private readonly linearSampler: GPUSampler;
   private readonly dummyEnvTex: GPUTexture;
+  private readonly dummyClosurePool:GPUBuffer;
   private readonly dummyEnvView: GPUTextureView;
   private readonly dummyRt2Tex: GPUTexture;
   private readonly dummyRt2View: GPUTextureView;
@@ -292,6 +318,8 @@ export class ScreenProbeGi {
     this.dummyEnvView = this.dummyEnvTex.createView();
     track(this.dummyEnvTex, "texture", 8, "ScreenProbeGi/dummyEnv");
 
+    this.dummyClosurePool=device.createBuffer({label:"GI/absent surface closure",size:16,usage:GPUBufferUsage.STORAGE});
+    track(this.dummyClosurePool,"buffer",16,"GI/absent surface closure");
     this.dummyRt2Tex = device.createTexture({
       label: "ScreenProbeGi/dummyRt2",
       size: [1, 1],
@@ -427,6 +455,30 @@ export class ScreenProbeGi {
     };
   }
 
+  encodePrimaryIncident(command:GPUCommandContext,input:PrimaryIncidentEncodeInput):boolean {
+    const res=this.views.get(input.view),shared=this.shared;
+    if(!shared||!res||res.width!==input.width||res.height!==input.height)return false;
+    const wanted=[0,1,2,3,9];
+    const localEntries=input.lightEntries.filter(e=>wanted.includes(e.binding));
+    if(wanted.some(b=>!localEntries.some(e=>e.binding===b)))return false;
+    const pipeline=input.physical?shared.primaryPhysical:shared.primaryAuthored;
+    const words=new ArrayBuffer(48),u=new Uint32Array(words),f=new Float32Array(words);
+    u.set([input.width,input.height,input.frameIndex,(input.localVisibility?1:0)|(input.sunVisibility?2:0)|4|(input.sunRequiresVisibility?8:0)]);
+    f.set(input.sunDirection,4);f[7]=input.solarRadius??0;f.set(input.sunIrradiance,8);
+    command.writeBuffer(res.primaryParamsBuf,0,words,0,words.byteLength);
+    const g0=this.bindGroups.create(this.device,{layout:pipeline.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:res.primaryParamsBuf}},{binding:1,resource:{buffer:input.camera}},
+      {binding:2,resource:createNativeTextureView(input.depth,{aspect:"depth-only"})},
+      {binding:3,resource:createNativeTextureView(input.rt0)},{binding:4,resource:createNativeTextureView(input.rt2)},
+      {binding:5,resource:input.localVisibility??this.dummyRt2View},{binding:6,resource:input.sunVisibility??this.dummyEnvView},
+      {binding:7,resource:createNativeTextureView(input.output)}]});
+    const g1=this.bindGroups.create(this.device,{layout:pipeline.getBindGroupLayout(1),entries:[...localEntries,
+      ...(input.physical?[{binding:12,resource:{buffer:input.physical.parameters}}]:[])]});
+    const pass=beginNativeComputePass(command,318,{label:"GI/current surface incident from primary visibility"});
+    pass.setPipeline(pipeline);pass.setBindGroup(0,g0);pass.setBindGroup(1,g1);
+    pass.dispatchWorkgroups(Math.ceil(Math.ceil(input.width/2)/8),Math.ceil(Math.ceil(input.height/2)/8));pass.end();return true;
+  }
+
   encode(command: GPUCommandContext, input: ScreenProbeEncodeInput): boolean {
     if (this.stopped || this.shared === null) {
       return false;
@@ -441,7 +493,7 @@ export class ScreenProbeGi {
       return false;
     }
     const res = this.views.get(input.view);
-    if (res === undefined || res.width !== input.width || res.height !== input.height) {
+    if (res === undefined || res.width !== input.width || res.height !== input.height||res.dims.probeW>4096||res.dims.probeH>4096) {
       return false;
     }
 
@@ -488,6 +540,13 @@ export class ScreenProbeGi {
     this.paramsU32[39] = 0;
 
     command.writeBuffer(res.paramsBuf, 0, this.paramsData, 0, SCREEN_PROBE_PARAMS_BYTES);
+    // Actual old/new swept scene bounds, never silently truncate the invalidation set.
+    const dirtyWords=new ArrayBuffer(1040),du=new Uint32Array(dirtyWords),df=new Float32Array(dirtyWords);
+    let boxes=input.geometryDirty?.boxes??[];let full=input.geometryDirty?.full===true;
+    if(boxes.length>32){const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];for(const b of boxes)for(let a=0;a<3;a++){lo[a]=Math.min(lo[a]!,b.min[a]!);hi[a]=Math.max(hi[a]!,b.max[a]!);}boxes=[{min:lo,max:hi}];}
+    if(boxes.some(b=>[...b.min,...b.max].some(v=>!Number.isFinite(v)))){full=true;boxes=[];}
+    du[0]=boxes.length;du[1]=Number(full);for(let i=0;i<boxes.length;i++){df.set(boxes[i]!.min,4+i*8);df.set(boxes[i]!.max,8+i*8);}
+    command.writeBuffer(res.dirtyGeometryParams,0,dirtyWords,0,dirtyWords.byteLength);
     if (input.preExposureBuffer !== undefined) {
       command.copyBufferToBuffer(input.preExposureBuffer, 0, res.paramsBuf, 24 * 4, 4);
       const prevExpBuf = resetHist
@@ -528,7 +587,7 @@ export class ScreenProbeGi {
     placePass.end();
 
     // 2a. Ultra-lean History Reprojection + Active-Probe Compaction (~22 VGPRs, merged 8 B/cell octBuf)
-    command.writeBuffer(res.activeArgsBuf, 0, ACTIVE_ARGS_RESET.buffer, 0, 16);
+    command.writeBuffer(res.activeArgsBuf, 0, ACTIVE_ARGS_RESET.buffer, 0, ACTIVE_ARGS_RESET.byteLength);
     const reprojectG0 = this.bindGroups.create(this.device, {
       layout: this.shared.reprojectG0,
       entries: [
@@ -539,6 +598,7 @@ export class ScreenProbeGi {
         { binding: 4, resource: { buffer: res.octBufPingPong[writeSlot] } },
         { binding: 5, resource: { buffer: res.activeProbesBuf } },
         { binding: 6, resource: { buffer: res.activeArgsBuf } },
+        {binding:7,resource:{buffer:res.previousProbeGeometry}},{binding:8,resource:{buffer:res.dirtyGeometryParams}},
       ],
     });
     const reprojectPass = beginNativeComputePass(command, 321, { label: "ScreenProbeGi/reprojectCompact" });
@@ -547,7 +607,21 @@ export class ScreenProbeGi {
     reprojectPass.dispatchWorkgroups(res.dims.probeW, res.dims.probeH);
     reprojectPass.end();
 
-    // 2b. Indirect Active-Probe Near Hi-Z Screen Trace + 3-Cascade WRF DDA
+    // Geometry and radiometry have different information/lifetime. Trace just
+    // eight real angular strata per active receiver, not 64 fused copies.
+    const geometry=input.query.hasWindGeometry?this.shared.geometryWpo:this.shared.geometry;
+    const core=input.query.encodeInlineCore8ShadowGroup(command,geometry.getBindGroupLayout(1),{smoothNormals:false});
+    if(core===null)return false;
+    const finPipe=this.shared.geometryFinalize;
+    const finG0=this.bindGroups.create(this.device,{layout:finPipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:res.activeArgsBuf}}]});
+    const finPass=beginNativeComputePass(command,321,{label:"ScreenProbeGi/actual angular work"});finPass.setPipeline(finPipe);finPass.setBindGroup(0,finG0);finPass.dispatchWorkgroups(1);finPass.end();
+    const geometryG0=this.bindGroups.create(this.device,{layout:geometry.getBindGroupLayout(0),entries:[
+      {binding:0,resource:{buffer:res.paramsBuf}},{binding:1,resource:{buffer:input.camera}},{binding:2,resource:{buffer:res.probeGeometry}},
+      {binding:3,resource:{buffer:res.activeProbesBuf}},{binding:4,resource:{buffer:res.activeArgsBuf}},{binding:5,resource:depthView},
+      {binding:6,resource:nearestView},{binding:7,resource:rt2View},{binding:8,resource:input.instanceId?createNativeTextureView(input.instanceId):this.dummyRt2View},
+      {binding:9,resource:{buffer:res.rayFacts}}]});
+    const geometryPass=beginNativeComputePass(command,321,{label:"ScreenProbeGi/sparse actual geometry"});geometryPass.setPipeline(geometry);geometryPass.setBindGroup(0,geometryG0);geometryPass.setBindGroup(1,core);geometryPass.dispatchWorkgroupsIndirect(res.activeArgsBuf,16);geometryPass.end();
+    // Pure radiance consumption at the actual hit, no second traversal.
     const traceG0 = this.bindGroups.create(this.device, {
       layout: this.shared.traceG0,
       entries: [
@@ -556,9 +630,9 @@ export class ScreenProbeGi {
         { binding: 2, resource: { buffer: res.probeGeometry } },
         { binding: 3, resource: { buffer: res.activeProbesBuf } },
         { binding: 4, resource: depthView },
-        { binding: 5, resource: nearestView },
         { binding: 6, resource: rt2View },
         { binding: 7, resource: { buffer: res.octBufPingPong[writeSlot] } },
+        {binding:8,resource:{buffer:res.rayFacts}},
       ],
     });
     const traceG1 = this.bindGroups.create(this.device, {
@@ -567,12 +641,18 @@ export class ScreenProbeGi {
         { binding: 0, resource: { buffer: wrf.params } },
         { binding: 1, resource: { buffer: wrf.occArena } },
         { binding: 2, resource: { buffer: wrf.totalRadiance } },
+        {binding:3,resource:{buffer:wrf.directRadiance}},
       ],
     });
+    const traceG2=this.bindGroups.create(this.device,{layout:this.shared.traceG2,entries:[
+      {binding:0,resource:input.primaryIncident?createNativeTextureView(input.primaryIncident):this.dummyEnvView},
+      {binding:1,resource:input.gbufRt0?createNativeTextureView(input.gbufRt0):this.dummyEnvView},
+      {binding:2,resource:input.instanceId?createNativeTextureView(input.instanceId):this.dummyRt2View},
+      {binding:3,resource:{buffer:input.closurePool??this.dummyClosurePool}}]});
     const tracePass = beginNativeComputePass(command, 321, { label: "ScreenProbeGi/trace" });
     tracePass.setPipeline(this.shared.trace);
     tracePass.setBindGroup(0, traceG0);
-    tracePass.setBindGroup(1, traceG1);
+    tracePass.setBindGroup(1, traceG1);tracePass.setBindGroup(2,traceG2);
     tracePass.dispatchWorkgroupsIndirect(res.activeArgsBuf, 0);
     tracePass.end();
 
@@ -705,6 +785,11 @@ export class ScreenProbeGi {
       );
     }
 
+    command.gpu_encoder.copyBufferToBuffer(res.probeGeometry,0,res.previousProbeGeometry,0,Math.max(256,res.dims.probeCount*SCREEN_PROBE_GEOMETRY_BYTES));
+    // If encoding is abandoned the earlier actual GPU history and CPU epoch
+    // stay in lockstep. A queue failure cannot publish a usable history.
+    const prior={ping:res.ping,hasHistory:res.hasHistory,viewProj:res.prevViewProj.slice(),exposure:res.prevPreExposure};
+    command.observeSubmission({submitted:()=>{},aborted:()=>{res.ping=prior.ping;res.hasHistory=prior.hasHistory;res.prevViewProj.set(prior.viewProj);res.prevPreExposure=prior.exposure;},failed:()=>{res.hasHistory=false;}});
     // Commit temporal history state
     res.prevViewProj.set(input.viewProjectionMatrix);
     res.prevPreExposure = preExposure;
@@ -713,6 +798,31 @@ export class ScreenProbeGi {
     return true;
   }
 
+  /** Optional actual GPU evidence, deliberately outside ordinary timing and
+   * outside the renderer frame. Copies the existing demand and fact products;
+   * introduces no instrumentation into production kernels. */
+  async readActualAngularWork():Promise<unknown[]> {
+    const out:unknown[]=[];
+    for(const res of this.views.values()){
+      if(!res.hasHistory)continue;
+      const factOffset=32+res.activeProbesBuf.size,size=factOffset+res.rayFacts.size;
+      const read=this.device.createBuffer({label:"GI/diagnostic actual angular work",size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      try{
+        const cmd=this.device.createCommandEncoder({label:"GI/diagnostic snapshot after timing"});
+        cmd.copyBufferToBuffer(res.activeArgsBuf,0,read,0,32);cmd.copyBufferToBuffer(res.activeProbesBuf,0,read,32,res.activeProbesBuf.size);cmd.copyBufferToBuffer(res.rayFacts,0,read,factOffset,res.rayFacts.size);
+        this.device.queue.submit([cmd.finish()]);await read.mapAsync(GPUMapMode.READ);
+        const words=new Uint32Array(read.getMappedRange()),n=Math.min(words[0]!,res.dims.probeCount),counts={geometryDemand:0,worldQueries:0,screenOnly:0,worldHit:0,worldEscape:0,unresolved:0,transparentTail:0};
+        for(let a=0;a<n;a++){
+          const mask=words[8+a]!>>>24;
+          for(let k=0;k<8;k++)if((mask&(1<<k))!==0){
+            counts.geometryDemand++;const base=factOffset/4+(a*8+k)*12;const kind=words[base]!,queried=words[base+11]===1;
+            if(queried)counts.worldQueries++;if(kind===5)counts.screenOnly++;else if(kind===1||kind===2)counts.worldHit++;else if(kind===3)counts.worldEscape++;else if(kind===4)counts.transparentTail++;else counts.unresolved++;
+          }
+        }
+        out.push({receiverCapacity:res.dims.probeCount,activeRadianceProbes:n,...counts,source:"actual-current-GPU-demand-and-geometry-facts"});
+      }finally{if(read.mapState==="mapped")read.unmap();read.destroy();}
+    }return out;
+  }
   releaseView(view: GPUViewContext, fence: Promise<void>): void {
     const res = this.views.get(view);
     if (res !== undefined) {
@@ -732,7 +842,7 @@ export class ScreenProbeGi {
     }
     this.bindGroups.clear();
     await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
-    this.dummyEnvTex.destroy();
+    this.dummyEnvTex.destroy();this.dummyClosurePool.destroy();
     this.dummyRt2Tex.destroy();
     this.atrousStep1Buf.destroy();
     this.atrousStep2Buf.destroy();
@@ -813,7 +923,7 @@ export class ScreenProbeGi {
       makeTex("ScreenProbeGi/meta0", dims.probeW, dims.probeH, "rgba16float", 8, storageTexUsage),
       makeTex("ScreenProbeGi/meta1", dims.probeW, dims.probeH, "rgba16float", 8, storageTexUsage),
     ];
-    const octBufBytes = Math.max(256, dims.probeCount * 64 * 8);
+    const octBufBytes = Math.max(256, dims.probeCount * 64 * 36);
     const octBufPingPong: readonly [GPUBuffer, GPUBuffer] = [
       makeBuf("ScreenProbeGi/octBuf0", octBufBytes, GPUBufferUsage.STORAGE),
       makeBuf("ScreenProbeGi/octBuf1", octBufBytes, GPUBufferUsage.STORAGE),
@@ -823,17 +933,20 @@ export class ScreenProbeGi {
       Math.max(256, dims.probeCount * SCREEN_PROBE_GEOMETRY_BYTES),
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
+    const previousProbeGeometry=makeBuf("GI/previous actual probe geometry",Math.max(256,dims.probeCount*SCREEN_PROBE_GEOMETRY_BYTES),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+    const dirtyGeometryParams=makeBuf("GI/actual swept geometry bounds",1040,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     const activeProbesBuf = makeBuf(
       "ScreenProbeGi/activeProbes",
       Math.max(256, dims.probeCount * 4),
-      GPUBufferUsage.STORAGE
+      GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
     );
     const activeArgsBuf = makeBuf(
       "ScreenProbeGi/activeArgs",
-      16,
-      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      32,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
 
+    const rayFacts=makeBuf("GI/current eight angular geometry facts",Math.max(48,dims.probeCount*8*48),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
     const paddedRowBytes = Math.ceil((dims.probeW * 16) / 256) * 256;
     const paddedRowVec4s = paddedRowBytes / 16;
     const envBufBytes = Math.max(256, paddedRowBytes * dims.probeH);
@@ -847,6 +960,7 @@ export class ScreenProbeGi {
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     );
 
+    const primaryParamsBuf=makeBuf("GI/current surface incident params",48,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
     return {
       dims,
       width,
@@ -864,12 +978,12 @@ export class ScreenProbeGi {
       octBufPingPong,
       probeGeometry,
       activeProbesBuf,
-      activeArgsBuf,
+      activeArgsBuf,rayFacts,previousProbeGeometry,dirtyGeometryParams,
       envSh0Buf,
       envSh1Buf,
       envSh0ScratchBuf,
       envSh1ScratchBuf,
-      paramsBuf,
+      paramsBuf,primaryParamsBuf,
       handles,
       prevViewProj: new Float32Array(16),
       prevPreExposure: 1.0,
@@ -894,12 +1008,12 @@ export class ScreenProbeGi {
       res.octBufPingPong[1].destroy();
       res.probeGeometry.destroy();
       res.activeProbesBuf.destroy();
-      res.activeArgsBuf.destroy();
+      res.activeArgsBuf.destroy();res.rayFacts.destroy();res.previousProbeGeometry.destroy();res.dirtyGeometryParams.destroy();
       res.envSh0Buf.destroy();
       res.envSh1Buf.destroy();
       res.envSh0ScratchBuf.destroy();
       res.envSh1ScratchBuf.destroy();
-      res.paramsBuf.destroy();
+      res.paramsBuf.destroy();res.primaryParamsBuf.destroy();
       for (const h of res.handles) {
         this.accounting?.destroyed(h);
       }

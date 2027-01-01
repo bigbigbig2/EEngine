@@ -4410,6 +4410,13 @@ export class Renderer {
     return world?.gi?.cost ?? null;
   }
 
+  /** Explicit diagnostics, not an ordinary frame cost or a product gate. */
+  async globalIlluminationActualAngularWork(scene?:Scene){
+    const selected=scene??this.defaultView?.scene;
+    const world=selected?this.worldStates.get(selected):this.worldStates.size===1?this.worldStates.values().next().value:undefined;
+    return world?.gi?.readActualAngularWork()??[];
+  }
+
   /** Test-only hook (G1 step 5's `gi-sdf-trace` Sponza oracle): see
    * `GiRenderer.oracleWorldState`'s doc comment. No production code path reads this. */
   globalIlluminationOracleWorldState(scene?: Scene) {

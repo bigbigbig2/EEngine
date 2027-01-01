@@ -1509,7 +1509,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   /**
    * Card I/M6 Refractive Front G-Buffer (`Transparency/RefractiveFrontGbuf`, Scope 387):
    * rasterizes front-facing refractive solid meshes (`route.refractive === true`, `transmission_factor > 0`)
-   * into transient `rgba32uint` (`N_sh`, `N_geom`, `sqrt(baseColor/roughness)`, `matSlot | (instOrd << 16)`)
+   * into transient `rgba32uint` (`N_sh`, `N_geom`, `sqrt(baseColor/roughness)`, `full physical instance slot`)
    * + Reverse-Z `depth32float`, strictly rejecting fragments behind opaque `opaqueDepth`.
    */
   encodeRefractiveFrontGbuf(

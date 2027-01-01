@@ -1278,7 +1278,7 @@ function compileSceneGraph(
               ? 0.75
               : (frame.gi?.owner.contactOcclusion ?? 0))
           : 0,
-      giWorldCandidate: frame.gi?.active === true,
+      giWorldCandidate: frame.gi?.active === true,disableProvisionalGiGapFill:frame.gi?.active===true,
       giFade: frame.gi?.fade ?? 1,
       cameraPosition: [
         frame.camera.worldMatrix[12]!,
@@ -1471,6 +1471,201 @@ function compileSceneGraph(
     throw new Error("Inline 32-bit VBAO requires the shared UnifiedDepthPyramid (hzb)");
   }
 
+  if (request.hasGroundCover && owners.groundCover !== undefined) {
+    const gcOwner = owners.groundCover;
+    const gcVisNode = graph.withStage("surface", "GroundCoverVisibility", () =>
+      graph.add("Foliage/ground cover scatter and visibility", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const scene = frame.view.environment.scene;
+        const surface = scene.groundCoverSurface;
+        if (!surface) return;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const gpuCam = frame.view.camera;
+        const camWorld = frame.camera.worldMatrix;
+        const prevCam = frame.temporalSeed.previousCamera;
+        const windSnap = scene.wind.snapshot();
+        gcOwner.encodeScatter(command.gpu_encoder, {
+          viewProjection: gpuCam.viewProjectionMatrix,
+          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
+          surface,
+          layers: scene.groundCoverLayers,
+          maxInstances: scene.groundCoverMaxInstances,
+          windMaxDisplacement:
+            windSnap.speed > 0 || windSnap.gust > 0 ? windSnap.maxDisplacement : 0
+        });
+        gcOwner.encodeVisibility(command.gpu_encoder, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          viewMatrix: frame.camera.viewMatrix,
+          projectionMatrix: gpuCam.projectionMatrix,
+          viewProjection: gpuCam.viewProjectionMatrix,
+          inverseViewProjection: gpuCam.view_projection_matrix_inverse,
+          previousView: prevCam.view,
+          previousProjection: prevCam.projection,
+          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
+          hasPreviousCamera: frame.temporalSeed.frame.previousValid,
+          surface,
+          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+          wind: frame.view.globalWind.bindings,
+          sourceDepth: texture(result.frame.depth),
+          depthTarget: texture(groundCoverDepth!),
+          visibilityTarget: texture(groundCoverVis!)
+        });
+      })
+    );
+    gcVisNode.read(cameraBuffer);
+    gcVisNode.read(windField);
+    gcVisNode.read(result.frame.depth);
+    gcVisNode.read(gpuPreviousExposure);
+    groundCoverDepth = gcVisNode.create("Foliage/ground cover depth", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "depth32float",
+      domain: "internal-full",
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC
+    });
+    groundCoverVis = gcVisNode.create("Foliage/ground cover visibility", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "r32uint",
+      domain: "internal-full",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+  }
+  if (usesDeferred && request.hasSunShadow && owners.sunShadow !== undefined) {
+    const sunOwner = owners.sunShadow;
+    const sunInputDepth = groundCoverDepth ?? result.frame.depth;
+    const sunNode = graph.withStage("surface", "SunShadow", () =>
+      graph.add("SunShadow/CSM-PCSS-Resolve", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const scene = frame.view.environment.scene;
+        const surfaceInputs = owners.surface.activeSunShadowSurfaceInputs;
+        if (surfaceInputs === null) {
+          return;
+        }
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        let sunDir: [number, number, number] = [0.39036, 0.89225, 0.22306];
+        if (frame.environment !== null) {
+          const s = scene.physical_environment.sunDirectionWorld;
+          sunDir = [s[0], s[1], s[2]];
+        } else {
+          for (const light of scene.lights.elements) {
+            if ((light as DirectionalLight).isDirectionalLight === true) {
+              const fwd = light.forward;
+              const len = Math.hypot(fwd.x, fwd.y, fwd.z);
+              if (len > 1e-6) {
+                sunDir = [-fwd.x / len, -fwd.y / len, -fwd.z / len];
+              }
+              break;
+            }
+          }
+        }
+        const csmActive =
+          frame.unifiedShadows !== null &&
+          frame.unifiedShadowSun?.active === true &&
+          vsmSamplingConstants !== null &&
+          vsmAtlasDepth !== null;
+        const neutralConstants = owners.surface.neutralLightingEntries.find((e) => e.binding === 8)!.resource as { buffer: GPUBuffer };
+        const neutralAtlas = owners.surface.neutralLightingEntries.find((e) => e.binding === 10)!.resource as GPUTextureView;
+        const compareSampler =
+          frame.unifiedShadows?.compareSampler ??
+          (owners.surface.localVsmCompareSamplerEntry.resource as GPUSampler);
+        const cs = scene.contactShadows;
+        const contactEnabled = cs.enabled !== false;
+        const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
+        sunOwner.encode(command, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          settings: surfaceInputs.settings,
+          sunConstantsBuffer: csmActive
+            ? (resources.get(vsmSamplingConstants!) as GPUBuffer)
+            : neutralConstants.buffer,
+          shadowAtlasView: csmActive
+            ? resolveTextureView(resources.get(vsmAtlasDepth!))
+            : neutralAtlas,
+          compareSampler,
+          contactDepthTexture: texture(sunInputDepth),
+          deferredRt2View: surfaceInputs.rt2View,
+          outputTexture: texture(sunShadowMask!),
+          csmActive,
+          sunDirectionToLight: sunDir,
+          tanSunAngularRadius: sceneSunTanAngularRadius(frame),
+          frameIndex: frame.aoSampleIndex,
+          contactEnabled,
+          contactThicknessM,
+          transparentCasterBounds: frame.transparentCasterBounds ?? null,
+          shadowQuery: resolveInlineQuery(frame)
+        });
+      })
+    );
+    for (const id of [
+      sunInputDepth,
+      deferredGbufToken,
+      cameraBuffer,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      physicalEnvironmentSun
+    ]) {
+      if (id !== undefined && id !== null) {
+        sunNode.read(id);
+      }
+    }
+    sunShadowMask = sunNode.create("SunShadow/CSM-PCSS mask", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "rgba8unorm",
+      domain: "internal-full",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+  }
+
+  // The primary visible surface publishes a view-independent direct incident
+  // estimate using the same real visibility that deferred direct consumes.
+  // Only the low-frequency illumination field is sampled at 2x2 footprints;
+  // consumers read the native-resolution surface material and identity.
+  const primaryGeometryIdentity=identity;
+  let currentDirectToken:ResourceId|undefined;
+  if(usesDeferred&&request.globalIllumination!==undefined){
+    const incidentNode=graph.withStage("global-illumination","CurrentPrimaryIncident",()=>
+      graph.add("GI/current primary surface incident",nativeFrame,(data,resources,context)=>{
+        const f=data.bindings;const command=context.encoder as GPUCommandContext;
+        const texture=(id:ResourceId):GPUTexture=>{const value=resources.get(id) as GPUTexture&{gpu_texture?:GPUTexture};return value.gpu_texture??value;};
+        const mrt=owners.surface.preparedDeferredMrt;
+        if(!f.gi||!mrt)return;
+        const lightEntries=nativeLightingEntries(f,resources,{includeAo:false});
+        const visibility=owners.surface.encodeCurrentLocalVisibility(command.gpu_encoder,{lightingEntries:lightEntries,
+          hasActiveLocalShadows:Boolean(f.localVsm?.active),hasActiveLocalLightWork:f.view.environment.lights.activeLocalLightIds.length>0||f.view.environment.lights.directionalLights.count>0});
+        const physicalSun=f.view.environment.scene.physical_environment;
+        // The actual sun mask is for the base GBuffer only when no replacement
+        // ground-cover depth was used. A different directional source cannot
+        // borrow the mask, even if the number of sources is unchanged.
+        const sunMaskMatches=sunShadowMask!==undefined&&groundCoverDepth===undefined&&f.environment!==null;
+        f.gi.owner.encodePrimaryIncident(f.gi,{frameIndex:f.frameIndex,camera:f.view.gpu_camera_state.buffer,
+          depth:texture(result.frame.depth),rt0:mrt.rt0,rt2:mrt.rt2,output:texture(currentDirectToken!),
+          localVisibility:visibility?.status==="ready"?visibility.view:null,
+          sunVisibility:sunMaskMatches?resolveTextureView(resources.get(sunShadowMask!)):null,
+          lightEntries,solarRadius:Math.atan(sceneSunTanAngularRadius(f)),sunRequiresVisibility:Boolean(physicalSun.solarEnabled||(physicalSun.celestial?.moonIntensity??0)>0)});
+      }));
+    for(const id of [deferredGbufToken,cameraBuffer,result.frame.depth,lightRecords,clusters?.parameters,clusters?.lookup,clusters?.data,
+      lightingRanges,vsmSamplingConstants,vsmAtlasDepth,vsmContentVersion,physicalEnvironmentSun,sunShadowMask])if(id!==undefined&&id!==null)incidentNode.read(id);
+    currentDirectToken=incidentNode.create("GI/current view-independent incident",{
+      kind:"transient_texture",width:Math.ceil(request.internalWidth/2),height:Math.ceil(request.internalHeight/2),format:"rgba16float",domain:"internal-half",usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.TEXTURE_BINDING});
+  }
   const sceneLightingField = request.sceneLightingField ?? true;
   const currentSceneLightingFromGraph = (graphEnabled: boolean): boolean =>
     Boolean(graphEnabled);
@@ -1491,9 +1686,9 @@ function compileSceneGraph(
           nearest: texture(builtHzb),
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-          instanceId: texture(identity),
+          instanceId: texture(primaryGeometryIdentity),
           gbufRt0:usesDeferred?owners.surface.preparedDeferredMrt?.rt0:undefined,gbufRt1:usesDeferred?owners.surface.preparedDeferredMrt?.rt1:undefined,
-          gbufRt2: usesDeferred ? owners.surface.preparedDeferredRt2 : undefined,
+          gbufRt2: usesDeferred ? owners.surface.preparedDeferredRt2 : undefined,closurePool:usesDeferred?owners.surface.preparedDeferredMrt?.closurePoolBuffer:undefined,
           gbufFrameIndex: frame.frameIndex,
           previousReceiverIdentity:previousIdentity!==undefined&&frame.temporalSeed.frame.previousValid?{
             texture:texture(previousIdentity),revisions:resources.get(instanceRevs) as GPUBuffer,
@@ -1538,7 +1733,7 @@ function compileSceneGraph(
         });
       })
     );
-    gi.read(identity);
+    gi.read(primaryGeometryIdentity);if(currentDirectToken!==undefined)gi.read(currentDirectToken);
     if (previousIdentity !== undefined) {
       gi.read(previousIdentity);
       gi.read(instanceRevs);
@@ -1716,169 +1911,6 @@ function compileSceneGraph(
     if(fogRgbExtinction!==undefined)fogRgbExtinction=fogNode.write(fogRgbExtinction);
     if(fogDirectionalIncident!==undefined)fogDirectionalIncident=fogNode.write(fogDirectionalIncident);
   }
-  if (request.hasGroundCover && owners.groundCover !== undefined) {
-    const gcOwner = owners.groundCover;
-    const gcVisNode = graph.withStage("surface", "GroundCoverVisibility", () =>
-      graph.add("Foliage/ground cover scatter and visibility", nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        const command = context.encoder as GPUCommandContext;
-        const scene = frame.view.environment.scene;
-        const surface = scene.groundCoverSurface;
-        if (!surface) return;
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        const gpuCam = frame.view.camera;
-        const camWorld = frame.camera.worldMatrix;
-        const prevCam = frame.temporalSeed.previousCamera;
-        const windSnap = scene.wind.snapshot();
-        gcOwner.encodeScatter(command.gpu_encoder, {
-          viewProjection: gpuCam.viewProjectionMatrix,
-          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
-          surface,
-          layers: scene.groundCoverLayers,
-          maxInstances: scene.groundCoverMaxInstances,
-          windMaxDisplacement:
-            windSnap.speed > 0 || windSnap.gust > 0 ? windSnap.maxDisplacement : 0
-        });
-        gcOwner.encodeVisibility(command.gpu_encoder, {
-          width: request.internalWidth,
-          height: request.internalHeight,
-          viewMatrix: frame.camera.viewMatrix,
-          projectionMatrix: gpuCam.projectionMatrix,
-          viewProjection: gpuCam.viewProjectionMatrix,
-          inverseViewProjection: gpuCam.view_projection_matrix_inverse,
-          previousView: prevCam.view,
-          previousProjection: prevCam.projection,
-          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
-          hasPreviousCamera: frame.temporalSeed.frame.previousValid,
-          surface,
-          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
-          wind: frame.view.globalWind.bindings,
-          sourceDepth: texture(result.frame.depth),
-          depthTarget: texture(groundCoverDepth!),
-          visibilityTarget: texture(groundCoverVis!)
-        });
-      })
-    );
-    gcVisNode.read(cameraBuffer);
-    gcVisNode.read(windField);
-    gcVisNode.read(result.frame.depth);
-    gcVisNode.read(gpuPreviousExposure);
-    groundCoverDepth = gcVisNode.create("Foliage/ground cover depth", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "depth32float",
-      domain: "internal-full",
-      usage:
-        GPUTextureUsage.RENDER_ATTACHMENT |
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.COPY_DST |
-        GPUTextureUsage.COPY_SRC
-    });
-    groundCoverVis = gcVisNode.create("Foliage/ground cover visibility", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "r32uint",
-      domain: "internal-full",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-    });
-  }
-  if (usesDeferred && request.hasSunShadow && owners.sunShadow !== undefined) {
-    const sunOwner = owners.sunShadow;
-    const sunInputDepth = groundCoverDepth ?? result.frame.depth;
-    const sunNode = graph.withStage("surface", "SunShadow", () =>
-      graph.add("SunShadow/CSM-PCSS-Resolve", nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        const command = context.encoder as GPUCommandContext;
-        const scene = frame.view.environment.scene;
-        const surfaceInputs = owners.surface.activeSunShadowSurfaceInputs;
-        if (surfaceInputs === null) {
-          return;
-        }
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        let sunDir: [number, number, number] = [0.39036, 0.89225, 0.22306];
-        if (frame.environment !== null) {
-          const s = scene.physical_environment.sunDirectionWorld;
-          sunDir = [s[0], s[1], s[2]];
-        } else {
-          for (const light of scene.lights.elements) {
-            if ((light as DirectionalLight).isDirectionalLight === true) {
-              const fwd = light.forward;
-              const len = Math.hypot(fwd.x, fwd.y, fwd.z);
-              if (len > 1e-6) {
-                sunDir = [-fwd.x / len, -fwd.y / len, -fwd.z / len];
-              }
-              break;
-            }
-          }
-        }
-        const csmActive =
-          frame.unifiedShadows !== null &&
-          frame.unifiedShadowSun?.active === true &&
-          vsmSamplingConstants !== null &&
-          vsmAtlasDepth !== null;
-        const neutralConstants = owners.surface.neutralLightingEntries.find((e) => e.binding === 8)!.resource as { buffer: GPUBuffer };
-        const neutralAtlas = owners.surface.neutralLightingEntries.find((e) => e.binding === 10)!.resource as GPUTextureView;
-        const compareSampler =
-          frame.unifiedShadows?.compareSampler ??
-          (owners.surface.localVsmCompareSamplerEntry.resource as GPUSampler);
-        const cs = scene.contactShadows;
-        const contactEnabled = cs.enabled !== false;
-        const contactThicknessM = cs.surfaceThickness > 0.004 ? cs.surfaceThickness : 0.035;
-        sunOwner.encode(command, {
-          width: request.internalWidth,
-          height: request.internalHeight,
-          settings: surfaceInputs.settings,
-          sunConstantsBuffer: csmActive
-            ? (resources.get(vsmSamplingConstants!) as GPUBuffer)
-            : neutralConstants.buffer,
-          shadowAtlasView: csmActive
-            ? resolveTextureView(resources.get(vsmAtlasDepth!))
-            : neutralAtlas,
-          compareSampler,
-          contactDepthTexture: texture(sunInputDepth),
-          deferredRt2View: surfaceInputs.rt2View,
-          outputTexture: texture(sunShadowMask!),
-          csmActive,
-          sunDirectionToLight: sunDir,
-          tanSunAngularRadius: sceneSunTanAngularRadius(frame),
-          frameIndex: frame.aoSampleIndex,
-          contactEnabled,
-          contactThicknessM,
-          transparentCasterBounds: frame.transparentCasterBounds ?? null,
-          shadowQuery: resolveInlineQuery(frame)
-        });
-      })
-    );
-    for (const id of [
-      sunInputDepth,
-      deferredGbufToken,
-      cameraBuffer,
-      vsmSamplingConstants,
-      vsmAtlasDepth,
-      physicalEnvironmentSun
-    ]) {
-      if (id !== undefined && id !== null) {
-        sunNode.read(id);
-      }
-    }
-    sunShadowMask = sunNode.create("SunShadow/CSM-PCSS mask", {
-      kind: "transient_texture",
-      width: request.internalWidth,
-      height: request.internalHeight,
-      format: "rgba8unorm",
-      domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-    });
-  }
-
   const envInlineNoDebugView =
     request.debugView === undefined || request.debugView === RenderDebugViewValue.None;
   const envInlineAerialCandidate =
@@ -2091,7 +2123,7 @@ function compileSceneGraph(
           inlineFog
         };
   };
-  let currentDirectToken:ResourceId|undefined;
+
 
   // Wave 3 Unified Single-Lobe Half-Res Hybrid Reflections (`Refl/Trace` + `Refl/Denoise`, 2 Pass Scopes):
   // consumes the current same-command surface incidence before the sole HDR composition.
@@ -2146,6 +2178,8 @@ function compileSceneGraph(
                 null,
               fog: frame.fog ?? null,
               wrf: frame.gi?.owner.worldRadianceField?.readResources ?? null,
+              primarySource:frame.gi&&frame.gi.owner.currentPrimaryIncident(frame.gi)?{
+                incident:frame.gi.owner.currentPrimaryIncident(frame.gi)!,rt0:mrt.rt0,rt2:mrt.rt2,identity:texture(primaryGeometryIdentity),closurePool:mrt.closurePoolBuffer,frameIndex:frame.frameIndex}:null,
               sunCsm:
                 frame.unifiedShadows !== null &&
                 frame.unifiedShadowSun?.active === true &&
@@ -2321,7 +2355,7 @@ function compileSceneGraph(
         reflectionPass.read(giRes);
       }
     }
-    if(currentDirectToken!==undefined)reflectionPass.read(currentDirectToken);
+    if(currentDirectToken!==undefined){reflectionPass.read(currentDirectToken);reflectionPass.read(primaryGeometryIdentity);}
     reflectionPass.read(reflectionState);
     reflectionState = reflectionPass.write(reflectionState);
     const reflRate = screenSpaceReflectionRate(request.reflectionResolution ?? "low-rate");
@@ -3023,20 +3057,9 @@ function compileSceneGraph(
     const glassOpaqueHdrInput = finalHdr;
     let glassGbufId = -1;
     let glassDepthId = -1;
-    let glassOpticalClosureId = -1;
     let glassActiveTilesId = -1;
     let glassTileColorId = -1;
     let glassTileVmId = -1;
-    // FrameProgram structuralKey separates production sceneLightingField from
-    // ordinary source publication follows the real requested scene field and allocates zero
-    // optical closure attachment VRAM and pins no unused resources.
-    const currentSceneLighting = () => Boolean(sceneLightingField);
-    const currentRasterClosureReady = (f: SceneFrameBindings) =>
-      currentSceneLighting() &&
-      Boolean(f.runtime.nativeMaterials?.publication.rasterOpticalSourceBuffer) &&
-      f.runtime.nativeMaterials!.publication.transparentRoutes.every(
-        (route) => !route.refractive || Boolean(route.refractiveClosure)
-      );
     const glassGbufNode = graph.withStage("environment-resolve", "SolidGlassFrontGBuffer", () =>
       graph.add("Transparency/RefractiveFrontGBuffer", nativeFrame, (data, resources, context) => {
         const f = data.bindings;
@@ -3191,11 +3214,11 @@ function compileSceneGraph(
             f.environment?.ibl?.views.specular ??
             f.view.environment.lights.authoredIbl.views.specular ??
             null,
-          shadowOpticsBuffer:
-            f.worldQuery?.shadowOpticsBuffer ??
-            f.runtime.nativeMaterials?.publication.shadowOpticsBuffer ??
-            null,
+          query:resolveInlineQuery(f),solarRadius:Math.atan(sceneSunTanAngularRadius(f)),
           wrf: f.gi?.owner.worldRadianceField?.readResources ?? null,
+          primarySource:f.gi&&f.gi.owner.currentPrimaryIncident(f.gi)&&owners.surface.preparedDeferredMrt&&owners.surface.preparedDeferredMrt.closurePoolPlan.maxWaves<=1?{
+            incident:f.gi.owner.currentPrimaryIncident(f.gi)!,rt0:owners.surface.preparedDeferredMrt.rt0,rt2:owners.surface.preparedDeferredMrt.rt2,
+            identity:texture(primaryGeometryIdentity),closurePool:owners.surface.preparedDeferredMrt.closurePoolBuffer,frameIndex:f.frameIndex}:null,
           sunCsm:
             f.unifiedShadows !== null &&
             f.unifiedShadowSun?.active === true &&
@@ -3245,8 +3268,7 @@ function compileSceneGraph(
     for (const id of [
       glassGbufId,
       glassDepthId,
-      ...(glassOpticalClosureId>=0?[glassOpticalClosureId]:[]),
-      ...(currentDirectToken!==undefined?[currentDirectToken,result.frame.visibilityKey,deferredGbufToken!]:[]),
+      ...(currentDirectToken!==undefined?[currentDirectToken,primaryGeometryIdentity,result.frame.visibilityKey,deferredGbufToken!]:[]),
       glassOpaqueHdrInput,
       ...(giField !== undefined ? [giField] : []),
       ...(reflectionsActive && reflectionState >= 0 ? [reflectionState] : []),

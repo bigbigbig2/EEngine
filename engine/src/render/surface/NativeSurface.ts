@@ -47,7 +47,7 @@ import { FINAL_PIXEL_LIGHTING_RANGES_BYTES } from "../../gpu/FinalPixelAbi.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type HalfResGiSparseReflDispatch, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext } from "../lighting/OpaqueDeferredLightingPass.js";
+import { OpaqueDeferredLightingPass, type ClosureWaveConsumer, type HalfResGiSparseReflDispatch, type SunShadowProbeInputs, type OpaqueDeferredWaveSpillContext, type CurrentLocalVisibility } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
   OPAQUE_DEFERRED_CLOSURE_CTRL_BINDING,
   planSparseTileClosurePool,
@@ -212,6 +212,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveSunShadows?: boolean;
   readonly hasActiveLocalLightWork?: boolean;
   readonly hasActiveLocalShadows?: boolean;
+  readonly currentLocalVisibility?: CurrentLocalVisibility;
   readonly hasActiveLocalContactShadows?: boolean;
   readonly hasShadowedRectAreaLights?: boolean;
   readonly hasShadowedSpotCoverageRisk?: boolean;
@@ -414,6 +415,7 @@ export class NativeSurface {
   deferredLighting: OpaqueDeferredLightingPass;
   private gbufferEncoded = false;
   private currentFrameIndex = -1;
+  private currentLocalVisibility: CurrentLocalVisibility | undefined;
   private currentHasActiveSunShadows = false;
   private currentHasDeferredCoat = true;
   private currentHasDeferredTranslucency = true;
@@ -2543,6 +2545,7 @@ export class NativeSurface {
       // Preparation owns a candidate. Only the submitted frame can replace the
       // active extent; abort/retry must leave the previous extent usable.
       this.preparedState = state;
+      this.currentLocalVisibility = undefined;
       candidate = null;
       this.prepared = true;
       this.encoded = false;
@@ -3771,6 +3774,36 @@ export class NativeSurface {
     });
   }
 
+  /** Move the existing Atlas-PCF producer ahead of GI, using the exact
+   * current GBuffer, settings and light directory. Nothing is dispatched by
+   * an unlit/bootstrap route without a real deferred view. Ordinary late
+   * lighting automatically consumes this same publication. */
+  encodeCurrentLocalVisibility(encoder: GPUCommandEncoder, input: Readonly<{
+    lightingEntries?: readonly GPUBindGroupEntry[];
+    hasActiveLocalShadows?: boolean;
+    hasActiveLocalLightWork?: boolean;
+  }>): CurrentLocalVisibility | undefined {
+    if (!this.prepared || !this.gbufferEncoded || this.encoded || this.preparedState === null) {
+      throw new Error("NativeSurface.encodeCurrentLocalVisibility requires current GBuffer before deferred resolve");
+    }
+    const state = this.preparedState;
+    if (!state.deferredProfile || !state.deferredGbuf) return undefined;
+    const requested = !!(state.deferredProfile.localLights && state.deferredProfile.localShadows &&
+      state.deferredLocalDirect !== undefined &&
+      (input.hasActiveLocalLightWork ?? this.currentHasActiveLocalLightWork) &&
+      (input.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows));
+    return this.currentLocalVisibility = this.deferredLighting.encodeCurrentLocalVisibility(encoder, {
+      frameIndex: this.currentFrameIndex,
+      width: state.width,
+      height: state.height,
+      settings: state.settings,
+      depth: state.depth,
+      rt2View: state.deferredGbuf.rt2View,
+      lightingEntries: input.lightingEntries ?? state.deferredLightingEntries,
+      requested
+    });
+  }
+
   /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/Reflections. */
   encodeDeferredResolve(
     encoder: GPUCommandEncoder,
@@ -3847,6 +3880,8 @@ export class NativeSurface {
         hasActiveSunShadows: resolve?.hasActiveSunShadows ?? this.currentHasActiveSunShadows,
         hasActiveLocalPassWork: resolve?.hasActiveLocalLightWork ?? this.currentHasActiveLocalLightWork,
         hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
+        currentLocalVisibility: resolve?.currentLocalVisibility ?? this.currentLocalVisibility,
+        localVisibilityFrameIndex: this.currentFrameIndex,
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
         hasShadowedRectAreaLights: resolve?.hasShadowedRectAreaLights,
@@ -4259,6 +4294,7 @@ export class NativeSurface {
     }
     this.lastCompletion = completion;
     this.preparedState = null;
+    this.currentLocalVisibility = undefined;
     this.prepared = false;
     this.encoded = false;
     this.gbufferEncoded = false;
@@ -4286,6 +4322,7 @@ export class NativeSurface {
       }
     }
     this.preparedState = null;
+    this.currentLocalVisibility = undefined;
     this.prepared = false;
     this.encoded = false;
     this.gbufferEncoded = false;
@@ -4487,6 +4524,7 @@ export class NativeSurface {
       }
     }
     this.preparedState = null;
+    this.currentLocalVisibility = undefined;
     if (this.state !== null) {
       const state = this.state;
       this.state = null;
