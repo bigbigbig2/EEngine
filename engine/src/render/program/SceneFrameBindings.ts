@@ -1,5 +1,4 @@
 import type { SceneTransportFrame } from "../transport/SceneTransportFrame.js";
-import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import type { GPUTextureContext } from "../../gpu/GPUTextureContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
@@ -13,7 +12,6 @@ import type { PreExposureContract } from "../RadiometryContract.js";
 import { frameTemporalPolicy, type SceneFrameShape } from "./SceneFrameShape.js";
 import type { UnifiedShadowSystem } from "../shadows/UnifiedShadowSystem.js";
 import type { LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
-import type { AmbientOcclusionSettings } from "../ao/AmbientOcclusionSettings.js";
 import type { VirtualTextureResidency } from "../../gpu/VirtualTextureResidency.js";
 
 /** Only physical, frame-local objects belong here; none enter the topology key. */
@@ -35,7 +33,6 @@ export type SceneFrameBindings = Readonly<{
   swapchain: GPUTextureView;
   runtime: GpuRenderWorldRuntime;
   preExposure: PreExposureContract;
-  ambientOcclusion: Readonly<AmbientOcclusionSettings>;
   /** Actual shared geometry/camera history reset for the view. */
   historyReset: boolean;
   nativeTaa: NativeTaaRuntime;
@@ -130,7 +127,9 @@ export function assertSceneFrameBindings(shape: SceneFrameShape, bindings: Scene
      job.prepared.currentHzbLateRecheck!==r.currentHzbLateRecheck) {
     throw new Error("Scene frame geometry/texture binding layout changed");
   }
-  if(native.ambientOcclusionProfile!==ambientOcclusionConsumer(bindings.ambientOcclusion)) throw new Error("Native material and AO profile disagree");
+  if (native.ambientOcclusionProfile !== "off") {
+    throw new Error("Native material AO consumer must be off in Stage 2");
+  }
   if(shape.directLighting!==(bindings.transport.localLightWork!==null) || shape.directLighting!==(bindings.transport.finalPixelLighting!==null)){
     throw new Error("Scene direct-light producer has no current publication");
   }

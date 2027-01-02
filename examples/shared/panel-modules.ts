@@ -2,18 +2,14 @@ import type {
   Renderer,
   Scene,
   VsmSettings,
-  AmbientOcclusionSettings,
-  ScreenSpaceReflectionsSettings,
   GlobalIlluminationSettings
 } from "../../engine/src/index.ts";
 import type { ExampleDebugPanel, PanelControlOptions, PanelFolder, SettingValue } from "./debug-panel.ts";
-import { resolveAmbientOcclusionSettings } from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
-import { resolveScreenSpaceReflectionsSettings } from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { resolveVsmSettings } from "../../engine/src/render/vsm/VsmSettings.ts";
 import { globalIlluminationSettings } from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 
-export type EffectModule = "vsm" | "ao" | "sssr" | "gi";
-export const ALL_EFFECT_MODULES: readonly EffectModule[] = ["vsm", "ao", "sssr", "gi"];
+export type EffectModule = "vsm" | "gi";
+export const ALL_EFFECT_MODULES: readonly EffectModule[] = ["vsm", "gi"];
 
 type EffectFieldSpec = readonly [property: string, label: string, options: PanelControlOptions];
 
@@ -31,24 +27,6 @@ export const EFFECT_FIELDS: Record<EffectModule, readonly EffectFieldSpec[]> = {
     ["angularBiasTexels", "角度偏移（texel）", { min: 0, max: 16, step: 0.05 }],
     ["clipExtentScale", "Clip 范围倍数", { min: 0.25, max: 4, step: 0.05 }]
   ],
-  ao: [
-    [
-      "mode",
-      "模式",
-      {
-        options: {
-          Performance: "performance",
-          Fast: "fast",
-          Directional: "directional",
-          Reference: "reference"
-        }
-      }
-    ],
-    ["radiusMeters", "半径（m）", { min: 0.05, max: 4, step: 0.05 }],
-    ["strength", "强度", { min: 0, max: 1, step: 0.05 }],
-    ["finalValuePower", "最终幂", { min: 0.5, max: 5, step: 0.1 }]
-  ],
-  sssr: [],
   gi: []
 };
 
@@ -82,18 +60,10 @@ const EFFECT_SUBGROUPS: Partial<
         ["dirtyPageBudget", "每帧脏页预算", { min: 1, max: 2048, step: 1 }]
       ]
     }
-  ],
-  ao: [
-    {
-      title: "高级标定",
-      fields: [["metersPerWorldUnit", "米 / 世界单位", { min: 0.01, max: 10, step: 0.01 }]]
-    }
-  ],
-
+  ]
 };
 
 function defaultFieldValue(property: string): SettingValue {
-  if (property === "mode") return "fast";
   if (property === "filterMode") return "stable-pcf";
   if (property === "localShadowFilterMode") return "soft-pcss";
   if (property === "localShadowsEnabled" || property === "separateStaticDynamicCache") return true;
@@ -110,9 +80,10 @@ export function mountEffectModules(
   const lightDir = panel.directory("光照");
 
   for (const module of modules) {
+    if (module !== "vsm" && module !== "gi") continue;
     const folder = panel.group(
       "光照",
-      { vsm: "VSM", ao: "32-bit VBAO", sssr: "混合反射", gi: "GI" }[module],
+      { vsm: "VSM", gi: "GI" }[module],
       false
     );
     folders.set(module, folder);
@@ -128,11 +99,7 @@ export function mountEffectModules(
       return r
         ? module === "vsm"
           ? { ...r.vsmSettings, enabled: r.shadowVisibilityEnabled && !vsmUnsupported() }
-          : module === "ao"
-            ? r.ambientOcclusionSettings
-            : module === "sssr"
-              ? r.screenSpaceReflectionsSettings
-              : r.globalIlluminationSettings
+          : r.globalIlluminationSettings
         : undefined;
     };
     const startup = { ...settings() };
@@ -140,14 +107,9 @@ export function mountEffectModules(
     const apply = (patch: Record<string, SettingValue>) => {
       const r = renderer();
       if (!r) throw new Error("Renderer 未就绪");
-      // Validate the entire patch before touching scene callbacks or resources.
       if (module === "vsm") {
         const { enabled, ...fields } = patch;
         resolveVsmSettings(r.vsmSettings, fields as Partial<VsmSettings>);
-      } else if (module === "ao") {
-        resolveAmbientOcclusionSettings(r.ambientOcclusionSettings, patch);
-      } else if (module === "sssr") {
-        resolveScreenSpaceReflectionsSettings(r.screenSpaceReflectionsSettings, patch);
       } else {
         globalIlluminationSettings(patch as Partial<GlobalIlluminationSettings>, r.globalIlluminationSettings);
       }
@@ -156,10 +118,6 @@ export function mountEffectModules(
         const { enabled, ...fields } = patch;
         if (enabled !== undefined) r.shadowVisibilityEnabled = Boolean(enabled);
         if (Object.keys(fields).length) r.setVsmSettings(fields as Partial<VsmSettings>);
-      } else if (module === "ao") {
-        r.setAmbientOcclusionSettings(patch as Partial<AmbientOcclusionSettings>);
-      } else if (module === "sssr") {
-        r.setScreenSpaceReflectionsSettings(patch as Partial<ScreenSpaceReflectionsSettings>);
       } else {
         r.setGlobalIlluminationSettings(patch as Partial<GlobalIlluminationSettings>);
       }

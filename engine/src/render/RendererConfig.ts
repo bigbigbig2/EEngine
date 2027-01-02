@@ -1,8 +1,3 @@
-import {
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  resolveScreenSpaceReflectionsSettings,
-  type ScreenSpaceReflectionsSettings
-} from "./reflections/ScreenSpaceReflectionsSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "./temporal/ExposureSettings.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "./vsm/VsmSettings.js";
 import {
@@ -12,11 +7,6 @@ import {
   type PostProcessSettingsUpdate,
   type ToneMappingMode
 } from "./post/PostProcessSettings.js";
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  resolveAmbientOcclusionSettings,
-  type AmbientOcclusionSettings
-} from "./ao/AmbientOcclusionSettings.js";
 import {
   DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
   DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES
@@ -155,10 +145,6 @@ export interface RendererConfig {
   /** Immutable atlas/metadata/upload ceilings, admitted before VT allocation.
    * No VT resources are created until a tiled material actually needs them. */
   readonly virtualTextures?: Partial<VirtualTextureSettings>;
-  /** Initial reflection controls; runtime edits use the atomic Renderer setter. */
-  readonly screenSpaceReflections?: Partial<ScreenSpaceReflectionsSettings>;
-  /** Initial AO controls; runtime edits use Renderer.setAmbientOcclusionSettings. */
-  readonly ambientOcclusion?: Partial<AmbientOcclusionSettings>;
   /** Opt in to extended Display-P3 when canvas and display report support. */
   readonly displayProfile?: "sdr" | "hdr-auto";
   /** Create the VSM resource and pass owners. Disabled for A-D validation runs. */
@@ -258,22 +244,13 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   enablePhysicalEnvironment: true,
   autoExposure: true,
   exposure: STANDARD_EXPOSURE_SETTINGS,
-  ambientOcclusion: Object.freeze({
-    enabled: false,
-    mode: "directional",
-    radiusMeters: 1,
-    metersPerWorldUnit: 1,
-    strength: 1,
-    finalValuePower: 1.2
-  }),
-  screenSpaceReflections: Object.freeze({ enabled: false }),
   globalIllumination: Object.freeze({ enabled: true }),
   bloom: true,
   toneMapping: "engine",
   postProcess: STANDARD_POST_PROCESS_SETTINGS
 });
 
-/** Bare-metal raster + OpenPBR baseline (no VSM/AO/GI/Reflections/Sky/AE/Bloom/Jitter). */
+/** Bare-metal raster + OpenPBR baseline (no VSM/GI/Sky/AE/Bloom/Jitter). */
 export const MINIMAL_RENDERER_CONFIG: RendererConfig = Object.freeze({
   preset: "minimal",
   renderScale: 1,
@@ -283,8 +260,6 @@ export const MINIMAL_RENDERER_CONFIG: RendererConfig = Object.freeze({
   fixedExposure: 1,
   bloom: false,
   toneMapping: "engine",
-  ambientOcclusion: Object.freeze({ enabled: false }),
-  screenSpaceReflections: Object.freeze({ enabled: false }),
   globalIllumination: Object.freeze({ enabled: false })
 });
 
@@ -361,11 +336,6 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
       : base.devtoolsBudget,
     globalIllumination: Object.freeze({ ...base.globalIllumination, ...override.globalIllumination }),
     virtualTextures: Object.freeze({ ...base.virtualTextures, ...override.virtualTextures }),
-    screenSpaceReflections: Object.freeze({
-      ...base.screenSpaceReflections,
-      ...override.screenSpaceReflections
-    }),
-    ambientOcclusion: Object.freeze({ ...base.ambientOcclusion, ...override.ambientOcclusion }),
     ...(base.vsm || override.vsm ? { vsm: Object.freeze({ ...base.vsm, ...override.vsm }) } : {}),
     ...(base.exposure || override.exposure ? { exposure: Object.freeze({ ...base.exposure, ...override.exposure }) } : {}),
     ...(mergedPostProcess ? { postProcess: mergedPostProcess } : {}),
@@ -437,11 +407,6 @@ export function validateRendererConfig(config: RendererConfig): void {
   }
   globalIlluminationSettings(config.globalIllumination ?? {});
   virtualTextureSettings(config.virtualTextures);
-  resolveScreenSpaceReflectionsSettings(
-    SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-    config.screenSpaceReflections ?? {}
-  );
-  resolveAmbientOcclusionSettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, config.ambientOcclusion ?? {});
   if (config.vsm !== undefined) {
     resolveVsmSettings(VSM_DEFAULT_SETTINGS, config.vsm);
   }

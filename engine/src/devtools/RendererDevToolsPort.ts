@@ -147,12 +147,7 @@ export class RendererDevToolsPort {
     });
   }
   private aoProductsAvailable(): boolean {
-    const settings = this.renderer.ambientOcclusionSettings;
-    if (!settings.enabled || settings.strength <= 0) {
-      return false;
-    }
-    const row = this.renderer.devtools.frameOverviews(1)[0];
-    return row?.topologyId !== null && row?.topologyId !== undefined;
+    return false;
   }
   private request(request: RendererControlRequest): ControlReceipt {
     const runtime = this.renderer.devtools;
@@ -232,11 +227,8 @@ export class RendererDevToolsPort {
       const previous = this.pending.get(request.id);
       switch (request.id) {
         case "ao":
-          this.renderer.setAmbientOcclusionSettings({ enabled: request.value });
-          break;
         case "sssr":
-          this.renderer.setScreenSpaceReflectionsSettings({ enabled: request.value });
-          break;
+          throw new Error(`Control '${request.id}' was retired in Stage 2`);
         case "bloom":
           this.renderer.bloom_enabled = request.value;
           break;

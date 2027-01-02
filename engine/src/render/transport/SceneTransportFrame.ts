@@ -14,7 +14,7 @@ export type WorldTransportFrame = Readonly<{
   runtime:GpuRenderWorldRuntime;
   lights:GPULightCollection;
   query:WorldSceneQuerySnapshot|null;
-  incident:import("./IncidentTransportPass.js").IncidentTransportPass|null;
+  incident: import("./UnifiedTransportPass.js").UnifiedTransportPass | null;
   primaryVisibility:import("./PrimaryVisibilityPass.js").PrimaryVisibilityPass|null;
   lightRevision:number;
   materialIdentity:number;

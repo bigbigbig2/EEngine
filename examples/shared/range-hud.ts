@@ -372,32 +372,6 @@ export function mountRangeHud(options: RangeHudOptions): RangeHudHandle {
       }
     });
   }
-  if (builtins.ao) {
-    toggles.push({
-      id: "ao",
-      label: "VBAO 遮蔽",
-      read: () => Boolean(options.renderer()?.ambientOcclusionSettings?.enabled),
-      write: (enabled) => {
-        const r = options.renderer();
-        if (!r) return;
-        r.setAmbientOcclusionSettings({ enabled });
-        r.invalidateTemporalHistory();
-      }
-    });
-  }
-  if (builtins.sssr) {
-    toggles.push({
-      id: "sssr",
-      label: "SSSR 反射",
-      read: () => Boolean(options.renderer()?.screenSpaceReflectionsSettings?.enabled),
-      write: (enabled) => {
-        const r = options.renderer();
-        if (!r) return;
-        r.setScreenSpaceReflectionsSettings({ enabled });
-        r.invalidateTemporalHistory();
-      }
-    });
-  }
   if (builtins.vsm) {
     toggles.push({
       id: "vsm",

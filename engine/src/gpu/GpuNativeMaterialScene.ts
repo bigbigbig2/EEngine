@@ -5,7 +5,7 @@ import { PipelineCompilationQueue, type CompilationScope } from "./PipelineCompi
 import { sameAlphaHash } from "../material/AlphaHash.js";
 import { nativeTransparencyDescriptor } from "../shaders/native/native_transparency.js";
 import { sourceIndependentNeedsInstanceScale } from "../shaders/native/authored_source_closure.js";
-import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
+type AmbientOcclusionConsumer = "off";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
@@ -940,7 +940,7 @@ export class GpuNativeMaterialScene {
   private onlyFastOpticalChanges=false;
   private markFullDirty():void{this.dirty=true;this.onlyFastOpticalChanges=false;}
   private vsmFilter: VsmFilterMode = "stable-pcf";
-  private ambientOcclusion: AmbientOcclusionConsumer = "scalar";
+  private ambientOcclusion: AmbientOcclusionConsumer = "off";
   private readonly detachMutations: (() => void)[] = [];
   private queryReferences = 0;
   private readonly querySnapshots = new Map<Snapshot, number>();
@@ -961,7 +961,7 @@ export class GpuNativeMaterialScene {
     private readonly physicalSun: boolean,
     private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
-    initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
+    initialAmbientOcclusion: AmbientOcclusionConsumer = "off",
     initialClouds = false,
     previous?: GpuNativeMaterialScene,
     initialFog = false,
@@ -1880,7 +1880,7 @@ export class GpuNativeMaterialScene {
             unlit: profileMeta.unlit,
             physical: this.physicalSun,
             vsmFilter: this.vsmFilter,
-            layers: "shade",
+            layers: "separate",
             clouds: this.clouds,
             fog: this.fog,
             fogRgbExtinction:this.fogRgbExtinction
@@ -2722,78 +2722,35 @@ export class GpuNativeMaterialScene {
       }
       const source = routedSources[index]!;
       const surfaceSummary=source.surfaceSummary!;
-      if(this.materialProfiles[index]!.transparent){
-        const shadowOptics=source.shadowOptics!;
-        const isRefractive=(shadowOptics.transmission??0)>0;
+      if (this.materialProfiles[index]!.transparent) {
+        const shadowOptics = source.shadowOptics!;
         const indirectFirstInstance = this.graphics.device.features.has(
           "indirect-first-instance" as GPUFeatureName
         );
-        const order = this.materialProfiles[index]!.transparencyOrder;
-        if (isRefractive) {
-          complete.push({...source, shadowOptics, surfaceSummary, transmissionOnly: true});
-        } else if (order === "oit") {
-          complete.push({
-            ...source,
-            shadowOptics,
-            surfaceSummary,
-            forward: {
-              order: "oit",
-              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-                indirectFirstInstance,
-                unlit: this.materialProfiles[index]!.unlit,
-                physical: this.physicalSun,
-                vsmFilter: this.vsmFilter,
-                layers: "shade",
-                clouds: this.clouds,
-                fog: this.fog,
-                fogRgbExtinction:this.fogRgbExtinction,
-                sharedShadowVolume: this.physicalSun,
-                bankCount: this.geometryBankCount
-              }),
-              insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-                indirectFirstInstance,
-                unlit: true,
-                physical: false,
-                vsmFilter: this.vsmFilter,
-                layers: "insert",
-                bankCount: this.geometryBankCount
-              }),
-              temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-                indirectFirstInstance,
-                unlit: true,
-                physical: false,
-                vsmFilter: this.vsmFilter,
-                layers: "temporal",
-                bankCount: this.geometryBankCount
-              }),
-              materialEntries: bindings[index]!.entries,
-              unlit: this.materialProfiles[index]!.unlit
-            }
-          });
-        } else {
-          complete.push({
-            ...source,
-            shadowOptics,
-            surfaceSummary,
-            forward: {
-              order: "separate",
-              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-                indirectFirstInstance,
-                unlit: this.materialProfiles[index]!.unlit,
-                physical: this.physicalSun,
-                vsmFilter: this.vsmFilter,
-                layers: "separate",
-                clouds: this.clouds,
-                fog: this.fog,
-                fogRgbExtinction:this.fogRgbExtinction,
-                sharedShadowVolume: this.physicalSun,
-                bankCount: this.geometryBankCount
-              }),
-              materialEntries: bindings[index]!.entries,
-              unlit: this.materialProfiles[index]!.unlit
-            }
-          });
-        }
+        // Stage 2: Route all transparent & transmissive glass materials through bounded on-demand SeparateTranslucency
+        // (eliminates the 261 MiB static full-screen OIT pool and unblocks glass scenes cleanly).
+        complete.push({
+          ...source,
+          shadowOptics,
+          surfaceSummary,
+          forward: {
+            order: "separate",
+            descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+              indirectFirstInstance,
+              unlit: this.materialProfiles[index]!.unlit,
+              physical: this.physicalSun,
+              vsmFilter: this.vsmFilter,
+              layers: "separate",
+              clouds: this.clouds,
+              fog: this.fog,
+              fogRgbExtinction: this.fogRgbExtinction,
+              sharedShadowVolume: this.physicalSun,
+              bankCount: this.geometryBankCount
+            }),
+            materialEntries: bindings[index]!.entries,
+            unlit: this.materialProfiles[index]!.unlit
+          }
+        });
         continue;
       }
       const materialTextureCount = bindings[index]!.layoutEntries.filter(

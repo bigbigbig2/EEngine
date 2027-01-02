@@ -1,4 +1,4 @@
-import { PrimaryIncidentGather } from "../transport/PrimaryIncidentGather.js";
+import type { UnifiedTransportProduct } from "../transport/UnifiedTransportPass.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/reflections/refl_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -28,7 +28,6 @@ import {
   microVisAttrInterpolateShader
 } from "../../shaders/native/micro_vis_attr.js";
 import { NATIVE_EXECUTION_BIN_WORDS, packNativeMicroMaterialRoutes } from "../../shaders/native/native_execution_bins.js";
-import type { InlineVbaoParamsInput } from "../../shaders/ao/inline_vbao.js";
 import {
   NATIVE_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native/native_surface.js";
@@ -134,10 +133,7 @@ export interface NativeSurfaceFrame {
   readonly output?: GPUTexture;
   readonly visibility: GPUTexture;
   readonly depth: GPUTexture;
-  /** Shared UnifiedDepthPyramid (`rg32float`) for inline 32-bit VBAO in Pass 2B. */
   readonly depthPyramid?: GPUTexture;
-  /** Card H/M5 inline 32-bit VBAO parameters consumed by Pass 2B (0 B when AO is off). */
-  readonly vbaoParams?: InlineVbaoParamsInput;
   /** Optional Card H2 SunShadowPass RGB transmittance mask (`rgba8unorm`) consumed in Pass 2B. */
   readonly sunShadowMask?: GPUTexture;
   /** True when directional VSM sun shadows are active for this frame. */
@@ -199,7 +195,7 @@ export interface NativeSurfaceFrame {
 }
 
 export interface NativeSurfaceDeferredResolveInput {
-  readonly incidentSamples?:import("../transport/IncidentTransportPass.js").IncidentDirectionalProduct;
+  readonly transportProduct?: UnifiedTransportProduct | null;
   readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
   readonly lightingEntries?: readonly GPUBindGroupEntry[];
   readonly depthPyramid?: GPUTexture;
@@ -234,14 +230,6 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly temporalJitter?: readonly [number, number];
   readonly previousDepth?: GPUTexture;
   readonly command?: GPUCommandContext;
-
-
-
-
-
-
-
-  readonly vbaoParams?: InlineVbaoParamsInput;
   readonly inlineAerial?: Readonly<{
     readonly transmittance: GPUTextureView;
     readonly aerialPerspective: GPUTextureView;
@@ -400,13 +388,6 @@ interface ExtentAllocation {
  * pipelines, groups and scratch. Resize/rebind retires against the last fence.
  */
 export class NativeSurface {
-  private primaryGather:PrimaryIncidentGather|null=null;
-  get primaryIncidentGather():PrimaryIncidentGather|null{return this.primaryGather;}
-  preparePrimaryIncidentGather(width:number,height:number,physicalSun=true,hasSunMask=true):boolean{
-    this.primaryGather??=new PrimaryIncidentGather(this.device,this.graphics?.resource_accounting,this.graphics?.vram_governor);
-    return this.primaryGather.prepare(width,height,physicalSun,hasSunMask);
-  }
-  releasePrimaryIncidentGather():void{this.primaryGather?.destroy();this.primaryGather=null;}
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
   deferredLighting: OpaqueDeferredLightingPass;
@@ -419,7 +400,6 @@ export class NativeSurface {
   private currentHasDeferredThinFilm = true;
   private currentHasDebugView = false;
   private currentDepthPyramid: GPUTexture | undefined;
-  private currentVbaoParams: InlineVbaoParamsInput | undefined;
 
 
   private currentSunShadowMask: GPUTexture | undefined;
@@ -1452,10 +1432,9 @@ export class NativeSurface {
       readonly hasDeferredTranslucency?: boolean;
       readonly hasDeferredSlab2?:boolean;
       readonly hasDeferredThinFilm?:boolean;
-      readonly debugView?:boolean;
-      readonly incidentTransport?:boolean;
-      readonly exactOptical?:boolean;
-      readonly primaryVisibility?:boolean;
+      readonly debugView?: boolean;
+      readonly incidentTransport?: boolean;
+      readonly primaryVisibility?: boolean;
     }>
   ): Promise<void> {
     const queue = PipelineCompilationQueue.forDevice(this.device);
@@ -1605,10 +1584,9 @@ export class NativeSurface {
       readonly hasDeferredTranslucency?: boolean;
       readonly hasDeferredSlab2?:boolean;
       readonly hasDeferredThinFilm?:boolean;
-      readonly debugView?:boolean;
-      readonly incidentTransport?:boolean;
-      readonly exactOptical?:boolean;
-      readonly primaryVisibility?:boolean;
+      readonly debugView?: boolean;
+      readonly incidentTransport?: boolean;
+      readonly primaryVisibility?: boolean;
     }>
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
@@ -1617,10 +1595,10 @@ export class NativeSurface {
         this.deferredLighting.prepare(
           {
             ...profile,
+            ambientOcclusion: "off",
             sunShadows: profile.physicalSun && sunShadows,
-            incidentTransport:deferredFlags?.incidentTransport===true,
-            exactOptical:deferredFlags?.exactOptical===true,
-            primaryVisibility:deferredFlags?.primaryVisibility===true,
+            incidentTransport: deferredFlags?.incidentTransport === true,
+            primaryVisibility: deferredFlags?.primaryVisibility === true,
             localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,
             ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.debugView===true||deferredFlags.hasDeferredCoat } : {}),
             ...(deferredFlags?.hasDeferredSlab2!==undefined&&deferredFlags?.hasDeferredThinFilm!==undefined?{
@@ -1695,7 +1673,7 @@ export class NativeSurface {
 
               localLights: true,
               localShadows: false,
-              ambientOcclusion: "scalar",
+              ambientOcclusion: "off",
 
             })
           );
@@ -2412,7 +2390,6 @@ export class NativeSurface {
         frame.hasDeferredThinFilm === true;
       this.currentHasDeferredThinFilm = frame.hasDeferredThinFilm ?? true;
       this.currentDepthPyramid = frame.depthPyramid;
-      this.currentVbaoParams = frame.vbaoParams;
 
 
       this.currentSunShadowMask = frame.sunShadowMask;
@@ -2422,12 +2399,7 @@ export class NativeSurface {
       this.currentHasActiveRectAreaLights = frame.hasActiveRectAreaLights ?? true;
       this.currentMicroDispatch = frame.microDispatch;
       floats[0] = frame.mipBias ?? 0;
-      const vbaoCbX = (frame.vbaoParams?.noiseIndex ?? 0) & 1;
-      const vbaoCbY = ((frame.vbaoParams?.noiseIndex ?? 0) >> 1) & 1;
-      words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
-        (Number(frame.diagnostic?.borders ?? false) |
-          (vbaoCbX << 11) |
-          (vbaoCbY << 12)) >>> 0;
+      words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) >>> 0;
       floats[5] = 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;
@@ -3708,8 +3680,8 @@ export class NativeSurface {
       };
       const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
-        incidentSamples:resolve?.incidentSamples,
-        primaryVisibility:resolve?.primaryVisibility,
+        transportProduct: resolve?.transportProduct,
+        primaryVisibility: resolve?.primaryVisibility,
         width: state.width,
         height: state.height,
         settings: state.settings,
@@ -3757,7 +3729,6 @@ export class NativeSurface {
         hasSlab2: state.deferredGbuf.closurePool !== null && this.currentHasDeferredSlab2OrFilm,
         hasThinFilm: state.deferredGbuf.closurePool !== null && this.currentHasDeferredThinFilm,
         hasDebugView: this.currentHasDebugView,
-        vbaoParams: resolve?.vbaoParams ?? this.currentVbaoParams,
         inlineAerial:
           resolve?.inlineAerial !== undefined && !state.routes.some((route) => route.unlit)
             ? resolve.inlineAerial
@@ -4242,7 +4213,6 @@ export class NativeSurface {
   }
 
   destroy(): void {
-    this.releasePrimaryIncidentGather();
     this.bindGroups.clear();
     this.microVisPipelines.clear();
     this.microVisPipelinePromises.clear();

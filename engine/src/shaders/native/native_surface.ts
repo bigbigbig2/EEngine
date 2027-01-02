@@ -1,7 +1,7 @@
 import { sourceIndependentHasHeight, sourceIndependentNeedsInstanceScale, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../reflections/refl_surface_lobes.js";
-import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
+type AmbientOcclusionConsumer = "off";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
 import { cloudLayoutEntries } from "../../render/environment/CloudResources.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -1014,14 +1014,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
 
   // Bent normal steers only diffuse IBL, not resolved GI.
-  var diffuse_direction = normal;
-  ${
-    profile.ambientOcclusion === "directional"
-      ? `if (occlusion.screen_visibility < 1.0) {
-    diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
-  }`
-      : ""
-  }
+  let diffuse_direction = normal;
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
 
   let reflection = environment_aniso_reflection(normal, direction, material.anisoTangent, material.roughness, material.anisotropyStrength);

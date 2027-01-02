@@ -231,7 +231,7 @@ export function createPerformanceCapture(options: {
         output: owner.resolutionEvidence(),
         configuration: {
           clouds: cloudsEnabled(),
-          sssr: owner.screenSpaceReflectionsSettings.enabled,
+          sssr: false,
           vsm: owner.shadowVisibilityEnabled,
           sse: owner.packed_visibility_sse_threshold,
           fsr: owner.fsr3_enabled,

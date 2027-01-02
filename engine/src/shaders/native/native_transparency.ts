@@ -31,231 +31,6 @@ import {
   SPOT_LIGHT_DESCRIPTOR
 } from "../../gpu/LightDatabase.js";
 
-/** McGuire/Bavoil corrected 2014 paper, equations (6)/(9). Mathematical
- * expression, not copied listing code. worldToUnit converts world units to km. */
-export const NATIVE_OIT_WEIGHT_WGSL = /* wgsl */ `
-fn native_oit_weight(alpha: f32, camera_z: f32, world_to_unit: f32) -> f32 {
-  let meters = abs(camera_z) * world_to_unit * 1000.0;
-  let distance = meters / 200.0;
-  let squared = distance * distance;
-  return alpha * clamp(0.03 / (1e-5 + squared * squared), 1e-2, 3e3) / 3e3;
-}
-`;
-
-/** DiligentSamples 41fdf49f, Tutorial29_OIT (Apache-2.0): adapted additive
- * accumulation + multiplicative reveal blend. Weight is the named paper profile;
- * FP32 attachments preserve low-alpha coverage. See docs/porting/renderer.md. */
-export const NATIVE_OIT_TARGETS: readonly GPUColorTargetState[] = [
-  {
-    format: "rgba32float",
-    blend: {
-      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" }
-    }
-  },
-  {
-    format: "r32float",
-    blend: {
-      color: { srcFactor: "zero", dstFactor: "one-minus-src", operation: "add" },
-      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" }
-    }
-  }
-];
-
-export const NATIVE_OIT_LAYER_COUNT = 4;
-
-/** The original four-layer tail remains a provisional image only when exact
- * fragment records exhaust the negotiated arena. A complete record owns full
- * depth, native primitive identity, RGB and alpha. No quantized depth is identity. */
-export function nativeOitArenaLayout(width: number, height: number, limit: number, requestedFragments=width*height*2) {
-  const pixels=width*height;
-  if (!Number.isSafeInteger(pixels)||pixels<=0||!Number.isSafeInteger(limit)) throw new RangeError("Invalid OIT arena extent");
-  const legacyWords=pixels*NATIVE_OIT_LAYER_COUNT;
-  const headerWords=Math.ceil((legacyWords+4+pixels+Math.ceil(pixels/32))/4)*4;
-  if (headerWords*4>limit) throw new RangeError("OIT exact receiver directory exceeds device capacity");
-  if(!Number.isSafeInteger(requestedFragments)||requestedFragments<0)throw new RangeError("Invalid OIT fragment demand");
-  const capacity=Math.min(requestedFragments,Math.floor((limit/4-headerWords)/8));
-  return {legacyWords,headerWords,capacity,bytes:(headerWords+capacity*8)*4};
-}
-
-export const NATIVE_OIT_ARENA_WGSL = /* wgsl */ `
-fn native_oit_header(pixels:u32)->u32 {return pixels*NATIVE_OIT_LAYERS;}
-fn native_oit_records(pixels:u32)->u32 {
-  return (native_oit_header(pixels)+4u+pixels+(pixels+31u)/32u+3u)&~3u;
-}
-fn native_oit_failure_word(pixels:u32,pixel:u32)->u32 {
-  return native_oit_header(pixels)+4u+pixels+pixel/32u;
-}
-`;
-
-/** No spinlock: slot reservation is a bounded saturating compare-exchange,
- * and each record is written by exactly one actual shaded invocation. The
- * resolve runs after the raster pass, with full storage visibility. */
-const NATIVE_OIT_APPEND_WGSL = /* wgsl */ `
-fn native_oit_append(pixels:u32,pixel:u32,depth:f32,identity:vec2u,radiance:vec3f,alpha:f32) {
-  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
-  let capacity=(arrayLength(&oit_layers)-base)/8u;
-  // Count the real request, not just admitted records. This also provides
-  // a lossless actual next-frame capacity target after the same fence; an
-  // overflow is never promoted to a complete fragment product.
-  var index=0xffffffffu;
-  // The same-command actual packet/triangle/pixel upper bound proves the
-  // ordinary counter cannot wrap. Only that physical domain uses atomicAdd;
-  // all other cases retain exact saturating admission, including overflow.
-  if atomicLoad(&oit_layers[header+2u])!=0u{index=atomicAdd(&oit_layers[header],1u);}
-  else{
-    var old=atomicLoad(&oit_layers[header]);
-    loop {
-      if old==0xffffffffu{break;}
-      let claim=atomicCompareExchangeWeak(&oit_layers[header],old,old+1u);
-      if claim.exchanged {index=old;break;}
-      old=claim.old_value;
-    }
-  }
-  if index>=capacity || !all(radiance>=vec3f(0.0)) || !all(radiance<=vec3f(3.402823466e38)) {
-    atomicStore(&oit_layers[header+1u],1u);
-    atomicOr(&oit_layers[native_oit_failure_word(pixels,pixel)],1u<<(pixel&31u));
-    return;
-  }
-  let record=base+index*8u;
-  let previous=atomicExchange(&oit_layers[header+4u+pixel],index+1u);
-  atomicStore(&oit_layers[record],previous);
-  atomicStore(&oit_layers[record+1u],bitcast<u32>(depth));
-  atomicStore(&oit_layers[record+2u],identity.x);
-  atomicStore(&oit_layers[record+3u],identity.y);
-  atomicStore(&oit_layers[record+4u],bitcast<u32>(radiance.x));
-  atomicStore(&oit_layers[record+5u],bitcast<u32>(radiance.y));
-  atomicStore(&oit_layers[record+6u],bitcast<u32>(radiance.z));
-  atomicStore(&oit_layers[record+7u],bitcast<u32>(alpha));
-}
-`;
-
-/** Sort in the producer, after all fragment appends. Each invocation owns
- * one disjoint actual pixel list. Short lists use a private insertion sort;
- * arbitrary longer complete lists use bottom-up merge sort, O(n log n), with
- * actual count guarding every address. No unbounded per-pixel quadratic peel. */
-export const NATIVE_OIT_SORT_WGSL = /* wgsl */ `
-const NATIVE_OIT_LAYERS:u32=4u;
-${NATIVE_OIT_ARENA_WGSL}
-@group(0) @binding(0) var<storage,read_write> arena:array<atomic<u32>>;
-@group(0) @binding(1) var<uniform> params:vec4u;
-fn oit_next(base:u32,index:u32)->u32{return atomicLoad(&arena[base+(index-1u)*8u]);}
-fn oit_link(base:u32,index:u32,next:u32){atomicStore(&arena[base+(index-1u)*8u],next);}
-fn oit_before(a:u32,b:u32,base:u32)->bool{
-  let aa=base+(a-1u)*8u;let bb=base+(b-1u)*8u;
-  let ad=atomicLoad(&arena[aa+1u]);let bd=atomicLoad(&arena[bb+1u]);
-  if ad!=bd{return ad>bd;}
-  let ai=atomicLoad(&arena[aa+2u]);let bi=atomicLoad(&arena[bb+2u]);
-  if ai!=bi{return ai<bi;}
-  let ap=atomicLoad(&arena[aa+3u]);let bp=atomicLoad(&arena[bb+3u]);
-  return ap<bp||(ap==bp&&a<b);
-}
-fn oit_fail(pixels:u32,pixel:u32){
-  atomicStore(&arena[native_oit_header(pixels)+1u],1u);
-  atomicOr(&arena[native_oit_failure_word(pixels,pixel)],1u<<(pixel&31u));
-}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u){
-  let pixels=params.z;let pixel=id.y*65535u*64u+id.x;
-  if pixel>=pixels{return;}
-  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
-  let count=min(atomicLoad(&arena[header]),(arrayLength(&arena)-base)/8u);
-  if count==0u{return;}
-  if (atomicLoad(&arena[native_oit_failure_word(pixels,pixel)])&(1u<<(pixel&31u)))!=0u{return;}
-  let headAt=header+4u+pixel;var head=atomicLoad(&arena[headAt]);if head==0u{return;}
-  var cursor=head;var shortList:array<u32,8>;var n=0u;
-  loop {
-    if cursor==0u{break;}
-    if cursor>count||n>=count{oit_fail(pixels,pixel);return;}
-    if n<8u{
-      var at=n;loop{if at==0u{break;}if !oit_before(cursor,shortList[at-1u],base){break;}shortList[at]=shortList[at-1u];at-=1u;}shortList[at]=cursor;
-    }
-    n+=1u;cursor=oit_next(base,cursor);
-  }
-  if n<=1u{return;}
-  if n<=8u{
-    atomicStore(&arena[headAt],shortList[0]);
-    for(var i=0u;i<n;i++){var next=0u;if i+1u<n{next=shortList[i+1u];}oit_link(base,shortList[i],next);}
-    return;
-  }
-  var run=1u;
-  loop {
-    var item=head;var newHead=0u;var tail=0u;
-    while item!=0u{
-      var p=item;var q=item;var pLeft=0u;
-      for(var i=0u;i<run&&q!=0u;i++){q=oit_next(base,q);pLeft+=1u;}
-      var qLeft=run;
-      while pLeft>0u||(qLeft>0u&&q!=0u){
-        var selected=0u;
-        if pLeft==0u{selected=q;q=oit_next(base,q);qLeft-=1u;}
-        else if qLeft==0u||q==0u||oit_before(p,q,base){selected=p;p=oit_next(base,p);pLeft-=1u;}
-        else{selected=q;q=oit_next(base,q);qLeft-=1u;}
-        if tail==0u{newHead=selected;}else{oit_link(base,tail,selected);}tail=selected;
-      }
-      item=q;
-    }
-    oit_link(base,tail,0u);head=newHead;
-    if run>=n-run{break;}run*=2u;
-  }
-  atomicStore(&arena[headAt],head);
-}
-`;
-
-/** Exact source-over, once, in the producer's immutable full source order.
- * Legacy weighted tail is a presentation-only provisional fallback on actual
- * pending pixels. Startup qualification consumes the real pending bit. */
-export const NATIVE_OIT_EXACT_RESOLVE_WGSL = /* wgsl */ `
-struct NativeOitExact { color:vec3f, transmission:f32, valid:bool }
-fn native_oit_exact(pixels:u32,pixel:u32)->NativeOitExact {
-  var result=NativeOitExact(vec3f(0.0),1.0,false);
-  let header=native_oit_header(pixels);let base=native_oit_records(pixels);
-  if arrayLength(&oit_layers)<base {return result;}
-  // An actually empty packet resets its global current receipt but correctly
-  // skips clearing the full directory. Old per-pixel failure bits then have
-  // no live source and must not resurrect a provisional prior-frame tail.
-  if oit_layers[header]==0u&&oit_layers[header+1u]==0u{result.valid=true;return result;}
-  if (oit_layers[native_oit_failure_word(pixels,pixel)]&(1u<<(pixel&31u)))!=0u {return result;}
-  let count=min(oit_layers[header],(arrayLength(&oit_layers)-base)/8u);
-  if count==0u{result.valid=true;return result;}
-  var cursor=oit_layers[header+4u+pixel];
-  for(var step=0u;step<count&&cursor!=0u;step++){
-    if cursor>count{return NativeOitExact(vec3f(0.0),1.0,false);}
-    let at=base+(cursor-1u)*8u;
-    let alpha=bitcast<f32>(oit_layers[at+7u]);
-    let rgb=vec3f(bitcast<f32>(oit_layers[at+4u]),bitcast<f32>(oit_layers[at+5u]),bitcast<f32>(oit_layers[at+6u]));
-    result.color+=result.transmission*alpha*rgb;result.transmission*=1.0-alpha;
-    cursor=oit_layers[at];
-  }
-  result.valid=cursor==0u;return result;
-}
-`;
-
-/** Adapted Diligent Tutorial29 layered OIT: bounded atomicMin insertion and
- * ordered near-layer transmission. The overflow tail uses the
- * existing weighted estimator, with unquantized FP32 total revealage. */
-export const NATIVE_LAYERED_OIT_WGSL = /* wgsl */ `
-const NATIVE_OIT_LAYERS: u32 = ${NATIVE_OIT_LAYER_COUNT}u;
-fn native_oit_pack(depth: f32, alpha: f32) -> u32 {
-  // Positive Reverse-Z IEEE order, retain exponent and high mantissa. Avoid
-  // catastrophic far-plane quantization from computing 1 - reverse_depth.
-  let d = (~bitcast<u32>(clamp(depth, 0.0, 1.0))) >> 8u;
-  return (d << 8u) | u32(round(clamp(1.0 - alpha, 0.0, 1.0) * 255.0));
-}
-fn native_oit_transmission(layer: u32) -> f32 {
-  return f32(layer & 255u) / 255.0;
-}
-`;
-
-export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
-  ...NATIVE_OIT_TARGETS,
-  {
-    format: "rgba16float",
-    blend: {
-      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" }
-    }
-  }
-];
-
 /**
  * Wave 5.3 + M6 §2.6 Post-TSR Single-Pass Separate Translucency MRT (`rgba16float + rgba16float + rg16float` = 20 B/px <= 32 B Core):
  *   - Location 0 (`rgba16float`): Porter-Duff Over `(L_premul, T = prod(1 - alpha))`
@@ -921,7 +696,7 @@ export function nativeTransparencyDescriptor(
     unlit: boolean;
     physical: boolean;
     vsmFilter: VsmFilterMode;
-    layers: "insert" | "shade" | "temporal" | "separate";
+    layers: "separate";
     clouds?: boolean;
     fog?: boolean;
     fogRgbExtinction?: boolean;
@@ -930,40 +705,17 @@ export function nativeTransparencyDescriptor(
     bankCount?: number;
   }
 ): AppearanceRenderDescriptor {
-  const isSeparate = profile.layers === "separate";
-  const isShadingPhase = profile.layers === "shade" || isSeparate;
-  const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
-  const projectedProgram = isAlphaOnlyPhase
-    ? projectNativeMaterial(program, program.outputs.alpha ? ["alpha"] : [])
-    : program;
-  const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
-  const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
-  const phaseUsesSamples = (
-    isShadingPhase ||
-    /native_material_(sample|product)_\d+\(/.test(evalBody));
-  const rotateStart = projectedProgram.source.indexOf("fn native_material_rotate(");
-  const effectiveProgram =
-    isAlphaOnlyPhase && !phaseUsesSamples && rotateStart > 0
-      ? Object.freeze({
-          ...projectedProgram,
-          virtualTextures: false,
-          source: projectedProgram.source.slice(rotateStart),
-          key: `${projectedProgram.key}/scalar-alpha`
-        })
-      : projectedProgram;
-  const phaseNeedsFeedback = !!program.virtualTextures && phaseUsesSamples;
-  const phaseMaterialLayout = phaseUsesSamples ? materialLayout : [];
+  const effectiveProgram = program;
+  const phaseNeedsFeedback = !!program.virtualTextures;
+  const phaseMaterialLayout = materialLayout;
   const shading = {
     compact: false,
     unlit: profile.unlit,
     reactive: false,
     finalPixel: false,
-    vsmFilter: isSeparate ? ("point" as const) : profile.vsmFilter,
+    vsmFilter: "point" as const,
     physicalSun: profile.physical && !profile.unlit,
     forward: true,
-    // Active GI is an exact receiver publication; disabled explicitly permits IBL.
-
-
     clouds: profile.clouds,
     ambientOcclusion: "off" as const,
     costSlice: "G" as const
@@ -973,66 +725,58 @@ export function nativeTransparencyDescriptor(
       effectiveProgram.outputs.coatNormalTS ||
       effectiveProgram.outputs.anisotropyStrength
   );
-  // Explicit forward specialization reuses eager Sun and complete material math,
-  // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
-  const rawShared = isShadingPhase
-    ? nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true })
-    : { lighting: "", material: "" };
-  const shared =
-    isSeparate && !profile.unlit
-      ? {
-          lighting: rawShared.lighting,
-          material: rawShared.material.replace(
-            "shade_standard_material_direct(",
-            "separate_translucency_direct("
-          )
-        }
-      : rawShared;
-  const layout = isShadingPhase
-    ? nativeSurfaceBindingGroups([], shading)[1]!
-        .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
-        .map((entry) => ({
-          ...entry,
-          visibility: GPUShaderStage.FRAGMENT,
-          ...(entry.buffer?.type === "storage"
-            ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
-            : {})
-        }))
+  const rawShared = nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true });
+  const shared = !profile.unlit
+    ? {
+        lighting: rawShared.lighting,
+        material: rawShared.material.replace(
+          "shade_standard_material_direct(",
+          "separate_translucency_direct("
+        )
+      }
+    : rawShared;
+  const layout = nativeSurfaceBindingGroups([], shading)[1]!
+    .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
+    .map((entry) => ({
+      ...entry,
+      visibility: GPUShaderStage.FRAGMENT,
+      ...(entry.buffer?.type === "storage"
+        ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
+        : {})
+    }));
+  const physicalBindings: GPUBindGroupLayoutEntry[] = profile.physical
+    ? [
+        {
+          binding: 14,
+          visibility: 2,
+          texture: {
+            sampleType: "float" as const,
+            viewDimension: "2d" as const
+          }
+        },
+        {
+          binding: 19,
+          visibility: 2,
+          texture: {
+            sampleType: "float" as const,
+            viewDimension: "3d" as const
+          }
+        },
+        { binding: 20, visibility: 2, sampler: { type: "filtering" } },
+        ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
+      ]
     : [];
-  const physicalBindings: GPUBindGroupLayoutEntry[] =
-    isShadingPhase && profile.physical
-      ? [
-          {
-            binding: 14,
-            visibility: 2,
-            texture: {
-              sampleType: "float" as const,
-              viewDimension: "2d" as const
-            }
-          },
-          {
-            binding: 19,
-            visibility: 2,
-            texture: {
-              sampleType: "float" as const,
-              viewDimension: "3d" as const
-            }
-          },
-          { binding: 20, visibility: 2, sampler: { type: "filtering" } },
-          ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
-        ]
-      : [];
   const fogBindings: GPUBindGroupLayoutEntry[] =
-    isShadingPhase && profile.physical && profile.fog
+    profile.physical && profile.fog
       ? [
           { binding: 23, visibility: 2, buffer: { type: "uniform" as const } },
           { binding: 24, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
           { binding: 25, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d" as const } },
-          ...(profile.fogRgbExtinction ? [{binding:26,visibility:2,texture:{sampleType:"float" as const,viewDimension:"3d" as const}}] : [])
+          ...(profile.fogRgbExtinction ? [{ binding: 26, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } }] : [])
         ]
       : [];
   const sharedShadowBindings: GPUBindGroupLayoutEntry[] =
-    isShadingPhase && profile.physical && !profile.unlit && profile.sharedShadowVolume
+    profile.physical && !profile.unlit && profile.sharedShadowVolume
       ? [
           {
             binding: NATIVE_SHARED_SHADOW_VOLUME_BINDING,
@@ -1048,10 +792,6 @@ export function nativeTransparencyDescriptor(
       : [];
   const scalar = (name: string, fallback: string): string =>
     effectiveProgram.outputs[name] ? `values[${effectiveProgram.outputs[name]![0]}u]` : fallback;
-  const vector=(name:string,fallback:string):string=>{
-    const refs=effectiveProgram.outputs[name];
-    return refs?.length===3?`vec3f(${refs.map(ref=>`values[${ref}u]`).join(",")})`:fallback;
-  };
   const bankCount = profile.bankCount ?? 4;
   const shader = nativePacketVisibilityShader(
     effectiveProgram,
@@ -1062,43 +802,31 @@ export function nativeTransparencyDescriptor(
       indirectFirstInstance: profile.indirectFirstInstance ?? true
     },
     {
-    lit: isShadingPhase && !profile.unlit,
-    feedback: phaseNeedsFeedback,
-    voidOutput: profile.layers === "insert",
-    needsWorldPosition: profile.layers !== "insert",
-    needsPrimitive: profile.layers === "shade" || (isSeparate && !profile.unlit),
-    needsTangent: (isShadingPhase && !profile.unlit && hasMappedNormal),
-    lightingLayout: [
-      ...layout,
-      ...physicalBindings,
-      ...fogBindings,
-      ...sharedShadowBindings
-    ],
-    geometryLayout: [
-      { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
-      { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
-      ...(profile.layers === "temporal" || isSeparate
-        ? [
-            { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
-            { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
-          ]
-        : [
-              {
-                binding: 15,
-                visibility: 2,
-                buffer: {
-                  type: "storage" as const
-                }
-              }
-            ])
-    ],
-    declarations: /* wgsl */ `
+      lit: !profile.unlit,
+      feedback: phaseNeedsFeedback,
+      voidOutput: false,
+      needsWorldPosition: true,
+      needsPrimitive: !profile.unlit,
+      needsTangent: !profile.unlit && hasMappedNormal,
+      lightingLayout: [
+        ...layout,
+        ...physicalBindings,
+        ...fogBindings,
+        ...sharedShadowBindings
+      ],
+      geometryLayout: [
+        { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
+        { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
+        { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
+        { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
+      ],
+      declarations: /* wgsl */ `
 struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
 var<private> settings: NativeForwardSettings;
 @group(0) @binding(13) var opaque_depth: texture_depth_2d;
 @group(0) @binding(14) var<uniform> forward_parameters: vec4f; // P, km/world, frame, diagnostic
 ${
-  profile.physical && isShadingPhase
+  profile.physical
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
 ${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
@@ -1107,68 +835,41 @@ ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }
-${isShadingPhase ? shared.lighting : ""}
+${shared.lighting}
 ${
-  profile.physical && profile.fog && isShadingPhase
+  profile.physical && profile.fog
     ? `${FOG_TYPES_AND_SAMPLING_WGSL}
-${profile.fogRgbExtinction?FOG_RGB_CAMERA_WGSL:""}
+${profile.fogRgbExtinction ? FOG_RGB_CAMERA_WGSL : ""}
 @group(1) @binding(23) var<uniform> fog_params: FogParameters;
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
 @group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;
-${profile.fogRgbExtinction?"@group(1) @binding(26) var fog_integrated_trans:texture_3d<f32>;":""}`
+${profile.fogRgbExtinction ? "@group(1) @binding(26) var fog_integrated_trans:texture_3d<f32>;" : ""}`
     : ""
 }
 ${
-  profile.physical && !profile.unlit && profile.sharedShadowVolume && isShadingPhase
+  profile.physical && !profile.unlit && profile.sharedShadowVolume
     ? `${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
 @group(1) @binding(${NATIVE_SHARED_SHADOW_VOLUME_BINDING}) var shared_shadow_volume: texture_3d<f32>;
 @group(1) @binding(${NATIVE_SHARED_SHADOW_PARAMS_BINDING}) var<uniform> shared_shadow_params: SharedShadowVolumeParams;`
     : ""
 }
-${isShadingPhase ? NATIVE_DIFFUSE_AO_WGSL : ""}
-${
-  isShadingPhase && isSeparate && !profile.unlit
-    ? separateTranslucencyDirectWgsl(shading.physicalSun)
-    : ""
-}
-${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
+${NATIVE_DIFFUSE_AO_WGSL}
+${!profile.unlit ? separateTranslucencyDirectWgsl(shading.physicalSun) : ""}
+${OPTICAL_TRANSPORT_WGSL}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
-${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
-${""}
-${
-  profile.layers === "temporal" || isSeparate
-    ? ""
-    : NATIVE_LAYERED_OIT_WGSL + NATIVE_OIT_ARENA_WGSL +
-      "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;" +
-      (profile.layers === "shade" ? NATIVE_OIT_APPEND_WGSL : "")
-}
-${
-  isShadingPhase
-    ? `fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
+fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
   if (squared > 1e-20) { return value * inverseSqrt(squared); }
   return fallback;
-}`
-    : ""
 }
-${
-  (profile.layers === "temporal" || isSeparate)
-    ? `${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 @group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;
-@group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
-    : ""
-}
-${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate ? "struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+@group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4f, @location(2) depth_max: vec2f }
 `,
-    body: /* wgsl */ `
-  // All C/X/Y derivatives above precede discard. Reject occluded fragments
-  // before evaluating material/VT when writable storage or separate depth disables hardware early-Z.
+      body: /* wgsl */ `
   let pixel = vec2u(fragment.position.xy);
-  ${
-    isShadingPhase && !phaseNeedsFeedback && profile.layers !== "shade"
-      ? ""
-      : "if (fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0)) { discard; }"
-  }
+  ${phaseNeedsFeedback ? "if (fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0)) { discard; }" : ""}
   ${
     phaseNeedsFeedback
       ? `let vt_frame = u32(forward_parameters.z);
@@ -1176,86 +877,47 @@ ${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : isSeparate 
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(textureDimensions(opaque_depth)) * 0.5) < vec2f(textureDimensions(opaque_depth)) * 0.25);" : ""}`
       : ""
   }
-  ${
-    isShadingPhase
-      ? `settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
-  settings.view_matrix = view.view_matrix;`
-      : ""
-  }
-  ${`
+  settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
+  settings.view_matrix = view.view_matrix;
   let values = native_material_evaluate(entry.constant_base, inputs);
-  let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
-  if (alpha == 0.0) { discard; }`}
-${
-  profile.layers === "temporal"
-    ? `
-  let hot_inst = frame_instances[fragment.identity.x];
-  var previous_world = fragment.world_position;
-  if (!hot_instance_motion_identity(hot_inst)) {
-    previous_world = eengine_instance_previous_from_current(source_instances[fragment.identity.x]) * fragment.world_position;
-  }
-  let previous_clip = temporal_view.previous_projection * temporal_view.previous_view * previous_world;
-  let previous_uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
-  let current_uv = fragment.position.xy / vec2f(temporal_view.control.xy);
-  let valid = temporal_view.control.z != 0u && hot_instance_motion_valid(hot_inst) &&
-    previous_clip.w > 1e-6 && previous_clip.z >= 0.0 && previous_clip.z <= previous_clip.w &&
-    all(previous_uv >= vec2f(0.0)) && all(previous_uv < vec2f(1.0)) &&
-    all(abs(previous_clip) < vec4f(3.402823466e38));
-  return vec4f(select(vec2f(0.0), current_uv - previous_uv, valid), fragment.position.z,
-    select(-alpha, alpha, valid));
-`
-    : profile.layers === "insert"
-      ? `
-  {
-    let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
-    var layer = native_oit_pack(fragment.position.z, alpha);
-    for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-      let original = atomicMin(&oit_layers[offset + i], layer);
-      if (original == 0xffffffffu) { break; }
-      layer = max(layer, original);
-    }
-  }
-`
-      : `
+  let raw_alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
+  if (raw_alpha == 0.0) { discard; }
   let position = fragment.world_position.xyz;
-  ${""}
   ${
     profile.unlit
       ? ""
       : `
   ${hasMappedNormal ? "let basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);" : ""}
   let resolved_position = position;
-    let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
+  let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
   var sun_visibility = 1.0;
-  ${""}
   ${
     profile.physical
-      ? `if (native_physical_sun.solar_disabled == 0u && ${"(fragment.flags & 4u) != 0u"}) {
+      ? `if (native_physical_sun.solar_disabled == 0u && (fragment.flags & 4u) != 0u) {
     ${
       profile.sharedShadowVolume
-        ? `var need_vsm=true;
+        ? `var need_vsm = true;
     if (shared_shadow_volume_is_active(shared_shadow_params)) {
       let shv_lin_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
       let shv_sample = shared_shadow_volume_sample_world(position, shv_lin_depth, shared_shadow_params, shared_shadow_volume, air_sampler);
-      if all(shv_sample>=vec4f(0.0)) {
-        sun_visibility=clamp(dot(shv_sample.rgb,vec3f(0.2126,0.7152,0.0722)),0.0,1.0);need_vsm=false;
+      if (all(shv_sample >= vec4f(0.0))) {
+        sun_visibility = clamp(dot(shv_sample.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        need_vsm = false;
       }
     }
-    if need_vsm {
+    if (need_vsm) {
       var incident: GpuPrimitiveTypeTable;
       incident.direction = normalize(native_physical_sun.sun_direction_world);
       incident.color = vec3f(1.0);
-      let sun_sample=vsm_sample_qualified_directional(position,geometric,incident,pixel);
-      sun_visibility=${"sun_sample.visibility"};
-      ${""}
+      let sun_sample = vsm_sample_qualified_directional(position, geometric, incident, pixel);
+      sun_visibility = sun_sample.visibility;
     }`
         : `{
       var incident: GpuPrimitiveTypeTable;
       incident.direction = normalize(native_physical_sun.sun_direction_world);
       incident.color = vec3f(1.0);
-      let sun_sample=vsm_sample_qualified_directional(position,geometric,incident,pixel);
-      sun_visibility=${"sun_sample.visibility"};
-      ${""}
+      let sun_sample = vsm_sample_qualified_directional(position, geometric, incident, pixel);
+      sun_visibility = sun_sample.visibility;
     }`
     }
   }`
@@ -1264,18 +926,22 @@ ${
   `
   }
 ${shared.material}
-${""}
-${`
+  // Honest dielectric Fresnel + transmission blend for refractive glass routed through bounded SeparateTranslucency.
+  let trans_f = clamp(${scalar("transmission", "0.0")}, 0.0, 1.0);
+  var alpha = raw_alpha;
+  if (trans_f > 0.001) {
+    let v_glass = native_safe_normal(view.camera_position.xyz - position, vec3f(0.0, 1.0, 0.0));
+    let n_glass = ${profile.unlit ? "v_glass" : "native_safe_normal(geometric, v_glass)"};
+    let nov_glass = abs(dot(n_glass, v_glass));
+    let fres_glass = 0.04 + 0.96 * pow(clamp(1.0 - nov_glass, 0.0, 1.0), 5.0);
+    alpha = clamp(raw_alpha * (1.0 - trans_f) + trans_f * clamp(fres_glass + 0.06, 0.06, 0.92), 0.04, 1.0);
+  }
   let shaded_color = color;
-  // OIT publishes an exact f32 source record, not an FP16 presentation
-  // surface. Never lift source primaries or clip their exposure here. The
-  // compositing output owns finite FP16 range; Separate retains its existing
-  // physical target contract.
-  var radiance = ${isSeparate?`clamp(
+  var radiance = clamp(
     eengine_linear_rec709_to_rec2020_fp16_safe(shaded_color) * forward_parameters.x,
     vec3f(0.0),
     vec3f(65504.0)
-  )`:`eengine_linear_rec709_to_rec2020(max(shaded_color,vec3f(0.0))) * forward_parameters.x`};
+  );
   ${
     profile.physical
       ? `{
@@ -1290,18 +956,18 @@ ${`
       profile.fog
         ? `if (fog_is_enabled(fog_params)) {
       let ray_dir = delta_world / max(ray_dist, 1e-5);
-      let fog_opt = ${profile.fogRgbExtinction?"fog_evaluate_unified_lit_rgb":"fog_evaluate_unified"}(
+      let fog_opt = ${profile.fogRgbExtinction ? "fog_evaluate_unified_lit_rgb" : "fog_evaluate_unified"}(
         screen_uv,
         cam_pos,
         ray_dir,
         linear_depth,
         ray_dist,
         false,
-        ${profile.fogRgbExtinction?"1.0,":""}
+        ${profile.fogRgbExtinction ? "1.0," : ""}
         fog_params,
         native_physical_sun,
         fog_integrated,
-        ${profile.fogRgbExtinction?"fog_integrated_trans,":""}
+        ${profile.fogRgbExtinction ? "fog_integrated_trans," : ""}
         air_transmittance,
         fog_sky_irradiance,
         air_sampler
@@ -1328,15 +994,11 @@ ${`
       seg_inscatter += seg_trans * transport.inscattering * native_physical_sun.sky_luminance_scale;
       seg_trans *= transport.transmittance;
     }
-    radiance = ${isSeparate?
-      "eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans)":
-      "eengine_linear_rec709_to_rec2020(max(seg_inscatter + seg_trans * max(shaded_color,vec3f(0.0)),vec3f(0.0))) * forward_parameters.x"};
+    radiance = eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans);
   }`
       : ""
   }
-  ${
-    isSeparate
-      ? `let safe_sep = select(vec3f(0.0), clamp(radiance, vec3f(0.0), vec3f(65000.0)), all(abs(radiance) <= vec3f(3.402823e38)));
+  let safe_sep = select(vec3f(0.0), clamp(radiance, vec3f(0.0), vec3f(65000.0)), all(abs(radiance) <= vec3f(3.402823e38)));
   let hot_inst_s = frame_instances[fragment.identity.x];
   var prev_world_s = fragment.world_position;
   if (!hot_instance_motion_identity(hot_inst_s)) {
@@ -1351,61 +1013,21 @@ ${`
   let v_px_s = clamp((curr_uv_s - prev_uv_s) * dims_s, vec2f(-220.0), vec2f(220.0));
   let w_mv_s = select(0.0, max(alpha, 0.02), mv_valid_s);
   let vel_accum_out = vec4f(v_px_s * w_mv_s, w_mv_s, dot(v_px_s, v_px_s) * w_mv_s);
-  return NativeOitOutput(vec4f(safe_sep * alpha, alpha), vel_accum_out, vec2f(fragment.position.z, alpha));`
-      : `let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
-  let dims_oit=textureDimensions(opaque_depth);let pixel_oit=pixel.y*dims_oit.x+pixel.x;
-  if arrayLength(&oit_layers)>=native_oit_records(dims_oit.x*dims_oit.y) {
-    native_oit_append(dims_oit.x*dims_oit.y,pixel_oit,fragment.position.z,view_geometry_key_encode(fragment.identity.x,fragment.identity.y,fragment.primitive),radiance,alpha);
-  }
-  let offset = pixel_oit * NATIVE_OIT_LAYERS;
-  let packed = native_oit_pack(fragment.position.z, alpha);
-  var transmission = 1.0;
-  var near_layer = false;
-  for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-    let layer = atomicLoad(&oit_layers[offset + i]);
-    if (packed >> 8u) <= (layer >> 8u) + 1u {
-      near_layer = layer != 0xffffffffu;
-      break;
+  return NativeOitOutput(vec4f(safe_sep * alpha, alpha), vel_accum_out, vec2f(fragment.position.z, alpha));
+`
     }
-    if layer != 0xffffffffu { transmission *= native_oit_transmission(layer); }
-  }
-  let safe_rad = select(
-    vec3f(0.0),
-    clamp(radiance, vec3f(0.0), vec3f(32000.0)),
-    all(abs(radiance) <= vec3f(3.402823e38))
   );
-  if near_layer {
-    return NativeOitOutput(vec4f(0.0), alpha, vec4f(safe_rad * alpha * transmission, alpha * transmission));
-  }
-  return NativeOitOutput(vec4f(safe_rad * alpha, alpha) * weight, alpha, vec4f(0.0));`
-  }
-`}
-`
-}
-`
-  });
   return {
     source:
-      (profile.layers === "temporal"
-        ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
-        : shader.source) +
+      shader.source +
       `
 struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
 `,
     groups: shader.groups,
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
-    depthWrite: profile.layers === "temporal",
-    ...(isSeparate
-      ? { cullModes: ["back", "front"] as const }
-      : {}),
-    targets:
-      profile.layers === "temporal"
-          ? [{ format: "rgba32float" }]
-          : profile.layers === "insert"
-            ? []
-            : isSeparate
-              ? NATIVE_SEPARATE_TRANSLUCENCY_TARGETS
-              : NATIVE_LAYERED_OIT_TARGETS
+    depthWrite: false,
+    cullModes: ["back", "front"] as const,
+    targets: NATIVE_SEPARATE_TRANSLUCENCY_TARGETS
   };
 }

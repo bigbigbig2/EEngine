@@ -177,8 +177,6 @@ function liveReport() {
       ? {
           vsm: active.shadowVisibilityEnabled,
           vsmSettings: active.vsmSettings,
-          ao: active.ambientOcclusionSettings,
-          ssr: active.screenSpaceReflectionsSettings,
           gi: active.globalIlluminationSettings,
           fsr3: active.fsr3_enabled,
           jitter: active.temporal_jitter_enabled,
@@ -520,7 +518,6 @@ async function start(): Promise<void> {
         }
       },
       imageTextureKernels: kernels,
-      requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
       devtoolsBudget: DEMO_CAPTURE_BUDGET,
       diagnosticExperiment:
         query.has("nativeCostSlice") || query.has("nativeSurfaceBinTiming") || query.has("nativeVtProbe")

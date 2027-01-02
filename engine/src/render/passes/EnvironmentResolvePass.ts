@@ -17,7 +17,6 @@ import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
-import { NATIVE_LAYERED_OIT_WGSL, NATIVE_OIT_ARENA_WGSL, NATIVE_OIT_EXACT_RESOLVE_WGSL } from "../../shaders/native/native_transparency.js";
 
 export interface EnvironmentResolveControls {
   source: EnvironmentSource;
@@ -45,13 +44,13 @@ struct EnvironmentResolveControls {
  * and octahedral kernels compose once into FinalHDR. 8x8 independent pixels, no atomics/barriers. */
 export function environmentResolveWgsl(
   physical: boolean,
-  oit = false,
+  _oit = false,
   masks = false,
   clouds = false,
   fog = false,
   diagnostic = false,
   lightingTerms = false,
-  rgbExtinction=false
+  rgbExtinction = false
 ): string {
   const useFog = physical && fog;
   const useRgbFog=useFog&&rgbExtinction;
@@ -236,19 +235,6 @@ ${
 @group(0) @binding(35) var fog_integrated: texture_3d<f32>;
 @group(0) @binding(36) var fog_sky_irradiance: texture_2d<f32>;
 ${useRgbFog?"@group(0) @binding(37) var fog_integrated_transmittance:texture_3d<f32>;":""}
-`
-    : ""
-}
-${
-  oit
-    ? `
-@group(0) @binding(12) var oit_accum: texture_2d<f32>;
-@group(0) @binding(13) var oit_reveal: texture_2d<f32>;
-${NATIVE_LAYERED_OIT_WGSL}
-@group(0) @binding(17) var oit_near: texture_2d<f32>;
-@group(0) @binding(18) var<storage, read> oit_layers: array<u32>;
-${NATIVE_OIT_ARENA_WGSL}
-${NATIVE_OIT_EXACT_RESOLVE_WGSL}
 `
     : ""
 }
@@ -648,12 +634,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   ${
     lightingTerms
-      ? `let pre_oit_result = result;
+      ? `let pre_media_result = result;
   {
     let term_idx = id.y * size.x + id.x;
     if (z > 1e-6) {
       let media_709 = clamp(
-        eengine_linear_rec2020_to_rec709(pre_oit_result - color.rgb) / max(exposure, 1.0e-20),
+        eengine_linear_rec2020_to_rec709(pre_media_result - color.rgb) / max(exposure, 1.0e-20),
         vec3f(-65504.0),
         vec3f(65504.0)
       );
@@ -661,82 +647,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else {
       media_terms[term_idx] = vec2u(0u, 0u);
     }
+    trans_terms[term_idx] = vec2u(0u, 0u);
   }`
       : ""
   }
   ${
-    oit
-      ? `
-  // Load r32float reveal first; skip 40 B/px (accum + near + layers) reads on opaque pixels (reveal >= 1.0).
-  let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
-  let coverage = 1.0 - reveal;
-  let oitPixels=size.x*size.y;let oitPixel=id.y*size.x+id.x;
-  var oitHasRecord=false;
-  if arrayLength(&oit_layers)>=native_oit_records(oitPixels){
-    oitHasRecord=oit_layers[native_oit_header(oitPixels)]!=0u&&oit_layers[native_oit_header(oitPixels)+4u+oitPixel]!=0u;
-  }
-  if (reveal < 1.0 || oitHasRecord) {
-    let exact=native_oit_exact(oitPixels,oitPixel);
-    if exact.valid {result=exact.color+exact.transmission*result;} else {
-    let accumulation = textureLoad(oit_accum, pixel, 0);
-    let offset = (id.y * size.x + id.x) * NATIVE_OIT_LAYERS;
-    var transmission = 1.0;
-    for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-      let layer = oit_layers[offset + i];
-      if (layer != 0xffffffffu) {
-        transmission *= native_oit_transmission(layer);
-      }
-    }
-    let raw_near = textureLoad(oit_near, pixel, 0);
-    let near = select(vec4f(0.0), clamp(raw_near, vec4f(0.0), vec4f(65000.0)), all(abs(raw_near) <= vec4f(3.402823e38)));
-    let safe_accum = select(vec4f(0.0), clamp(accumulation, vec4f(0.0), vec4f(65000.0)), all(abs(accumulation) <= vec4f(3.402823e38)));
-    let tail_coverage = select(0.0, max(0.0, transmission - reveal), safe_accum.a > 0.0);
-    var contribution = near.rgb;
-    if (safe_accum.a > 0.0) {
-      contribution += tail_coverage * safe_accum.rgb / safe_accum.a;
-    }
-    let weight_sum = near.a + tail_coverage;
-    result = reveal * result;
-    if (weight_sum > 0.0) {
-      result += coverage * contribution / weight_sum;
-    }
-    }
-  }
-  ${
-    lightingTerms
-      ? `{
-    let term_idx = id.y * size.x + id.x;
-    if (reveal < 1.0 || oitHasRecord) {
-      let trans_709 = clamp(
-        eengine_linear_rec2020_to_rec709(result - pre_oit_result) / max(exposure, 1.0e-20),
-        vec3f(-65504.0),
-        vec3f(65504.0)
-      );
-      trans_terms[term_idx] = vec2u(pack2x16float(trans_709.rg), pack2x16float(vec2f(trans_709.b, 1.0)));
-    } else {
-      trans_terms[term_idx] = vec2u(0u, 0u);
-    }
-  }`
-      : ""
-  }
-
-  ${
-    masks
-      ? `
-  let prior = textureLoad(opaque_mask, pixel, 0);
-  let mixed_coverage = coverage * (1.0 - coverage);
-  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w)" : "mixed_coverage"}));
-  `
-      : ""
-  }
-  `
-      : lightingTerms
-        ? `trans_terms[id.y * size.x + id.x] = vec2u(0u, 0u);`
-        : ""
-  }
-  ${
-    clouds && masks && !oit
+    clouds && masks
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
   let coverage = clamp(1.0 - dot(optical_t, vec3f(.333333)), 0.0, 1.0) * cloud_parameters.march.w;
@@ -1188,7 +1104,7 @@ fn main(
  * (including OIT + temporal masks, using hardware `dst-alpha * sky + dst.rgb` blending on sky pixels).
  */
 export function environmentOpaqueAerialWgsl(
-  oit = false,
+  _oit = false,
   masks = false,
   fog = false,
   rgbExtinction = false,
@@ -1230,19 +1146,6 @@ ${
 ${useRgbFog ? "@group(0) @binding(37) var fog_integrated_transmittance: texture_3d<f32>;" : ""}
 `
       : ""
-}
-${
-  oit
-    ? `
-@group(0) @binding(12) var oit_accum: texture_2d<f32>;
-@group(0) @binding(13) var oit_reveal: texture_2d<f32>;
-${NATIVE_LAYERED_OIT_WGSL}
-@group(0) @binding(17) var oit_near: texture_2d<f32>;
-@group(0) @binding(18) var<storage, read> oit_layers: array<u32>;
-${NATIVE_OIT_ARENA_WGSL}
-${NATIVE_OIT_EXACT_RESOLVE_WGSL}
-`
-    : ""
 }
 ${
   masks
@@ -1367,69 +1270,12 @@ fn main(
   let z = textureLoad(depth, pixel, 0);
   if (z == 0.0) {
     ${
-      oit
-        ? `
-    let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
-    let coverage = 1.0 - reveal;
-    let oitPixels = size.x * size.y;
-    let oitPixel = id.y * size.x + id.x;
-    var oitHasRecord = false;
-    if (arrayLength(&oit_layers) >= native_oit_records(oitPixels)) {
-      oitHasRecord = oit_layers[native_oit_header(oitPixels)] != 0u && oit_layers[native_oit_header(oitPixels) + 4u + oitPixel] != 0u;
-    }
-    var oit_add = vec3f(0.0);
-    var oit_trans = 1.0;
-    if (reveal < 1.0 || oitHasRecord) {
-      let exact = native_oit_exact(oitPixels, oitPixel);
-      if (exact.valid) {
-        oit_add = exact.color;
-        oit_trans = exact.transmission;
-      } else {
-        let accumulation = textureLoad(oit_accum, pixel, 0);
-        let offset = oitPixel * NATIVE_OIT_LAYERS;
-        var transmission = 1.0;
-        for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-          let layer = oit_layers[offset + i];
-          if (layer != 0xffffffffu) {
-            transmission *= native_oit_transmission(layer);
-          }
-        }
-        let raw_near = textureLoad(oit_near, pixel, 0);
-        let near = select(vec4f(0.0), clamp(raw_near, vec4f(0.0), vec4f(65000.0)), all(abs(raw_near) <= vec4f(3.402823e38)));
-        let safe_accum = select(vec4f(0.0), clamp(accumulation, vec4f(0.0), vec4f(65000.0)), all(abs(accumulation) <= vec4f(3.402823e38)));
-        let tail_coverage = select(0.0, max(0.0, transmission - reveal), safe_accum.a > 0.0);
-        var contribution = near.rgb;
-        if (safe_accum.a > 0.0) {
-          contribution += tail_coverage * safe_accum.rgb / safe_accum.a;
-        }
-        let weight_sum = near.a + tail_coverage;
-        oit_trans = reveal;
-        if (weight_sum > 0.0) {
-          oit_add = coverage * contribution / weight_sum;
-        }
-      }
-    }
-    var safe_add = select(vec3f(0.0), max(oit_add, vec3f(0.0)), all(abs(oit_add) <= vec3f(3.402823e38)));
-    let peak_add = max(safe_add.r, max(safe_add.g, safe_add.b));
-    if (peak_add > 65000.0) {
-      safe_add *= 65000.0 / peak_add;
-    }
-    textureStore(output, pixel, vec4f(safe_add, clamp(oit_trans, 0.0, 1.0)));
-    ${
       masks
         ? `
     let prior = textureLoad(opaque_mask, pixel, 0);
-    let mixed_coverage = coverage * (1.0 - coverage);
-    textureStore(final_mask, pixel, vec4f(max(prior.r, mixed_coverage), prior.g, prior.ba));
-    textureStore(final_transparency, pixel, vec4f(mixed_coverage));`
-        : ""
-    }`
-        : masks
-          ? `
-    let prior = textureLoad(opaque_mask, pixel, 0);
     textureStore(final_mask, pixel, prior);
     textureStore(final_transparency, pixel, vec4f(0.0));`
-          : ""
+        : ""
     }
     return;
   }
@@ -1620,60 +1466,12 @@ fn main(
     result = eengine_apply_optical_transport(color.rgb, seg_inscatter * exposure, seg_trans);
   }
   ${
-    oit
-      ? `
-  let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
-  let coverage = 1.0 - reveal;
-  let oitPixels = size.x * size.y;
-  let oitPixel = id.y * size.x + id.x;
-  var oitHasRecord = false;
-  if (arrayLength(&oit_layers) >= native_oit_records(oitPixels)) {
-    oitHasRecord = oit_layers[native_oit_header(oitPixels)] != 0u && oit_layers[native_oit_header(oitPixels) + 4u + oitPixel] != 0u;
-  }
-  if (reveal < 1.0 || oitHasRecord) {
-    let exact = native_oit_exact(oitPixels, oitPixel);
-    if (exact.valid) {
-      result = exact.color + exact.transmission * result;
-    } else {
-      let accumulation = textureLoad(oit_accum, pixel, 0);
-      let offset = oitPixel * NATIVE_OIT_LAYERS;
-      var transmission = 1.0;
-      for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-        let layer = oit_layers[offset + i];
-        if (layer != 0xffffffffu) {
-          transmission *= native_oit_transmission(layer);
-        }
-      }
-      let raw_near = textureLoad(oit_near, pixel, 0);
-      let near = select(vec4f(0.0), clamp(raw_near, vec4f(0.0), vec4f(65000.0)), all(abs(raw_near) <= vec4f(3.402823e38)));
-      let safe_accum = select(vec4f(0.0), clamp(accumulation, vec4f(0.0), vec4f(65000.0)), all(abs(accumulation) <= vec4f(3.402823e38)));
-      let tail_coverage = select(0.0, max(0.0, transmission - reveal), safe_accum.a > 0.0);
-      var contribution = near.rgb;
-      if (safe_accum.a > 0.0) {
-        contribution += tail_coverage * safe_accum.rgb / safe_accum.a;
-      }
-      let weight_sum = near.a + tail_coverage;
-      result = reveal * result;
-      if (weight_sum > 0.0) {
-        result += coverage * contribution / weight_sum;
-      }
-    }
-  }
-  ${
     masks
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
-  let mixed_coverage = coverage * (1.0 - coverage);
-  textureStore(final_mask, pixel, vec4f(max(prior.r, mixed_coverage), prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(mixed_coverage));`
-      : ""
-  }`
-      : masks
-        ? `
-  let prior = textureLoad(opaque_mask, pixel, 0);
   textureStore(final_mask, pixel, prior);
   textureStore(final_transparency, pixel, vec4f(0.0));`
-        : ""
+      : ""
   }
   var out_rgb = select(vec3f(0.0), max(result, vec3f(0.0)), all(abs(result) <= vec3f(3.402823e38)));
   let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
@@ -2065,14 +1863,6 @@ export class EnvironmentResolvePass {
         ...(useRgbFog?[texture(37,"float","3d")]:[])
       );
     }
-    if (oit) {
-      entries.push(
-        texture(12, "unfilterable-float"),
-        texture(13, "unfilterable-float"),
-        texture(17, "float"),
-        buffer(18, "read-only-storage")
-      );
-    }
     if (clouds) {
       entries.push(
         texture(19, "float"),
@@ -2351,14 +2141,6 @@ export class EnvironmentResolvePass {
         ...(useRgbFog ? [{ binding: 37, visibility: COMPUTE, texture: { sampleType: "float" as const, viewDimension: "3d" as const } }] : [])
       );
     }
-    if (oit) {
-      entries.push(
-        { binding: 12, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 13, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 17, visibility: COMPUTE, texture: { sampleType: "float" } },
-        { binding: 18, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
-      );
-    }
     if (masks) {
       entries.push(
         { binding: 14, visibility: COMPUTE, texture: { sampleType: "float" } },
@@ -2514,10 +2296,8 @@ export class EnvironmentResolvePass {
       this.opaqueAerialInPlacePipeline(false, false).prepare()
     ];
     for (const physical of [false, true]) {
-      for (const oit of [false, true]) {
-        for (const masks of [false, true]) {
-          jobs.push(this.pipeline(physical, oit, masks, false, false, false).prepare());
-        }
+      for (const masks of [false, true]) {
+        jobs.push(this.pipeline(physical, false, masks, false, false, false).prepare());
       }
     }
     await Promise.all(jobs);

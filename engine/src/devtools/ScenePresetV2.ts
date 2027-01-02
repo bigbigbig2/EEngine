@@ -21,8 +21,6 @@ import type {
   WeatherSurfaceState
 } from "../render/environment/WeatherController.js";
 import type { VsmSettings } from "../render/vsm/VsmSettings.js";
-import type { AmbientOcclusionSettings } from "../render/ao/AmbientOcclusionSettings.js";
-import type { ScreenSpaceReflectionsSettings } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import type { GlobalIlluminationSettings } from "../render/gi/GlobalIlluminationSettings.js";
 import type { ExposureSettings } from "../render/temporal/ExposureSettings.js";
 import type { ContactShadowSettings } from "../render/lighting/SunShadowPass.js";
@@ -125,8 +123,6 @@ export interface ScenePresetV2 {
   readonly lighting?: {
     readonly shadowVisibilityEnabled?: boolean;
     readonly vsm?: Partial<VsmSettings>;
-    readonly ao?: Partial<AmbientOcclusionSettings>;
-    readonly sssr?: Partial<ScreenSpaceReflectionsSettings>;
     readonly gi?: Partial<GlobalIlluminationSettings>;
     readonly contactShadows?: Partial<ContactShadowSettings>;
     readonly lights?: readonly LightPresetV2[];
@@ -450,8 +446,6 @@ export function exportScenePresetV2(input: ScenePresetV2ExportInput): ScenePrese
             ? {
                 shadowVisibilityEnabled: renderer.shadowVisibilityEnabled,
                 vsm: cloneJsonSafe(renderer.vsmSettings),
-                ao: cloneJsonSafe(renderer.ambientOcclusionSettings),
-                sssr: cloneJsonSafe(renderer.screenSpaceReflectionsSettings),
                 gi: cloneJsonSafe(renderer.globalIlluminationSettings)
               }
             : {}),
@@ -807,12 +801,6 @@ export function applyScenePresetV2(
       }
       if (lit.vsm) {
         renderer.setVsmSettings(lit.vsm);
-      }
-      if (lit.ao) {
-        renderer.setAmbientOcclusionSettings(lit.ao);
-      }
-      if (lit.sssr) {
-        renderer.setScreenSpaceReflectionsSettings(lit.sssr);
       }
       if (lit.gi) {
         renderer.setGlobalIlluminationSettings(lit.gi);

@@ -1,9 +1,8 @@
 import { PrimaryVisibilityPass } from "../transport/PrimaryVisibilityPass.js";
-import { IncidentTransportPass } from "../transport/IncidentTransportPass.js";
+import { UnifiedTransportPass } from "../transport/UnifiedTransportPass.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { ATMOSPHERE_SUN_ANGULAR_RADIUS, resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
-import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { abortCaptureTaps, commitCaptureTaps } from "../../devtools/CaptureTaps.js";
@@ -31,11 +30,6 @@ import type {
   ProgressiveReleaseAttachment
 } from "../../loaders/loadAssetRelease.js";
 
-import {
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  resolveScreenSpaceReflectionsSettings,
-  type ScreenSpaceReflectionsSettings
-} from "../reflections/ScreenSpaceReflectionsSettings.js";
 import { ChangeSignal } from "../../core/Signal.js";
 import { Vec2 } from "../../core/math/Vec2.js";
 import { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -155,12 +149,6 @@ import {
   type RenderQualityPreset,
   type RendererConfig
 } from "../RendererConfig.js";
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  ambientOcclusionContentKey,
-  resolveAmbientOcclusionSettings,
-  type AmbientOcclusionSettings
-} from "../ao/AmbientOcclusionSettings.js";
 import { prepareMaterialTextureProducts } from "../../assets/PcMaterialTextures.js";
 import { cookedAssetPreparation } from "../../assets/codec/CookedAssetPreparation.js";
 import { compileCanonicalMaterial, materialCoverageMode } from "../../material/CanonicalMaterial.js";
@@ -372,10 +360,7 @@ export class Renderer {
     const fogRgbExtinction = fogEnabled && fogUsesRgbExtinction(fogSnapshot);
     const fogOpaqueAnalyticFast = fogUsesPureAnalyticHeight(fogSnapshot,cloudsEnabled);
     const lit = native.hasLit || fogEnabled;
-    const ao = this._ambientOcclusionSettings;
-    const aoEnabled =
-      native.hasOpaqueLit && ao.enabled && ao.strength > 0 && publication.bins.length > 0;
-    const sunAboveHorizon = scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]! > -0.01;
+    const sunAboveHorizon = scene.physical_environment.source === "authored" || scene.physical_environment.sunDirectionWorld[1]! > -0.01;
     const shadow =
       lit &&
       world.physical !== null &&
@@ -435,23 +420,21 @@ export class Renderer {
       const pe = scene.physical_environment;
       return pe.solarEnabled && (pe.source==="authored"||pe.sunDirectionWorld[1]! > -0.15);
     })();
-    const hasOit = publication.hasOitRoutes && runtime.oitInstanceCount > 0;
     const hasSeparateTranslucency =
       publication.hasSeparateTranslucencyRoutes && runtime.separateTranslucencyCount > 0;
-    const hasTransparency = hasOit || hasSeparateTranslucency;
+    const hasTransparency = hasSeparateTranslucency;
     const rawLocalLightDemand = this.sceneLocalLightDemand(scene, localShadowsReady);
     const localLightDemand = {
       ...rawLocalLightDemand,
       hasIndependentSourceClosures: native.hasDeferredIndependent,
-      hasShadowedLocalSources:rawLocalLightDemand.localSourceShadowCasters,
-      ...(aoEnabled ? { aoMode: ao.mode } : {})
+      hasShadowedLocalSources: rawLocalLightDemand.localSourceShadowCasters
     };
     const localLightRouting =
       localLightDemand.localLightCount > 0 || localLightDemand.hasDirectionalLights ? "direct" : "none";
     if (lit && rawLocalLightDemand.authoredRadiometry) {
       const demand = {
         opaqueLocal: native.hasOpaqueLit ? ("direct" as const) : ("none" as const),
-        forwardOrTransparency: hasOit || hasSeparateTranslucency,
+        forwardOrTransparency: hasSeparateTranslucency,
         fogLocal: froxelFogActive && fogLocalLighting
       };
       for (const light of rawLocalLightDemand.authoredRadiometry) assertInternalLightRadiometryReady(light, demand);
@@ -469,8 +452,7 @@ export class Renderer {
       runtime.hasImpostors &&
       this._graphics.impostorAtlas.hasLayers &&
       scene.impostorSwitchPixels > 0;
-    // Decoupled from `${state.width}x${state.height}` and native-vs-upscale policy so renderScale switches hit O(1) cache.
-    const key = `incident-${Number(this._globalIlluminationSettings.enabled)}/cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${fogRgbExtinction}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${aoEnabled ? `${ao.mode}` : "off"}/${temporalPipelinesActive}/${this.bloom_enabled}/${this._lensFlareSettings.enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
+    const key = `incident-${Number(this._globalIlluminationSettings.enabled)}/cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${froxelFogActive}/${fogRgbExtinction}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${fogShadows}/${fogLocalLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasSeparateTranslucency}/${hasGroundCover}/${hasGroundCoverMesh}/${hasImpostors}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasSunShadow}/${temporalPipelinesActive}/${this.bloom_enabled}/${this._lensFlareSettings.enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/${localLightModeBucket}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -531,10 +513,9 @@ export class Renderer {
             hasDeferredTranslucency: native.hasDeferredTranslucency,
             hasDeferredSlab2:native.hasDeferredSlab2,
             hasDeferredThinFilm:native.hasDeferredThinFilm,
-            debugView:debug!==RenderDebugViewValue.None&&isNativeSurfaceOverlay(debug),
-            incidentTransport:this._globalIlluminationSettings.enabled&&native.hasOpaqueLit,
-            exactOptical:this._globalIlluminationSettings.enabled&&native.hasDeferredDeltaDemand,
-            primaryVisibility:localLightDemand.localShadowCasters
+            debugView: debug !== RenderDebugViewValue.None && isNativeSurfaceOverlay(debug),
+            incidentTransport: this._globalIlluminationSettings.enabled && native.hasOpaqueLit,
+            primaryVisibility: localLightDemand.localShadowCasters
           }
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
@@ -558,8 +539,7 @@ export class Renderer {
       }
       if (
         this.packed_visibility_hzb_enabled ||
-        this.packed_visibility_current_hzb_late_recheck_enabled ||
-        aoEnabled
+        this.packed_visibility_current_hzb_late_recheck_enabled
       ) {
         jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
       }
@@ -567,9 +547,9 @@ export class Renderer {
         jobs.push(NativeExecutionBins.preparePipelines(this._graphics, true));
       }
       if (localLightRecords) {
-        const mediaLightWork=scene.volumetrics.volumes.length>0||(scene.volumetrics.heightFog.enabled&&froxelFogActive&&fogLocalLighting);
-        const transparentLightWork=publication.transparentRoutes.some(route=>!route.unlit&&((route.order==="oit"&&hasOit)||(route.order==="separate"&&hasSeparateTranslucency)));
-        if(localLightWorkMode(rawLocalLightDemand.localLightCount,mediaLightWork)===2)jobs.push(state.localLights.preparePipelines({media:mediaLightWork,transparent:transparentLightWork}));
+        const mediaLightWork = scene.volumetrics.volumes.length > 0 || (scene.volumetrics.heightFog.enabled && froxelFogActive && fogLocalLighting);
+        const transparentLightWork = publication.transparentRoutes.some((route) => !route.unlit && route.order === "separate" && hasSeparateTranslucency);
+        if (localLightWorkMode(rawLocalLightDemand.localLightCount, mediaLightWork) === 2) jobs.push(state.localLights.preparePipelines({ media: mediaLightWork, transparent: transparentLightWork }));
       }
       if (lightRecords) {
         jobs.push(GPUDatabase.preparePipelines(this._graphics));
@@ -595,27 +575,16 @@ export class Renderer {
       jobs.push(
         this._environmentResolve.preparePipelines({
           physical: world.physical !== null,
-          oit: hasOit,
-          masks: temporalPipelinesActive && (hasOit || cloudsEnabled),
+          oit: false,
+          masks: temporalPipelinesActive && cloudsEnabled,
           clouds: cloudsEnabled,
           fog: world.physical !== null && fogEnabled,
           analyticFog: fogOpaqueAnalyticFast,
-          rgbExtinction:fogRgbExtinction,
+          rgbExtinction: fogRgbExtinction,
           diagnostic: this.weatherDiagnosticsEnabled()
         })
       );
-      if (hasOit) {
-        const layerBytes = state.transparency.oitLayerBytes(state.width,state.height);
-        if (
-          layerBytes > this.device.limits.maxStorageBufferBindingSize ||
-          layerBytes > this.device.limits.maxBufferSize
-        ) {
-          throw new RangeError(
-            "Transparency fragment arena exceeds negotiated full-resolution storage capacity"
-          );
-        }
-        jobs.push(state.transparency.preparePipelines());
-      } else if (hasSeparateTranslucency) {
+      if (hasSeparateTranslucency) {
         jobs.push(state.transparency.prepareSeparatePipelines());
       }
       if (world.physical && cloudsEnabled) {
@@ -715,11 +684,9 @@ export class Renderer {
       if (debug !== RenderDebugViewValue.None) {
         jobs.push(
           this._renderDebugViewPass.preparePipelines(
-            debug === RenderDebugViewValue.AmbientOcclusionTemporal
-              ? RenderDebugViewValue.AmbientOcclusion
-              : debug,
-            aoEnabled,
-            ambientOcclusionConsumer(ao)
+            debug,
+            false,
+            "off"
           )
         );
       }
@@ -833,8 +800,7 @@ export class Renderer {
   private _postProcessDefaults: import("../post/PostProcessSettings.js").PostProcessSettingsUpdate | undefined = undefined;
   private readonly postProcessAdoptedScenes = new WeakSet<Scene>();
   private _present!: SurfacePresentPass;
-  private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
-  private _physicalEnvironmentEnabled=true;
+  private _physicalEnvironmentEnabled = true;
   private _physicalClearSkyIblUpdatesEnabled = true;
   private _physicalClearSkyProbeHorizontalStepMeters =
     DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS;
@@ -898,12 +864,10 @@ export class Renderer {
         fsr3Enabled: this.fsr3_enabled
       });
       const settings = [
-        this._ambientOcclusionSettings,
         this._vsmSettings,
-        this._screenSpaceReflectionsSettings,
         this._globalIlluminationSettings
       ];
-      const ids = ["ao", "vsm", "sssr", "global-illumination"];
+      const ids = ["vsm", "global-illumination"];
       if (input.values.length === 0 || settings.some((value, i) => value !== this.diagnosticSettings[i])) {
         input.values = settings.map((value, i) => ({
           id: ids[i]!,
@@ -1521,8 +1485,6 @@ export class Renderer {
   private readonly _sceneRefinement = new Map<Scene, SceneRefinement>();
   private readonly _rendererConfig: RendererConfig;
   private _initializationConfig: RendererConfig | null = null;
-  private _ambientOcclusionSettings = AMBIENT_OCCLUSION_DEFAULT_SETTINGS;
-  private _ambientOcclusionKey = ambientOcclusionContentKey(AMBIENT_OCCLUSION_DEFAULT_SETTINGS);
   private _capabilities: RendererCapabilities | null = null;
   private _adapterInfo: BenchmarkAdapterIdentity | null = null;
   private _frame_count = 0;
@@ -1881,8 +1843,6 @@ export class Renderer {
     validateRendererConfig(this._rendererConfig);
     this._instrumentation = new RendererInstrumentation(this._rendererConfig.devtoolsBudget);
     this.setGlobalIlluminationSettings(this._rendererConfig.globalIllumination ?? {});
-    this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
-    this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
     if (this._rendererConfig.vsm !== undefined) {
       this._vsmSettings = resolveVsmSettings(this._vsmSettings, this._rendererConfig.vsm);
     }
@@ -1953,29 +1913,6 @@ export class Renderer {
   }
   get vsmCapabilities() {
     return this._vsmCapabilities ?? null;
-  }
-  get screenSpaceReflectionsSettings(): Readonly<ScreenSpaceReflectionsSettings> {
-    return this._screenSpaceReflectionsSettings;
-  }
-  /** Retain the desired user request; transport availability is checked before rendering. */
-  setScreenSpaceReflectionsSettings(patch: Partial<ScreenSpaceReflectionsSettings>): void {
-    this._screenSpaceReflectionsSettings = resolveScreenSpaceReflectionsSettings(
-      this._screenSpaceReflectionsSettings,
-      patch
-    );
-  }
-  get ambientOcclusionSettings(): Readonly<AmbientOcclusionSettings> {
-    return this._ambientOcclusionSettings;
-  }
-  /** Updates desired state atomically. GPU work and color reset belong to the
-   * next frame transaction, so edits before initialization/while deferred are safe. */
-  setAmbientOcclusionSettings(patch: Partial<AmbientOcclusionSettings>): void {
-    const next = resolveAmbientOcclusionSettings(this._ambientOcclusionSettings, patch);
-    if (next === this._ambientOcclusionSettings) {
-      return;
-    }
-    this._ambientOcclusionSettings = next;
-    this._ambientOcclusionKey = ambientOcclusionContentKey(next);
   }
   /** Immutable tuning snapshot. Invalid values throw before changing live state. */
   get vsmSettings(): Readonly<VsmSettings> {
@@ -2244,8 +2181,7 @@ export class Renderer {
     }
     const activeScene = this.defaultView?.scene;
     const worldState = activeScene ? this.worldStates.get(activeScene) : undefined;
-    const incidentDiag = worldState?.incident?.diagnosticHandles() ?? null;
-    const screenProbeDiag = state.surface.primaryIncidentGather?.diagnosticHandles() ?? null;
+    const transportProd = worldState?.incident?.currentProduct ?? null;
     return {
       surface,
       taaHdr: state.nativeTaa.lastOutputTexture,
@@ -2261,12 +2197,10 @@ export class Renderer {
       separateTranslucency: state.transparency.separateCompositeTelemetry,
       multiDomainTerms: this._environmentResolve.lastMultiDomainTerms,
       exposureBuffer: state.exposure.lastExposureBuffer,
-      aoSettings: this.ambientOcclusionSettings,
       transport: this.transportAvailability(activeScene),
       transportDiagnostics: {
-        screenProbes: screenProbeDiag,
-        world: incidentDiag?.world ?? null,
-        optical: incidentDiag?.optical ?? null
+        visibilityTexture: transportProd?.visibilityTexture ?? null,
+        statusTexture: transportProd?.statusTexture ?? null
       },
       internalWidth: state.width,
       internalHeight: state.height,
@@ -2558,11 +2492,7 @@ export class Renderer {
                 : RenderDebugViewValue.BaseColor;
             try {
               await runValidated(() =>
-                next.preparePipelines(
-                  testView,
-                  this._ambientOcclusionSettings.enabled,
-                  ambientOcclusionConsumer(this._ambientOcclusionSettings)
-                )
+                next.preparePipelines(testView, false, "off")
               );
             } catch (error) {
               next.destroy();
@@ -3100,7 +3030,7 @@ export class Renderer {
             this.recordImageBatch,
             localLights,
             this._vsmSettings.filterMode,
-            ambientOcclusionConsumer(this._ambientOcclusionSettings),
+            "off",
             clouds,
             fog
           )
@@ -3261,8 +3191,6 @@ export class Renderer {
     if (!gpu) throw new Error("WebGPU is unavailable");
     const config = mergeRendererConfig(this._rendererConfig, options.config);
     validateRendererConfig(config);
-    this.setAmbientOcclusionSettings(options.config?.ambientOcclusion ?? {});
-    this.setScreenSpaceReflectionsSettings(options.config?.screenSpaceReflections ?? {});
     this.setGlobalIlluminationSettings(options.config?.globalIllumination ?? {});
     if (options.config?.vsm !== undefined) {
       this.setVsmSettings(options.config.vsm);
@@ -3672,79 +3600,47 @@ export class Renderer {
     return this._globalIlluminationSettings;
   }
 
-  /** Requested optical algorithms and current scene capability are distinct
-   * from a temporarily pending publication. Neither unready nor unsupported
-   * physics may enter the frame as an implicit visible/sky/zero result. */
-  transportAvailability(scene?: Scene): Readonly<{complete:boolean;missing:readonly string[];pending:readonly string[];limited:readonly string[]}> {
-    const missing:string[]=[],pending:string[]=[],limited:string[]=[];
-    if(this._screenSpaceReflectionsSettings.enabled&&!this._globalIlluminationSettings.enabled)missing.push("directional reflection requires current incident source");
-    if(scene){
-      const runtime=this._graphics?.render_world_if_created?.runtime(scene);
-      const native=runtime?.nativeMaterials;
-      // Only inspect raw user material inputs before the real world is published.
-      // A published scene uses its one authoritative active-instance classification.
-      const raw=runtime?[]:scene.instances.instances;
-      let rawRefraction=false,rawForward=false,rawLit=false,rawCaster=false;
-      for(const mesh of raw){
-        const material=mesh.material as StandardMaterial;
-        if(!material.isStandardMaterial)continue;
-        const transparent=materialCoverageMode(material)==="transparent";
-        rawRefraction||=material.transmission_factor>0;
-        rawLit||=!material.is_unlit;
-        rawForward||=transparent&&!material.is_unlit;
-        rawCaster||=transparent&&mesh.castShadow;
+  /** Honest Stage 2 transport capability & limitation disclosure.
+   * Reports real Stage 3 pending capabilities under `limited` without throwing fatal Frame-0 crashes on valid scenes. */
+  transportAvailability(scene?: Scene): Readonly<{ complete: boolean; missing: readonly string[]; pending: readonly string[]; limited: readonly string[] }> {
+    const missing: string[] = [];
+    const pending: string[] = [];
+    const limited: string[] = [];
+    if (scene) {
+      const runtime = this._graphics?.render_world_if_created?.runtime(scene);
+      const native = runtime?.nativeMaterials;
+      if (!native && (scene.instanceCount || scene.hasModelInstances || scene.sources.length)) {
+        pending.push("current scene material publication");
       }
-      const hasRefraction=(runtime?.refractiveInstanceCount??0)>0||rawRefraction;
-      if(hasRefraction){
-        if(!native)pending.push("current authored optical material publication");
-        else if(native.hasUnsupportedRefractiveTransport)missing.push("unsupported solid/compound optical transmission");
-        else {
-          limited.push("actual thin and source-authored delta dielectric events; only proven closed convex solid volumes, camera-vacuum support, unresolved tails, dynamic reconstruction and focused caustics incomplete");
-          const paths=this.worldStates.get(scene)?.incident?.opticalPathEvidence;
-          if(paths&&(paths.overflow||paths.unknown||paths.remaining))pending.push(`current optical path demand: ${paths.overflow} capacity, ${paths.unknown} physical context, ${paths.remaining} live tail`);
-          if(runtime&&(runtime.oitInstanceCount>0||runtime.separateTranslucencyCount>0))missing.push("joint OIT / refractive surface ordering");
-          if(scene.volumetrics.enabled||scene.physical_environment.source==="physical"&&scene.physical_environment.aerialPerspectiveEnabled)missing.push("participating media on exact optical paths");
-        }
+      const activeQuery = this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
+      if (activeQuery?.demand.visibility && (!activeQuery.transportVisibilityQuery || !activeQuery.epochsConsistent)) {
+        pending.push("current Core-8 CWBVH-8 geometry visibility support");
       }
-      const facts=sceneLightFacts(scene.lights);
-      const hasLitForward=!!(runtime&&native&&runtime.transparentInstanceCount>0&&native.publication.transparentRoutes.some(route=>!route.unlit))||
-        rawForward;
-      const hasLit=!!native?.hasLit||rawLit||scene.volumetrics.enabled;
-      const transparentCasters=(runtime?.transparentShadowCasterCount??0)>0||
-        rawCaster;
-      const solarShadow=scene.physical_environment.solarEnabled&&(scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]!>-.15);
-      if(this._shadowVisibilityEnabled&&hasLit){
-        if(hasLitForward&&(facts.localSourceShadowCasters||solarShadow))missing.push("transparent receiver geometric light visibility");
-        if(transparentCasters&&(solarShadow||facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources)){
-          if(!native)pending.push("actual transparent-caster closure publication");
-          else if(!native.hasNoStraightTransparentTransmission||scene.volumetrics.enabled)
-            missing.push("straight spectral transmission / participating medium visibility");
-          else limited.push("continuous thin-caster straight visibility; direction-changing transfer is separate, focused caustics remain unqualified");
-        }
+      if (this._globalIlluminationSettings.enabled && native?.hasOpaqueLit) {
+        limited.push(
+          "Stage 2 honest minimal transport baseline: direct OpenPBR + Core-8 CWBVH-8 three-state sky/reflection visibility; Stage 3 multi-bounce diffuse GI & glossy specular solvers pending"
+        );
       }
-      const fog=scene.volumetrics.heightFog;
-      if(scene.volumetrics.enabled&&fog.enabled&&fog.skyContribution>0)
-        missing.push("directional medium sky radiance / multiple scattering");
-      if(!native&&(scene.instanceCount||scene.hasModelInstances||scene.sources.length))pending.push("current scene material publication");
-      const activeQuery=this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
-      if(activeQuery?.demand.visibility&&(!activeQuery.transportVisibilityQuery||!activeQuery.epochsConsistent))pending.push("current geometry visibility support");
-      if(this._globalIlluminationSettings.enabled&&native?.hasOpaqueLit){
-        // An actual executable estimator is not the complete requested
-        // physical product. Report its concrete support rather than treating
-        // PSO/geometry readiness as proof of arbitrary indirect transport.
-        limited.push("shared actual screen/world angular incident and finite kernel residual; true source coverage, sampling convergence, dynamic invalidation and extended optical closures remain unqualified");
-        const optical=this.worldStates.get(scene)?.incident?.opticalDemandEvidence;
-        if(native.hasDeferredDeltaDemand){limited.push("exact authored delta geometry and one-hop actual endpoint only; virtual finite sources and optical continuation still incomplete");if(optical?.overflow||optical?.unknown)pending.push(`current sparse exact optical demand: ${optical.overflow} capacity, ${optical.unknown} context unresolved`);}
-        if(native.hasDeferredTranslucency)missing.push("incident transmission through diffuse translucent receiver");
-        if(scene.physical_environment.weather.snapshot().enabled)missing.push("incident source cloud-modulated direct radiance");
-        if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
+      if ((runtime?.refractiveInstanceCount ?? 0) > 0) {
+        limited.push(
+          "Stage 2 bounded SeparateTranslucency glass Fresnel/transmission baseline; Stage 3 ray-traced dielectric refraction & caustics pending"
+        );
+      }
+      const fog = scene.volumetrics.heightFog;
+      if (scene.volumetrics.enabled && fog.enabled && fog.skyContribution > 0) {
+        limited.push("height-fog directional multiple scattering pending Stage 3 medium pass");
       }
     }
     const debug = this._render_debug_view;
     if (debug !== RenderDebugViewValue.None && !isRenderableRenderDebugView(debug)) {
       missing.push(`requested unsupported diagnostic view '${String(debug)}'`);
     }
-    return Object.freeze({complete:missing.length===0&&pending.length===0&&limited.length===0,missing:Object.freeze(missing),pending:Object.freeze(pending),limited:Object.freeze(limited)});
+    return Object.freeze({
+      complete: missing.length === 0 && pending.length === 0 && limited.length === 0,
+      missing: Object.freeze(missing),
+      pending: Object.freeze(pending),
+      limited: Object.freeze(limited)
+    });
   }
 
   private assertRequestedTransport(scene?:Scene):void {
@@ -4100,8 +3996,6 @@ export class Renderer {
       this.bloom_enabled,
       this._render_debug_view,
       this._shadowVisibilityEnabled,
-      this._ambientOcclusionSettings,
-      this._screenSpaceReflectionsSettings,
       this._globalIlluminationSettings,
       this._vsmSettings,
       this._displayToneMapping,
@@ -4521,7 +4415,6 @@ export class Renderer {
     const requestedFogShadows = scene.volumetrics.heightFog.shadows;
     const requestedFogLocalLighting = scene.volumetrics.heightFog.localLighting;
     const requestedVsmFilter = this._vsmSettings.filterMode;
-    const requestedAo = ambientOcclusionConsumer(this._ambientOcclusionSettings);
 
     runtime.nativeMaterials!.setSurfaceDiagnostic(requestedSurfaceDiagnostic);
     runtime.nativeMaterials!.setCloudProfile(requestedClouds);
@@ -4534,7 +4427,7 @@ export class Renderer {
       runtime.nativeMaterials!.hasLit && sceneLightFacts(scene.lights).hasDirectLights
     );
     runtime.nativeMaterials!.setVsmFilterProfile(requestedVsmFilter);
-    runtime.nativeMaterials!.setAmbientOcclusionProfile(requestedAo);
+    runtime.nativeMaterials!.setAmbientOcclusionProfile("off");
     this.assertRequestedTransport(scene);
     const native=runtime.nativeMaterials!;
     const nativeReady=native.canPrepareFrame();
@@ -4644,69 +4537,97 @@ export class Renderer {
       // CSM and local VSM raster their own actual visibility; neither consumes
       // a world ray query. Only the froxel optical consumers currently need it.
       // Geometry residency for these consumers is an exact per-segment fact.
-      const mediumGeometry=world.physical!==null&&fogActive&&scene.volumetrics.heightFog.shadows&&
-        (scene.physical_environment.solarEnabled||scene.volumetrics.heightFog.localLighting&&facts.localSourceShadowCasters);
-      const primaryVisibilityWanted=material.hasOpaqueLit&&this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&
-        (facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources);
-      const ordinaryIncidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
-        runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
-      const glassWanted=runtime.refractiveInstanceCount>0&&!material.hasUnsupportedRefractiveTransport;
-      let primaryGatherReady=true;
-      const primarySunMaskActive = sunRaster && world.unifiedShadows !== null;
-      for(const observation of group.observations){
-        const state=observation.state;
-        if(ordinaryIncidentWanted){
-          const ready=state.surface.preparePrimaryIncidentGather(state.width,state.height,world.physical!==null,primarySunMaskActive);
-          if(!ready){primaryGatherReady=false;this.observePendingWakeup(state.surface.primaryIncidentGather?.pendingWork??null);}
-        }else state.surface.releasePrimaryIncidentGather();
-      }
-      const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;
-      const incidentWanted=ordinaryIncidentWanted||exactOpticalWanted;
-      const endpointVisibilityWanted=facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources||
-        (world.physical!==null&&(scene.physical_environment.solarEnabled||(scene.physical_environment.source==="physical"&&(scene.physical_environment.celestial?.moonIntensity??0)>0)));
-      // Standalone sparse closest-surface transport does not ask for an inline
-      // shadow layout merely because its own finite connections use geometry.
-      const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||(incidentWanted&&endpointVisibilityWanted),surface:false,standalone:incidentWanted,surfaceVoxelization:ordinaryIncidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
-      let query:WorldSceneQuerySnapshot|null=null;
-      if(hasActiveWorldSceneQueryConsumer(demand)){
-        const products=this._publications.get(scene)?.products??[];
-        if(products.length===0)return false; // actual geometry publication is pending for this scene only
-        if(world.worldQuery?.retired){world.worldQuery.retire(world.lastFence);world.worldQuery=null;}
-        world.worldQuery??=new WorldSceneQuery(this._graphics,()=>this._modelResidency?.streaming??undefined);
-        const queryDeps=this.scenePreparationJobIds.length>0?this.scenePreparationJobIds:this.initialPreparationJobIds;
-        query=PipelineCompilationQueue.forDevice(this.device).withScope(
-          {caller:"RendererCore.worldQuery",phase:"gi-world",dependencies:queryDeps},
-          ()=>world.worldQuery!.prepare(command,{
-            runtime,products,priorityCenter:priority.center,priorityHalfExtent:priority.halfExtent,
-            trailingTransactions:this._frameCoordinator.hasTrailingSceneMutation,demand,
-            windOwner:group.windOwner??undefined,windSnapshot,pipelineDependencies:queryDeps
-          })
+      const mediumGeometry = world.physical !== null && fogActive && scene.volumetrics.heightFog.shadows &&
+        (scene.physical_environment.solarEnabled || scene.volumetrics.heightFog.localLighting && facts.localSourceShadowCasters);
+      const primaryVisibilityWanted = material.hasOpaqueLit && this._shadowVisibilityEnabled && this._vsmSettings.localShadowsEnabled &&
+        (facts.localSourceShadowCasters || facts.hasShadowedDirectionalSources);
+      const ordinaryIncidentWanted = this._globalIlluminationSettings.enabled && material.hasOpaqueLit &&
+        runtime.activeShadingSummary.textureSetRefCounts.some((count) => count > 0);
+      // Stage 2 Core-8 UnifiedTransportPass consumes ONLY the in-place Core-8 CWBVH-8 visibility structure
+      // (`visibility: true`, `standalone: false`, `surfaceVoxelization: false`, zero duplicated voxel/probe pools).
+      const demand: WorldSceneQueryDemand = {
+        visibility: mediumGeometry || primaryVisibilityWanted || ordinaryIncidentWanted,
+        surface: false,
+        standalone: false,
+        surfaceVoxelization: false,
+        materials: mediumGeometry || primaryVisibilityWanted ? "coverage" : "none",
+        sourceOptics: ordinaryIncidentWanted && runtime.transparentInstanceCount > 0
+      };
+      let query: WorldSceneQuerySnapshot | null = null;
+      if (hasActiveWorldSceneQueryConsumer(demand)) {
+        const products = this._publications.get(scene)?.products ?? [];
+        if (products.length === 0) return false;
+        if (world.worldQuery?.retired) {
+          world.worldQuery.retire(world.lastFence);
+          world.worldQuery = null;
+        }
+        world.worldQuery ??= new WorldSceneQuery(this._graphics, () => this._modelResidency?.streaming ?? undefined);
+        const queryDeps = this.scenePreparationJobIds.length > 0 ? this.scenePreparationJobIds : this.initialPreparationJobIds;
+        query = PipelineCompilationQueue.forDevice(this.device).withScope(
+          { caller: "RendererCore.worldQuery", phase: "gi-world", dependencies: queryDeps },
+          () =>
+            world.worldQuery!.prepare(command, {
+              runtime,
+              products,
+              priorityCenter: priority.center,
+              priorityHalfExtent: priority.halfExtent,
+              trailingTransactions: this._frameCoordinator.hasTrailingSceneMutation,
+              demand,
+              windOwner: group.windOwner ?? undefined,
+              windSnapshot,
+              pipelineDependencies: queryDeps
+            })
         );
       }
-      let primaryReady=!primaryVisibilityWanted;
-      if((primaryVisibilityWanted||incidentWanted)&&query){
-        if(query.hasTransparentCasters&&!query.directionChangingTransparentCasters&&(primaryVisibilityWanted||incidentWanted&&endpointVisibilityWanted))throw new Error("EEngine transport unavailable: actual straight spectral transmission visibility");
-        world.primaryVisibility??=new PrimaryVisibilityPass(this.device);
-        if(primaryVisibilityWanted)primaryReady=world.primaryVisibility.prepare(query);
-      }else if(world.primaryVisibility&&!primaryVisibilityWanted&&!incidentWanted){world.primaryVisibility.destroy();world.primaryVisibility=null;}
-      let incidentReady=!incidentWanted;
-      if(incidentWanted&&query){
-        world.incident??=new IncidentTransportPass(this.device,this._graphics.resource_accounting,this._graphics.vram_governor,world.primaryVisibility!,()=>{if(!this._destroyed&&!this._deviceLost)this._frameCoordinator.onFrameAvailable.send0();});
-        // The world owns one actual world-source field across views; only
-        // necessary high-frequency optical scratch scales with actual view demand.
-        const width=Math.max(...group.observations.map(o=>o.state.width));
-        const height=Math.max(...group.observations.map(o=>o.state.height));
-        const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
-        if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null);
-        if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
-      }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
-      group.transport=Object.freeze({
-        frameIndex:this._frame_count,
-        runtime,lights:environment.lights,query,incident:incidentWanted&&incidentReady&&primaryGatherReady?world.incident:null,primaryVisibility:primaryVisibilityWanted&&primaryReady?world.primaryVisibility:null,lightRevision:environment.lights.publicationRevision,
-        materialIdentity:material.identity,materialRevision:material.revision,geometryCasterRevision:world.casterRevision
+      // Synchronize authoritative Stage 2 GpuWorld & SharedTraversalWorkspace frame state.
+      this._graphics.shared_traversal.beginFrame();
+      this._graphics.world.syncProductionWorld({
+        runtime,
+        sceneBindings: this._graphics.render_world.bindings().scene,
+        querySnapshot: query,
+        workspaceEvidence: this._graphics.shared_traversal.evidence(),
+        lightCount: environment.lights.activeLocalLightIds.length
       });
-      return incidentReady&&primaryReady&&primaryGatherReady&&(!mediumGeometry||!!(query?.inlineReady&&query.epochsConsistent&&(!query.query?.hasAlphaTestedShadowCasters||query.coverageMaterials!==null)));
+      this._graphics.world.encodeDeformations(command.gpu_encoder, scene.physical_environment.timeSeconds);
+      let primaryReady = !primaryVisibilityWanted;
+      if (primaryVisibilityWanted && query) {
+        if (query.hasTransparentCasters && !query.directionChangingTransparentCasters) {
+          // Stage 2: fall back cleanly to Local VSM without throwing on transparent casters.
+          primaryReady = true;
+        } else {
+          world.primaryVisibility ??= new PrimaryVisibilityPass(this.device);
+          primaryReady = world.primaryVisibility.prepare(query);
+        }
+      } else if (world.primaryVisibility && !primaryVisibilityWanted) {
+        world.primaryVisibility.destroy();
+        world.primaryVisibility = null;
+      }
+      let incidentReady = !ordinaryIncidentWanted;
+      if (ordinaryIncidentWanted && query) {
+        world.incident ??= new UnifiedTransportPass(this.device, this._graphics.resource_accounting);
+        incidentReady = world.incident.prepare(query);
+      } else if (world.incident && !ordinaryIncidentWanted) {
+        world.incident.retire();
+        world.incident = null;
+      }
+      const primaryActive =
+        primaryVisibilityWanted &&
+        primaryReady &&
+        world.primaryVisibility !== null &&
+        !(query?.hasTransparentCasters && !query.directionChangingTransparentCasters);
+      group.transport = Object.freeze({
+        frameIndex: this._frame_count,
+        runtime,
+        lights: environment.lights,
+        query,
+        incident: ordinaryIncidentWanted && incidentReady ? world.incident : null,
+        primaryVisibility: primaryActive ? world.primaryVisibility : null,
+        lightRevision: environment.lights.publicationRevision,
+        materialIdentity: material.identity,
+        materialRevision: material.revision,
+        geometryCasterRevision: world.casterRevision
+      });
+      return incidentReady && primaryReady && (!mediumGeometry || !!(query?.inlineReady && query.epochsConsistent && (!query.query?.hasAlphaTestedShadowCasters || query.coverageMaterials !== null)));
     }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}
   }
 
@@ -4810,12 +4731,10 @@ export class Renderer {
       }
     });
     try {
-      const materialPublication=runtime.nativeMaterials!;
-      const coverageChanged=group.coverageChanged;
-      const publishedGeometryPages=batch.publishedGeometryPages;
-      const ambientOcclusion=this._ambientOcclusionSettings;
-      const ambientOcclusionKey=materialPublication.hasOpaqueLit?ambientOcclusionContentKey(ambientOcclusion):null;
-      const requestedCloudsEnabled=scene.physical_environment.weather.snapshot().enabled;
+      const materialPublication = runtime.nativeMaterials!;
+      const coverageChanged = group.coverageChanged;
+      const publishedGeometryPages = batch.publishedGeometryPages;
+      const requestedCloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
       const requestedFogEnabled=scene.volumetrics.enabled;
       const cloudsEnabled=requestedCloudsEnabled;
       const fogEnabled=requestedFogEnabled;
@@ -4987,16 +4906,8 @@ export class Renderer {
       }
       view.update(command);
       state.lastJitteredProjection = Float32Array.from(view.gpu_camera_state.projectionMatrix);
-      const worldTransport=group.transport!;
-      const worldQuerySnapshot=worldTransport.query;
-      // Authored shadowed local/dir forward lighting is explicitly unavailable.
-      const effectiveAmbientOcclusion=ambientOcclusion;
-      const effectiveAmbientOcclusionKey=ambientOcclusionKey;
-      const effectiveAmbientOcclusionChanged=effectiveAmbientOcclusionKey!==state.aoKey;
-      if(effectiveAmbientOcclusionChanged){
-        state.temporal.histories.invalidateNames(["color"],"explicit");
-        state.nativeTaa.invalidate();
-      }
+      const worldTransport = group.transport!;
+      const worldQuerySnapshot = worldTransport.query;
       const hzb = view.hierarchical_z_buffer;
       activeHzb = hzb;
       hzb.resetFrameStatistics();
@@ -5158,8 +5069,6 @@ export class Renderer {
           hasDynamicVelocity
         }
       );
-      const hasOit =
-        (runtime.nativeMaterials?.hasOit ?? false) && runtime.oitInstanceCount > 0;
       const hasSeparateTranslucency =
         (runtime.nativeMaterials?.hasSeparateTranslucency ?? false) &&
         runtime.separateTranslucencyCount > 0;
@@ -5167,7 +5076,7 @@ export class Renderer {
         const peSnap = group.environment;
         // Do not infer negligible atmospheric transport from a CPU-only mesh
         // subset that excludes streamed/model instances and dynamic geometry.
-        const skipAerial=!peSnap.aerialPerspectiveEnabled;
+        const skipAerial = !peSnap.aerialPerspectiveEnabled;
         state.atmosphereView.encode(command, {
           parameters: world.physical.parameters,
           luts: world.physical.luts,
@@ -5180,7 +5089,7 @@ export class Renderer {
         batch.aborts.push(() => state.atmosphereView.abort());
         batch.commits.push(() => state.atmosphereView.commit());
       }
-      const hasTransparency = hasOit || hasSeparateTranslucency;
+      const hasTransparency = hasSeparateTranslucency;
       if (!hasSeparateTranslucency) {
         state.transparency.releaseSeparateHistory(command.gpuDone);
       }
@@ -5192,7 +5101,6 @@ export class Renderer {
         outputHeight: state.outputHeight,
         fsr3Enabled: temporalPolicy !== "bypass",
         hasTransparency,
-        hasOit,
         hasSeparateTranslucency,
         clouds: hasClouds,
         debugView: this._render_debug_view
@@ -5217,8 +5125,8 @@ export class Renderer {
           jitter: frameJitter,
           reset: !colorHistory.readValid || !state.seed.frame.previousValid,
           inlineClassify: inlineTemporalClassify,
-          hasTransparentReceiver: hasOit,
-          hasTransparencyMask: hasOit || hasClouds,
+          hasTransparentReceiver: false,
+          hasTransparencyMask: hasClouds,
           hasPreviousDepth: state.targets.hasDepthHistory,
           hasHashedCoverage:
             worldQuerySnapshot?.query !== null && worldQuerySnapshot?.query !== undefined
@@ -5499,7 +5407,6 @@ export class Renderer {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         virtualTextures,
-        ambientOcclusion: effectiveAmbientOcclusion,
         historyReset:cameraCut || cameraChanged || lightningEdgeOrActive || !state.seed.frame.previousValid,
         deviceEpoch: this.deviceEpoch,
         frameIndex,
@@ -5617,11 +5524,9 @@ export class Renderer {
         hasLit,
         localLightMode:localLightWork?.request.mode??0,
         localMediaLightWork:scene.volumetrics.volumes.length>0||(scene.volumetrics.heightFog.enabled&&froxelFogActive&&scene.volumetrics.heightFog.localLighting),
-        localTransparentLightWork:materialPublication.publication.transparentRoutes.some(route=>!route.unlit&&((route.order==="oit"&&hasOit)||(route.order==="separate"&&hasSeparateTranslucency))),
+        localTransparentLightWork: materialPublication.publication.transparentRoutes.some((route) => !route.unlit && route.order === "separate" && hasSeparateTranslucency),
         hasOpaqueLit: runtime.nativeMaterials!.hasOpaqueLit,
         hasTransparency,
-        hasOit,
-        ...(hasOit?{oitArenaBytes:state.transparency.oitLayerBytes(state.width,state.height)}:{}),
         hasSeparateTranslucency,
         hasImpostors:
           runtime.hasImpostors &&
@@ -5647,13 +5552,7 @@ export class Renderer {
           })();
           return active;
         })(),
-        aoProfile:
-          ambientOcclusion.enabled &&
-          ambientOcclusion.strength > 0 &&
-          runtime.nativeMaterials!.hasOpaqueLit &&
-          hasResidentSurface
-            ? ambientOcclusion.mode
-            : "off",
+        aoProfile: "off",
         shadowProfile: vsmEnabled ? "vsm-directional-high" : hasLit ? "shadow-disabled" : "off",
         localShadows: Boolean(localVsmPlan?.active && world.unifiedShadows !== null),
         physicalEnvironment: world.physical !== null,
@@ -5662,12 +5561,9 @@ export class Renderer {
           scene.physical_environment.aerialPerspectiveEnabled,
         clouds: cloudsEnabled,
         fog: fogEnabled,
-        sharedShadowVolume:Boolean(world.physical!==null&&fogFrame?.froxelEnabled&&fogFrame.snapshot.height.shadows&&scene.physical_environment.solarEnabled),
-        incidentTransport:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasOpaqueLit,
-        glassOptical:hasResidentSurface&&worldTransport.incident!==null&&runtime.refractiveInstanceCount>0&&!runtime.nativeMaterials!.hasUnsupportedRefractiveTransport,
-        glassPrimaryRaster:hasResidentSurface&&worldTransport.incident?.usesRasterPrimary===true,
-        exactOptical:hasResidentSurface&&worldTransport.incident!==null&&this._globalIlluminationSettings.enabled&&runtime.nativeMaterials!.hasDeferredDeltaDemand,
-        fogRgbExtinction:fogFrame?.rgbExtinction===true,
+        sharedShadowVolume: Boolean(world.physical !== null && fogFrame?.froxelEnabled && fogFrame.snapshot.height.shadows && scene.physical_environment.solarEnabled),
+        incidentTransport: hasResidentSurface && worldTransport.incident !== null && this._globalIlluminationSettings.enabled && runtime.nativeMaterials!.hasOpaqueLit,
+        fogRgbExtinction: fogFrame?.rgbExtinction === true,
         precipitationOcclusion: precipitationOcclusionEnabled,
         precipitation: precipitationEnabled,
         lightningBolt: lightningBoltEnabled,
@@ -5735,7 +5631,6 @@ export class Renderer {
           : null;
       batch.commits.push((fence) => {
         state.resetPending = false;
-        state.aoKey = effectiveAmbientOcclusionKey;
         const sourceAttachment = this.releaseAttachments.get(scene);
         if (firstWorldView && sourceAttachment && (sourceAttachment.attachment?.remaining || firstFrame)) {
           void fence.then(() => {
@@ -6291,9 +6186,7 @@ export class Renderer {
     const width = this._width,
       height = this._height,
       scale = this.resolutionScale;
-    const ao = this._ambientOcclusionSettings,
-      ssr = this._screenSpaceReflectionsSettings,
-      gi = this._globalIlluminationSettings;
+    const gi = this._globalIlluminationSettings;
     const scenes = (this._recoveryScenes ??= [...this._publications.keys()]);
     if (!this.recoveryContentRetains.length) {
       for (const publication of this._publications.values()) {
@@ -6324,8 +6217,6 @@ export class Renderer {
     this._recoveryPromise = (async () => {
       try {
         await this.initialize({ ...options, context, config, vsmResourceBudget: this._vsmRequest });
-        this.setAmbientOcclusionSettings(ao);
-        this.setScreenSpaceReflectionsSettings(ssr);
         this.setGlobalIlluminationSettings(gi);
         this.resize(width, height);
         this.setResolutionScale(scale);

@@ -71,8 +71,6 @@ export function resolveExampleRendererConfig(
     ...(renderScaleOverride !== undefined ? { renderScale: renderScaleOverride } : {}),
     ...(vsm !== undefined ? { enableVsm: vsm } : {}),
     ...(sky !== undefined ? { enablePhysicalEnvironment: sky } : {}),
-    ...(ao !== undefined ? { ambientOcclusion: { enabled: ao } } : {}),
-    ...(ssr !== undefined ? { screenSpaceReflections: { enabled: ssr } } : {}),
     ...(gi !== undefined ? { globalIllumination: { enabled: gi } } : {}),
     ...(autoExposureOverride !== undefined ? { autoExposure: autoExposureOverride } : {}),
     ...(fixedExposureOverride !== undefined ? { fixedExposure: fixedExposureOverride } : {}),

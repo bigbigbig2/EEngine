@@ -79,15 +79,8 @@ const FACTS = [
     "boolean",
     "Complete IBL publication staged; effective only on submit",
   ],
-  ["transport.worldPreparationOnly","WorldSceneQuery","count","Number of observations held only for their actual scene preparation"],
-  ["transport.worldProbeCapacity","WorldProbeTransport","count","Bounded world direction probe storage, not the number of physically valid probes"],
-  ["transport.worldProbeRayCapacity","WorldProbeTransport","count","Bounded actual angular ray update capacity, not the number of measured active rays"],
-  ["transport.worldProbeSpatialBytes","WorldProbeSpatial","bytes","Current accounted geometry occupancy and occlusion resources"],
-  ["transport.worldProbeLightingBytes","WorldProbeTransport","bytes","Current accounted directional world field and compact angular work"],
-  ["transport.hddaSourceBytes","HddaSourceField","bytes","Actual accounted HDR source records, demand queues and bounded source/tail scratch"],
-  ["transport.hddaSourceFaceCapacity","HddaSourceField","count","Allocated geometry face addresses, not measured active source faces"],
-  ["transport.hddaSourceRayCapacity","HddaSourceField","count","Bounded actual source update event capacity, not measured submitted events"],
-  ["transport.hddaSourceDemandCapacity","HddaSourceField","count","Allocated unique face demand queue capacity, not consumed or pending work"],
+  ["transport.worldPreparationOnly", "WorldSceneQuery", "count", "Number of observations held only for their actual scene preparation"],
+  ["transport.unifiedVisibilityBytes", "UnifiedTransport", "bytes", "Current accounted half-res CWBVH-8 3-state visibility and status textures"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

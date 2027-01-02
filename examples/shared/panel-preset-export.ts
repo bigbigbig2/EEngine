@@ -322,8 +322,6 @@ export function buildScenePresetExport(input: ScenePresetExportInput): ScenePres
             ? {
                 shadowVisibilityEnabled: renderer.shadowVisibilityEnabled,
                 vsm: cloneJsonSafe(renderer.vsmSettings),
-                ao: cloneJsonSafe(renderer.ambientOcclusionSettings),
-                sssr: cloneJsonSafe(renderer.screenSpaceReflectionsSettings),
                 gi: cloneJsonSafe(renderer.globalIlluminationSettings)
               }
             : {}),

@@ -121,12 +121,6 @@ export {
   computeImpostorTriangleCpu,
   decideImpostorTrackCpu,
 } from "./shaders/foliage/octahedral_impostor.js";
-export {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  resolveAmbientOcclusionSettings,
-  type AmbientOcclusionSettings,
-  type AmbientOcclusionMode,
-} from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
 export { DEFAULT_LENS_FLARE_SETTINGS } from "./render/passes/BloomPass.js";
@@ -313,10 +307,6 @@ export {
   type VsmDebugView,
   type VsmFilterMode,
 } from "./render/vsm/VsmSettings.js";
-export {
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  type ScreenSpaceReflectionsSettings,
-} from "./render/reflections/ScreenSpaceReflectionsSettings.js";
 export {
   GLOBAL_ILLUMINATION_DEFAULTS,
   globalIlluminationSettings,

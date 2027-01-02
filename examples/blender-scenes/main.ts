@@ -560,7 +560,6 @@ async function start(): Promise<void> {
         }
       },
       imageTextureKernels: kernels,
-      requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
       devtoolsBudget: DEMO_CAPTURE_BUDGET
     })
   );

@@ -14,11 +14,9 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
-  NATIVE_OIT_LAYER_COUNT, nativeOitArenaLayout, NATIVE_OIT_SORT_WGSL,
   SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL,
   SEPARATE_TRANSLUCENCY_SORT_WGSL
 } from "../../shaders/native/native_transparency.js";
-import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
@@ -33,30 +31,6 @@ import {
   SHARED_SHADOW_VOLUME_PARAMS_BYTES
 } from "../../shaders/lighting/shared_shadow_volume.js";
 
-export interface NativeTransparencyFrame {
-  readonly geometry: NativeSurfaceGeometry;
-  readonly publication: GpuNativeMaterialPublication;
-  readonly capacity: number;
-  readonly execution: ViewGeometryExecution;
-  readonly camera: GPUBuffer;
-  readonly preExposure: GPUBuffer;
-  readonly frameIndex: number;
-  readonly lightingDiagnostic: number;
-  readonly worldToUnit: number;
-  readonly depth: GPUTexture;
-  readonly accumulation: GPUTexture;
-  readonly reveal: GPUTexture;
-  readonly nearColor: GPUTexture;
-  readonly layers: GPUBuffer;
-  readonly temporal?: {
-    readonly receiver: GPUTexture;
-    readonly depth: GPUTexture;
-    readonly viewBuffer: GPUBuffer;
-  };
-  readonly lightingEntries: readonly GPUBindGroupEntry[];
-
-  readonly virtualFeedback?: GPUBuffer;
-}
 export interface NativeSeparateTranslucencyFrame {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
@@ -106,24 +80,15 @@ export interface NativeSeparateCompositeFrame {
 interface Allocation {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
-  readonly view: GPUBuffer;
-  readonly parameters: GPUBuffer;
-  readonly shadingView: GPUBuffer;
   readonly separateView: GPUBuffer;
   readonly separateParameters: GPUBuffer;
   readonly separateShadingView: GPUBuffer;
-  readonly clearParams: GPUBuffer;
-  readonly clearState: GPUBuffer;
-  readonly clearIndirect: GPUBuffer;
   readonly routes: readonly GPUBuffer[];
   readonly inputs: readonly GPUBuffer[];
   readonly handles: readonly ResourceHandle[];
 }
 
-/** One native forward owner per View. Borrows exact resident geometry and the
- * bounded indexed packet from ViewGeometryExecution. All windows insert their
- * near layers before any window shades; each packet is consumed before reuse.
- * Commands scale with program/binding bins and the bounded packet windows. */
+/** Bounded on-demand SeparateTranslucency owner per View (0 B / 0 Pass when scene has 0 transparent instances). */
 export class NativeTransparency {
   private state: Allocation | null = null;
   private readonly groups = new GpuBindGroupCache();
@@ -131,24 +96,7 @@ export class NativeTransparency {
   private readonly retired = new Set<Allocation>();
   private stopped = false;
 
-
-
-
-  private oitDemand: {
-    width: number;
-    height: number;
-    requested: number;
-    allocated: number;
-    observed: number;
-    pending: boolean;
-    observedFrame: number;
-  } | null = null;
-  get exactOitDemandEvidence(){return this.oitDemand?{...this.oitDemand}:null;}
-
   readonly airSampler: GPUSampler;
-  private readonly prepareClearLayers: PreparedComputePipeline;
-  private readonly clearLayers: PreparedComputePipeline;
-  private readonly sortLayers:PreparedComputePipeline;
   private neutralSharedShadowTex: GPUTexture | null = null;
   private neutralSharedShadowParams: GPUBuffer | null = null;
   private neutralSharedShadowEntries: readonly GPUBindGroupEntry[] | null = null;
@@ -186,96 +134,15 @@ export class NativeTransparency {
     readonly t2Passthrough: boolean;
   } | null = null;
 
-  /** Private exact A/B: original saturating allocator or proven no-wrap atomic reservation. */
-  gateExactRequestCounter=true;
   get separateCompositeTelemetry() {
     return this.lastSeparateTelemetry;
   }
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
-    const prepareLayout = graphics.device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: 4, buffer: { type: "read-only-storage" } },
-        { binding: 1, visibility: 4, buffer: { type: "uniform", minBindingSize: 16 } },
-        { binding: 2, visibility: 4, buffer: { type: "storage" } },
-        { binding: 3, visibility: 4, buffer: { type: "storage" } }
-      ]
-    });
-    this.prepareClearLayers = new PreparedComputePipeline(graphics.device, {
-      label: "Transparency/prepare conditional layer clear",
-      layout: graphics.device.createPipelineLayout({ bindGroupLayouts: [prepareLayout] }),
-      compute: {
-        entryPoint: "main",
-        module: graphics.device.createShaderModule({
-          code: /* wgsl */ `
-@group(0) @binding(0) var<storage, read> bin_control: array<u32>;
-@group(0) @binding(1) var<uniform> clear_params: vec4u; // total_vec4_groups, max_x, 0, 0
-@group(0) @binding(2) var<storage, read_write> clear_state: array<u32>;
-@group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
-@compute @workgroup_size(1) fn main() {
-  // The same immutable packet cut is replayed once for shade. Each HW
-  // cluster draw has at most 128 triangles, one fragment per pixel per
-  // triangle (single-sample raster). Sum actual packet counts safely.
-  // A failed/uncertified packet keeps the original saturating allocator.
-  let limit=0xfffffffeu/max(clear_params.z,1u)/128u;
-  let previous=clear_state[1u];
-  if(bin_control[0u]!=0u||previous>limit){clear_state[1u]=0xffffffffu;}
-  else{let add=bin_control[2u];clear_state[1u]=select(previous+add,0xffffffffu,add>limit-previous);}
-  clear_state[2u]=select(0u,1u,clear_state[1u]<=limit);
-  if (bin_control[2u] != 0u && bin_control[0u] == 0u && clear_state[0u] == 0u) {
-    clear_state[0u] = 1u;
-    let groups = clear_params.x;
-    let max_x = max(clear_params.y, 1u);
-    let x = min(groups, max_x);
-    let y = (groups + max_x - 1u) / max_x;
-    indirect_args[0u] = x;
-    indirect_args[1u] = y;
-    indirect_args[2u] = 1u;
-  } else {
-    indirect_args[0u] = 0u;
-    indirect_args[1u] = 0u;
-    indirect_args[2u] = 0u;
-  }
-}`
-        })
-      }
-    });
-    const layout = graphics.device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } },
-        {binding:1,visibility:4,buffer:{type:"uniform",minBindingSize:16}}]
-    });
-    this.sortLayers=new PreparedComputePipeline(graphics.device,{
-      label:"Transparency/actual fragment order",
-      layout:graphics.device.createPipelineLayout({bindGroupLayouts:[layout]}),
-      compute:{entryPoint:"main",module:graphics.device.createShaderModule({code:NATIVE_OIT_SORT_WGSL})}
-    });
-    this.clearLayers = new PreparedComputePipeline(graphics.device, {
-      label: "Transparency/clear bounded layers vec4",
-      layout: graphics.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      compute: {
-        entryPoint: "main",
-        module: graphics.device.createShaderModule({
-          code: /* wgsl */ `
-@group(0) @binding(0) var<storage, read_write> layers: array<vec4u>;
-@group(0) @binding(1) var<uniform> clear_params:vec4u;
-@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let index = id.y * 65535u * 256u + id.x;
-  if (index < min(arrayLength(&layers),clear_params.w)) {
-    layers[index] = vec4u(select(0u,0xffffffffu,index<clear_params.z));
-  }
-}`
-        })
-      }
-    });
   }
 
   async preparePipelines(): Promise<void> {
-    await Promise.all([
-      this.prepareClearLayers.prepare(),
-      this.clearLayers.prepare(),
-      this.sortLayers.prepare(),
-      this.prepareSeparatePipelines()
-    ]);
+    await this.prepareSeparatePipelines();
   }
 
   async prepareSeparatePipelines(): Promise<void> {
@@ -419,321 +286,6 @@ export class NativeTransparency {
       this.groups.clear();
     }
     return this.state!;
-  }
-
-  oitLayerBytes(width:number,height:number):number {
-    const limits=this.graphics.device.limits,limit=Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize);
-    const initial=nativeOitArenaLayout(width,height,limit);
-    let state=this.oitDemand;
-    if(!state||state.width!==width||state.height!==height){
-      state={width,height,requested:width*height*2,allocated:0,observed:0,pending:false,observedFrame:-1};this.oitDemand=state;
-    }
-    const budget=this.graphics.vram_governor.budgetBytes;
-    // A bound same-size graph is reusable. A larger graph must fit actual
-    // current headroom before the previous last-use fence, not just its delta.
-    const headroom=budget===null?limit:Math.max(0,budget-this.graphics.resource_accounting.totalBytes);
-    const admitted=Math.min(limit,Math.max(state.allocated,headroom));
-    if(admitted<initial.headerWords*4)return Math.max(initial.legacyWords*4,state.allocated);
-    return nativeOitArenaLayout(width,height,admitted,state.requested).bytes;
-  }
-
-  /** Actual same-fence asynchronous demand observation for the next frame.
-   * It never controls the emitting GPU command or hides its pending status. */
-  private observeExactOitDemand(command:GPUCommandContext,frame:NativeTransparencyFrame,capacity:number,headerOffset:number):void{
-    const state=this.oitDemand;
-    if(!state||state.width!==frame.depth.width||state.height!==frame.depth.height)return;
-    const staging=command.device.createBuffer({label:"Transparency/current exact demand",size:8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-    command.copyBufferToBuffer(frame.layers,headerOffset,staging,0,8);
-    const cleanup=()=>staging.destroy();
-    command.observeSubmission({
-      submitted:fence=>{void fence.then(async()=>{
-        try{
-          await staging.mapAsync(GPUMapMode.READ);
-          const words=new Uint32Array(staging.getMappedRange()),observed=words[0]!,pending=words[1]!==0;
-          staging.unmap();
-          if(this.stopped||this.oitDemand!==state||state.observedFrame>frame.frameIndex)return;
-          state.observed=observed;state.pending=pending;state.observedFrame=frame.frameIndex;
-          if(pending&&observed>capacity){
-            // Monotonic bounded geometric headroom avoids a new graph for
-            // each small raster count fluctuation. Exact count stays in receipt.
-            state.requested=Math.max(state.requested,Math.min(0xffffffff,Math.ceil(observed*1.125)));
-          }
-        }catch{/* no fabricated demand */}finally{cleanup();}
-      },cleanup);},aborted:cleanup,failed:cleanup
-    });
-  }
-
-  encode(command: GPUCommandContext, frame: NativeTransparencyFrame): void {
-    if (this.stopped || command.closed || frame.publication.transparentRoutes.length === 0) {
-      throw new Error("Native transparency requires a live complete forward publication");
-    }
-    const device = this.graphics.device;
-    if (
-      !Number.isFinite(frame.worldToUnit) ||
-      frame.worldToUnit <= 0 ||
-      frame.accumulation.format !== "rgba32float" ||
-      frame.reveal.format !== "r32float" ||
-      frame.nearColor.format !== "rgba16float" ||
-      frame.nearColor.width !== frame.depth.width ||
-      frame.nearColor.height !== frame.depth.height ||
-      frame.layers.size < frame.depth.width * frame.depth.height * NATIVE_OIT_LAYER_COUNT * 4 ||
-      frame.depth.format !== "depth32float" ||
-      frame.accumulation.width !== frame.depth.width ||
-      frame.accumulation.height !== frame.depth.height ||
-      frame.reveal.width !== frame.depth.width ||
-      frame.reveal.height !== frame.depth.height
-    ) {
-      throw new RangeError("Native transparency requires matched FP32 targets, depth and world scale");
-    }
-    if (frame.temporal && (
-      frame.temporal.receiver.format !== "rgba32float" ||
-      frame.temporal.depth.format !== "depth32float" ||
-      frame.temporal.receiver.width !== frame.depth.width ||
-      frame.temporal.receiver.height !== frame.depth.height ||
-      frame.temporal.depth.width !== frame.depth.width ||
-      frame.temporal.depth.height !== frame.depth.height
-    )) {
-      throw new RangeError("Native transparent receiver requires matched motion/depth domains");
-    }
-    if (
-      frame.publication.transparentRoutes.some(
-        (route) => route.order === "oit" && route.program.virtualTextures
-      ) &&
-      !frame.virtualFeedback
-    ) {
-      throw new Error("Native transparency requires the shared frame VT feedback writer");
-    }
-    const state = this.ensureAllocation(frame.geometry, frame.publication);
-    const encoder = command.gpu_encoder;
-    command.onFinished.addOne(() => {
-      this.lastFence = command.gpuDone;
-    });
-    command.writeBuffer(
-      state.parameters,
-      0,
-      new Float32Array([1, frame.worldToUnit, frame.frameIndex, frame.lightingDiagnostic]).buffer,
-      0,
-      16
-    );
-    command.writeBuffer(
-      state.shadingView,
-      0,
-      new Uint32Array([frame.depth.width, frame.depth.height, frame.frameIndex, frame.lightingDiagnostic])
-        .buffer,
-      0,
-      16
-    );
-    const pixels=frame.depth.width*frame.depth.height;
-    const legacyWords=pixels*NATIVE_OIT_LAYER_COUNT;
-    const headerWords=Math.ceil((legacyWords+4+pixels+Math.ceil(pixels/32))/4)*4;
-    const exact=frame.layers.size>=headerWords*4;
-    if(this.oitDemand?.width===frame.depth.width&&this.oitDemand.height===frame.depth.height)this.oitDemand.allocated=frame.layers.size;
-    const clearWords=exact?headerWords:legacyWords;
-    const vec4Groups = Math.ceil(clearWords / 4 / 256);
-    command.writeBuffer(state.clearParams, 0, new Uint32Array([vec4Groups, 65535, legacyWords/4,clearWords/4]).buffer, 0, 16);
-    // Empty packet frames still have a valid empty exact receipt. Headers reset
-    // independently; no shaded fragment means resolve never consumes the heads.
-    if(exact)encoder.clearBuffer(frame.layers,legacyWords*4,16);
-    encoder.clearBuffer(state.clearState, 0, 16);
-    encoder.copyBufferToBuffer(frame.preExposure, 0, state.parameters, 0, 4);
-    encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
-    encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
-    encoder.copyBufferToBuffer(frame.camera, 240, state.view, 128, 12);
-    const prepareClearPipeline = this.prepareClearLayers.requirePrepared();
-    const clearPipeline = this.clearLayers.requirePrepared();
-    let indirectDraws = 0;
-
-    const phases = frame.temporal ? ["insert", "shade", "temporal"] : ["insert", "shade"];
-    for (const phase of phases) {
-      const insertion = phase === "insert";
-      const temporal = phase === "temporal";
-      frame.execution.encodePackets(command, (first) => {
-        if (insertion) {
-          // GPU-gated conditional clear: skips the 33 MiB layer clear completely when 0 transparent
-          // triangles survive culling, and clears at most once with 128-bit vec4u stores otherwise.
-          const prepPass = beginNativeComputePass(command, 349, {
-            label: "Transparency/prepare conditional layer clear"
-          });
-          prepPass.setPipeline(prepareClearPipeline);
-          prepPass.setBindGroup(
-            0,
-            this.groups.create(device, {
-              layout: prepareClearPipeline.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: frame.execution.binControl } },
-                { binding: 1, resource: { buffer: state.clearParams } },
-                { binding: 2, resource: { buffer: state.clearState } },
-                { binding: 3, resource: { buffer: state.clearIndirect } }
-              ]
-            })
-          );
-          prepPass.dispatchWorkgroups(1);
-          prepPass.end();
-
-          const clear = beginNativeComputePass(command, 349, {
-            label: "Transparency/clear bounded layers"
-          });
-          clear.setPipeline(clearPipeline);
-          clear.setBindGroup(
-            0,
-            this.groups.create(device, {
-              layout: clearPipeline.getBindGroupLayout(0),
-              entries: [{ binding: 0, resource: { buffer: frame.layers } },{binding:1,resource:{buffer:state.clearParams}}]
-            })
-          );
-          clear.dispatchWorkgroupsIndirect(state.clearIndirect, 0);
-          clear.end();
-        }
-        const pass = beginNativeRenderPass(command, 287, {
-          label: temporal ? "Transparency/temporal receiver" : insertion ? "Transparency/near layer insertion" : "Transparency/native layered shading",
-          ...(temporal
-            ? {
-                colorAttachments: [{
-                  view: createNativeTextureView(frame.temporal!.receiver),
-                  loadOp: first ? ("clear" as const) : ("load" as const),
-                  storeOp: "store" as const,
-                  clearValue: [0, 0, 0, 0]
-                }]
-              }
-            : insertion
-            ? {
-                colorAttachments: []
-              }
-            : {
-                colorAttachments: [
-                  {
-                    view: createNativeTextureView(frame.accumulation),
-                    loadOp: first ? "clear" : "load",
-                    storeOp: "store",
-                    clearValue: [0, 0, 0, 0]
-                  },
-                  {
-                    view: createNativeTextureView(frame.reveal),
-                    loadOp: first ? "clear" : "load",
-                    storeOp: "store",
-                    clearValue: [1, 1, 1, 1]
-                  },
-                  {
-                    view: createNativeTextureView(frame.nearColor),
-                    loadOp: first ? "clear" : "load",
-                    storeOp: "store",
-                    clearValue: [0, 0, 0, 0]
-                  }
-                ]
-              }),
-          depthStencilAttachment: temporal
-            ? {
-                view: createNativeTextureView(frame.temporal!.depth),
-                depthLoadOp: first ? "clear" : "load",
-                depthStoreOp: "store",
-                depthClearValue: 0
-              }
-            : { view: createNativeTextureView(frame.depth), depthReadOnly: true }
-        });
-        for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
-          if (route.order !== "oit") {
-            continue;
-          }
-
-          const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
-            ? frame.publication.insertionPipeline(bin)
-            : frame.publication.forwardPipeline(bin);
-          const hasSharedShadow = frame.lightingEntries.some(
-            (entry) => entry.binding === NATIVE_SHARED_SHADOW_VOLUME_BINDING
-          );
-          const lightingEntries = [
-            ...frame.lightingEntries,
-            { binding: 4, resource: { buffer: state.shadingView } },
-            ...(hasSharedShadow ? [] : this.ensureNeutralSharedShadowEntries())
-          ];
-          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
-          const lighting = descriptor.groups[1]!.map((layout) => {
-            const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
-            if (!entry) {
-              throw new Error(`Native transparency missing lighting binding ${layout.binding}`);
-            }
-            return entry;
-          });
-          pass.setBindGroup(
-            1,
-            this.groups.create(device, { layout: compiled.layouts[1]!, entries: lighting })
-          );
-          const needsFeedback = descriptor.groups[2]!.some((entry) => entry.binding === 1);
-          pass.setBindGroup(
-            2,
-            this.groups.create(device, {
-              layout: compiled.layouts[2]!,
-              entries: [
-                { binding: 0, resource: { buffer: frame.publication.data } },
-                { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
-                { binding: 4, resource: { buffer: state.inputs[bin]! } },
-                ...(needsFeedback
-                  ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
-                  : [])
-              ]
-            })
-          );
-          const phaseMaterialEntries =
-            descriptor.groups[3]!.length > 0 ? route.materialEntries : [];
-          pass.setBindGroup(
-            3,
-            this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
-          );
-          const needsLayers = descriptor.groups[0]!.some((entry) => entry.binding === 15);
-          const needsRouteUniform = descriptor.groups[0]!.some((entry) => entry.binding === 5);
-          const needsBinControl = descriptor.groups[0]!.some((entry) => entry.binding === 6);
-          for (let partition = 0; partition < 2; partition++) {
-            pass.setPipeline(compiled.pipelines[partition & 1]!);
-            const geometry = frame.geometry;
-            const packetBin = bin * 2 + partition;
-            const entries: GPUBindGroupEntry[] = [
-              { binding: 0, resource: { buffer: frame.execution.hwClusters } },
-              { binding: 2, resource: { buffer: geometry.residentClusters } },
-              { binding: 3, resource: { buffer: geometry.instances } },
-              { binding: 4, resource: { buffer: state.view } },
-              ...(needsRouteUniform ? [{ binding: 5, resource: { buffer: state.routes[packetBin]! } }] : []),
-              ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
-              ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
-              { binding: 13, resource: createNativeTextureView(frame.depth) },
-              { binding: 14, resource: { buffer: state.parameters } },
-              ...(needsLayers ? [{ binding: 15, resource: { buffer: frame.layers } }] : []),
-              ...(temporal
-                ? [
-                    { binding: 16, resource: { buffer: frame.temporal!.viewBuffer } },
-                    { binding: 17, resource: { buffer: geometry.sourceInstances! } }
-                  ]
-                : [])
-            ];
-            pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
-            pass.drawIndirect(
-              frame.execution.binControl,
-              (VIEW_GEOMETRY_BIN_HEADER_WORDS + packetBin * VIEW_GEOMETRY_BIN_WORDS + VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET) * 4
-            );
-            indirectDraws++;
-          }
-        }
-        pass.end();
-      });
-      // All insertion packets are now known; same-command proof, no CPU
-      // readback or partial-prefix admission. Uncertified cases keep CAS.
-      if(insertion&&exact&&this.gateExactRequestCounter)encoder.copyBufferToBuffer(state.clearState,8,frame.layers,(legacyWords+2)*4,4);
-    }
-    if(exact){
-      const p=this.sortLayers.requirePrepared();
-      const pass=beginNativeComputePass(command,349,{label:"Transparency/actual fragment order"});
-      pass.setPipeline(p);
-      pass.setBindGroup(0,this.groups.create(device,{layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:frame.layers}},{binding:1,resource:{buffer:state.clearParams}}]}));
-      const groups=Math.ceil(pixels/64),x=Math.min(65535,groups);
-      pass.dispatchWorkgroups(x,Math.ceil(groups/65535));pass.end();
-      this.observeExactOitDemand(command,frame,Math.floor((frame.layers.size/4-headerWords)/8),legacyWords*4);
-    }
-    recordNativeFact(encoder, "transparency.routes", frame.publication.transparentRoutes.length);
-    recordNativeFact(encoder, "transparency.indirectDraws", indirectDraws);
-    recordNativeFact(
-      encoder,
-      "transparency.attachmentBytes",
-      frame.depth.width * frame.depth.height * (28 + (frame.temporal ? 20 : 0)) + frame.layers.size
-    );
   }
 
   /**
@@ -1439,45 +991,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       );
       return buffer;
     };
-    const makeStorage = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-      const buffer = device.createBuffer({ label, size, usage });
-      buffers.push(buffer);
-      handles.push(
-        this.graphics.resource_accounting.created(
-          {
-            kind: "buffer",
-            category: "transient",
-            owner: "NativeTransparency",
-            bytes: buffer.size,
-            label: buffer.label
-          },
-          buffer
-        )
-      );
-      return buffer;
-    };
     try {
-      const view = new Uint32Array(40);
       return {
         geometry,
         publication,
-        view: make(view),
-        parameters: make(new Float32Array(4)),
-        shadingView: make(new Uint32Array(4)),
         separateView: make(new Uint32Array(40)),
         separateParameters: make(new Float32Array(4)),
         separateShadingView: make(new Uint32Array(4)),
-        clearParams: make(new Uint32Array(4)),
-        clearState: makeStorage(
-          "Transparency/clear state",
-          16,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-        ),
-        clearIndirect: makeStorage(
-          "Transparency/clear indirect args",
-          16,
-          GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
-        ),
         routes: publication.transparentRoutes.flatMap((_route, bin) =>
           [0, 1].map((side) => make(new Uint32Array([bin, bin * 2 + side, 0, 0])))
         ),
@@ -1500,15 +1020,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
     [
-      state.view,
-      state.parameters,
-      state.shadingView,
       state.separateView,
       state.separateParameters,
       state.separateShadingView,
-      state.clearParams,
-      state.clearState,
-      state.clearIndirect,
       ...state.routes,
       ...state.inputs
     ].forEach((buffer) => buffer.destroy());

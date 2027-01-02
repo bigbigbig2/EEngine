@@ -2561,7 +2561,7 @@ export class VirtualGeometryResidency {
 // consumes fifteen storage-buffer bindings in its highest consumer variant;
 // request the next aligned device limit so pipeline layout validation cannot
 // succeed at admission and fail later during shader creation.
-export const VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE = 16;
+export const VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE = 8;
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;

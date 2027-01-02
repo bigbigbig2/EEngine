@@ -988,18 +988,6 @@ function mountDiagnostics(
     read: () => renderer()?.render_debug_view ?? "none",
     write: (value) => {
       const r = renderer()!;
-      if (
-        (value.startsWith("ao-") || value === "ambient-occlusion-temporal") &&
-        (!r.ambientOcclusionSettings.enabled || r.ambientOcclusionSettings.strength === 0)
-      )
-        throw new Error("该 AO 中间视图需要开启 32-bit VBAO 且强度大于 0");
-      if (value === "ambient-occlusion-temporal" && !r.fsr3_enabled)
-        throw new Error("该视图需要开启 Native TSR v2 时域重建；独立 AO 历史请选择 AO Temporal");
-      if (
-        value.startsWith("screen-space-reflection-") &&
-        !r.screenSpaceReflectionsSettings.enabled
-      )
-        throw new Error("该视图需要开启 SSSR 且强度大于 0");
       if (value.startsWith("gi-") && !r.globalIlluminationSettings.enabled)
         throw new Error("该 GI 视图需要先在「光照 → GI」中启用 GI");
       resetOverlays();
@@ -1013,19 +1001,10 @@ function mountDiagnostics(
     () => {
       const r = renderer();
       if (!r || !debugBinding.setChoiceDisabled) return;
-      const aoOn = r.ambientOcclusionSettings.enabled && r.ambientOcclusionSettings.strength > 0;
-      const sssrOn =
-        r.screenSpaceReflectionsSettings.enabled;
       const giOn = r.globalIlluminationSettings.enabled;
       for (const entry of viewEntries) {
         const v = String(entry.value);
-        if (v === "ambient-occlusion-temporal") {
-          debugBinding.setChoiceDisabled(v, !aoOn || !r.fsr3_enabled);
-        } else if (v.startsWith("ao-") || v === "ambient-occlusion") {
-          debugBinding.setChoiceDisabled(v, !aoOn);
-        } else if (v.startsWith("screen-space-reflection-")) {
-          debugBinding.setChoiceDisabled(v, !sssrOn);
-        } else if (v.startsWith("gi-")) {
+        if (v.startsWith("gi-")) {
           debugBinding.setChoiceDisabled(v, !giOn);
         }
       }

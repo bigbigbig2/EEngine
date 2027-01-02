@@ -15,15 +15,8 @@ import {
   temporalMotionHelperWgsl
 } from "../gpu/FinalPixelAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import {
-  INLINE_VBAO_SLICES,
-  INLINE_VBAO_STEPS_PER_SIDE,
-  inlineVbaoDiagnosticWgsl,
-  packInlineVbaoParams
-} from "../shaders/ao/inline_vbao.js";
-import { AO_PROFILES } from "../render/ao/AmbientOcclusionSettings.js";
 import { captureAmortizationOff } from "./CaptureOverrides.js";
-import { setSunShadowAuditCapture, sunShadowAuditCaptureArmed } from "./LightingTermsCapture.js";
+import { lightingTermsCaptureArmed, setSunShadowAuditCapture, sunShadowAuditCaptureArmed } from "./LightingTermsCapture.js";
 import { SPARSE_CLOSURE_POOL_READ_WGSL } from "../gpu/SparseTileClosurePoolAbi.js";
 import { DEFERRED_CODEC_WGSL } from "../shaders/deferred_surface_read.js";
 import { opaqueDeferredSunShadowProbeWgsl } from "../shaders/opaque_deferred_lighting.js";
@@ -1353,101 +1346,6 @@ export class EcpAuditReadback {
     return [srcWidth, srcHeight];
   }
 
-  private vbaoDiagPipeline: GPUComputePipeline | null = null;
-  private vbaoDiagDevice: GPUDevice | null = null;
-
-  private async captureOneShotAoTexture(
-    renderer: Renderer,
-    camera: PerspectiveCamera
-  ): Promise<{ texture: GPUTexture; directional: boolean } | null> {
-    const audit = renderer.inspectAuditProducts();
-    if (!audit || !audit.aoSettings.enabled || audit.aoSettings.strength <= 0) {
-      return null;
-    }
-    const device = renderer.device;
-    const pipes = this.ensurePipelines(device);
-    if (this.vbaoDiagPipeline === null || this.vbaoDiagDevice !== device) {
-      this.vbaoDiagPipeline = device.createComputePipeline({
-        label: "ECP2/cold-inline-vbao-diagnostic",
-        layout: "auto",
-        compute: {
-          module: device.createShaderModule({ code: inlineVbaoDiagnosticWgsl() }),
-          entryPoint: "inline_vbao_diagnostic"
-        }
-      });
-      this.vbaoDiagDevice = device;
-    }
-    const w = audit.surface.width;
-    const h = audit.surface.height;
-    const dst = device.createTexture({
-      label: "ECP2/one-shot-vbao",
-      size: [w, h],
-      format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-    });
-    const uboBytes = 128; // mat4x4f (64) + 3*vec4f (48) + vec4u (16)
-    const ubo = device.createBuffer({
-      label: "ECP2/one-shot-vbao-ubo",
-      size: uboBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    });
-    camera.update();
-    const proj = audit.jitteredProjectionMatrix ?? camera.projectionMatrix;
-    const aoMode = audit.aoSettings.mode;
-    const revertVbao = false;
-    const aoProfile = AO_PROFILES[aoMode];
-    const packed = packInlineVbaoParams({
-      width: w,
-      height: h,
-      projection: proj,
-      radiusMeters: audit.aoSettings.radiusMeters,
-      metersPerWorldUnit: audit.aoSettings.metersPerWorldUnit,
-      strength: audit.aoSettings.strength,
-      finalValuePower: audit.aoSettings.finalValuePower,
-      noiseIndex: audit.frameIndex & 63,
-      giActive: false,
-      mode: aoMode,
-      revertVbaoFixes: revertVbao
-    });
-    const raw = new ArrayBuffer(uboBytes);
-    const f32 = new Float32Array(raw);
-    const u32 = new Uint32Array(raw);
-    for (let i = 0; i < 16; i++) f32[i] = Number(camera.viewMatrix[i] ?? 0);
-    f32.set(packed, 16);
-    u32[28] = w;
-    u32[29] = h;
-    u32[30] =
-      (audit.surface.deferredGbuf !== null ? 1 : 0) |
-      ((revertVbao ? INLINE_VBAO_SLICES : aoProfile.slices) << 8) |
-      ((revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : aoProfile.steps) << 16) |
-      ((revertVbao ? 1 : 0) << 24);
-    f32[31] = 0.25;
-    device.queue.writeBuffer(ubo, 0, raw);
-
-    const pyrTex = audit.surface.depthPyramid ?? pipes.dummyFloatTex;
-    const rt2Tex = audit.surface.deferredGbuf?.rt2 ?? pipes.dummyUintTex;
-    const bg = device.createBindGroup({
-      layout: this.vbaoDiagPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: audit.surface.depth.createView() },
-        { binding: 1, resource: pyrTex.createView() },
-        { binding: 2, resource: rt2Tex.createView() },
-        { binding: 3, resource: { buffer: ubo } },
-        { binding: 4, resource: dst.createView() }
-      ]
-    });
-    const encoder = device.createCommandEncoder({ label: "ECP2/one-shot-vbao" });
-    const pass = encoder.beginComputePass({ label: "ECP2/one-shot-vbao" });
-    pass.setPipeline(this.vbaoDiagPipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
-    pass.end();
-    device.queue.submit([encoder.finish()]);
-    await device.queue.onSubmittedWorkDone();
-    ubo.destroy();
-    return { texture: dst, directional: false };
-  }
-
   private async runComputeReadback(
     device: GPUDevice,
     pipeline: GPUComputePipeline,
@@ -1531,18 +1429,10 @@ export class EcpAuditReadback {
       }
     }
 
-    // If AO is requested, capture one fresh frame first so AO & all other channels stay frame-aligned.
-    let aoShot: { texture: GPUTexture; directional: boolean } | null = null;
-    if (requested.includes("ao")) {
-      await device.queue.onSubmittedWorkDone();
-      aoShot = await this.captureOneShotAoTexture(renderer, camera);
-    } else {
-      await device.queue.onSubmittedWorkDone();
-    }
+    await device.queue.onSubmittedWorkDone();
 
     const audit = renderer.inspectAuditProducts();
     if (!audit) {
-      aoShot?.texture.destroy();
       throw new Error("ECP2: No prepared audit products yet (render at least one frame first)");
     }
 
@@ -1560,49 +1450,43 @@ export class EcpAuditReadback {
       mat4Invert(invVP, camera.viewProjectionMatrix);
     }
 
-    try {
-      for (const ch of requested) {
-        const extracted = await this.extractSingleChannel(
-          device,
-          pipes,
-          audit,
-          camera,
-          invVP,
-          expBuf,
-          preExposure,
-          aoShot,
-          ch,
-          maxWidth,
-          includeBinary,
-          forceFloat32
-        );
-        const provenance: EcpDataProvenance = !extracted.available
-          ? "unavailable"
-          : ch === "ao"
-            ? "independent_replay"
-            : ch === "sun_shadow_probe" || ch === "depth_linear" || ch === "velocity"
-              ? "posthoc_recomputed"
-              : "actual_captured";
-        const frameIdx =
-          ch.startsWith("term_") && ch !== "term_media" && ch !== "term_transmission"
-            ? (audit.surface.deferredLightingAudit.lightingTerms?.frame ?? audit.frameIndex)
-            : ch === "term_media" || ch === "term_transmission"
-              ? (audit.multiDomainTerms?.frame ?? audit.frameIndex)
-              : audit.frameIndex;
-        results[ch] = {
-          ...extracted,
-          provenance,
-          quantityKind: channelQuantityKind(ch),
-          frameIndex: frameIdx,
-          resourceLabel: ECP_PRODUCT_CATALOG[ch].producer,
-          coordinateSpace: "EEngine right-handed Y-up"
-        };
-      }
-    } finally {
-      aoShot?.texture.destroy();
+    for (const ch of requested) {
+      const extracted = await this.extractSingleChannel(
+        device,
+        pipes,
+        audit,
+        camera,
+        invVP,
+        expBuf,
+        preExposure,
+        ch,
+        maxWidth,
+        includeBinary,
+        forceFloat32
+      );
+      const provenance: EcpDataProvenance = !extracted.available
+        ? "unavailable"
+        : ch === "sun_shadow_probe" || ch === "depth_linear" || ch === "velocity"
+          ? "posthoc_recomputed"
+          : "actual_captured";
+      const frameIdx =
+        ch.startsWith("term_") && ch !== "term_media" && ch !== "term_transmission"
+          ? (audit.surface.deferredLightingAudit.lightingTerms?.frame ?? audit.frameIndex)
+          : ch === "term_media" || ch === "term_transmission"
+            ? (audit.multiDomainTerms?.frame ?? audit.frameIndex)
+            : audit.frameIndex;
+      results[ch] = {
+        ...extracted,
+        provenance,
+        quantityKind: channelQuantityKind(ch),
+        frameIndex: frameIdx,
+        resourceLabel: ECP_PRODUCT_CATALOG[ch].producer,
+        coordinateSpace: "EEngine right-handed Y-up"
+      };
     }
 
     if (renderer.inspectAuditProducts()?.frameIndex !== audit.frameIndex) throw new Error("AOV view changed during readback");
+    const tapState = captureTapState();
     return {
       protocol: "ecp-aov-v2",
       viewFrame: audit.frameIndex,
@@ -1615,6 +1499,14 @@ export class EcpAuditReadback {
       outputResolution: [audit.outputWidth, audit.outputHeight],
       preExposure: roundNum(preExposure, 6),
       displayExposure: roundNum(renderer.displayExposure, 6),
+      captureOverhead: {
+        altersProductionShading: false,
+        addsExtraGpuCopyLoad: tapState.armed || lightingTermsCaptureArmed() || sunShadowAuditCaptureArmed(),
+        captureTapsArmed: tapState.taps,
+        captureTapStagingBytes: tapState.stagingBytes,
+        lightingTermsArmed: lightingTermsCaptureArmed(),
+        sunShadowSnapshotArmed: sunShadowAuditCaptureArmed()
+      },
       camera: {
         position: [
           roundNum(camera.position.x, 5),
@@ -1642,7 +1534,6 @@ export class EcpAuditReadback {
     invVP: Float32Array,
     expBuf: GPUBuffer,
     preExposure: number,
-    aoShot: { texture: GPUTexture; directional: boolean } | null,
     ch: EcpAovChannel,
     maxWidth: number | undefined,
     includeBinary: boolean,
@@ -1916,61 +1807,13 @@ export class EcpAuditReadback {
           false,
           "Sun shadow mask product is inactive"
         );
-      case "ao": {
-        if (!aoShot) {
-          return { channel: ch, available: false, reason: "Ambient occlusion is disabled or unavailable" };
-        }
-        if (!aoShot.directional) {
-          // Unitless 0..1 visibility (rgba16float): read raw texel (mode 5), never divide by pre-exposure (mode 1).
-          return runHdrLike(aoShot.texture, 5, "linear-scalar-01", 1, true, "AO capture missing");
-        }
-        // Directional r32uint bitmask -> decode countOneBits / 32.0 into float32
-        const [w, h] = this.resolveTargetSize(aoShot.texture.width, aoShot.texture.height, maxWidth);
-        const byteLength = w * h * 4;
-        const paramBuf = device.createBuffer({
-          label: "ECP2/ao-dir-params",
-          size: 16,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        });
-        const outBuf = device.createBuffer({
-          label: "ECP2/ao-dir-out",
-          size: byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-        });
-        try {
-          device.queue.writeBuffer(paramBuf, 0, new Uint32Array([w, h, 1, 0]));
-          const bg = device.createBindGroup({
-            label: "ECP2/ao-dir-bg",
-            layout: pipes.uintLayout,
-            entries: [
-              { binding: 0, resource: aoShot.texture.createView() },
-              { binding: 1, resource: { buffer: paramBuf } },
-              { binding: 2, resource: { buffer: outBuf } }
-            ]
-          });
-          const raw = await this.runComputeReadback(device, pipes.uintPipeline, bg, outBuf, byteLength, w, h);
-          const f32 = new Float32Array(raw);
-          const expanded = new Float32Array(w * h * 4);
-          for (let i = 0; i < f32.length; i++) {
-            expanded[i * 4] = f32[i]!;
-          }
-          const stats = computeFloat4Stats(expanded, 1);
-          return {
-            channel: ch,
-            available: true,
-            width: w,
-            height: h,
-            components: 1,
-            dtype: "float32",
-            colorSpace: "linear-scalar-01",
-            stats,
-            ...(includeBinary ? { dataBase64: bytesToBase64(new Uint8Array(raw)) } : {})
-          };
-        } finally {
-          paramBuf.destroy();
-          outBuf.destroy();
-        }
-      }
+      case "ao":
+        return {
+          channel: ch,
+          available: false,
+          reason:
+            "Retired in Stage 2: standalone screen-space VBAO was excised; short-range occlusion is evaluated by UnifiedTransportPass CWBVH-8"
+        };
       case "depth_linear":
       case "velocity": {
         const [w, h] = this.resolveTargetSize(surface.depth.width, surface.depth.height, maxWidth);

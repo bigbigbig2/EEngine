@@ -2796,9 +2796,6 @@ export class EngineAgentBridge {
 
   private applyEffectsPatch(renderer: Renderer, args: Record<string, unknown>): Record<string, unknown> {
     const before = {
-      ao: renderer.ambientOcclusionSettings.enabled,
-      aoMode: renderer.ambientOcclusionSettings.mode,
-      sssr: renderer.screenSpaceReflectionsSettings.enabled,
       gi: renderer.globalIlluminationSettings.enabled,
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
@@ -2820,17 +2817,6 @@ export class EngineAgentBridge {
       sseThreshold: renderer.packed_visibility_sse_threshold,
       peripherySseBoost: renderer.packed_visibility_periphery_sse_boost
     };
-    if (typeof args.ao === "boolean") {
-      renderer.setAmbientOcclusionSettings({ enabled: args.ao });
-    }
-    if (typeof args.aoMode === "string") {
-      renderer.setAmbientOcclusionSettings({
-        mode: args.aoMode as "performance" | "fast" | "directional" | "reference"
-      });
-    }
-    if (typeof args.sssr === "boolean") {
-      renderer.setScreenSpaceReflectionsSettings({ enabled: args.sssr });
-    }
     if (typeof args.gi === "boolean") {
       renderer.setGlobalIlluminationSettings({ enabled: args.gi });
     }
@@ -2919,9 +2905,6 @@ export class EngineAgentBridge {
       renderer.packed_visibility_periphery_sse_boost = Math.max(0, args.peripherySseBoost);
     }
     const changed =
-      before.ao !== renderer.ambientOcclusionSettings.enabled ||
-      before.aoMode !== renderer.ambientOcclusionSettings.mode ||
-      before.sssr !== renderer.screenSpaceReflectionsSettings.enabled ||
       before.gi !== renderer.globalIlluminationSettings.enabled ||
       before.shadows !== renderer.shadowVisibilityEnabled ||
       before.bloom !== renderer.bloom_enabled ||
@@ -2946,8 +2929,8 @@ export class EngineAgentBridge {
       renderer.invalidateTemporalHistory();
     }
     return {
-      ao: renderer.ambientOcclusionSettings.enabled,
-      sssr: renderer.screenSpaceReflectionsSettings.enabled,
+      ao: false,
+      sssr: false,
       gi: renderer.globalIlluminationSettings.enabled,
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,

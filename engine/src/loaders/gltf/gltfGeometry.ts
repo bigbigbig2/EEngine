@@ -163,7 +163,7 @@ export function readAccessor(doc: GltfDocument, accessorIndex: number, name: str
     if (stride < elementByteSize) {
       throw new Error(`Accessor byteStride ${stride} is smaller than element size ${elementByteSize}`);
     }
-    const byteOffset = a.byteOffset! + i.byteOffset!;
+    const byteOffset = (a.byteOffset ?? 0) + (i.byteOffset ?? 0);
     if (stride === elementByteSize && byteOffset % c === 0) {
       d = new Ctor(o, byteOffset, a.count * itemSize) as InstanceType<TypedArrayCtor>;
     } else {

@@ -40,7 +40,6 @@ import {
 } from "./lighting_brdf.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "./ambient_occlusion_composition.js";
 import { AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL } from "./authored_independent_directional_energy.js";
-import { INLINE_VBAO_MATH_WGSL, inlineVbaoPass2BWgsl } from "./ao/inline_vbao.js";
 import {
   CLOSURE_PIXEL_FLAG_EMISSIVE,
   CLOSURE_PIXEL_FLAG_INDEPENDENT,
@@ -80,7 +79,6 @@ import {
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
-import { screenProbeConsumeWgsl } from "./transport/screen_probe_gather.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
 import { nativeLocalLighting, DEFERRED_LOCAL_DIRECT_CLASSIFICATION_WGSL, DEFERRED_LOCAL_BASE_BRDF_WGSL } from "./native/native_local_lighting.js";
 import { cloudBindingsWgsl } from "./clouds.js";
@@ -137,18 +135,13 @@ export const OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING = 12;
 export const OPAQUE_DEFERRED_LOCAL_TERMS_BINDING = 13;
 /** Capture-only extended RGB sub-term storage buffer binding inside Group 0 of the env-gi pass (Card E). */
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING = 14;
-/** Card H/M5 inline 32-bit VBAO bindings inside Group 0 of the env-gi pass (only bound when AO != off). */
-export const OPAQUE_DEFERRED_VBAO_PYRAMID_BINDING = 15;
-export const OPAQUE_DEFERRED_VBAO_HALF_BINDING = 15;
-export const OPAQUE_DEFERRED_VBAO_PARAMS_BINDING = 16;
-/** Card H/M7 sparse dual-sharp clearcoat base pool + packed sky_frac binding inside Group 0 (only when reflections != off). */
-/** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass (disjoint from refl_secondary=17). */
+/** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass. */
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
-export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
-export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
-export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
-export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
-export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING=20;
+/** Stage 2 UnifiedTransportPass half-res visibility & three-state status textures (`0` storage buffers). */
+export const OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING = 23;
+export const OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING = 24;
+export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING = 8;
+export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING = 20;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
 export const OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING = 21;
 /** Wave 4.8D per-8x8-tile local-light active mask binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -232,9 +225,8 @@ fn deferred_surface_write(
 }
 `;
 
-function deferredLocalOcclusionFunctionWgsl(_aoMode: "off" | "scalar" | "directional"): string {
-  // Local direct lights use material-baked micro-aperture occlusion only; indirect diffuse &
-  // specular micro-occlusion runs via half-res 32-bit VBAO + Bitmask-GGX upsampled in Pass 2B.
+function deferredLocalOcclusionFunctionWgsl(): string {
+  // Local direct lights use baked material micro-aperture occlusion only.
   return /* wgsl */ `
 fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);
@@ -250,25 +242,6 @@ fn deferred_unpack_occlusion_packed(occ_packed: vec2u, shading_normal: vec3f) ->
   let vis = unpack2x16float(occ_packed.x);
   return NativeSurfaceOcclusion(1.0, vis.y, vis.y, shading_normal, shading_normal);
 }
-`;
-}
-
-/**
- * Card H/M5 Option 3B zero-barrier `6x6` LDS (`288 B`) depth+normal bilateral upsampler consuming
- * the ultra-lean half-resolution `32-bit VBAO + Bitmask-GGX` compute pass (`vbaoHalfResComputeWgsl`).
- * Emits 0 bindings and 0 LDS when `aoMode === "off"`.
- */
-function deferredEnvOcclusionFunctionWgsl(
-  aoMode: "off" | "scalar" | "directional",
-  directLoad = false
-): string {
-  const mathWgsl = aoMode !== "off" ? INLINE_VBAO_MATH_WGSL : "";
-  if (aoMode === "off") {
-    return mathWgsl;
-  }
-  return /* wgsl */ `
-${mathWgsl}
-${inlineVbaoPass2BWgsl(OPAQUE_DEFERRED_VBAO_HALF_BINDING, directLoad)}
 `;
 }
 
@@ -337,7 +310,7 @@ ${localLighting.declarations}
 ${directoryDecl}
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 ${profile.localShadows ? `@group(1) @binding(10) var local_shadow_mask: texture_2d<u32>;` : ""}
-${deferredLocalOcclusionFunctionWgsl(profile.ambientOcclusion)}
+${deferredLocalOcclusionFunctionWgsl()}
 
 
 @compute @workgroup_size(8, 8)
@@ -3592,7 +3565,6 @@ export function opaqueDeferredEnvironmentWgsl(
   const hasDebugView = !fastSplit && profile.debugView === true;
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
-  const hasAo = profile.ambientOcclusion !== "off";
   const H = useF16 ? "f16" : "f32";
   const H3 = useF16 ? "vec3<f16>" : "vec3f";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
@@ -3604,14 +3576,12 @@ export function opaqueDeferredEnvironmentWgsl(
   const inlineAerial =
     profile.physicalSun &&
     profile.inlineAerial === true &&
-    !hasAo &&
     !clouds &&
     !hasDebugView &&
     !terms;
   const inlineAnalyticFog =
     profile.physicalSun &&
     profile.inlineAnalyticFog === true &&
-    !hasAo &&
     !clouds &&
     !hasDebugView &&
     !terms;
@@ -3775,19 +3745,51 @@ ${
 @group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read> deferred_closure_pool: array<vec4u>;
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
-${profile.incidentTransport?`
-@group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage, read> current_incident_field: array<ScreenProbeOutput>;
-${screenProbeConsumeWgsl(!extSplit)}
-${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map: texture_2d<u32>;
-@group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage, read> exact_optical_radiance: array<vec4f>;`:""}
-`:""}
+${
+  profile.incidentTransport
+    ? `@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING}) var transport_vis_in: texture_2d<f32>;${
+        hasDebugView
+          ? `\n@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING}) var transport_status_in: texture_2d<f32>;`
+          : ""
+      }
+fn transport_sample_vis_bilateral(pixel: vec2u, dims: vec2u, rz: f32) -> vec4f {
+  let hdims = textureDimensions(transport_vis_in);
+  let hc = min(pixel >> vec2u(1u), hdims - vec2u(1u));
+  if (((pixel.x | pixel.y) & 1u) == 0u) {
+    return textureLoad(transport_vis_in, vec2i(hc), 0);
+  }
+  let dmax = vec2i(dims) - vec2i(1);
+  let hmax = vec2i(hdims) - vec2i(1);
+  let sx = select(-1, 1, (pixel.x & 1u) != 0u);
+  let sy = select(-1, 1, (pixel.y & 1u) != 0u);
+  let c0 = vec2i(hc);
+  let c1 = clamp(c0 + vec2i(sx, 0), vec2i(0), hmax);
+  let c2 = clamp(c0 + vec2i(0, sy), vec2i(0), hmax);
+  let c3 = clamp(c0 + vec2i(sx, sy), vec2i(0), hmax);
+  let z0 = textureLoad(scene_depth, clamp(c0 * 2, vec2i(0), dmax), 0);
+  let z1 = textureLoad(scene_depth, clamp(c1 * 2, vec2i(0), dmax), 0);
+  let z2 = textureLoad(scene_depth, clamp(c2 * 2, vec2i(0), dmax), 0);
+  let z3 = textureLoad(scene_depth, clamp(c3 * 2, vec2i(0), dmax), 0);
+  let thr = max(rz * 0.04, 1.0e-5);
+  let w0 = 0.5625 / (1.0 + abs(rz - z0) / thr);
+  let w1 = 0.1875 / (1.0 + abs(rz - z1) / thr);
+  let w2 = 0.1875 / (1.0 + abs(rz - z2) / thr);
+  let w3 = 0.0625 / (1.0 + abs(rz - z3) / thr);
+  let v0 = textureLoad(transport_vis_in, c0, 0);
+  let v1 = textureLoad(transport_vis_in, c1, 0);
+  let v2 = textureLoad(transport_vis_in, c2, 0);
+  let v3 = textureLoad(transport_vis_in, c3, 0);
+  return (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3) / max(w0 + w1 + w2 + w3, 1.0e-5);
+}`
+    : ""
+}
 ${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
 
 ${fastSplit || extSplit ? "const CLOSURE_WAVE_SPILL: bool = false;" : "override CLOSURE_WAVE_SPILL: bool = false;"}${
   ""
 }${
-  !fastSplit&&!profile.incidentTransport
+  !fastSplit
     ? `
 fn env_eval_aniso_ibl(
   normal: vec3f,
@@ -3824,10 +3826,9 @@ fn env_eval_aniso_ibl(
 
 // Group 1: Environment IBL and 1-tap Hybrid Sun Shadow Mask (zero standalone AO texture)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
-${!profile.incidentTransport||hasDebugView?"@group(1) @binding(5) var environment_diffuse: texture_2d<f32>;":""}
-${!profile.incidentTransport?"@group(1) @binding(6) var environment_specular: texture_2d<f32>;":""}
+@group(1) @binding(5) var environment_diffuse: texture_2d<f32>;
+@group(1) @binding(6) var environment_specular: texture_2d<f32>;
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
-${deferredEnvOcclusionFunctionWgsl(profile.ambientOcclusion, extSplit)}
 ${
   sunShadows
     ? `@group(1) @binding(${DEFERRED_SUN_SHADOW_MASK_BINDING}) var sun_shadow_mask: texture_2d<f32>;`
@@ -3958,36 +3959,6 @@ fn main(
     wg_env_tile_flags = eon_on | loc_on;
   }
   let wg_half_origin = vec2i(tile_xy * 4u) - vec2i(1);
-  ${
-    hasAo
-      ? `${
-          hasAo
-            ? `if (lid < 36u) {
-    let lx = i32(lid % 6u);
-    let ly = i32(lid / 6u);
-    let half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
-    let gcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), half_hi);${
-      hasAo
-        ? `
-
-
-    let need_vbao_tile = ${
-      "true"
-    };
-    if (need_vbao_tile) {
-      wg_vbao_half[lid] = textureLoad(vbao_half_in, gcoord, 0).xy;
-    }`
-        : ""
-    }${
-      ""
-    }
-  }`
-            : ""
-        }${
-          ""
-        }`
-      : ""
-  }
   var run_env_px = all(pixel < dims);
   if (run_env_px && tiles_x_e != 0u && deferred_closure_ctrl[2u] != 0u && tidx_e < deferred_closure_ctrl[6u]) {
     let st = ${SPARSE_CLOSURE_CTRL_TILE_STATE_OFFSET}u + tidx_e * ${SPARSE_CLOSURE_CTRL_TILE_STATE_WORDS}u;
@@ -4205,43 +4176,13 @@ fn main(
   let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
   let tbit_env = (local_id.y << 3u) | local_id.x;`
   }
-  ${profile.incidentTransport&&!extSplit?"screen_probe_prefetch(tile_xy, dims, lid);":""}
   ${
-    !extSplit && !fastSplit && (hasAo || inlineAerial || inlineAnalyticFog)
+    !extSplit && !fastSplit && (inlineAerial || inlineAnalyticFog)
       ? `{
-    let wg_half_origin = vec2i(tile_xy * 4u) - vec2i(1);
-    let lx = i32(lid % 6u);
-    let ly = i32(lid / 6u);
-    ${
-      hasAo
-        ? `let sp_vbao_t = settings.source_payload.x;
-
-    let need_vbao_tile = ${
-      "true"
-    };
-    if (need_vbao_tile && lid < 36u) {
-      let v_half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
-      let vcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), v_half_hi);
-      wg_vbao_half[lid] = textureLoad(vbao_half_in, vcoord, 0).xy;
-    }`
-        : ""
-    }
-    ${
-      inlineAerial || inlineAnalyticFog
-        ? `if (lid == 0u) {
+    if (lid == 0u) {
       let vm_wg = settings.view_matrix;
       let cam_b_wg = vec3f(vm_wg[0].z, vm_wg[1].z, vm_wg[2].z);
-      wg_cam_b = cam_b_wg;${
-        ""
-      }
-    }`
-        : ""
-    }
-    ${
-      ""
-    }
-    ${
-      ""
+      wg_cam_b = cam_b_wg;
     }
   }
   workgroupBarrier();`
@@ -4322,12 +4263,6 @@ fn main(
   }
   let lighting_mode = shading_view.lighting_mode;
   let cached_eon_rough = select(0.0, ${extSplit ? "env_load_eon_fast(ext_meta.w, pool_tidx, tbit_env)" : "env_load_eon_fast(wg_env_s1_meta.z, wg_env_s1_meta.w, tbit_env)"}, tile_eon_active && !revert_m1_openpbr);
-  ${
-    hasAo
-      ? `var vbao_packed0 = 0x00ffffffu;
-  var bent_packed = 0xffffffffu;`
-      : ""
-  }
   // Phase 1: Reconstruct position -> Direct (Emissive + LocalDirect + Physical Sun).
   // Load RT3 locally inside rare ext branches so 4-VGPR rt3 + 6-VGPR diffuse/f0 never overlap Phases 1..3.
   var direct = vec3f(0.0);
@@ -4349,9 +4284,9 @@ fn main(
   var dbg_ao = mat_occ;
   var dbg_indirect_diff = vec3f(0.0);
   var dbg_sp_irr = vec3f(0.0);
-  var dbg_sp_valid = 0.0;
-  var dbg_sp_temp = 0.0;
-  var dbg_optical_status = 0u; // 0=none, 1=exact_resolved, 2=incomplete_fallback, 3=missing_lane, 4=optical_inactive`
+  var dbg_sp_valid = 1.0;
+  var dbg_sp_temp = 1.0;
+  var dbg_transport_status = vec4f(1.0, 0.0, 0.0, 0.0);`
       : ""
   }
   ${T(`
@@ -4621,20 +4556,7 @@ fn main(
       }
       if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
         let mat_micro = deferred_micro_aperture(no_l_raw, mat_occ);
-        ${
-          hasAo && !sunShadows
-            ? `let sun_vp = ${extSplit ? "textureLoad(vbao_half_in, clamp(vec2i(pixel >> vec2u(1u)), vec2i(0), vec2i(textureDimensions(vbao_half_in)) - vec2i(1)), 0).xy" : "wg_vbao_half[((local_id.y >> 1u) + 1u) * 6u + ((local_id.x >> 1u) + 1u)]"};
-        let sun_vp_z = unpack2x16float(sun_vp.y).y;
-        let sun_vp_oct = (vec2f(f32((sun_vp.x >> 24u) & 15u), f32((sun_vp.x >> 28u) & 15u)) - vec2f(7.0)) * (1.0 / 7.0);
-        let sun_c_oct = deferred_oct_encode(normal);
-        let sun_vp_n = max(0.0, 1.0 - (abs(sun_c_oct.x - sun_vp_oct.x) + abs(sun_c_oct.y - sun_vp_oct.y)) * 1.35);
-        let sun_vp_ok = sun_vp_z > 1.0e-4 && abs(sun_vp_z - view_depth) <= max(0.08, 0.06 * view_depth) && sun_vp_n > 0.0;
-        let scr_micro = deferred_micro_aperture(dot(select(normal, vbao_unpack_oct8(sun_vp.y & 0xffffu), sun_vp_ok), sun_dir), select(1.0, unpack4x8unorm(sun_vp.x).x, sun_vp_ok));`
-            : `let scr_micro = 1.0;`
-        }
-        // When ray-traced CWBVH-8 + screen-depth contact sunShadows is active, do not double-shadow
-        // sunlit rims with 1.0 m-radius half-res VBAO scr_micro; preserve baked material micro-cavity mat_micro.
-        let vis_rgb = min(clamp(sun_shadow_rgb, vec3f(0.0), vec3f(1.0)), vec3f(min(mat_micro, scr_micro)));
+        let vis_rgb = min(clamp(sun_shadow_rgb, vec3f(0.0), vec3f(1.0)), vec3f(mat_micro));
         let vis = max(vis_rgb.r, max(vis_rgb.g, vis_rgb.b));${hasDebugView ? "\n        dbg_sun_vis = vis;" : ""}
         let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
         if (!(${sunShadows ? "receives_shadow && vis == 0.0" : "false"})) {
@@ -4723,9 +4645,8 @@ fn main(
     }
   }
 
-  // Phase 2: Base/Coat/Translucency Environment IBL or Screen Probe Incident Transport.
+  // Phase 2: Base/Coat/Translucency Environment IBL modulated by Stage 2 UnifiedTransportPass CWBVH-8 visibility.
   var radiance = vec3f(0.0);
-  ${profile.incidentTransport?"var exact_mirror_rad = vec3f(0.0);\n  var has_exact_mirror = false;":""}
   var coat_rad_packed = 0u;
   var base_attenuation = vec3f(1.0);
   var coat_fresnel_val = 0.0;
@@ -4758,96 +4679,40 @@ fn main(
     }
 
 
-    ${
-      `${
-            hasAo
-              ? `let vbao_u = vbao_upsample_half(
-      pixel,
-      ${extSplit ? "vec2u(0u)" : "local_id.xy"},
-      view_depth,
-      normal,
-      vec2u((settings.source_payload.x >> 11u) & 1u, (settings.source_payload.x >> 12u) & 1u),
-      (settings.source_payload.x & 8192u) != 0u
-    );
-    vbao_packed0 = vbao_u.x;
-    bent_packed = vbao_u.y;`
-              : ""
-          }
-    let ao_screen = ${hasAo ? "unpack4x8unorm(vbao_packed0).x" : "1.0"};
-    let ao = min(ao_screen, mat_occ);${hasDebugView ? "\n    dbg_ao = ao;" : ""}
+    let ao = mat_occ;${hasDebugView ? "\n    dbg_ao = ao;" : ""}
     if (mat_occ < 0.999) {
       base_micro_spec = eengine_specular_ao_lagarde(saturate(dot(${independentSource ? "independent_glossy_n" : "normal"}, direction)), mat_occ, mat_roughness);
     }
-    let base_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).y" : "1.0"};
-    var base_screen_spec=1.0;
-    if base_micro_spec>0.0 && base_screen_vis<base_micro_spec {base_screen_spec=base_screen_vis/base_micro_spec;}`
-    }
+    var transport_sky_vis = 1.0;
+    var transport_spec_vis = 1.0;
     ${
-      `var diffuse_direction = normal;
-    ${
-      hasAo
-        ? `if (ao_screen < 1.0) {
-      diffuse_direction = native_safe_normal(normal + select(normal, vbao_unpack_oct8(bent_packed), bent_packed != 0xffffffffu), normal);
+      profile.incidentTransport
+        ? `let t_vis = transport_sample_vis_bilateral(pixel, dims, reverse_z);
+    transport_sky_vis = clamp(t_vis.x, 0.0, 1.0);
+    transport_spec_vis = clamp(t_vis.y, 0.0, 1.0);
+    incident_complete = t_vis.w >= 0.99;
+    incident_reactivity = 0.0;${
+      hasDebugView
+        ? `\n    let th_dims = textureDimensions(transport_status_in);
+    dbg_transport_status = textureLoad(transport_status_in, vec2i(min(pixel >> vec2u(1u), th_dims - vec2u(1u))), 0);
+    dbg_sp_valid = t_vis.w;
+    dbg_sp_temp = transport_sky_vis;`
+        : ""
     }`
         : ""
     }
-    ${profile.incidentTransport?`
-    let currentNg = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
-    let sp_glossy_n = ${independentSource ? "select(normal, independent_glossy_n, independent_kind != 0u)" : "normal"};
-    let sp_eval = screen_probe_evaluate(
-      pixel,
-      dims,
-      position,
-      view_depth,
-      normal,
-      currentNg,
-      direction,
-      mat_roughness,
-      sp_glossy_n
-    );
-    incident_complete = sp_eval.valid >= 0.99;
-    incident_reactivity = 1.0 - clamp(sp_eval.temporalSupport, 0.0, 1.0);${hasDebugView ? "\n    dbg_sp_irr = sp_eval.irradiance;\n    dbg_sp_valid = sp_eval.valid;\n    dbg_sp_temp = sp_eval.temporalSupport;" : ""}
-    let diffuse_ao = native_diffuse_multi_bounce(mat_occ, mat_diffuse);
-    diffuse = sp_eval.irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
-    radiance = sp_eval.glossyRadiance;
-    ${independentSource?`
-    if (independent_delta && any(mat_f0 > vec3f(0.0)) && dot(independent_glossy_n, direction) > 0.0) {
-      has_exact_mirror = true;
-      ${profile.exactOptical?`
-      let lane = textureLoad(exact_optical_map, vec2i(pixel), 0).x;
-      if (lane >= 0xfffffffeu || lane >= arrayLength(&exact_optical_radiance)) {
-        incident_complete = false;
-        incident_reactivity = 1.0;${hasDebugView ? "\n        dbg_optical_status = 3u;" : ""}
-      } else {
-        let result = exact_optical_radiance[lane];
-        if ((result.a == 1.0 || result.a == 4.0) && deferred_finite_vec3(result.rgb) && all(result.rgb >= vec3f(0.0))) {
-          exact_mirror_rad = result.rgb;${hasDebugView ? "\n          dbg_optical_status = select(1u, 2u, result.a == 4.0);" : ""}
-          if (result.a == 4.0) {
-            incident_complete = false;
-            incident_reactivity = 1.0;
-          }
-        } else {
-          incident_complete = false;
-          incident_reactivity = 1.0;${hasDebugView ? "\n          dbg_optical_status = 3u;" : ""}
-        }
-      }
-      if (all(textureDimensions(local_direct_in) == dims)) {
-        incident_complete = false;
-      }
-      ${profile.physicalSun?`if (native_physical_sun.ground_sun_transmittance.w <= 0.5 && native_physical_sun.moon_intensity > 0.0) { incident_complete = false; }`:""}
-      `:`incident_complete = false;${hasDebugView ? "\n      dbg_optical_status = 4u;" : ""}`}
-    }`:""}
-    ${T("diffuse_env = diffuse; t_rad_env = radiance;")}
-    `:`let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
+    let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * transport_sky_vis;${hasDebugView ? "\n    dbg_sp_irr = irradiance;" : ""}
     let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
     diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
-    ${fastSplit?`radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflect(-direction, normal), mat_roughness);`:`if (HAS_SLAB2 && aniso_s_p3 > 1.0e-3) {
-      radiance = env_eval_aniso_ibl(normal, direction, aniso_t_p3, mat_roughness, aniso_s_p3, false, vec3f(0.0), 1.0);
+    ${
+      fastSplit
+        ? `radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflect(-direction, normal), mat_roughness) * transport_spec_vis;`
+        : `if (HAS_SLAB2 && aniso_s_p3 > 1.0e-3) {
+      radiance = env_eval_aniso_ibl(normal, direction, aniso_t_p3, mat_roughness, aniso_s_p3, false, vec3f(0.0), 1.0) * transport_spec_vis;
     } else {
-      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
-    }`}
-    radiance*=base_screen_spec;${T("diffuse_env=diffuse; t_rad_env=radiance;")}`}`
-    }
+      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness) * transport_spec_vis;
+    }`
+    }${T("\n    diffuse_env = diffuse;\n    t_rad_env = radiance;")}
 
     var diff_energy_p2 = vec3f(1.0);
     if (${independentSource ? "independent_kind == 0u" : "true"}) {
@@ -4910,31 +4775,18 @@ fn main(
         base_attenuation = vec3f(1.0 - coat_fresnel) * mix(vec3f(1.0), coat_tint_p2, coat_factor);
         coat_fresnel_val = coat_fresnel;
         let coat_refl = reflect(-direction, coat_normal);
-        coat_specular_ao=eengine_specular_ao_lagarde(dot(coat_normal,direction),mat_occ,coat_roughness);
-        let coat_micro_spec=coat_specular_ao;
-        let coat_screen_vis=${hasAo ? "unpack4x8unorm(vbao_packed0).z" : "1.0"};
-        var coat_screen_spec=1.0;
-        if coat_micro_spec>0.0 && coat_screen_vis<coat_micro_spec {coat_screen_spec=coat_screen_vis/coat_micro_spec;}
-        ${
-          profile.incidentTransport
-            ? `let coat_env_only = radiance;
-        coat_rad_packed = deferred_pack_rgb9e5(coat_env_only * coat_screen_spec);${T("\n        t_coat_rad_env = coat_env_only * coat_screen_spec;")}`
-            : `let coat_env_only = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
-        coat_rad_packed = deferred_pack_rgb9e5(coat_env_only*coat_screen_spec);${T("\n        t_coat_rad_env = coat_env_only*coat_screen_spec;")}`
-        }
+        coat_specular_ao = eengine_specular_ao_lagarde(dot(coat_normal, direction), mat_occ, coat_roughness);
+        let coat_env_only = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness) * transport_spec_vis;
+        coat_rad_packed = deferred_pack_rgb9e5(coat_env_only);${T("\n        t_coat_rad_env = coat_env_only;")}
       }
       if (HAS_TRANSLUCENCY && has_translucent && env_s2.valid) {
         let trans_w = closure_slab2_translucency_weight(env_s2);
         if (trans_w > 0.0) {
           let trans_rgb = closure_slab2_translucency_color(env_s2);
           let sub_thick = closure_slab2_subsurface_thickness(env_s2);
-          ${
-            profile.incidentTransport
-              ? `let back_irradiance = sp_eval.irradiance * 0.35;${T("\n          let back_irradiance_env = back_irradiance;")}`
-              : `let back_irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);${T("\n          let back_irradiance_env = back_irradiance;")}`
-          }
+          let back_irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u) * transport_sky_vis;${T("\n          let back_irradiance_env = back_irradiance;")}
           let back_roughness = saturate(mat_roughness + saturate(sub_thick) * 0.5);
-          let view_dependent = ${profile.incidentTransport ? "radiance * 0.35" : "sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness)"};
+          let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness) * transport_spec_vis;
           let sss_attenuation = (1.0 - saturate(sub_thick)) * (0.5 * RECIPROCAL_PI);
           diffuse += trans_rgb * trans_w * (back_irradiance + view_dependent) * sss_attenuation * mat_occ;${T("\n          diffuse_env += trans_rgb * trans_w * (back_irradiance_env + view_dependent) * sss_attenuation * mat_occ;")}
         }
@@ -4949,7 +4801,7 @@ fn main(
         let e_fz_p2 = openpbr_fuzz_directional_albedo(n_dot_v, fr_p2);
         let fz_max_p2 = max(fc_p2.r, max(fc_p2.g, fc_p2.b));
         fuzz_atten_p3 = clamp(1.0 - fw_p2 * fz_max_p2 * e_fz_p2, 0.0, 1.0);
-        let fuzz_irr_env = ${profile.incidentTransport ? "sp_eval.irradiance * RECIPROCAL_PI" : "sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * RECIPROCAL_PI"};
+        let fuzz_irr_env = irradiance * RECIPROCAL_PI;
         let fuzz_env_rad = fuzz_irr_env * native_diffuse_multi_bounce(ao, fc_p2);
         fuzz_ibl_p2 = fc_p2 * (fw_p2 * e_fz_p2) * fuzz_env_rad;
       }
@@ -5027,7 +4879,7 @@ fn main(
       }`}
     }`
     }
-    let specular = ${profile.incidentTransport ? "select(radiance * spec_weight_p3, exact_mirror_rad, has_exact_mirror) * base_spec_ao_rgb" : "radiance * spec_weight_p3 * base_spec_ao_rgb"};
+    let specular = radiance * spec_weight_p3 * base_spec_ao_rgb;
     if (lighting_mode == 2u) {
       env = vec3f(0.0);
     } else if (lighting_mode == 3u) {
@@ -5296,25 +5148,26 @@ fn main(
         dbg_rad_in = max(${profile.incidentTransport ? "dbg_sp_irr * RECIPROCAL_PI" : "dbg_indirect_diff"}, vec3f(0.0));
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
-        // Honest Transport Completeness + Screen-Probe Validity (magenta = incomplete incident or unresolved local visibility)
-        if (!local_visibility_complete || !incident_complete) {
+        // Honest CWBVH-8 Three-State Transport Status:
+        // magenta = UNRESOLVED, cyan = TRANSPARENT(T), green->amber = RESOLVED (clear vs occluded)
+        if (!local_visibility_complete || dbg_transport_status.b > 0.01) {
           dbg_rgb = vec3f(1.0, 0.05, 0.85);
+        } else if (dbg_transport_status.g > 0.01) {
+          dbg_rgb = mix(vec3f(0.10, 0.78, 0.92), vec3f(0.25, 0.95, 1.0), dbg_transport_status.g) * dbg_shade;
         } else {
-          let v = clamp(dbg_sp_valid, 0.0, 1.0);
-          dbg_rgb = select(select(vec3f(0.95, 0.15, 0.10), vec3f(0.95, 0.75, 0.10), v >= 0.25), vec3f(0.15, 0.90, 0.28), v >= 0.99) * dbg_shade;
+          let occ = clamp(dbg_transport_status.a, 0.0, 1.0);
+          dbg_rgb = mix(vec3f(0.15, 0.92, 0.30), vec3f(0.12, 0.35, 0.18), occ) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giTemporalSupport}u: {
-        let t_sup = clamp(dbg_sp_temp, 0.0, 1.0);
-        let low_c = mix(vec3f(0.95, 0.12, 0.08), vec3f(0.95, 0.85, 0.12), saturate(t_sup * 2.0));
-        let hi_c = mix(vec3f(0.95, 0.85, 0.12), vec3f(0.12, 0.92, 0.30), saturate((t_sup - 0.5) * 2.0));
-        dbg_rgb = select(low_c, hi_c, t_sup >= 0.5) * dbg_shade;
+        let sky_v = clamp(dbg_sp_temp, 0.0, 1.0);
+        dbg_rgb = vec3f(sky_v) * dbg_shade;
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
         if (!incident_complete || !local_visibility_complete) {
           dbg_rgb = vec3f(1.0, 0.05, 0.85);
         } else {
-          let conf = clamp(dbg_sp_valid * dbg_sp_temp, 0.0, 1.0);
+          let conf = clamp(dbg_sp_valid, 0.0, 1.0);
           dbg_rgb = mix(vec3f(0.95, 0.75, 0.10), vec3f(0.12, 0.90, 0.35), conf) * dbg_shade;
         }
       }
@@ -5329,31 +5182,26 @@ fn main(
         } else if (pixel.y < half_y && pixel.x >= half_x) {
           dbg_rad_in = max(env, vec3f(0.0));
         } else if (pixel.y >= half_y && pixel.x < half_x) {
-          dbg_rad_in = max(${profile.incidentTransport ? "dbg_sp_irr * RECIPROCAL_PI" : "dbg_indirect_diff"}, vec3f(0.0));
-        } else if (!local_visibility_complete || !incident_complete) {
+          dbg_rgb = vec3f(clamp(dbg_sp_temp, 0.0, 1.0));
+        } else if (!local_visibility_complete || dbg_transport_status.b > 0.01) {
           dbg_rgb = vec3f(1.0, 0.05, 0.85);
+        } else if (dbg_transport_status.g > 0.01) {
+          dbg_rgb = vec3f(0.12, 0.88, 0.98) * dbg_shade;
         } else {
-          let t_sup = clamp(dbg_sp_temp, 0.0, 1.0);
-          dbg_rgb = select(vec3f(0.95, 0.15, 0.10), mix(vec3f(0.95, 0.75, 0.10), vec3f(0.12, 0.90, 0.32), t_sup), dbg_sp_valid >= 0.5) * dbg_shade;
+          dbg_rgb = mix(vec3f(0.15, 0.92, 0.30), vec3f(0.12, 0.35, 0.18), clamp(dbg_transport_status.a, 0.0, 1.0)) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalClassification}u: {
-        ${
-          profile.incidentTransport && profile.exactOptical
-            ? `if (dbg_optical_status == 1u) {
-          dbg_rgb = vec3f(0.08, 0.92, 0.98);
-        } else if (dbg_optical_status == 2u) {
-          dbg_rgb = vec3f(0.98, 0.58, 0.08);
-        } else if (dbg_optical_status == 3u) {
+        if (dbg_transport_status.b > 0.01) {
           dbg_rgb = vec3f(1.0, 0.05, 0.85);
+        } else if (dbg_transport_status.g > 0.01) {
+          dbg_rgb = vec3f(0.08, 0.92, 0.98) * dbg_shade;
         } else {
-          dbg_rgb = vec3f(0.14) * dbg_shade;
-        }`
-            : `dbg_rgb = vec3f(0.06, 0.09, 0.15) * dbg_shade;`
+          dbg_rgb = vec3f(0.14, 0.82, 0.28) * mix(1.0, 0.35, clamp(dbg_transport_status.a, 0.0, 1.0)) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalRadiance}u: {
-        ${profile.incidentTransport ? `dbg_rad_in = select(vec3f(0.0), max(exact_mirror_rad, vec3f(0.0)), has_exact_mirror);` : `dbg_rad_in = vec3f(0.0);`}
+        dbg_rad_in = max(env, vec3f(0.0));
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.energyClosureError}u: {
         let sum_a = dbg_emit + dbg_sun + dbg_local + dbg_indirect_diff + env;

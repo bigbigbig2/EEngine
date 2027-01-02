@@ -1,10 +1,9 @@
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { captureTapArmed } from "../../devtools/CaptureTaps.js";
 import { isNativeSurfaceRgbDebugMode, nativeSurfaceDebugMode } from "../../debug/NativeSurfaceDebug.js";
-import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
 import { isRenderableRenderDebugView, RenderDebugView as RenderDebugViewValue, type RenderDebugView } from "../../debug/RenderDebugView.js";
 
-export type FrameAoProfile = "off" | AmbientOcclusionMode;
+export type FrameAoProfile = "off";
 export type FrameVsmProfile = "off" | "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
 /** Actual graph topology and layouts only. Current source data and resource
@@ -29,11 +28,7 @@ export type SceneFrameRequest = Readonly<{
   localTransparentLightWork?:boolean;
   hasOpaqueLit?: boolean;
   hasTransparency?: boolean;
-  /** True when at least one BLEND instance uses on-demand Layered OIT (`transparency_order === "oit"`). */
-  hasOit?: boolean;
-  /** Actual previously observed OIT fragment admission; compiled graph extent. */
-  oitArenaBytes?:number;
-  /** True when at least one BLEND instance uses Post-TSR Separate Translucency (`transparency_order === "separate"`). */
+  /** True when at least one BLEND/transmissive instance uses bounded on-demand SeparateTranslucency. */
   hasSeparateTranslucency?: boolean;
   /** True when distant macro-tree Octahedral Impostors are active for this scene. */
   hasImpostors?: boolean;
@@ -49,15 +44,11 @@ export type SceneFrameRequest = Readonly<{
   aerialPerspective?: boolean;
   clouds?: boolean;
   fog?: boolean;
-  sharedShadowVolume?:boolean;
-  /** Actual directional incoming product requested by the deferred receiver. */
-  incidentTransport?:boolean;
-  exactOptical?:boolean;
-  glassOptical?:boolean;
-  /** Real retained original-triangle primary optical visibility, not an AABB demand. */
-  glassPrimaryRaster?:boolean;
+  sharedShadowVolume?: boolean;
+  /** Stage 2 UnifiedTransportPass CWBVH-8 visibility modulation in Pass 2B (0 extra storage buffers). */
+  incidentTransport?: boolean;
   /** Current authored non-neutral froxel extinction side product, internal profile. */
-  fogRgbExtinction?:boolean;
+  fogRgbExtinction?: boolean;
   precipitationOcclusion?: boolean;
   precipitation?: boolean;
   lightningBolt?: boolean;
@@ -123,16 +114,12 @@ export function frameUsesDeferredGBuffer(request: {
   );
 }
 
-export function frameHasOit(request: {
+export function frameHasOit(_request: {
   hasTransparency?: boolean;
   hasOit?: boolean;
   hasSeparateTranslucency?: boolean;
 }): boolean {
-  if (request.hasOit !== undefined) return request.hasOit;
-  return (
-    !!request.hasTransparency &&
-    !request.hasSeparateTranslucency
-  );
+  return false;
 }
 
 export function frameHasSeparateTranslucency(request: {
@@ -174,29 +161,34 @@ export function sceneFrameShape(input: SceneFrameRequest): SceneFrameShape {
     throw new RangeError("Invalid virtual texture bank union");
   }
   if(input.environmentSource==="physical"&&!input.physicalEnvironment) throw new Error("Physical sky requires the atmosphere owner");
-  const aoProfile=input.aoProfile??"off";
-  if(aoProfile!=="off"&&(!Object.hasOwn(AO_PROFILES,aoProfile)||!input.hasLit||!input.hasResidentSurface)) throw new Error("AO requires a supported lit surface consumer");
-  const shadowProfile=input.shadowProfile??"off";
-  const shadowDemand=shadowProfile==="vsm-directional-high"||shadowProfile==="vsm-directional-bounded";
-  if(shadowDemand&&!input.physicalEnvironment)throw new Error("Directional shadow requires physical sun");
-  const debugView=input.debugView??RenderDebugViewValue.None;
-  if(debugView!==RenderDebugViewValue.None&&!isRenderableRenderDebugView(debugView))throw new Error("Unsupported debug view: "+debugView);
-  const hasOit=frameHasOit(input),hasSeparateTranslucency=frameHasSeparateTranslucency(input);
-  const request=Object.freeze({
+  const aoProfile: FrameAoProfile = "off";
+  const shadowProfile = input.shadowProfile ?? "off";
+  const shadowDemand = shadowProfile === "vsm-directional-high" || shadowProfile === "vsm-directional-bounded";
+  if (shadowDemand && !input.physicalEnvironment) throw new Error("Directional shadow requires physical sun");
+  const debugView = input.debugView ?? RenderDebugViewValue.None;
+  if (debugView !== RenderDebugViewValue.None && !isRenderableRenderDebugView(debugView)) throw new Error("Unsupported debug view: " + debugView);
+  const hasSeparateTranslucency = frameHasSeparateTranslucency(input);
+  const request = Object.freeze({
     ...input,
-    hasTransparency:hasOit||hasSeparateTranslucency,
-    hasOit,hasSeparateTranslucency,
-    aoProfile,shadowProfile,debugView,
-    fsr3Enabled:input.fsr3Enabled!==false,bloomEnabled:input.bloomEnabled!==false,
-    lensFlareEnabled:input.lensFlareEnabled===true,localExposureEnabled:input.localExposureEnabled===true,
-    depthOfFieldEnabled:input.depthOfFieldEnabled===true,motionBlurEnabled:input.motionBlurEnabled===true,
-    capturePhysicalComposite:captureTapArmed("physical.composite"),
+    hasTransparency: hasSeparateTranslucency,
+    hasSeparateTranslucency,
+    aoProfile,
+    shadowProfile,
+    debugView,
+    fsr3Enabled: input.fsr3Enabled !== false,
+    bloomEnabled: input.bloomEnabled !== false,
+    lensFlareEnabled: input.lensFlareEnabled === true,
+    localExposureEnabled: input.localExposureEnabled === true,
+    depthOfFieldEnabled: input.depthOfFieldEnabled === true,
+    motionBlurEnabled: input.motionBlurEnabled === true,
+    capturePhysicalComposite: captureTapArmed("physical.composite"),
   });
   return Object.freeze({
-    request, key:JSON.stringify(request),
-    directLighting:request.hasLit||Boolean(request.fog),
-    buildHzb:request.previousHzb||request.currentHzbLateRecheck||aoProfile!=="off",
+    request,
+    key: JSON.stringify(request),
+    directLighting: request.hasLit || Boolean(request.fog),
+    buildHzb: request.previousHzb || request.currentHzbLateRecheck,
     shadowDemand,
-    environmentResolve:hasOit||request.physicalEnvironment||request.environmentSource!=="none",
+    environmentResolve: request.physicalEnvironment || request.environmentSource !== "none",
   });
 }

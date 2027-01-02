@@ -54,22 +54,23 @@ test("S0: ShadowCapabilities succeeds on strict WebGPU Core-8 device (maxStorage
 
 test("S0: mergeRendererConfig eliminates {} vs { bloom: true } preset divergence", () => {
   const empty = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, {});
+  const standard = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { preset: "standard" });
   const withBloom = mergeRendererConfig(DEFAULT_RENDERER_CONFIG, { bloom: true });
-  assert.deepEqual(empty, STANDARD_RENDERER_CONFIG);
-  assert.deepEqual(withBloom, STANDARD_RENDERER_CONFIG);
-  assert.equal(empty.ambientOcclusion?.enabled, false);
-  assert.equal(empty.screenSpaceReflections?.enabled, false);
+  assert.deepEqual(empty, standard);
+  assert.deepEqual(withBloom, standard);
+  assert.equal(empty.preset, STANDARD_RENDERER_CONFIG.preset);
+  assert.equal(empty.globalIllumination?.enabled, true);
 });
 
 test("S1: StandardMaterial.hash responds to all 13 OpenPBR 1.1 properties", () => {
   const baseline = new StandardMaterial();
   const baseHash = baseline.hash();
   const mutations = [
-    (m) => { m.diffuse_roughness = 0.65; },
+    (m) => { m.diffuse_roughness_factor = 0.65; },
     (m) => { m.f82_tint.set(0.8, 0.7, 0.6, 1); },
     (m) => { m.coat_tint.set(0.9, 0.5, 0.4, 1); },
     (m) => { m.coat_ior_factor = 1.75; },
-    (m) => { m.coat_darkening = 0.4; },
+    (m) => { m.coat_darkening_factor = 0.4; },
     (m) => { m.thin_film_weight = 0.6; },
     (m) => { m.thin_film_thickness_nm = 520; },
     (m) => { m.thin_film_ior = 1.45; },
@@ -159,7 +160,7 @@ test("S1: Core8WorldAbi enforces <= 8 storage buffers and packs aligned records"
     axisV: [0, 0, 1],
     halfHeight: 1
   });
-  assert.equal(new DataView(lightBuf).getUint32(0, true), WORLD_LIGHT_TYPE.RectArea);
+  assert.equal(new DataView(lightBuf).getUint32(64, true), WORLD_LIGHT_TYPE.RectArea);
 });
 
 test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and glTF skin+morph loading", () => {

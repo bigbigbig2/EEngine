@@ -6,12 +6,6 @@ const { PANEL_DIRECTORIES, controlLocation } = await import("../shared/panel-lay
 const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import(
   "../../engine/src/render/vsm/VsmSettings.ts"
 );
-const { AMBIENT_OCCLUSION_DEFAULT_SETTINGS, resolveAmbientOcclusionSettings } = await import(
-  "../../engine/src/render/ao/AmbientOcclusionSettings.ts"
-);
-const { SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, resolveScreenSpaceReflectionsSettings } = await import(
-  "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts"
-);
 const { GLOBAL_ILLUMINATION_DEFAULTS, globalIlluminationSettings } = await import(
   "../../engine/src/render/gi/GlobalIlluminationSettings.ts"
 );
@@ -34,30 +28,17 @@ function fixture() {
   const renderer = {
     shadowVisibilityEnabled: false,
     vsmSettings: { ...VSM_DEFAULT_SETTINGS, depthBiasTexels: 3 },
-    ambientOcclusionSettings: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, radiusMeters: 0.5 },
-    screenSpaceReflectionsSettings: SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
     globalIlluminationSettings: GLOBAL_ILLUMINATION_DEFAULTS,
     setVsmSettings(patch) {
       writes.push(["vsm", patch]);
       this.vsmSettings = resolveVsmSettings(this.vsmSettings, patch);
-    },
-    setAmbientOcclusionSettings(patch) {
-      writes.push(["ao", patch]);
-      this.ambientOcclusionSettings = resolveAmbientOcclusionSettings(this.ambientOcclusionSettings, patch);
-    },
-    setScreenSpaceReflectionsSettings(patch) {
-      writes.push(["sssr", patch]);
-      this.screenSpaceReflectionsSettings = resolveScreenSpaceReflectionsSettings(
-        this.screenSpaceReflectionsSettings,
-        patch
-      );
     },
     setGlobalIlluminationSettings(patch) {
       writes.push(["gi", patch]);
       this.globalIlluminationSettings = globalIlluminationSettings(patch, this.globalIlluminationSettings);
     }
   };
-  mountEffectModules(panel, () => renderer, ["vsm", "ao", "sssr", "gi"]);
+  mountEffectModules(panel, () => renderer, ["vsm", "gi"]);
   return { bindings, actions, renderer, writes, refresh };
 }
 
@@ -68,15 +49,14 @@ test("mount and readback preserve authored settings without writes", () => {
   assert.deepEqual(writes, []);
   assert.equal(renderer.shadowVisibilityEnabled, false);
   assert.equal(renderer.vsmSettings.depthBiasTexels, 3);
-  assert.equal(renderer.ambientOcclusionSettings.radiusMeters, 0.5);
 });
 
 test("one effect field changes only its owner and invalid input changes nothing", () => {
   const { bindings, renderer, writes } = fixture();
-  const before = renderer.ambientOcclusionSettings;
+  const before = renderer.globalIlluminationSettings;
   bindings.get("VSM/PCSS 光源大小（世界单位）").write(2);
   assert.deepEqual(writes, [["vsm", { lightSize: 2 }]]);
-  assert.equal(renderer.ambientOcclusionSettings, before);
+  assert.equal(renderer.globalIlluminationSettings, before);
   assert.throws(() => bindings.get("VSM/深度偏移（texel）").write(20), /bias|Bias/);
   assert.equal(renderer.vsmSettings.depthBiasTexels, 3);
   assert.equal(writes.length, 1);

@@ -29,8 +29,6 @@ test("empty renderer construction is the standard pipeline, not a raster-only de
     jitter: renderer.temporal_jitter_enabled,
     tsr: renderer.fsr3_enabled,
     gi: renderer.globalIlluminationSettings,
-    ao: renderer.ambientOcclusionSettings,
-    reflections: renderer.screenSpaceReflectionsSettings,
     vsm: renderer.vsmSettings,
     exposure: renderer.exposureSettings,
     auto: renderer.autoExposureEnabled,
@@ -41,9 +39,9 @@ test("empty renderer construction is the standard pipeline, not a raster-only de
   assert.deepEqual(read(new Renderer()), standard);
   assert.deepEqual(read(new Renderer({})), standard);
   assert.equal(standard.scale, 0.67);
-  assert.ok(standard.jitter && standard.tsr && standard.gi.enabled && !standard.ao.enabled && !standard.reflections.enabled && standard.auto);
+  assert.ok(standard.jitter && standard.tsr && standard.gi.enabled && standard.auto);
   const minimal = read(new Renderer({ preset: "minimal" }));
-  assert.ok(!minimal.jitter && !minimal.tsr && !minimal.gi.enabled && !minimal.ao.enabled && !minimal.reflections.enabled && !minimal.auto);
+  assert.ok(!minimal.jitter && !minimal.tsr && !minimal.gi.enabled && !minimal.auto);
   const explicit = read(new Renderer({ preset: "standard", renderScale: 0.8 }));
   assert.deepEqual(explicit, { ...standard, scale: 0.8 });
 });
@@ -101,9 +99,6 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(std.enableVsm, true);
   assert.equal(std.enablePhysicalEnvironment, true);
   assert.equal(std.autoExposure, true);
-  assert.equal(std.ambientOcclusion?.enabled, false);
-  assert.equal(std.ambientOcclusion?.mode, "directional");
-  assert.equal(std.ambientOcclusion?.finalValuePower, 1.2);
   assert.equal(std.vsm?.filterMode, "soft-pcss");
   assert.equal(std.vsm?.lightSize, 1.0);
   assert.equal(std.vsm?.localShadowFilterMode, "soft-pcss");
@@ -112,7 +107,6 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(std.exposure?.keyValue, 0.18);
   assert.equal(std.exposure?.meteringCenterWeight, 0.35);
   assert.equal(std.exposure?.compensationCurve?.length, 0);
-  assert.equal(std.screenSpaceReflections?.enabled, false);
   assert.equal(std.globalIllumination?.enabled, true);
   assert.equal(std.bloom, true);
   assert.equal(std.toneMapping, "engine");
@@ -146,7 +140,6 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(stdQuality.toneMapping, "agx-punchy");
   assert.equal(stdQuality.postProcess?.colorGrading?.toneMapping, "agx-punchy");
   assert.equal(stdQuality.postProcess?.localExposure?.enabled, false);
-  assert.equal(stdQuality.screenSpaceReflections?.enabled, false);
   assert.equal(stdQuality.globalIllumination?.enabled, false);
 
   // Minimal preset turns off heavy features cleanly.
@@ -157,8 +150,6 @@ test("RendererPreset standard & minimal provide canonical out-of-the-box configs
   assert.equal(min.enablePhysicalEnvironment, false);
   assert.equal(min.autoExposure, false);
   assert.equal(min.bloom, false);
-  assert.equal(min.ambientOcclusion?.enabled, false);
-  assert.equal(min.screenSpaceReflections?.enabled, false);
   assert.equal(min.globalIllumination?.enabled, false);
 
   assert.throws(() => validateRendererConfig({ preset: "custom" }), RangeError);

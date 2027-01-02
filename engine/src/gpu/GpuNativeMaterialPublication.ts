@@ -420,15 +420,7 @@ export class GpuNativeMaterialPublication {
         throw new RangeError("Native material binding set must be a finite u32 index");
       }
       if (source.forward) {
-        const order = source.forward.order ?? "oit";
         registry.preflightRender(source.forward.descriptor);
-        if (order === "oit") {
-          if (!source.forward.insertion || !source.forward.temporal) {
-            throw new Error("OIT transparency publication requires insertion and temporal descriptors");
-          }
-          registry.preflightRender(source.forward.insertion);
-          registry.preflightRender(source.forward.temporal);
-        }
       } else if (!source.transmissionOnly) {
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
@@ -737,13 +729,11 @@ export class GpuNativeMaterialPublication {
         }
         if (source.forward) {
           const forward = source.forward;
-          const order: TransparencyOrder = forward.order ?? "oit";
+          const order: TransparencyOrder = "separate";
           let route = transparentRoutes.findIndex(
             (candidate) =>
               candidate.order === order &&
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
-              JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
-              JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
               candidate.materialEntries.length === forward.materialEntries.length &&
               candidate.materialEntries.every(
                 (entry, i) => entry.resource === forward.materialEntries[i]!.resource
@@ -757,17 +747,11 @@ export class GpuNativeMaterialPublication {
             const lease = registry.acquireRender(forward.descriptor);
             this.renderRouteIndices.push(this.renderLeases.length);
             this.renderLeases.push(lease);
-            if (order === "oit") {
-              this.renderLeases.push(registry.acquireRender(forward.insertion!));
-              this.renderLeases.push(registry.acquireRender(forward.temporal!));
-            }
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
                 order,
                 descriptor: structuredClone(forward.descriptor),
-                ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
-                ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
                 unlit: forward.unlit,
                 lease
@@ -831,7 +815,7 @@ export class GpuNativeMaterialPublication {
       this.rasterClasses = Object.freeze(rasterClasses);
       this.mrtClasses = Object.freeze(mrtClasses);
       this.transparentRoutes = Object.freeze(transparentRoutes);
-      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit");
+      this.hasOitRoutes = false;
       this.hasSeparateTranslucencyRoutes = transparentRoutes.some(
         (route) => route.order === "separate"
       );

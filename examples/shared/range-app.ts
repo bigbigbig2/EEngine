@@ -1,10 +1,7 @@
 import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   FirstPersonControls,
   PerspectiveCamera,
   Renderer,
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  type AmbientOcclusionMode,
   type Scene
 } from "../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
@@ -31,7 +28,7 @@ export interface RangeFeatureFlags {
   readonly gi: boolean;
   readonly vsm: boolean;
   readonly ao: boolean;
-  readonly aoMode: AmbientOcclusionMode;
+  readonly aoMode: string;
   readonly ssr: boolean;
   readonly sky: boolean;
   readonly fog: boolean;
@@ -343,17 +340,11 @@ export function runRangeApp<
   const start = async (): Promise<void> => {
     const context = canvas.getContext("webgpu");
     if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
-    const ssrSettings = {
-      ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-      enabled: flags.ssr
-    };
     renderer = new Renderer({
       quality: flags.profile,
-      requiredLimits: { maxStorageBuffersPerShaderStage: flags.core8Limits ? 8 : 16 },
+      requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
       enableVsm: flags.vsm,
       enablePhysicalEnvironment: flags.sky,
-      ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: flags.ao, mode: flags.aoMode },
-      screenSpaceReflections: ssrSettings,
       globalIllumination: globalIlluminationSettings({ enabled: flags.gi }),
       autoExposure: flags.autoExposure,
       fixedExposure: flags.fixedExposure,

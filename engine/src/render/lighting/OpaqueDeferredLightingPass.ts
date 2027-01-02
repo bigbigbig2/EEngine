@@ -25,9 +25,8 @@ import {
   OPAQUE_DEFERRED_FOG_INSCATTER_BINDING,
   OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
-  OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,
-  OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,
+  OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING,
+  OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
@@ -37,7 +36,6 @@ import {
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BYTES,
   OPAQUE_DEFERRED_LOCAL_TERMS_BINDING,
-  OPAQUE_DEFERRED_VBAO_HALF_BINDING,
   opaqueDeferredEnvironmentWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredLocalLightTileCullWgsl,
@@ -53,16 +51,7 @@ import {
   type LocalPunctualIndFastOptions,
   type LocalLightExtOptions
 } from "../../shaders/opaque_deferred_lighting.js";
-import {
-  INLINE_VBAO_HALF_TEX_FORMAT,
-  INLINE_VBAO_HALF_UNIFORM_BYTES,
-  INLINE_VBAO_SLICES,
-  INLINE_VBAO_STEPS_PER_SIDE,
-  packVbaoHalfUniforms,
-  vbaoHalfResComputeWgsl,
-  type InlineVbaoParamsInput
-} from "../../shaders/ao/inline_vbao.js";
-import { AO_PROFILES, type AmbientOcclusionMode } from "../ao/AmbientOcclusionSettings.js";
+import type { UnifiedTransportProduct } from "../transport/UnifiedTransportPass.js";
 import {
   createLtcGgxLutData,
   LTC_GGX_TEX_DIM,
@@ -119,9 +108,7 @@ export interface OpaqueDeferredPrepareDemand {
   readonly hasDirectionalLights?: boolean;
   /** Whether any transparent/refractive shadow caster exists and CWBVH-8 inline shadows are available. */
   readonly hasTransmissiveShadowCasters?: boolean;
-  readonly hasShadowedLocalSources?:boolean;
-  /** Active AO quality mode (`performance` | `fast` | `directional` | `reference`) so VBAO compiles its exact `(slices:steps)` variant once. */
-  readonly aoMode?: AmbientOcclusionMode;
+  readonly hasShadowedLocalSources?: boolean;
 }
 
 /** Last encoded sun-shadow pass inputs, exposed through `lastAuditProducts` for devtools probes only. */
@@ -187,18 +174,6 @@ function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): stri
   ].join("/");
 }
 
-/** Screen-space AO remains an actual consumer only for the legacy environment or
- * unshadowed physical-sun contact. Diagnostics (debugView / lightingTerms) MUST NOT
- * alter AO enablement so captured AOVs and debug views never pollute production shading. */
-function environmentAo(
-  profile: OpaqueDeferredLightingDescriptorProfile,
-  incident: boolean,
-  sunShadows: boolean
-): OpaqueDeferredLightingDescriptorProfile["ambientOcclusion"] {
-  return !incident || (profile.physicalSun && !sunShadows)
-    ? profile.ambientOcclusion : "off";
-}
-
 function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
@@ -211,14 +186,12 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const inlineAerial =
     profile.physicalSun &&
     profile.inlineAerial === true &&
-    profile.ambientOcclusion === "off" &&
     !clouds &&
     !debugView &&
     !lightingTerms;
   const inlineAnalyticFog =
     profile.physicalSun &&
     profile.inlineAnalyticFog === true &&
-    profile.ambientOcclusion === "off" &&
     !clouds &&
     !debugView &&
     !lightingTerms;
@@ -226,15 +199,13 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(profile.physicalSun),
     Number(sunShadows),
     Number(clouds),
-    profile.ambientOcclusion === "off" ? "off" : "vbao",
     Number(hasCoat),
     Number(hasTranslucency),
     Number(hasSlab2),
     Number(hasThinFilm),
     Number(profile.hasIndependentSourceClosures === true),
-    Number(profile.incidentTransport===true),
-    Number(profile.exactOptical===true),
-    Number(profile.primaryVisibility===true),
+    Number(profile.incidentTransport === true),
+    Number(profile.primaryVisibility === true),
     Number(inlineAerial),
     Number(inlineAnalyticFog),
     Number(debugView),
@@ -270,13 +241,6 @@ export class OpaqueDeferredLightingPass {
   private readonly useSubgroups: boolean;
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
-  private vbaoHalfLayout0: GPUBindGroupLayout | null = null;
-  private readonly vbaoHalfPipelines = new Map<string, LocalPipelineEntry>();
-  private vbaoHalfTexture: GPUTexture | null = null;
-  private vbaoHalfView: GPUTextureView | null = null;
-  private vbaoHalfSize: readonly [number, number] = [0, 0];
-  private vbaoHalfUniformBuffer: GPUBuffer | null = null;
-  private readonly vbaoHalfUniformData = new ArrayBuffer(INLINE_VBAO_HALF_UNIFORM_BYTES);
   private lastSunShadowMaskTexture: GPUTexture | null = null;
   private auditSunShadowMaskTexture: GPUTexture | null = null;
   private auditSunShadowMaskSize: readonly [number, number] = [0, 0];
@@ -502,28 +466,13 @@ export class OpaqueDeferredLightingPass {
     }
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
-      ambientOcclusion: environmentAo(profile, profile.incidentTransport === true,
-        profile.physicalSun && profile.sunShadows === true),
-      // Do not change the independent aerial/fog routing just because the
-      // environment no longer consumes screen AO.
-      inlineAerial: profile.inlineAerial === true && profile.ambientOcclusion === "off",
-      inlineAnalyticFog: profile.inlineAnalyticFog === true && profile.ambientOcclusion === "off",
+      ambientOcclusion: "off",
+      inlineAerial: profile.inlineAerial === true,
+      inlineAnalyticFog: profile.inlineAnalyticFog === true,
       hasIndependentSourceClosures: demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures,
       hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
-    if (primaryEnvProfile.ambientOcclusion !== "off") {
-      const revertVbao = false;
-      const vbaoProfile =
-        demand?.aoMode !== undefined
-          ? AO_PROFILES[demand.aoMode]
-          : profile.ambientOcclusion === "directional"
-            ? AO_PROFILES.directional
-            : AO_PROFILES.fast;
-      const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
-      const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
-      jobs.push(this.prepareVbaoHalf(PipelineCompilationPriority.Material, vbaoSlices, vbaoSteps, revertVbao));
-    }
     if (profile.localLights) {
       const hasLocalShadows = profile.primaryVisibility===true||profile.localShadows && (demand?.localShadowCasters ?? true);
       const hasShadowedRect =
@@ -1650,9 +1599,9 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-    const hasAo = profile.ambientOcclusion !== "off";
     const sunShadows = profile.physicalSun && profile.sunShadows === true;
     const clouds = profile.physicalSun && profile.clouds === true;
+    const hasDebugView = profile.debugView === true;
 
     const envG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
@@ -1664,41 +1613,39 @@ export class OpaqueDeferredLightingPass {
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
       read(10),
-      ...(profile.lightingTerms === true && profile.debugView !== true
+      ...(profile.lightingTerms === true && !hasDebugView
         ? [
             rw(OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING),
             texture(OPAQUE_DEFERRED_LOCAL_TERMS_BINDING, "uint"),
             rw(OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING)
           ]
         : []),
-      ...(hasAo
-        ? [texture(OPAQUE_DEFERRED_VBAO_HALF_BINDING, "uint")]
-        : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
-      ...(profile.incidentTransport ? [read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)] : []),
-      ...(profile.incidentTransport&&profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint"),
-        read(OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING)]:[]),
-      ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
+      ...(profile.incidentTransport
+        ? [
+            texture(OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING, "unfilterable-float"),
+            ...(hasDebugView ? [texture(OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, "unfilterable-float")] : [])
+          ]
+        : []),
+      ...(profile.primaryVisibility ? [read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)] : [])
     ];
-    const envTerms = profile.lightingTerms === true && profile.debugView !== true;
+    const envTerms = profile.lightingTerms === true && !hasDebugView;
     const inlineAerial =
       profile.physicalSun &&
       profile.inlineAerial === true &&
-      !hasAo &&
       !clouds &&
-      profile.debugView !== true &&
+      !hasDebugView &&
       !envTerms;
     const inlineAnalyticFog =
       profile.physicalSun &&
       profile.inlineAnalyticFog === true &&
-      !hasAo &&
       !clouds &&
-      profile.debugView !== true &&
+      !hasDebugView &&
       !envTerms;
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
-      ...(!profile.incidentTransport||profile.debugView===true?[texture(5,"float")]:[]),
-      ...(!profile.incidentTransport?[texture(6,"float")]:[]),
+      texture(5, "float"),
+      texture(6, "float"),
       texture(7, "float"),
       ...(profile.physicalSun
         ? [
@@ -1932,8 +1879,8 @@ export class OpaqueDeferredLightingPass {
     encoder: GPUCommandEncoder,
     frame: {
       readonly profile: OpaqueDeferredLightingDescriptorProfile;
-      readonly incidentSamples?:import("../transport/IncidentTransportPass.js").IncidentDirectionalProduct;
-      readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
+      readonly transportProduct?: UnifiedTransportProduct | null;
+      readonly primaryVisibility?: Readonly<{ owner: import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass; snapshot: import("../WorldSceneQuery.js").WorldSceneQuerySnapshot }>;
       readonly width: number;
       readonly height: number;
       readonly settings: GPUBuffer;
@@ -1989,7 +1936,6 @@ export class OpaqueDeferredLightingPass {
       readonly hasSlab2?: boolean;
       readonly hasThinFilm?: boolean;
       readonly hasDebugView?: boolean;
-      readonly vbaoParams?: InlineVbaoParamsInput;
       readonly inlineAerial?: Readonly<{
         readonly transmittance: GPUTextureView;
         readonly aerialPerspective: GPUTextureView;
@@ -2593,35 +2539,31 @@ export class OpaqueDeferredLightingPass {
       probe.active = false;
     }
 
-    // Pass 2B: Physical Solar Direct and authored environment closure integration
+    // Pass 2B: Physical Solar Direct and environment IBL modulated by UnifiedTransportPass CWBVH-8 visibility
     const effectiveSunShadows = sunShadows && sunShadowMaskView !== null;
     const hasCoat = debugView || (frame.hasCoat ?? frame.profile.hasCoat ?? true);
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const hasSlab2 = debugView || (frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true);
     const hasThinFilm = debugView || (frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true);
-    const effectiveAo = environmentAo(frame.profile, frame.incidentSamples !== undefined,
-      effectiveSunShadows);
+    const hasTransportProduct = frame.transportProduct !== undefined && frame.transportProduct !== null;
     const wantInlineAerial =
       frame.profile.physicalSun &&
       frame.inlineAerial !== undefined &&
-      frame.profile.ambientOcclusion === "off" &&
       !clouds &&
       !debugView &&
       !lightingTerms;
     const wantInlineAnalyticFog =
       frame.profile.physicalSun &&
       frame.inlineFog !== undefined &&
-      frame.profile.ambientOcclusion === "off" &&
       !clouds &&
       !debugView &&
       !lightingTerms;
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
-      (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
-      (frame.incidentSamples!==undefined)===(frame.profile.incidentTransport===true) &&
-      (frame.incidentSamples?.opticalMap!==undefined)===(frame.profile.exactOptical===true) &&
+      (primary !== undefined) === (frame.profile.primaryVisibility === true) &&
+      hasTransportProduct === (frame.profile.incidentTransport === true) &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
-      effectiveAo === frame.profile.ambientOcclusion &&
+      frame.profile.ambientOcclusion === "off" &&
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
       hasSlab2 === (frame.profile.hasSlab2 !== false) &&
@@ -2635,11 +2577,10 @@ export class OpaqueDeferredLightingPass {
         : {
             ...frame.profile,
             sunShadows: effectiveSunShadows,
-            incidentTransport:frame.incidentSamples!==undefined,
-            exactOptical:frame.incidentSamples?.opticalMap!==undefined,
-            primaryVisibility:primary!==undefined,
+            incidentTransport: hasTransportProduct,
+            primaryVisibility: primary !== undefined,
             clouds,
-            ambientOcclusion: effectiveAo,
+            ambientOcclusion: "off",
             hasCoat,
             hasTranslucency,
             hasSlab2,
@@ -2650,33 +2591,22 @@ export class OpaqueDeferredLightingPass {
             debugView,
             lightingTerms
           };
-    // Seamless inlineAerial/inlineAnalyticFog fallback: if the inline PSO is still compiling asynchronously,
-    // fall back to inlineAerial=false (so EnvironmentResolvePass runs fs_aerial on this frame with 0 glitch).
-    // Likewise, for strictly diagnostic-only variants (lightingTerms / debugView), kick lazy compilation and
-    // seamlessly run the already-warm production PSO until ready (0 impact on production; lightingTermsInfo stays null).
     let envProfile = envProfileBase;
     let activeLightingTerms = lightingTerms && localTermsReady;
     const readyRequestedEnv = this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile));
     if (readyRequestedEnv === null || (lightingTerms && !localTermsReady)) {
       if (lightingTerms || debugView) {
-        const prodAo = environmentAo(
-          frame.profile,
-          frame.incidentSamples !== undefined,
-          effectiveSunShadows
-        );
         const prodWantInlineAerial =
           frame.profile.physicalSun &&
           frame.inlineAerial !== undefined &&
-          frame.profile.ambientOcclusion === "off" &&
           !clouds;
         const prodWantInlineFog =
           frame.profile.physicalSun &&
           frame.inlineFog !== undefined &&
-          frame.profile.ambientOcclusion === "off" &&
           !clouds;
         const prodBase: OpaqueDeferredLightingDescriptorProfile = {
           ...envProfileBase,
-          ambientOcclusion: prodAo,
+          ambientOcclusion: "off",
           hasCoat: frame.hasCoat ?? frame.profile.hasCoat ?? true,
           hasSlab2: frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true,
           hasThinFilm: frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true,
@@ -2700,9 +2630,6 @@ export class OpaqueDeferredLightingPass {
           envProfile = fallbackCandidate;
           activeLightingTerms = false;
         } else {
-          if (effectiveAo === "off") {
-            this.destroyVbaoHalfResources();
-          }
           return null;
         }
       } else if (wantInlineAerial || wantInlineAnalyticFog) {
@@ -2714,34 +2641,23 @@ export class OpaqueDeferredLightingPass {
         if (this.getReadyEnvOrKickAsync(nonAerialProfile, envProfileKey(nonAerialProfile)) !== null) {
           envProfile = nonAerialProfile;
         } else {
-          if (effectiveAo === "off") {
-            this.destroyVbaoHalfResources();
-          }
           return null;
         }
       } else {
-        if (effectiveAo === "off") {
-          this.destroyVbaoHalfResources();
-        }
         return null;
       }
     }
-    const hasAo = envProfile.ambientOcclusion !== "off";
-    if (!hasAo) {
-      this.destroyVbaoHalfResources();
-    }
-    if (frame.incidentSamples?.opticalMap && !frame.incidentSamples.received) {
-      throw new Error("Current optical map has no actual independent delta result product");
-    }
+    const envDebugView = envProfile.debugView === true;
     const envG0Entries: GPUBindGroupEntry[] = [
-      ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,resource:{buffer:primaryBuffer}}]:[]),
-      ...(frame.incidentSamples ? [
-        { binding: OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING, resource: { buffer: frame.incidentSamples.field, size: frame.incidentSamples.fieldBytes } },
-        ...(frame.incidentSamples.opticalMap ? [
-          { binding: OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING, resource: createNativeTextureView(frame.incidentSamples.opticalMap) },
-          { binding: OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING, resource: { buffer: frame.incidentSamples.received! } }
-        ] : [])
-      ] : []),
+      ...(primaryBuffer ? [{ binding: OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING, resource: { buffer: primaryBuffer } }] : []),
+      ...(hasTransportProduct && envProfile.incidentTransport
+        ? [
+            { binding: OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING, resource: frame.transportProduct!.visibilityView },
+            ...(envDebugView
+              ? [{ binding: OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, resource: frame.transportProduct!.statusView }]
+              : [])
+          ]
+        : []),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },
       { binding: 2, resource: depthView },
@@ -2810,73 +2726,15 @@ export class OpaqueDeferredLightingPass {
     ) {
       this.destroyLightingTerms();
     }
-    if (hasAo) {
-      const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
-      const revertVbao = false;
-      const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
-      const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
-      const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;
-      const compiledVbaoHalf = this.getReadyVbaoHalfOrKickAsync(vbaoSlices, vbaoSteps, revertVbao);
-      if (compiledVbaoHalf !== null) {
-        const vbaoInput: InlineVbaoParamsInput = {
-          ...(frame.vbaoParams ?? {
-            width: frame.width,
-            height: frame.height,
-            projection: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.1, 0],
-            radiusMeters: 0.35,
-            metersPerWorldUnit: 1,
-            strength: 0,
-            finalValuePower: 1,
-            noiseIndex: (frame.frameIndex ?? 0) & 63,
-            giActive: false
-          }),
-          revertVbaoFixes: revertVbao
-        };
-        const packedBuf = packVbaoHalfUniforms(
-          vbaoInput,
-          vbaoRes.halfWidth,
-          vbaoRes.halfHeight,
-          frame.width,
-          frame.height,
-          this.vbaoHalfUniformData
-        );
-        this.device.queue.writeBuffer(vbaoRes.uniformBuffer, 0, packedBuf, 0, INLINE_VBAO_HALF_UNIFORM_BYTES);
-        const vbaoPyramidView =
-          frame.depthPyramid !== undefined
-            ? createNativeTextureView(frame.depthPyramid)
-            : this.ensureDummyDepthPyramidView();
-        const vbaoBg = this.bindGroups.create(this.device, {
-          layout: compiledVbaoHalf.layouts[0]!,
-          entries: [
-            { binding: 0, resource: depthView },
-            { binding: 1, resource: vbaoPyramidView },
-            { binding: 2, resource: frame.deferredGbuf.rt1View },
-            { binding: 3, resource: frame.deferredGbuf.rt2View },
-            { binding: 4, resource: { buffer: vbaoRes.uniformBuffer } },
-            { binding: 5, resource: vbaoRes.view },
-            { binding: 6, resource: frame.deferredGbuf.reflectionLobesView }
-          ]
-        });
-        const vbaoPass = beginNativeComputePass(encoder, 377, {
-          label: "Opaque deferred/VBAO half-res"
-        });
-        vbaoPass.setPipeline(compiledVbaoHalf.pipeline!);
-        vbaoPass.setBindGroup(0, vbaoBg);
-        vbaoPass.dispatchWorkgroups(
-          Math.ceil(vbaoRes.halfWidth / 8),
-          Math.ceil(vbaoRes.halfHeight / 8)
-        );
-        vbaoPass.end();
-      }
-      envG0Entries.push({ binding: OPAQUE_DEFERRED_VBAO_HALF_BINDING, resource: vbaoRes.view });
+    const actualEnvKey = envProfileKey(envProfile);
+    const compiledEnv = this.getReadyEnvOrKickAsync(envProfile, actualEnvKey);
+    if (compiledEnv === null) {
+      return null;
     }
-    const actualEnvKey=envProfileKey(envProfile);
-    const compiledEnv=this.getReadyEnvOrKickAsync(envProfile,actualEnvKey);
-    if(compiledEnv===null)return null;
     const effectiveInlineAerial = envProfile.inlineAerial === true && frame.inlineAerial !== undefined;
     const effectiveInlineAnalyticFog =
       envProfile.inlineAnalyticFog === true && frame.inlineFog !== undefined;
-    const envG1Wanted = new Set<number>(envProfile.incidentTransport?(envProfile.debugView===true?[4,5,7,15]:[4,7,15]):[4,5,6,7,15]);
+    const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
     if (envProfile.physicalSun) {
       envG1Wanted.add(12);
       if (clouds) {
@@ -3060,7 +2918,6 @@ export class OpaqueDeferredLightingPass {
     this.auditSunShadowMaskTexture = null;
     this.auditSunShadowMaskSize = [0, 0];
     this.auditSunShadowMaskFrame = -1;
-    this.destroyVbaoHalfResources(true);
     this.releaseTracked(this.neutralLocalDirectTexture, true);
     this.neutralLocalDirectTexture = null;
     this.neutralLocalDirectView = null;
@@ -3088,154 +2945,6 @@ export class OpaqueDeferredLightingPass {
     this.neutralLocalTermsTexture = null;
     this.neutralLocalTermsView = null;
     if (hadTextures) {
-      this.bindGroups.clear();
-    }
-  }
-
-  private ensureVbaoHalfLayout(): GPUBindGroupLayout {
-    if (this.vbaoHalfLayout0 === null) {
-      this.vbaoHalfLayout0 = this.device.createBindGroupLayout({
-        label: "Opaque deferred/VBAO half-res g0",
-        entries: [
-          { binding: 0, visibility: COMPUTE, texture: { sampleType: "depth" } },
-          { binding: 1, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
-          { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
-          {
-            binding: 5,
-            visibility: COMPUTE,
-            storageTexture: { format: INLINE_VBAO_HALF_TEX_FORMAT, access: "write-only" }
-          },
-          { binding: 6, visibility: COMPUTE, texture: { sampleType: "uint" } }
-        ]
-      });
-    }
-    return this.vbaoHalfLayout0;
-  }
-
-  private prepareVbaoHalf(
-    priority = PipelineCompilationPriority.Normal,
-    slices = INLINE_VBAO_SLICES,
-    steps = INLINE_VBAO_STEPS_PER_SIDE,
-    revertFixes = false
-  ): Promise<void> {
-    const key = `${slices}:${steps}:${revertFixes ? 1 : 0}`;
-    const existing = this.vbaoHalfPipelines.get(key);
-    if (existing !== undefined) {
-      return existing.ready;
-    }
-    const layout0 = this.ensureVbaoHalfLayout();
-    const entry: LocalPipelineEntry = {
-      layouts: [layout0],
-      ready: Promise.resolve()
-    };
-    const vbaoSource = vbaoHalfResComputeWgsl(slices, steps, revertFixes);
-    const ready = this.compileComputePipeline(
-      `Opaque deferred/VBAO half-res (${key})`, entry.layouts, vbaoSource, priority
-    )
-      .then((pipeline) => {
-        entry.pipeline = pipeline;
-      })
-      .catch((error) => {
-        if (this.vbaoHalfPipelines.get(key) === entry) {
-          this.vbaoHalfPipelines.delete(key);
-        }
-        throw error;
-      });
-    Object.assign(entry, { ready });
-    this.vbaoHalfPipelines.set(key, entry);
-    return ready;
-  }
-
-  private getReadyVbaoHalfOrKickAsync(
-    slices = INLINE_VBAO_SLICES,
-    steps = INLINE_VBAO_STEPS_PER_SIDE,
-    revertFixes = false
-  ): LocalPipelineEntry | null {
-    const key = `${slices}:${steps}:${revertFixes ? 1 : 0}`;
-    const exact = this.vbaoHalfPipelines.get(key);
-    if (exact !== undefined && exact.pipeline !== undefined) {
-      return exact;
-    }
-    void this.prepareVbaoHalf(PipelineCompilationPriority.Material, slices, steps, revertFixes).catch(() => undefined);
-    const fallback = this.vbaoHalfPipelines.get(`${INLINE_VBAO_SLICES}:${INLINE_VBAO_STEPS_PER_SIDE}:0`);
-    if (fallback !== undefined && fallback.pipeline !== undefined) {
-      return fallback;
-    }
-    return null;
-  }
-
-  private ensureVbaoHalfResources(
-    width: number,
-    height: number
-  ): {
-    readonly view: GPUTextureView;
-    readonly uniformBuffer: GPUBuffer;
-    readonly halfWidth: number;
-    readonly halfHeight: number;
-  } {
-    const halfWidth = Math.max(1, (width + 1) >> 1);
-    const halfHeight = Math.max(1, (height + 1) >> 1);
-    if (this.vbaoHalfUniformBuffer === null) {
-      this.vbaoHalfUniformBuffer = this.trackBuffer(
-        this.device.createBuffer({
-          label: "Opaque deferred/VBAO half-res uniforms",
-          size: INLINE_VBAO_HALF_UNIFORM_BYTES,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        }),
-        INLINE_VBAO_HALF_UNIFORM_BYTES,
-        "Opaque deferred/VBAO half-res uniforms",
-        "VBAO",
-        "work-cache"
-      );
-    }
-    if (
-      this.vbaoHalfTexture === null ||
-      this.vbaoHalfView === null ||
-      this.vbaoHalfSize[0] !== halfWidth ||
-      this.vbaoHalfSize[1] !== halfHeight
-    ) {
-      this.releaseTracked(this.vbaoHalfTexture);
-      this.vbaoHalfTexture = this.trackTexture(
-        this.device.createTexture({
-          label: "Opaque deferred/VBAO half-res",
-          size: [halfWidth, halfHeight],
-          format: INLINE_VBAO_HALF_TEX_FORMAT,
-          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
-        }),
-        halfWidth,
-        halfHeight,
-        INLINE_VBAO_HALF_TEX_FORMAT,
-        "Opaque deferred/VBAO half-res",
-        "VBAO",
-        "work-cache"
-      );
-      this.vbaoHalfView = createNativeTextureView(this.vbaoHalfTexture);
-      this.vbaoHalfSize = [halfWidth, halfHeight];
-      this.bindGroups.clear();
-    }
-    return {
-      view: this.vbaoHalfView,
-      uniformBuffer: this.vbaoHalfUniformBuffer,
-      halfWidth,
-      halfHeight
-    };
-  }
-
-  private destroyVbaoHalfResources(immediate = false): void {
-    const hadAny = this.vbaoHalfTexture !== null || this.vbaoHalfUniformBuffer !== null;
-    if (this.vbaoHalfTexture !== null) {
-      this.releaseTracked(this.vbaoHalfTexture, immediate);
-      this.vbaoHalfTexture = null;
-      this.vbaoHalfView = null;
-      this.vbaoHalfSize = [0, 0];
-    }
-    if (this.vbaoHalfUniformBuffer !== null) {
-      this.releaseTracked(this.vbaoHalfUniformBuffer, immediate);
-      this.vbaoHalfUniformBuffer = null;
-    }
-    if (hadAny) {
       this.bindGroups.clear();
     }
   }

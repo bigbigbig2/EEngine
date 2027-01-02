@@ -733,26 +733,85 @@ def run_static(args):
     # Note: term_transmission and term_media are signed composite deltas (post - pre), NOT non-negative
     # Cycles optical contributions (transmission_total / volume_total). Do NOT alias them as optical radiance!
 
-    # Strict Reference-vs-Engine Identity Verification
-    identity_check = {"hasReference": bool(ref_meta)}
+    # Strict Reference-vs-Engine Identity Verification (full view/proj matrices, FOV, exposure, frameIndex)
+    eng_cam = eng_meta.get("camera") or {}
+    eng_frame = eng_meta.get("frameIndex")
+    frame_index_valid = isinstance(eng_frame, int) and eng_frame >= 0
+    eng_view_mat = eng_cam.get("viewMatrix")
+    eng_proj_mat = eng_cam.get("projectionMatrix")
+    view_mat_valid = isinstance(eng_view_mat, list) and len(eng_view_mat) == 16 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in eng_view_mat)
+    proj_mat_valid = isinstance(eng_proj_mat, list) and len(eng_proj_mat) == 16 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in eng_proj_mat)
+    eng_fov = eng_cam.get("fovDegrees")
+    fov_valid = isinstance(eng_fov, (int, float)) and math.isfinite(eng_fov) and 1.0 <= float(eng_fov) <= 179.0
+    eng_pre_exp = eng_meta.get("preExposure")
+    exp_valid = isinstance(eng_pre_exp, (int, float)) and math.isfinite(eng_pre_exp) and float(eng_pre_exp) > 0.0
+    identity_check = {
+        "hasReference": bool(ref_meta),
+        "engineFrameIndex": eng_frame,
+        "engineFrameIndexValid": frame_index_valid,
+        "cameraViewMatrixValid": view_mat_valid,
+        "cameraProjectionMatrixValid": proj_mat_valid,
+        "cameraFovDegrees": round(float(eng_fov), 4) if fov_valid else None,
+        "enginePreExposure": round(float(eng_pre_exp), 6) if exp_valid else None,
+        "captureOverhead": eng_meta.get("captureOverhead"),
+    }
     if ref_meta:
         res_match = (int(ref_meta.get("width", -1)) == int(w)) and (int(ref_meta.get("height", -1)) == int(h))
         scene_match = (ref_meta.get("sceneId") == eng_meta.get("sceneId"))
         cam_dist_m = None
-        if ref_meta.get("cameraPositionEEngine") and (eng_meta.get("camera") or {}).get("position"):
+        if ref_meta.get("cameraPositionEEngine") and eng_cam.get("position"):
             rp = np.array(ref_meta["cameraPositionEEngine"], dtype=np.float64)
-            ep = np.array(eng_meta["camera"]["position"], dtype=np.float64)
+            ep = np.array(eng_cam["position"], dtype=np.float64)
             cam_dist_m = round(float(np.linalg.norm(rp - ep)), 6)
+        ref_fov = ref_meta.get("cameraFovDegrees") or (ref_meta.get("camera") or {}).get("fovDegrees")
+        fov_delta_deg = None
+        if ref_fov is not None and fov_valid:
+            fov_delta_deg = round(abs(float(ref_fov) - float(eng_fov)), 4)
+        ref_view_mat = ref_meta.get("cameraViewMatrixEEngine") or (ref_meta.get("camera") or {}).get("viewMatrix")
+        ref_proj_mat = ref_meta.get("cameraProjectionMatrixEEngine") or (ref_meta.get("camera") or {}).get("projectionMatrix")
+        view_mat_max_diff = (
+            round(float(np.max(np.abs(np.array(ref_view_mat, dtype=np.float64) - np.array(eng_view_mat, dtype=np.float64)))), 5)
+            if (view_mat_valid and isinstance(ref_view_mat, list) and len(ref_view_mat) == 16)
+            else None
+        )
+        proj_mat_max_diff = (
+            round(float(np.max(np.abs(np.array(ref_proj_mat, dtype=np.float64) - np.array(eng_proj_mat, dtype=np.float64)))), 5)
+            if (proj_mat_valid and isinstance(ref_proj_mat, list) and len(ref_proj_mat) == 16)
+            else None
+        )
         closure_ok = bool((ref_meta.get("closureVerification") or {}).get("passed", False))
+        fov_ok = fov_delta_deg is None or fov_delta_deg < 0.5
+        mats_ok = (
+            view_mat_valid
+            and proj_mat_valid
+            and (view_mat_max_diff is None or view_mat_max_diff < 1e-2)
+            and (proj_mat_max_diff is None or proj_mat_max_diff < 1e-2)
+        )
+        ref_exp_ok = abs(float(ref_meta.get("exposure", 1.0)) - 1.0) < 1e-4
         identity_check.update({
             "sceneIdMatch": scene_match,
             "resolutionMatch": res_match,
             "cameraPositionDeltaMeters": cam_dist_m,
             "cameraAligned": cam_dist_m is None or cam_dist_m < 1e-2,
+            "fovDeltaDegrees": fov_delta_deg,
+            "fovAligned": fov_ok,
+            "viewMatrixMaxDiff": view_mat_max_diff,
+            "projectionMatrixMaxDiff": proj_mat_max_diff,
+            "matricesAligned": mats_ok,
             "referenceIdentityHash": ref_meta.get("referenceIdentityHash"),
             "cyclesClosurePassed": closure_ok,
-            "exposureMatch": abs(float(ref_meta.get("exposure", 1.0)) - 1.0) < 1e-4,
-            "passed": bool(res_match and scene_match and closure_ok and (cam_dist_m is None or cam_dist_m < 1e-2)),
+            "exposureMatch": bool(ref_exp_ok and exp_valid),
+            "passed": bool(
+                frame_index_valid
+                and res_match
+                and scene_match
+                and closure_ok
+                and mats_ok
+                and fov_ok
+                and ref_exp_ok
+                and exp_valid
+                and (cam_dist_m is None or cam_dist_m < 1e-2)
+            ),
         })
 
     # Stage-accurate energy closure (always runs even without Cycles reference!)
@@ -812,6 +871,10 @@ def run_static(args):
             stat, err_m, sgn_m = metric_scalar(r_arr, e_arr)
         stat["engineProvenance"] = eng_meta["channels"].get(out_key, {}).get("provenance", "actual_captured")
         stat["refProvenance"] = ref_meta["channels"].get(ref_key, {}).get("provenance", "independent_replay")
+        if out_key in ("indirect_diffuse", "indirect_specular"):
+            stat["transportMaturity"] = "stage2_cwbvh8_visibility_baseline"
+            stat["multiBounceImplemented"] = False
+            stat["note"] = "Stage 2 skeleton reports real physical gap vs full multi-bounce Cycles; Stage 3 implements multi-bounce GI/reflections."
         comparisons[out_key] = stat
         exr_layers[f"diff_err_{out_key}"] = err_m
         exr_layers[f"diff_signed_{out_key}"] = sgn_m

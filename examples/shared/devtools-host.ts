@@ -290,9 +290,6 @@ export function createDevToolsHost(options: {
       };
     },
     setEffects(settings: {
-      ao?: boolean;
-      aoMode?: "performance" | "fast" | "directional" | "reference";
-      sssr?: boolean;
       temporal?: boolean;
       bloom?: boolean;
       shadows?: boolean;
@@ -302,15 +299,6 @@ export function createDevToolsHost(options: {
       admissionProfile?: "latency" | "throughput";
     }) {
       const renderer = owner();
-      if (settings.ao !== undefined) {
-        renderer.setAmbientOcclusionSettings({ enabled: settings.ao });
-      }
-      if (settings.aoMode !== undefined) {
-        renderer.setAmbientOcclusionSettings({ mode: settings.aoMode });
-      }
-      if (settings.sssr !== undefined) {
-        renderer.setScreenSpaceReflectionsSettings({ enabled: settings.sssr });
-      }
       if (settings.temporal !== undefined) {
         renderer.fsr3_enabled = settings.temporal;
         renderer.temporal_jitter_enabled = settings.temporal;

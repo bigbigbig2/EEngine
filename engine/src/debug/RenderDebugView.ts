@@ -181,7 +181,7 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     RenderDebugView.Occlusion,
     "Occlusion",
     "supported",
-    "Opaque native combined occlusion (authored material AO × screen-space VBAO)"
+    "Opaque native authored material AO from G-Buffer RT0 (standalone screen-space VBAO retired in Stage 2)"
   ),
   descriptor(
     RenderDebugView.Emissive,
@@ -204,18 +204,18 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
       "Opaque native sample diagnostics for the selected VT source; actual participating trilinear lookups, before temporal reconstruction"
     )
   ),
-  // ── 32-bit VBAO ──
+  // ── 屏幕空间 AO（阶段二退役）──
   descriptor(
     RenderDebugView.AmbientOcclusion,
-    "AO · Full-Rate Resolve",
-    "supported",
-    "全率表面感知Resolve后的实际生产AO，白色表示无遮挡/关闭"
+    "AO · Full-Rate Resolve (Retired)",
+    "unsupported",
+    "Retired in Stage 2: standalone VBAO excised; short-range occlusion is evaluated by UnifiedTransportPass CWBVH-8"
   ),
   descriptor(
     RenderDebugView.AmbientOcclusionTemporal,
-    "AO · 颜色时域重建",
-    "supported",
-    "生产AO灰度作为FSR3输入；此视图展示颜色重建输出，独立AO历史见AO · Temporal"
+    "AO · 颜色时域重建 (Retired)",
+    "unsupported",
+    "Retired in Stage 2: standalone VBAO excised; use GI · Transport Completeness (CWBVH-8)"
   ),
   descriptor(
     RenderDebugView.AoSpatial,
@@ -298,86 +298,86 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     "supported",
     "False-color energy split: R = direct sun, G = direct local, B = indirect (GI + reflection)"
   ),
-  // ── 世界几何与表面缓存 ──
+  // ── 世界几何与表面缓存（阶段二退役 HDDA/WorldProbe；阶段三替换）──
   descriptor(
     RenderDebugView.GiWorldGeometry,
-    "World · HDDA Voxel Occupancy",
-    "supported",
-    "World HDDA coarse voxel occupancy & 20cm grid edges at primary hit (green=captured, yellow=uncaptured, magenta=missing)"
+    "World · HDDA Voxel Occupancy (Retired)",
+    "unsupported",
+    "Retired in Stage 2: HddaWorldGeometry excised; UnifiedTransportPass traces shared in-place CWBVH-8 directly"
   ),
   descriptor(
     RenderDebugView.GiSurfaceCacheAlbedo,
-    "World · Surface Cache Albedo",
-    "supported",
-    "Direct O(1) HddaSurfaceCache captured face albedo at primary hit (magenta=voxel missing, dark red=uncaptured face)"
+    "World · Surface Cache Albedo (Retired)",
+    "unsupported",
+    "Retired in Stage 2: HddaSurfaceCache excised; Stage 3 will introduce verified multi-bounce radiance cache"
   ),
   descriptor(
     RenderDebugView.GiSurfaceCacheRadiance,
-    "World · Surface Cache Radiance",
-    "supported",
-    "Direct O(1) HddaSurfaceCache relit outgoing radiance at primary hit (exposure-normalized sRGB)"
+    "World · Surface Cache Radiance (Retired)",
+    "unsupported",
+    "Retired in Stage 2: HddaSurfaceCache excised; Stage 3 will introduce verified multi-bounce radiance cache"
   ),
   descriptor(
     RenderDebugView.GiWorldProbeIrradiance,
-    "World · Probe Irradiance",
-    "supported",
-    "Direct World Radiance Probe Chebyshev-weighted irradiance sampled at primary hit (before screen-probe gather)"
+    "World · Probe Irradiance (Retired)",
+    "unsupported",
+    "Retired in Stage 2: WorldProbeField excised; Stage 3 will introduce verified multi-bounce radiance cache"
   ),
-  // ── 间接光与 GI ──
+  // ── 间接光与统一光传输基线 (Stage 2 CWBVH-8) ──
   descriptor(
     RenderDebugView.IndirectDiffuse,
-    "GI · Indirect Diffuse (×Albedo)",
+    "Transport · Indirect Diffuse (CWBVH-8 Sky Vis)",
     "supported",
-    "Final unified indirect diffuse contribution (world/screen GI + sky bounce × albedo, or IBL when GI off)"
+    "Stage 2 honest baseline indirect diffuse (CWBVH-8 3-state sky visibility × environment diffuse × albedo; multi-bounce deferred to Stage 3)"
   ),
   descriptor(
     RenderDebugView.IndirectSpecular,
-    "GI · Indirect Specular (Glossy/Mirror)",
+    "Transport · Indirect Specular (CWBVH-8 Spec Vis)",
     "supported",
-    "Final unified indirect specular contribution (screen/world glossy + exact delta mirror, or IBL when GI off)"
+    "Stage 2 honest baseline indirect specular (CWBVH-8 3-state reflection visibility × environment specular; multi-bounce deferred to Stage 3)"
   ),
   descriptor(
     RenderDebugView.GiDiffuse,
-    "GI · Raw Incident Irradiance",
+    "Transport · Raw Sky Visibility Irradiance",
     "supported",
-    "Screen Probe raw incident irradiance E before albedo multiplication (isolates light transport from material albedo)"
+    "Stage 2 CWBVH-8 hemisphere sky visibility modulated incident environment irradiance before albedo multiplication"
   ),
   descriptor(
     RenderDebugView.GiValidity,
-    "GI · Transport Completeness & Probe Validity",
+    "Transport · CWBVH-8 3-State Status",
     "supported",
-    "Opaque deferred transport completeness & screen-probe validity: green = complete + valid, amber = partial probe support, red = invalid probe, magenta = incomplete incident/local visibility"
+    "UnifiedTransportPass CWBVH-8 3-state contract: R=unresolved fraction, G=resolved fraction, B=transparent/occluded; unresolved NEVER equals sky"
   ),
   descriptor(
     RenderDebugView.GiTemporalSupport,
-    "GI · Temporal Convergence",
+    "Transport · Sky Visibility [0..1]",
     "supported",
-    "Screen Probe temporal history support (0..16 frames): red = fresh/disoccluded, yellow = converging, green = stable"
+    "UnifiedTransportPass CWBVH-8 half-res bilateral-upsampled hemisphere sky visibility scalar"
   ),
   descriptor(
     RenderDebugView.GiProbeConfidence,
-    "GI · Screen-Probe Stability (Local Only)",
+    "Transport · Resolved vs Unresolved Confidence",
     "supported",
-    "Local screen-probe interpolation × temporal support (magenta = incomplete incident/visibility; does NOT measure world surface-cache capture — use World · HDDA Voxel Occupancy)"
+    "UnifiedTransportPass CWBVH-8 ray resolution confidence (resolved fraction vs unresolved/out-of-range rays)"
   ),
   descriptor(
     RenderDebugView.GiOverview,
-    "GI · Overview (2×2)",
+    "Transport · Overview (2×2)",
     "supported",
-    "2×2 split-screen overview: TL=Indirect Diffuse, TR=Indirect Specular, BL=Raw Irradiance, BR=Completeness/Temporal"
+    "2×2 split-screen overview: TL=Indirect Diffuse, TR=Indirect Specular, BL=Sky Visibility Irradiance, BR=CWBVH-8 3-State Status"
   ),
   // ── 精确光学与参与介质 ──
   descriptor(
     RenderDebugView.OpticalClassification,
-    "Optical · Opaque Mirror Lane Status",
+    "Optical · Specular Visibility & State",
     "supported",
-    "Opaque deferred exact optical lane status (excludes downstream refractive glass pass): cyan = exact hit, orange = incomplete fallback, magenta = missing lane, dark-blue = inactive, dim-grey = non-optical opaque"
+    "Stage 2 CWBVH-8 specular ray visibility & 3-state status (green=clear sky, blue=transparent, amber=occluded, magenta=unresolved)"
   ),
   descriptor(
     RenderDebugView.OpticalRadiance,
-    "Optical · Opaque Exact Radiance",
-    "supported",
-    "Isolated opaque deferred exact mirror/delta radiance (excludes downstream refractive glass pass; exposure-normalized sRGB)"
+    "Optical · Opaque Exact Radiance (Stage 3)",
+    "unsupported",
+    "Deferred to Stage 3: Stage 2 skeleton uses honest CWBVH-8 specular visibility baseline without mirror ray bounce buffer"
   ),
   descriptor(
     RenderDebugView.MediaTransmittance,

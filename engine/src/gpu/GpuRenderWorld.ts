@@ -1,4 +1,4 @@
-import type { AmbientOcclusionConsumer } from "../render/ao/AmbientOcclusionSettings.js";
+type AmbientOcclusionConsumer = "off";
 import type { VsmFilterMode } from "./GpuVsmFilterAbi.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
@@ -602,7 +602,7 @@ export class GpuRenderWorld {
     ) => Promise<void>,
     localLights = true,
     vsmFilter: VsmFilterMode = "stable-pcf",
-    ambientOcclusion: AmbientOcclusionConsumer = "scalar",
+    ambientOcclusion: AmbientOcclusionConsumer = "off",
     clouds = false,
     fog = false,
   ): Promise<void> {
@@ -1120,19 +1120,17 @@ function addClassificationContribution(
       state.transparentInstanceCount,
       "Transparent instance count",
     );
+    // Stage 2: Route all transparent & transmissive glass instances to bounded on-demand SeparateTranslucency (0 B OIT pool).
     if (material.transmission_factor > 0) {
       state.refractiveInstanceCount = incrementU32(
         state.refractiveInstanceCount,
         "Refractive transmission instance count",
       );
-    } else if (material.transparency_order === "oit") {
-      state.oitInstanceCount = incrementU32(state.oitInstanceCount, "OIT instance count");
-    } else {
-      state.separateTranslucencyCount = incrementU32(
-        state.separateTranslucencyCount,
-        "Separate translucency instance count",
-      );
     }
+    state.separateTranslucencyCount = incrementU32(
+      state.separateTranslucencyCount,
+      "Separate translucency instance count",
+    );
   }
   if (transparent) return;
   const setId = state.materialBindingSetIds[state.materialIndices[instanceIndex]!]!;
@@ -1160,14 +1158,11 @@ function removeClassificationContribution(
         state.refractiveInstanceCount,
         "Refractive transmission instance count",
       );
-    } else if (material.transparency_order === "oit") {
-      state.oitInstanceCount = decrementU32(state.oitInstanceCount, "OIT instance count");
-    } else {
-      state.separateTranslucencyCount = decrementU32(
-        state.separateTranslucencyCount,
-        "Separate translucency instance count",
-      );
     }
+    state.separateTranslucencyCount = decrementU32(
+      state.separateTranslucencyCount,
+      "Separate translucency instance count",
+    );
   }
   if (transparent) return;
   const setId = records.materialBindingSetIds[records.materialIndices[instanceIndex]!]!;

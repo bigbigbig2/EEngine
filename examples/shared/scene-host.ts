@@ -65,8 +65,8 @@ export function createSceneHost(
             color: [light.color.r, light.color.g, light.color.b], position: [light.position.x, light.position.y, light.position.z],
             castsShadow: light.casts_shadow })) },
         photography: { auto: active.autoExposureEnabled, fixed: active.fixedExposure, display: active.displayExposure, tone: active.displayToneMapping },
-        effects: { gi: active.globalIlluminationSettings.enabled, ao: active.ambientOcclusionSettings.enabled,
-          reflections: active.screenSpaceReflectionsSettings.enabled, shadow: active.shadowVisibilityEnabled }
+        effects: { gi: active.globalIlluminationSettings.enabled, ao: false,
+          reflections: false, shadow: active.shadowVisibilityEnabled }
       };
     },
     attach() {

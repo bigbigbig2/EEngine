@@ -372,6 +372,8 @@ async function main() {
         frameIndex: rawAov.viewFrame,
         frameCount: rawAov.frameCount,
         preExposure: rawAov.preExposure,
+        displayExposure: rawAov.displayExposure,
+        captureOverhead: rawAov.captureOverhead ?? null,
         camera: rawAov.camera,
         channels: channelsMeta
       };
