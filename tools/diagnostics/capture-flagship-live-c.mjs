@@ -282,14 +282,6 @@ try {
         writeFileSync(join(outDir,"live_physical_observation.json"),JSON.stringify({protocol:"core-reset-current-c-observation-v1/main-before-motion",qualification:"CURRENT_C_OBSERVED_NOT_FULL_PHYSICAL_EQUIVALENCE",currentInput:metaCheck,referenceQualification,actualState,signal:physSig,physicalStats:{validScalars:valid,invalidScalars:invalid,min,max,mean:sum/valid},displayQualification,outputs:{"live_linear.f32":referenceFile(join(outDir,"live_linear.f32")),"live_canvas.png":referenceFile(join(outDir,"live_canvas.png"))},renderSource:sourceIdentity(REPO_ROOT,["engine","examples"])},null,2)+"\n");
       }
 
-      if((values["lone-monk-causal"]||values["lone-monk-causal-lightweight"])&&id==="lone-monk"){
-        const {captureLoneMonkCausalTransport}=await import("./lib/lone-monk-causal-transport.mjs");
-        await captureLoneMonkCausalTransport({session,step,pose:sample,captureChannels,outDir,repoRoot:REPO_ROOT,lightweight:values["lone-monk-causal-lightweight"]});
-      }
-      if(values["classroom-right-terms"]&&id==="classroom"){
-        const {captureClassroomRightOpeningTerms}=await import("./lib/classroom-right-terms-extension.mjs");
-        await captureClassroomRightOpeningTerms(session,captureChannels,join(outDir,"right-opening-terms"),guarded?guard:()=>{});
-      }
       const f32Path = join(outDir, "live_linear.f32");
       writeFileSync(f32Path, Buffer.from(linRgb.buffer, linRgb.byteOffset, linRgb.byteLength));
       const engineView=!coreBaseline&&displayState?await engineDisplayTransform(REPO_ROOT,displayState):null;

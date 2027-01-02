@@ -16,7 +16,6 @@ export const NATIVE_SURFACE_DEBUG_MODE = Object.freeze({
   giOverview: 13,
   opticalClassification: 14,
   opticalRadiance: 15,
-  mediaTransmittance: 16,
   giProbeConfidence: 17,
   metallic: 18,
   occlusion: 19,
@@ -30,7 +29,6 @@ export const NATIVE_SURFACE_DEBUG_MODE = Object.freeze({
   geometricNormal: 27,
   directDiffuse: 28,
   directSpecular: 29,
-  mediaInscatter: 30,
   energyClosureError: 31
 });
 export const NATIVE_SURFACE_DEBUG_WORDS = Object.freeze({ borders: 4, mode: 6, source: 7 });
@@ -68,8 +66,6 @@ export const NATIVE_SURFACE_DEBUG_MODES: Readonly<Partial<Record<RenderDebugView
   "gi-probe-confidence": NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence,
   "optical-classification": NATIVE_SURFACE_DEBUG_MODE.opticalClassification,
   "optical-radiance": NATIVE_SURFACE_DEBUG_MODE.opticalRadiance,
-  "media-transmittance": NATIVE_SURFACE_DEBUG_MODE.mediaTransmittance,
-  "media-inscatter": NATIVE_SURFACE_DEBUG_MODE.mediaInscatter,
   metallic: NATIVE_SURFACE_DEBUG_MODE.metallic,
   occlusion: NATIVE_SURFACE_DEBUG_MODE.occlusion,
   emissive: NATIVE_SURFACE_DEBUG_MODE.emissive,

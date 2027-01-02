@@ -248,10 +248,49 @@ export interface EcpChannelStats {
   readonly lumaP99: number;
 }
 
+export type EcpQuantityKind =
+  | "radiance_linear_rec709"
+  | "composite_delta_rgb"
+  | "reflectance_linear_rec709"
+  | "normal_world_unit"
+  | "depth_euclidean_meters"
+  | "velocity_pixels"
+  | "scalar_unitless"
+  | "visibility_unitless"
+  | "id_uint";
+
+function channelQuantityKind(ch: EcpAovChannel): EcpQuantityKind {
+  switch (ch) {
+    case "term_media":
+    case "term_transmission":
+      return "composite_delta_rgb";
+    case "albedo":
+      return "reflectance_linear_rec709";
+    case "normal":
+    case "geo_normal":
+      return "normal_world_unit";
+    case "depth_linear":
+      return "depth_euclidean_meters";
+    case "velocity":
+      return "velocity_pixels";
+    case "roughness_metallic":
+      return "scalar_unitless";
+    case "ao":
+    case "sun_shadow":
+    case "sun_shadow_probe":
+      return "visibility_unitless";
+    case "instance_id":
+      return "id_uint";
+    default:
+      return "radiance_linear_rec709";
+  }
+}
+
 export interface EcpAovChannelResult {
   readonly channel: EcpAovChannel;
   readonly available: boolean;
   readonly provenance?: EcpDataProvenance;
+  readonly quantityKind?: EcpQuantityKind;
   readonly frameIndex?: number;
   readonly resourceLabel?: string;
   readonly coordinateSpace?: string;
@@ -1553,6 +1592,7 @@ export class EcpAuditReadback {
         results[ch] = {
           ...extracted,
           provenance,
+          quantityKind: channelQuantityKind(ch),
           frameIndex: frameIdx,
           resourceLabel: ECP_PRODUCT_CATALOG[ch].producer,
           coordinateSpace: "EEngine right-handed Y-up"

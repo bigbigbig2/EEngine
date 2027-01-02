@@ -21,6 +21,7 @@ Coordinate & unit alignment with EEngine:
 """
 import argparse
 import glob
+import hashlib
 import importlib.util
 import json
 import math
@@ -392,6 +393,7 @@ def _render_single_aov_bundle(scene, fmod, args, out_dir, frame_index, frame_met
         record("indirect_diffuse", ind_diff, "radiance", "linear Rec.709", "diffuse_total - direct_diffuse (exact Sky + MultiBounce)")
         record("indirect_specular", ind_spec, "radiance", "linear Rec.709", "specular_total - direct_specular (exact Sky + MultiBounce)")
 
+    cam_pos_e = [float(cam_pos_b[0]), float(cam_pos_b[2]), -float(cam_pos_b[1])]
     meta = {
         "protocol": "eengine-cycles-aov-bundle-v1",
         "provenance": "independent_replay",
@@ -402,10 +404,12 @@ def _render_single_aov_bundle(scene, fmod, args, out_dir, frame_index, frame_met
         "frameIndex": int(frame_index),
         "samples": int(args.samples),
         "directSamples": int(args.direct_samples) if args.split_direct else 0,
+        "splitDirect": bool(args.split_direct),
         "seed": int(args.seed),
         "maxBounces": int(args.max_bounces),
         "colorSpace": "linear Rec.709",
         "exposure": 1.0,
+        "cameraPositionEEngine": [round(v, 5) for v in cam_pos_e],
         "coordinateSpace": "EEngine right-handed Y-up (converted via b2e(bx,by,bz)=(bx,bz,-by))",
         "closureVerification": {
             "equation": "(DiffDir+DiffInd)*DiffCol + (GlossDir+GlossInd)*GlossCol + (TransDir+TransInd)*TransCol + VolDir+VolInd + Emit + Env == Combined",
@@ -458,7 +462,51 @@ def main():
         with open(os.path.join(args.out_dir, "cycles_timeline_meta.json"), "w", encoding="utf-8") as f:
             json.dump({"protocol": "eengine-cycles-timeline-v1", "sceneId": args.scene_id, "device": device, "frames": frames_out}, f, indent=2)
     else:
-        meta = _render_single_aov_bundle(scene, fmod, args, args.out_dir, 0, {"device": device}, scene_info=scene_info)
+        glb_abs = os.path.abspath(args.glb)
+        si_abs = os.path.abspath(args.scene_info)
+        def _sha256_file(fp):
+            h_obj = hashlib.sha256()
+            with open(fp, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h_obj.update(chunk)
+            return h_obj.hexdigest()
+        glb_sha = _sha256_file(glb_abs)
+        si_sha = _sha256_file(si_abs)
+        cam_view = str(
+            (scene_info.get("camera") or {}).get("name")
+            or (scene.camera.name if scene.camera else "")
+            or "default"
+        )
+        id_payload = json.dumps({
+            "cameraView": cam_view,
+            "directSamples": int(args.direct_samples) if args.split_direct else 0,
+            "exposure": "1.000",
+            "glbSha256": glb_sha,
+            "height": int(scene.render.resolution_y),
+            "maxBounces": int(args.max_bounces),
+            "samples": int(args.samples),
+            "sceneId": str(args.scene_id),
+            "sceneInfoSha256": si_sha,
+            "seed": int(args.seed),
+            "splitDirect": bool(args.split_direct),
+            "width": int(scene.render.resolution_x),
+        }, sort_keys=True, separators=(",", ":"))
+        ref_id_hash = hashlib.sha256(id_payload.encode("utf-8")).hexdigest()
+        meta = _render_single_aov_bundle(
+            scene,
+            fmod,
+            args,
+            args.out_dir,
+            0,
+            {
+                "device": device,
+                "cameraView": cam_view,
+                "glbSha256": glb_sha,
+                "sceneInfoSha256": si_sha,
+                "referenceIdentityHash": ref_id_hash,
+            },
+            scene_info=scene_info,
+        )
         print(
             f"[cycles-aov] DONE {args.scene_id} {meta['width']}x{meta['height']} "
             f"closureMaxAbs={meta['closureVerification']['maxAbsError']:.2e} "

@@ -219,33 +219,33 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   ),
   descriptor(
     RenderDebugView.AoSpatial,
-    "AO · Spatial",
-    "supported",
-    "真实低率几何过滤结果，Scalar为线性可见度"
+    "AO · Spatial (Retired)",
+    "unsupported",
+    "Retired: 32-bit inline VBAO replaced legacy multi-pass AO spatial/temporal buffers"
   ),
   descriptor(
     RenderDebugView.AoTemporal,
-    "AO · Temporal",
-    "supported",
-    "真实低率AO history积累结果，Scalar为线性可见度；不经过FSR3"
+    "AO · Temporal (Retired)",
+    "unsupported",
+    "Retired: 32-bit inline VBAO replaced legacy multi-pass AO spatial/temporal buffers"
   ),
   descriptor(
     RenderDebugView.AoRaw,
-    "AO raw",
-    "supported",
-    "Main真实输出，Scalar为R16F线性可见度，Directional包含源曲线"
+    "AO raw (Retired)",
+    "unsupported",
+    "Retired: 32-bit inline VBAO replaced legacy standalone AO raw buffer"
   ),
   descriptor(
     RenderDebugView.AoEdges,
-    "AO edges",
-    "supported",
-    "边缘连通性：R=左，G=右，B=上，下方向白色混合；需开启 AO"
+    "AO edges (Retired)",
+    "unsupported",
+    "Retired: 32-bit inline VBAO replaced legacy XeGTAO edges buffer"
   ),
   descriptor(
     RenderDebugView.AoNormal,
-    "AO view normal",
-    "supported",
-    "实际深度重建的 XeGTAO 视空间法线 ×0.5+0.5；需开启 AO"
+    "AO view normal (Retired)",
+    "unsupported",
+    "Retired: 32-bit inline VBAO replaced legacy XeGTAO normal buffer"
   ),
   ...[
     RenderDebugView.AoViewDepth,
@@ -256,9 +256,9 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   ].map((view, mip) =>
     descriptor(
       view,
-      `AO view depth mip ${mip}`,
-      "supported",
-      "线性世界单位深度：z/(1+z)，忽略 padding；需开启 AO"
+      `AO view depth mip ${mip} (Retired)`,
+      "unsupported",
+      "Retired: 32-bit inline VBAO replaced legacy standalone AO depth pyramid"
     )
   ),
   // ── 直接光与阴影 ──
@@ -344,52 +344,52 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
   ),
   descriptor(
     RenderDebugView.GiValidity,
-    "GI · Screen Probe Validity",
+    "GI · Transport Completeness & Probe Validity",
     "supported",
-    "Screen Probe bilateral interpolation support: green = full 4-tap valid, amber = fallback tap, red = invalid"
+    "Opaque deferred transport completeness & screen-probe validity: green = complete + valid, amber = partial probe support, red = invalid probe, magenta = incomplete incident/local visibility"
   ),
   descriptor(
     RenderDebugView.GiTemporalSupport,
     "GI · Temporal Convergence",
     "supported",
-    "Screen Probe temporal history support (0..6 frames): red = fresh/disoccluded, yellow = converging, green = stable"
+    "Screen Probe temporal history support (0..16 frames): red = fresh/disoccluded, yellow = converging, green = stable"
   ),
   descriptor(
     RenderDebugView.GiProbeConfidence,
-    "GI · Transport Completeness",
+    "GI · Screen-Probe Stability (Local Only)",
     "supported",
-    "Combined transport completeness & stability (green = complete + stable, yellow = converging, magenta = incomplete)"
+    "Local screen-probe interpolation × temporal support (magenta = incomplete incident/visibility; does NOT measure world surface-cache capture — use World · HDDA Voxel Occupancy)"
   ),
   descriptor(
     RenderDebugView.GiOverview,
     "GI · Overview (2×2)",
     "supported",
-    "2×2 split-screen overview: TL=Indirect Diffuse, TR=Indirect Specular, BL=Raw Irradiance, BR=Temporal/Validity"
+    "2×2 split-screen overview: TL=Indirect Diffuse, TR=Indirect Specular, BL=Raw Irradiance, BR=Completeness/Temporal"
   ),
   // ── 精确光学与参与介质 ──
   descriptor(
     RenderDebugView.OpticalClassification,
-    "Optical · Classification & Status",
+    "Optical · Opaque Mirror Lane Status",
     "supported",
-    "Exact optical status: cyan = delta mirror complete, amber = partial, magenta = incomplete/unknown, dim = ordinary opaque"
+    "Opaque deferred exact optical lane status (excludes downstream refractive glass pass): cyan = exact hit, orange = incomplete fallback, magenta = missing lane, dark-blue = inactive, dim-grey = non-optical opaque"
   ),
   descriptor(
     RenderDebugView.OpticalRadiance,
-    "Optical · Exact Radiance",
+    "Optical · Opaque Exact Radiance",
     "supported",
-    "Isolated exact optical mirror/delta radiance (exposure-normalized sRGB; black on non-delta pixels)"
+    "Isolated opaque deferred exact mirror/delta radiance (excludes downstream refractive glass pass; exposure-normalized sRGB)"
   ),
   descriptor(
     RenderDebugView.MediaTransmittance,
-    "Media · Transmittance",
-    "supported",
-    "Inline participating media / aerial perspective transmittance (white = 1.0 clear, colored = spectral extinction)"
+    "Media · Physical Transmittance",
+    "unsupported",
+    "Legacy EnvironmentResolvePass has no independent optical transmittance AOV/product; deferred to Stage 2 unified participating-media domain."
   ),
   descriptor(
     RenderDebugView.MediaInscatter,
-    "Media · Inscatter",
-    "supported",
-    "Inline participating media / aerial perspective inscattered radiance (exposure-normalized sRGB)"
+    "Media · Physical Inscatter",
+    "unsupported",
+    "Legacy EnvironmentResolvePass has no independent optical inscatter AOV/product; deferred to Stage 2 unified participating-media domain."
   ),
   // ── 时域重建与能量闭合 ──
   descriptor(RenderDebugView.Velocity, "Velocity", "supported", "方向映射为色相，屏幕空间速度映射为亮度"),

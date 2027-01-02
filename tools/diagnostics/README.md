@@ -1,9 +1,24 @@
-# EEngine 按需开发与验证
+# EEngine 全引擎诊断与物理标定工具链
 
-- 普通开发：根 README 给出构建、类型检查与按文件选择的 CPU 测试；没有默认全仓验证。
-- 普通 GPU：`npm run bench -- --out .local/validation/new-run --scenes atrium`；观察真实静态/运动/reset、P50/P95 及实际采样。真实 GPU fixture 通过 `npm run gpu-oracle -- --list` 查名称，选择必要一项。注册不代表通过或完成最终产品。
-- 独立物理参考：Truth Lab 的 `run_truth.mjs`、`truth_cycles.py`、`compare_truth.py` 与旗舰资产 `build-flagship-references.mjs`、`capture-flagship-live-c.mjs`、`compare-flagship-abc.py`。实际 C 采集默认保留完整生产后处理；`--no-core-baseline` 只作显式显示对照诊断。明确原源 A、规范化 B、实际 C 的身份、相机、曝光和误差；参考生成仅在确有必要时执行。
-- 诊断：`npm run ecp -- --help` 查看实时观测；使用针对性 `compare-renderers.mjs`、`component-ledger.mjs`、`dynamic-t1.mjs`、`run.mjs`、离线 `video-metrics.py` 和 `tools/audit/` 专业工具。原始测量与诊断开销分离。旧 T2 自身参考、warm L1 资格和硬编码 Roofline 门禁退役；不得用旧架构的诊断输出签发新产品。
-- 所有 GPU 任务遵守机器独占锁，设备异常立即停止；专业工具/原始证据不是可随意回收的缓存。历史源码和失败原件可从 Git 与实际保留资料查阅。
+EEngine 诊断遵循 **按需捕获、生产零常驻税、语义自证、复用成熟外部工具** 原则，严格区分 `actual_captured` / `independent_replay` / `posthoc_recomputed` / `semantic_mismatch` / `unavailable` 五类来源。
 
-唯一产品目标与整体施工参考：[PRODUCT](../../docs/PRODUCT.md)、[ARCHITECTURE](../../docs/ARCHITECTURE.md)、[AGENTS](../../AGENTS.md)。
+## 核心统一入口
+
+1. **全引擎一键物理标定与空间排错（主入口）**：
+   - `node tools/diagnostics/calibrate.mjs --scene lone-monk --render-cycles --split-direct --debug-views gi-validity,optical-classification,gi-world-geometry,energy-closure-error`
+   - 串联：`EcpAuditReadback`（带 `EcpQuantityKind` 物理量纲与 `provenance`）→ `oracles/t1-cycles/render_aov_bundle.py`（Blender Cycles 5.3 Full-AOV 物理参考 + 紧凑 SHA-256 身份哈希校验与 Cycles 自闭合验算）→ `calibrate-aov.py`（按物理量纲匹配指标：HDR-FLIP/PU21、CIEDE2000、法线角度误差、欧氏深度误差；Stage A/B/C 能量闭合；5 模自动 ROI 发现；`tev` 多层 `.exr`）→ `inspect_pixel_pipeline`（ROI 峰值单像素全管线透视）→ `rerun-bridge.py`（导出 `.rrd` 供 Rerun 三维探针/体素/相机时间轴检查）。
+   - 支持 `--dynamic-frames N` 同步相机/太阳轨迹 + `video-metrics.py`（ColorVideoVDP JOD、最差帧误差图、时域闪烁）。
+2. **WebGPU GPU 帧级内省**：
+   - `node tools/diagnostics/webgpu-inspector-client.mjs`（对接 WebGPU Inspector MCP，支持 `capture_frames`、`get_render_graph`、`read_texture`、`read_buffer`、`analyze_performance`）。
+3. **实时 ECP 交互与硬件时间戳剖析**：
+   - `npm run ecp -- --help`（调试视图、`inspect_pixel_pipeline`、`spatial_snapshot`、`perf capture`、`perf audit_memory`、`arch audit_framegraph`）。
+   - `npm run bench -- --out .local/validation/new-run --scenes atrium`（纯生产无诊断税性能基准）。
+4. **底层硬件与专用工具**：
+   - `npm run gpu-oracle -- --list`（经机器独占锁串行运行的定点 GPU 合同测试）。
+   - `tools/audit/` 仅保留 4 项不可替代底层工具：`arch-audit.mjs`、`nsight-bridge.mjs`、`shader-isa-audit.mjs`、`perfetto-trace-audit.py`。
+
+## 安全与纪律
+
+- 所有 GPU 任务必须走机器独占锁（`tools/ecp/gpu-lock.mjs`）严格串行执行，设备异常立即停机。
+- 性能计时（`perf capture` / `bench`）与重型诊断捕获（`lightingTerms` / `captureTaps` / `debugView`）严格分离。
+- 唯一架构与审计依据：[产品目标](../../docs/PRODUCT.md)、[第一阶段全引擎审计](../../docs/STAGE1_ENGINE_AUDIT.md)、[大一统架构 v2](../../docs/ARCHITECTURE.md)、[协作规则](../../AGENTS.md)。

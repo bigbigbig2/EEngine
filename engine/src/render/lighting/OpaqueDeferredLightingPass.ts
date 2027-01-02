@@ -187,18 +187,15 @@ function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): stri
   ].join("/");
 }
 
-/** Screen-space AO remains an actual consumer only for the legacy environment,
- * unshadowed physical-sun contact, or explicit diagnostics. The physical
- * incident product already owns directional visibility; Native material
- * micro-occlusion is independently evaluated by the shading kernel. */
+/** Screen-space AO remains an actual consumer only for the legacy environment or
+ * unshadowed physical-sun contact. Diagnostics (debugView / lightingTerms) MUST NOT
+ * alter AO enablement so captured AOVs and debug views never pollute production shading. */
 function environmentAo(
   profile: OpaqueDeferredLightingDescriptorProfile,
   incident: boolean,
-  sunShadows: boolean,
-  debugView: boolean,
-  lightingTerms: boolean
+  sunShadows: boolean
 ): OpaqueDeferredLightingDescriptorProfile["ambientOcclusion"] {
-  return !incident || (profile.physicalSun && !sunShadows) || debugView || lightingTerms
+  return !incident || (profile.physicalSun && !sunShadows)
     ? profile.ambientOcclusion : "off";
 }
 
@@ -506,8 +503,7 @@ export class OpaqueDeferredLightingPass {
     const primaryEnvProfile: OpaqueDeferredLightingDescriptorProfile = {
       ...profile,
       ambientOcclusion: environmentAo(profile, profile.incidentTransport === true,
-        profile.physicalSun && profile.sunShadows === true, profile.debugView === true,
-        profile.lightingTerms === true && profile.debugView !== true),
+        profile.physicalSun && profile.sunShadows === true),
       // Do not change the independent aerial/fog routing just because the
       // environment no longer consumes screen AO.
       inlineAerial: profile.inlineAerial === true && profile.ambientOcclusion === "off",
@@ -2605,7 +2601,7 @@ export class OpaqueDeferredLightingPass {
     const hasSlab2 = debugView || (frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true);
     const hasThinFilm = debugView || (frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true);
     const effectiveAo = environmentAo(frame.profile, frame.incidentSamples !== undefined,
-      effectiveSunShadows, debugView, lightingTerms);
+      effectiveSunShadows);
     const wantInlineAerial =
       frame.profile.physicalSun &&
       frame.inlineAerial !== undefined &&
@@ -2667,9 +2663,7 @@ export class OpaqueDeferredLightingPass {
         const prodAo = environmentAo(
           frame.profile,
           frame.incidentSamples !== undefined,
-          effectiveSunShadows,
-          false,
-          false
+          effectiveSunShadows
         );
         const prodWantInlineAerial =
           frame.profile.physicalSun &&

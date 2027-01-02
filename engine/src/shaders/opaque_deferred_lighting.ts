@@ -4349,10 +4349,9 @@ fn main(
   var dbg_ao = mat_occ;
   var dbg_indirect_diff = vec3f(0.0);
   var dbg_sp_irr = vec3f(0.0);
-  var dbg_sp_valid = 1.0;
-  var dbg_sp_temp = 1.0;
-  var dbg_media_trans = vec3f(1.0);
-  var dbg_media_inscatter = vec3f(0.0);`
+  var dbg_sp_valid = 0.0;
+  var dbg_sp_temp = 0.0;
+  var dbg_optical_status = 0u; // 0=none, 1=exact_resolved, 2=incomplete_fallback, 3=missing_lane, 4=optical_inactive`
       : ""
   }
   ${T(`
@@ -4818,25 +4817,25 @@ fn main(
       let lane = textureLoad(exact_optical_map, vec2i(pixel), 0).x;
       if (lane >= 0xfffffffeu || lane >= arrayLength(&exact_optical_radiance)) {
         incident_complete = false;
-        incident_reactivity = 1.0;
+        incident_reactivity = 1.0;${hasDebugView ? "\n        dbg_optical_status = 3u;" : ""}
       } else {
         let result = exact_optical_radiance[lane];
         if ((result.a == 1.0 || result.a == 4.0) && deferred_finite_vec3(result.rgb) && all(result.rgb >= vec3f(0.0))) {
-          exact_mirror_rad = result.rgb;
+          exact_mirror_rad = result.rgb;${hasDebugView ? "\n          dbg_optical_status = select(1u, 2u, result.a == 4.0);" : ""}
           if (result.a == 4.0) {
             incident_complete = false;
             incident_reactivity = 1.0;
           }
         } else {
           incident_complete = false;
-          incident_reactivity = 1.0;
+          incident_reactivity = 1.0;${hasDebugView ? "\n          dbg_optical_status = 3u;" : ""}
         }
       }
       if (all(textureDimensions(local_direct_in) == dims)) {
         incident_complete = false;
       }
       ${profile.physicalSun?`if (native_physical_sun.ground_sun_transmittance.w <= 0.5 && native_physical_sun.moon_intensity > 0.0) { incident_complete = false; }`:""}
-      `:"incident_complete = false;"}
+      `:`incident_complete = false;${hasDebugView ? "\n      dbg_optical_status = 4u;" : ""}`}
     }`:""}
     ${T("diffuse_env = diffuse; t_rad_env = radiance;")}
     `:`let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
@@ -5167,7 +5166,7 @@ fn main(
     }`
         : ""
     }
-    color = max(color, vec3f(0.0)) * seg_trans + seg_inscatter;${hasDebugView ? "\n    dbg_media_trans = seg_trans;\n    dbg_media_inscatter = seg_inscatter;" : ""}
+    color = max(color, vec3f(0.0)) * seg_trans + seg_inscatter;
   }`
       : ""
   }
@@ -5297,8 +5296,13 @@ fn main(
         dbg_rad_in = max(${profile.incidentTransport ? "dbg_sp_irr * RECIPROCAL_PI" : "dbg_indirect_diff"}, vec3f(0.0));
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
-        let v = clamp(dbg_sp_valid, 0.0, 1.0);
-        dbg_rgb = select(select(vec3f(0.95, 0.15, 0.10), vec3f(0.95, 0.75, 0.10), v >= 0.25), vec3f(0.15, 0.90, 0.28), v >= 0.95) * dbg_shade;
+        // Honest Transport Completeness + Screen-Probe Validity (magenta = incomplete incident or unresolved local visibility)
+        if (!local_visibility_complete || !incident_complete) {
+          dbg_rgb = vec3f(1.0, 0.05, 0.85);
+        } else {
+          let v = clamp(dbg_sp_valid, 0.0, 1.0);
+          dbg_rgb = select(select(vec3f(0.95, 0.15, 0.10), vec3f(0.95, 0.75, 0.10), v >= 0.25), vec3f(0.15, 0.90, 0.28), v >= 0.99) * dbg_shade;
+        }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giTemporalSupport}u: {
         let t_sup = clamp(dbg_sp_temp, 0.0, 1.0);
@@ -5326,6 +5330,8 @@ fn main(
           dbg_rad_in = max(env, vec3f(0.0));
         } else if (pixel.y >= half_y && pixel.x < half_x) {
           dbg_rad_in = max(${profile.incidentTransport ? "dbg_sp_irr * RECIPROCAL_PI" : "dbg_indirect_diff"}, vec3f(0.0));
+        } else if (!local_visibility_complete || !incident_complete) {
+          dbg_rgb = vec3f(1.0, 0.05, 0.85);
         } else {
           let t_sup = clamp(dbg_sp_temp, 0.0, 1.0);
           dbg_rgb = select(vec3f(0.95, 0.15, 0.10), mix(vec3f(0.95, 0.75, 0.10), vec3f(0.12, 0.90, 0.32), t_sup), dbg_sp_valid >= 0.5) * dbg_shade;
@@ -5333,23 +5339,21 @@ fn main(
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalClassification}u: {
         ${
-          profile.incidentTransport
-            ? `if (has_exact_mirror) {
-          dbg_rgb = select(vec3f(1.0, 0.05, 0.85), vec3f(0.08, 0.92, 0.98), incident_complete);
+          profile.incidentTransport && profile.exactOptical
+            ? `if (dbg_optical_status == 1u) {
+          dbg_rgb = vec3f(0.08, 0.92, 0.98);
+        } else if (dbg_optical_status == 2u) {
+          dbg_rgb = vec3f(0.98, 0.58, 0.08);
+        } else if (dbg_optical_status == 3u) {
+          dbg_rgb = vec3f(1.0, 0.05, 0.85);
         } else {
-          dbg_rgb = vec3f(0.16) * dbg_shade;
+          dbg_rgb = vec3f(0.14) * dbg_shade;
         }`
-            : `dbg_rgb = vec3f(0.16) * dbg_shade;`
+            : `dbg_rgb = vec3f(0.06, 0.09, 0.15) * dbg_shade;`
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalRadiance}u: {
         ${profile.incidentTransport ? `dbg_rad_in = select(vec3f(0.0), max(exact_mirror_rad, vec3f(0.0)), has_exact_mirror);` : `dbg_rad_in = vec3f(0.0);`}
-      }
-      case ${NATIVE_SURFACE_DEBUG_MODE.mediaTransmittance}u: {
-        dbg_rgb = clamp(dbg_media_trans, vec3f(0.0), vec3f(1.0));
-      }
-      case ${NATIVE_SURFACE_DEBUG_MODE.mediaInscatter}u: {
-        dbg_rad_in = max(dbg_media_inscatter, vec3f(0.0));
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.energyClosureError}u: {
         let sum_a = dbg_emit + dbg_sun + dbg_local + dbg_indirect_diff + env;

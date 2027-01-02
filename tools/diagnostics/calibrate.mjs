@@ -17,6 +17,7 @@
  *   6. Optional `--dynamic-frames N` synchronized deterministic camera/sun trajectory with EEngine + Cycles
  *      and `ColorVideoVDP` (JOD + worst-frame heatmap + temporal flicker).
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -94,6 +95,48 @@ function checkHostSafety(label) {
     throw new Error(`Resource safety stop at ${label}: freeGB=${freeGB}, gpu=${JSON.stringify(gpu)}`);
   }
   return { label, freeGB, gpu };
+}
+
+function sha256File(fp) {
+  const h = crypto.createHash("sha256");
+  const fd = fs.openSync(fp, "r");
+  const buf = Buffer.allocUnsafe(1 << 20);
+  try {
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      h.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest("hex");
+}
+
+function expectedCyclesIdentityHash(opts, viewport, glbPath, sceneInfoPath) {
+  let cameraView = "default";
+  try {
+    const si = JSON.parse(fs.readFileSync(sceneInfoPath, "utf8"));
+    if (si?.camera?.name) cameraView = String(si.camera.name);
+  } catch {
+    cameraView = "default";
+  }
+  const obj = {
+    cameraView,
+    directSamples: opts.splitDirect ? Math.trunc(Number(opts.cyclesDirectSamples)) : 0,
+    exposure: "1.000",
+    glbSha256: sha256File(glbPath),
+    height: Math.trunc(Number(viewport[1])),
+    maxBounces: 8,
+    samples: Math.trunc(Number(opts.cyclesSamples)),
+    sceneId: String(opts.scene),
+    sceneInfoSha256: sha256File(sceneInfoPath),
+    seed: 0,
+    splitDirect: Boolean(opts.splitDirect),
+    width: Math.trunc(Number(viewport[0]))
+  };
+  const sorted = Object.fromEntries(Object.keys(obj).sort().map((k) => [k, obj[k]]));
+  const payload = JSON.stringify(sorted);
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
 }
 
 function runSubprocess(exe, args, label) {
@@ -190,11 +233,31 @@ async function main() {
 
   let refDir = opts.refDir ? path.resolve(opts.refDir) : "";
   try {
-    // 1. Optional Cycles 5.3 Full-AOV static reference (reuses existing cached bundle if already rendered)
+    // 1. Optional Cycles 5.3 Full-AOV static reference (strict SHA-256 identity check before cache reuse!)
     if (opts.renderCycles && cfg.glb && cfg.sceneInfo) {
       refDir = refDir || path.join(outDir, "cycles_aov");
       fs.mkdirSync(refDir, { recursive: true });
-      if (!fs.existsSync(path.join(refDir, "cycles_aov_meta.json"))) {
+      const glbAbs = path.resolve(REPO_ROOT, cfg.glb);
+      const siAbs = path.resolve(REPO_ROOT, cfg.sceneInfo);
+      const wantHash = expectedCyclesIdentityHash(opts, viewport, glbAbs, siAbs);
+      const metaPath = path.join(refDir, "cycles_aov_meta.json");
+      let cacheValid = false;
+      if (fs.existsSync(metaPath)) {
+        try {
+          const cached = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+          cacheValid =
+            cached.referenceIdentityHash === wantHash &&
+            cached.closureVerification?.passed === true &&
+            cached.width === viewport[0] &&
+            cached.height === viewport[1];
+          if (!cacheValid) {
+            console.log(`[calibrate] Cycles cache identity mismatch (want ${wantHash.slice(0, 12)}, got ${String(cached.referenceIdentityHash ?? "missing").slice(0, 12)}); re-rendering reference.`);
+          }
+        } catch {
+          cacheValid = false;
+        }
+      }
+      if (!cacheValid) {
         const cycArgs = [
           "-b",
           "--factory-startup",
@@ -203,8 +266,8 @@ async function main() {
           path.join(HERE, "oracles", "t1-cycles", "render_aov_bundle.py"),
           "--",
           "--scene-id", opts.scene,
-          "--glb", path.resolve(REPO_ROOT, cfg.glb),
-          "--scene-info", path.resolve(REPO_ROOT, cfg.sceneInfo),
+          "--glb", glbAbs,
+          "--scene-info", siAbs,
           "--out-dir", refDir,
           "--samples", String(opts.cyclesSamples),
           "--direct-samples", String(opts.cyclesDirectSamples),
@@ -289,6 +352,7 @@ async function main() {
           shape: [entry.height, entry.width, entry.components],
           dtype: entry.dtype,
           provenance: entry.provenance ?? "actual_captured",
+          quantityKind: entry.quantityKind ?? "radiance_linear_rec709",
           frameIndex: entry.frameIndex ?? rawAov.viewFrame,
           resourceLabel: entry.resourceLabel ?? "",
           coordinateSpace: entry.coordinateSpace ?? "EEngine right-handed Y-up",

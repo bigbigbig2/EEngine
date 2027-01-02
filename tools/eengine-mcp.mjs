@@ -291,9 +291,12 @@ async function dispatchTool(name, args = {}) {
           includeBinary: false
         }));
       }
-      const cliArgs = [path.join(REPO_ROOT, "tools", "audit", "run-audit.mjs"), "--mode", mode];
+      const cliArgs = [path.join(REPO_ROOT, "tools", "diagnostics", "calibrate.mjs"), "--scene", args.scene || "lone-monk"];
+      if (mode === "cycles" || mode === "full") {
+        cliArgs.push("--render-cycles", "--split-direct");
+      }
       if (Array.isArray(args.views) && args.views.length > 0) {
-        cliArgs.push("--views", args.views.join(","));
+        cliArgs.push("--debug-views", args.views.join(","));
       }
       if (typeof args.outDir === "string" && args.outDir.length > 0) {
         cliArgs.push("--out", args.outDir);
@@ -307,7 +310,7 @@ async function dispatchTool(name, args = {}) {
       if (run.status !== 0) {
         throw new Error(`ecp_audit(${mode}) failed (exit=${run.status}):\n${(run.stderr || run.stdout || "").slice(-2000)}`);
       }
-      const match = (run.stdout || "").match(/COMPLETE -> (.+)/);
+      const match = (run.stdout || "").match(/CALIBRATE_DONE (.+)/);
       const packetPath = match ? match[1].trim() : null;
       return makeToolResult({
         ok: true,

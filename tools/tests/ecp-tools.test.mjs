@@ -116,8 +116,8 @@ test("PNG codec round-trips bit-identically and analyzePng/diffPngs/composeConta
   assert.equal(sheetDecoded.height, sheet.height);
 });
 
-test("MCP server exposes concise 9-tool progressive disclosure catalog", () => {
-  assert.equal(MCP_TOOLS.length, 9);
+test("MCP server exposes concise 10-tool progressive disclosure catalog", () => {
+  assert.equal(MCP_TOOLS.length, 10);
   const names = MCP_TOOLS.map((t) => t.name);
   assert.deepEqual(names, [
     "ecp_session",
@@ -128,6 +128,7 @@ test("MCP server exposes concise 9-tool progressive disclosure catalog", () => {
     "ecp_lookdev",
     "ecp_perf",
     "ecp_hotswap",
+    "ecp_audit",
     "ecp_call"
   ]);
   for (const tool of MCP_TOOLS) {
@@ -219,7 +220,7 @@ test("MCP stdio server completes JSON-RPC 2.0 initialize and tools/list handshak
     assert.equal(responses[0].id, 1);
     assert.equal(responses[0].result.serverInfo.name, "eengine-ecp");
     assert.equal(responses[1].id, 2);
-    assert.equal(responses[1].result.tools.length, 9);
+    assert.equal(responses[1].result.tools.length, 10);
     assert.ok(responses[1].result.tools.some((t) => t.name === "ecp_hotswap"));
   } finally {
     child.stdin.end();

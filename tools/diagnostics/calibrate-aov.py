@@ -720,6 +720,8 @@ def run_static(args):
         eng_derived["combined"] = get_rgb(eng_ch, "physical_composite")
     elif "linear_hdr" in eng_ch:
         eng_derived["combined"] = get_rgb(eng_ch, "linear_hdr")
+    if "pre_taa_hdr" in eng_ch:
+        eng_derived["combined_pre_taa"] = get_rgb(eng_ch, "pre_taa_hdr")
     if "albedo" in eng_ch:
         eng_derived["albedo_diffuse"] = get_rgb(eng_ch, "albedo")
     if "normal" in eng_ch:
@@ -728,10 +730,30 @@ def run_static(args):
         eng_derived["depth_euclidean"] = eng_ch["depth_linear"][..., 0:1]
     if "term_emit" in eng_ch:
         eng_derived["emissive"] = get_rgb(eng_ch, "term_emit")
-    if "term_transmission" in eng_ch:
-        eng_derived["transmission_total"] = get_rgb(eng_ch, "term_transmission")
-    if "term_media" in eng_ch:
-        eng_derived["volume_total"] = get_rgb(eng_ch, "term_media")
+    # Note: term_transmission and term_media are signed composite deltas (post - pre), NOT non-negative
+    # Cycles optical contributions (transmission_total / volume_total). Do NOT alias them as optical radiance!
+
+    # Strict Reference-vs-Engine Identity Verification
+    identity_check = {"hasReference": bool(ref_meta)}
+    if ref_meta:
+        res_match = (int(ref_meta.get("width", -1)) == int(w)) and (int(ref_meta.get("height", -1)) == int(h))
+        scene_match = (ref_meta.get("sceneId") == eng_meta.get("sceneId"))
+        cam_dist_m = None
+        if ref_meta.get("cameraPositionEEngine") and (eng_meta.get("camera") or {}).get("position"):
+            rp = np.array(ref_meta["cameraPositionEEngine"], dtype=np.float64)
+            ep = np.array(eng_meta["camera"]["position"], dtype=np.float64)
+            cam_dist_m = round(float(np.linalg.norm(rp - ep)), 6)
+        closure_ok = bool((ref_meta.get("closureVerification") or {}).get("passed", False))
+        identity_check.update({
+            "sceneIdMatch": scene_match,
+            "resolutionMatch": res_match,
+            "cameraPositionDeltaMeters": cam_dist_m,
+            "cameraAligned": cam_dist_m is None or cam_dist_m < 1e-2,
+            "referenceIdentityHash": ref_meta.get("referenceIdentityHash"),
+            "cyclesClosurePassed": closure_ok,
+            "exposureMatch": abs(float(ref_meta.get("exposure", 1.0)) - 1.0) < 1e-4,
+            "passed": bool(res_match and scene_match and closure_ok and (cam_dist_m is None or cam_dist_m < 1e-2)),
+        })
 
     # Stage-accurate energy closure (always runs even without Cycles reference!)
     closure = compute_stage_energy_closure(eng_ch, eng_meta)
@@ -741,6 +763,10 @@ def run_static(args):
     exr_layers = {}
     for k, arr in eng_derived.items():
         exr_layers[f"engine_{k}"] = arr
+    if "term_media" in eng_ch:
+        exr_layers["engine_composite_delta_media"] = get_rgb(eng_ch, "term_media")
+    if "term_transmission" in eng_ch:
+        exr_layers["engine_composite_delta_transmission"] = get_rgb(eng_ch, "term_transmission")
     for k, arr in ref_ch.items():
         if k in ("combined", "albedo_diffuse", "shading_normal", "depth_euclidean", "diffuse_total", "specular_total",
                  "direct_diffuse", "direct_specular", "indirect_diffuse", "indirect_specular", "transmission_total",
@@ -748,33 +774,32 @@ def run_static(args):
             exr_layers[f"ref_{k}"] = arr
 
     channel_specs = [
-        ("combined", "radiance"),
-        ("albedo_diffuse", "albedo"),
-        ("shading_normal", "normal"),
-        ("depth_euclidean", "depth"),
-        ("diffuse_total", "radiance"),
-        ("specular_total", "radiance"),
-        ("direct_diffuse", "radiance"),
-        ("direct_specular", "radiance"),
-        ("indirect_diffuse", "radiance"),
-        ("indirect_specular", "radiance"),
-        ("transmission_total", "radiance"),
-        ("volume_total", "radiance"),
-        ("emissive", "radiance"),
+        ("combined", "combined", "radiance"),
+        ("combined_pre_taa", "combined", "radiance"),
+        ("albedo_diffuse", "albedo_diffuse", "albedo"),
+        ("shading_normal", "shading_normal", "normal"),
+        ("depth_euclidean", "depth_euclidean", "depth"),
+        ("diffuse_total", "diffuse_total", "radiance"),
+        ("specular_total", "specular_total", "radiance"),
+        ("direct_diffuse", "direct_diffuse", "radiance"),
+        ("direct_specular", "direct_specular", "radiance"),
+        ("indirect_diffuse", "indirect_diffuse", "radiance"),
+        ("indirect_specular", "indirect_specular", "radiance"),
+        ("emissive", "emissive", "radiance"),
     ]
 
     primary_err_map = None
     primary_signed = None
-    for key, kind in channel_specs:
-        if key not in ref_ch or key not in eng_derived:
-            comparisons[key] = {
+    for out_key, ref_key, kind in channel_specs:
+        if ref_key not in ref_ch or out_key not in eng_derived:
+            comparisons[out_key] = {
                 "provenance": "unavailable",
                 "metricFamily": kind,
-                "reason": f"missing in {'ref' if key not in ref_ch else 'engine'}",
+                "reason": f"missing in {'ref' if ref_key not in ref_ch else 'engine'}",
             }
             continue
-        r_arr = ref_ch[key]
-        e_arr = eng_derived[key]
+        r_arr = ref_ch[ref_key]
+        e_arr = eng_derived[out_key]
         if kind == "radiance":
             stat, err_m, sgn_m = metric_radiance(r_arr, e_arr)
         elif kind == "albedo":
@@ -785,14 +810,48 @@ def run_static(args):
             stat, err_m, sgn_m = metric_depth(r_arr, e_arr)
         else:
             stat, err_m, sgn_m = metric_scalar(r_arr, e_arr)
-        stat["engineProvenance"] = eng_meta["channels"].get(key, {}).get("provenance", "actual_captured")
-        stat["refProvenance"] = ref_meta["channels"].get(key, {}).get("provenance", "independent_replay")
-        comparisons[key] = stat
-        exr_layers[f"diff_err_{key}"] = err_m
-        exr_layers[f"diff_signed_{key}"] = sgn_m
-        if key == "combined":
+        stat["engineProvenance"] = eng_meta["channels"].get(out_key, {}).get("provenance", "actual_captured")
+        stat["refProvenance"] = ref_meta["channels"].get(ref_key, {}).get("provenance", "independent_replay")
+        comparisons[out_key] = stat
+        exr_layers[f"diff_err_{out_key}"] = err_m
+        exr_layers[f"diff_signed_{out_key}"] = sgn_m
+        if out_key == "combined":
             primary_err_map = err_m
             primary_signed = sgn_m
+
+    # Explicitly report semantic mismatch for signed composite deltas (term_media / term_transmission) vs
+    # Cycles pure optical contributions (volume_total / transmission_total) — NEVER run fake HDR-FLIP across them!
+    for ref_k, eng_k, desc in (
+        ("transmission_total", "term_transmission", "Cycles outputs positive optical transmission radiance; EEngine term_transmission is signed (post - pre) composite delta"),
+        ("volume_total", "term_media", "Cycles outputs positive volume scattering radiance; EEngine term_media is signed (post - pre) composite delta including background extinction"),
+    ):
+        r_stats = None
+        if ref_k in ref_ch:
+            rl = luma(np.maximum(np.nan_to_num(ref_ch[ref_k]), 0.0))
+            r_stats = {
+                "refMeanLuma": round(float(rl.mean()), 5),
+                "refMaxLuma": round(float(rl.max()), 5),
+                "refCoveredPct": round(float((rl > 1e-4).mean() * 100.0), 3),
+            }
+        e_stats = None
+        if eng_k in eng_ch:
+            el = luma(np.nan_to_num(eng_ch[eng_k][..., :3]))
+            cov = eng_ch[eng_k][..., 3] > 0.5 if eng_ch[eng_k].shape[-1] == 4 else (np.abs(el) > 1e-6)
+            e_stats = {
+                "engineDeltaSignedMeanLuma": round(float(el.mean()), 5),
+                "engineDeltaMinLuma": round(float(el.min()), 5),
+                "engineDeltaMaxLuma": round(float(el.max()), 5),
+                "engineCoveredPct": round(float(cov.mean() * 100.0), 3),
+            }
+        comparisons[ref_k] = {
+            "provenance": "semantic_mismatch",
+            "metricFamily": "non_comparable_quantity_kinds",
+            "refQuantityKind": "radiance_linear_rec709",
+            "engineQuantityKind": "composite_delta_rgb",
+            "note": desc + ". Evaluate full optical accuracy on combined + materialCohorts and conservation on Stage B closure.",
+            "refStats": r_stats,
+            "engineDeltaStats": e_stats,
+        }
 
     rois = []
     cohorts = {}
@@ -819,7 +878,9 @@ def run_static(args):
         "mode": "static",
         "resolution": [w, h],
         "engineFrameIndex": eng_meta.get("frameIndex"),
+        "identityVerification": identity_check,
         "engineProvenanceSummary": {k: v.get("provenance") for k, v in eng_meta["channels"].items()},
+        "engineQuantityKindSummary": {k: v.get("quantityKind") for k, v in eng_meta["channels"].items()},
         "cyclesClosure": ref_meta.get("closureVerification") if ref_meta else None,
         "energyClosure": closure,
         "channels": comparisons,

@@ -1,4 +1,4 @@
-// V5 cook golden manifest (M2-1b): plain glTF cook written as OEGPACK 7 / ABI V5 (`--pack-format 7`).
+// V5 cook golden manifest: plain glTF cook written as OEGPACK 7 / ABI V5 (`--pack-format 7`).
 //   node tools/v5-cook-golden.mjs            cook the 4 scenes and compare with the committed manifest
 //   node tools/v5-cook-golden.mjs --update   cook and rewrite the manifest (explicit only; tests never rewrite)
 //   node tools/v5-cook-golden.mjs --twice    cook twice into separate dirs and require identical output
@@ -10,9 +10,25 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SCENES, cooker, diffManifests, missingInputs, root, serialize } from "./v4-cook-golden.mjs";
+import { NATIVE_TOOL_OUTPUTS, nativeToolPath } from "../engine/tools/native-tool-paths.mjs";
 
-export { SCENES, cooker, diffManifests, missingInputs, root, serialize };
+export const root = fileURLToPath(new URL("../", import.meta.url));
+export const SCENES = {
+  cornell: ".local/assets/v4-cook-golden/three-ssgi-cornell.glb",
+  dungeon: ".local/models/dungeon_warkarma.glb",
+  venicemask: "examples/modules/hello-hdr-gltf/assets/venice_mask.glb",
+  sponza: "examples/integrated/sponza/assets/source/Sponza.source.glb",
+};
+export const cooker = nativeToolPath(NATIVE_TOOL_OUTPUTS.cooker, "EENGINE_NATIVE_COOKER_OUTPUT");
+export const missingInputs = () => [cooker, ...Object.values(SCENES).map((p) => join(root, p))].filter((p) => !existsSync(p));
+export const serialize = (lines) => lines.join("\n") + "\n";
+export function diffManifests(expected, actual) {
+  const parse = (ls) => new Map(ls.map((l) => { const i = l.lastIndexOf(" "); return [l.slice(0, i), l.slice(i + 1)]; }));
+  const e = parse(expected), a = parse(actual), out = [];
+  for (const [k, h] of e) if (!a.has(k)) out.push(`removed  ${k}`); else if (a.get(k) !== h) out.push(`changed  ${k}`);
+  for (const k of a.keys()) if (!e.has(k)) out.push(`added    ${k}`);
+  return out.sort();
+}
 export const manifestPath = join(root, "engine/tests/fixtures/v5-cook-golden/manifest.txt");
 
 function walk(dir) {
