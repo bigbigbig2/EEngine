@@ -155,7 +155,7 @@ ${COMMON}
 `;
 const DIRTY_TYPES=/* wgsl */`
 struct HddaDirty{minimum:vec4i,maximum:vec4i}
-fn hd_dirty_contains(c:vec3u,dirty:HddaDirty)->bool{return dirty.minimum.w==0||all(vec3i(c)>=dirty.minimum.xyz)&&all(vec3i(c)<=dirty.maximum.xyz);}
+fn hd_dirty_contains(c:vec3u,dirty:HddaDirty)->bool{return dirty.minimum.w==0||(all(vec3i(c)>=dirty.minimum.xyz)&&all(vec3i(c)<=dirty.maximum.xyz));}
 `;
 export const HDDA_CLEAR_DIRTY_WGSL=/* wgsl */`
 ${COMMON}${DIRTY_TYPES}
