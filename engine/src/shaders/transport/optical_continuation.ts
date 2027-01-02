@@ -142,12 +142,12 @@ fn oc_done(state:OpticalPathState,rgb:vec3f){
   if !oc_root_valid(state.lineage.x)||!eo_rgb(rgb)||(state.lineage.y!=OC_MIRROR&&state.lineage.y!=OC_GLASS){
     oc_unknown(state.lineage.x);return;
   }
-  // A represented partial path contributes its actual estimate while its
-  // missing physical contribution remains visible in the status and receipt.
+  // A represented partial path contributes its actual estimate with status 4/5
+  // so downstream consumers see incomplete bounce support, while nextHeader[2]
+  // strictly counts genuinely unknown/failed physical paths.
   let partial=state.lineage.w!=0u;
   rootResults[p.control.x+state.lineage.x]=vec4f(rgb,f32(state.lineage.y+select(0u,3u,partial)));
   atomicAdd(&nextHeader[3],1u);
-  if partial{atomicAdd(&nextHeader[2],1u);}
 }
 fn oc_no_replacement(root:u32){
   if !oc_root_valid(root){oc_unknown(root);return;}

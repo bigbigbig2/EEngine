@@ -276,12 +276,12 @@ fn main(@builtin(global_invocation_id) id:vec3u){
      (hit.identity.w&${GPU_INSTANCE_FLAGS.ReceivesShadow}u)==0u {
     states[lane]=ep_done(s.emission.xyz+weighted);return;
   }
-  ${ordinarySunVisibility?`if selected_sun${dielectric?"&&kind!=6u":""} {
+  ${ordinarySunVisibility?`if selected_sun {
     // Same current raster CSM/PCSS physical Sun visibility product as the
-    // ordinary source lighting. Only a genuinely supported atlas footprint
-    // may avoid a repeated exact shadow query; other sources and the true
-    // high-frequency/Glass endpoint variant keep their physical query.
-    let visible=world_sun_visibility(pos,geom,normalize(p.sunDirCos.xyz),p.reserved0.y,vec2f(f32(lane&65535u),f32(lane>>16u)),f32(p.control.z));
+    // primary surface pass. For two-sided thin dielectrics, bias toward the
+    // sunlit side of the interface so transmitted sunlight does not self-shadow.
+    let csm_normal = ${dielectric ? "select(geom, select(-geom, geom, dot(geom, l) >= 0.0), kind == 6u)" : "geom"};
+    let visible=world_sun_visibility(pos,csm_normal,normalize(p.sunDirCos.xyz),p.reserved0.y,vec2f(f32(lane&65535u),f32(lane>>16u)),f32(p.control.z));
     if visible.y==1.0 {states[lane]=ep_done(s.emission.xyz+weighted*visible.x);return;}
   }`:""}
   // Only a numerical open interval at the sampled source; no broad geometric

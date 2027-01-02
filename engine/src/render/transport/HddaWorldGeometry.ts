@@ -285,13 +285,11 @@ export class HddaWorldGeometry{
   let full=this.forceFull||!previous||previous.allocation!==a||!sameIdentity(previous.plan,plan);
   let dirty:Int32Array<ArrayBuffer>|null=null;
   if(changed&&!full){
-   // Do not continually rebase a moving scene before the previous full
-   // GPU domain has been observed. Such a loop would never acquire a
-   // usable domain identity. A not-yet-ready result remains unavailable.
-   if(!this.lastEvidence&&Array.from(this.readbackMeta.values()).some(m=>m.allocation===a&&m.domainVersion===this.domainEpoch))return false;
-   // A geometry transform delta without a swept bound is not partially
-   // reconstructible; the world domain may have expanded.
-   dirty=this.dirtyFor(physicalEpoch);if(!dirty)full=true;
+   // If the previous GPU domain readback is still in flight on a moving scene,
+   // fall back to a clean full rebuild rather than returning false and forcing
+   // an uncaught production exception inside FrameGraph execution.
+   dirty=this.dirtyFor(physicalEpoch);
+   if(!dirty){full=true;}
   }
   const geometryChanged=full||changed;
   this.observe(command);snapshot.query.observe(command);
