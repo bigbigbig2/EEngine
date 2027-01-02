@@ -16,8 +16,30 @@ import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../../shaders/
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
-import { AUTHORED_ENVIRONMENT_RESOLVE_WGSL, packEnvironmentResolveControls, type EnvironmentResolveControls } from "../environment/InternalAuthoredSolarDisc.js";
+import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { NATIVE_LAYERED_OIT_WGSL, NATIVE_OIT_ARENA_WGSL, NATIVE_OIT_EXACT_RESOLVE_WGSL } from "../../shaders/native/native_transparency.js";
+
+export interface EnvironmentResolveControls {
+  source: EnvironmentSource;
+  exposure: number;
+  blur: number;
+  timeSeconds?: number;
+}
+
+function packEnvironmentResolveControls(settings: EnvironmentResolveControls): Float32Array<ArrayBuffer> {
+  const values = new Float32Array(4);
+  values[0] = settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0;
+  values[1] = settings.exposure;
+  values[2] = settings.blur;
+  values[3] = settings.timeSeconds ?? 0;
+  return values;
+}
+
+const ENVIRONMENT_RESOLVE_CONTROLS_WGSL = /* wgsl */ `
+struct EnvironmentResolveControls {
+  control: vec4f,
+}
+`;
 
 /** One output writer; existing atmosphere, W2 unified three-segment fog
  * and octahedral kernels compose once into FinalHDR. 8x8 independent pixels, no atomics/barriers. */
@@ -37,7 +59,7 @@ export function environmentResolveWgsl(
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
-${AUTHORED_ENVIRONMENT_RESOLVE_WGSL}
+${ENVIRONMENT_RESOLVE_CONTROLS_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 ${useRgbFog?FOG_RGB_CAMERA_WGSL:""}
@@ -288,12 +310,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let high = min(low + 1u, native_environment_max_mip(source_environment));
       let radiance = mix(sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, low),
         sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high), fract(lod));
-      var authored = radiance;
-      if (settings.diskDirectionChord.w > 0.0) {
-        authored += authored_environment_disk(settings, direction,
-          resolve_direction(vec2f(id.xy) + vec2f(1.0, 0.0), vec2f(size)),
-          resolve_direction(vec2f(id.xy) + vec2f(0.0, 1.0), vec2f(size)));
-      }
+      let authored = radiance;
       result = eengine_linear_rec709_to_rec2020(authored * settings.control.y * exposure);
     }
     ${
@@ -775,7 +792,7 @@ export function environmentSkyOnlyWgsl(physical: boolean, fog = false, rgbExtinc
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
-${AUTHORED_ENVIRONMENT_RESOLVE_WGSL}
+${ENVIRONMENT_RESOLVE_CONTROLS_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 ${useRgbFog ? FOG_RGB_CAMERA_WGSL : ""}
@@ -838,10 +855,7 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
       sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high),
       fract(lod)
     );
-    var authored = radiance;
-    if (settings.diskDirectionChord.w > 0.0) {
-      authored += authored_environment_disk(settings, direction, normalize(direction + dir_dx), normalize(direction + dir_dy));
-    }
+    let authored = radiance;
     result = eengine_linear_rec709_to_rec2020(authored * settings.control.y * exposure);
   }
   ${

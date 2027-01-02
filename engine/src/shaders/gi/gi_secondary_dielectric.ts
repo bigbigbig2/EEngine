@@ -1,6 +1,5 @@
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import type { NativeMaterialProgram } from "../native/native_material.js";
-import { AUTHORED_HEIGHT_OUTPUT, AUTHORED_HEIGHT_STRENGTH, AUTHORED_HEIGHT_DISTANCE, AUTHORED_DELTA_GLASS_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 export const GI_SECONDARY_DIELECTRIC_KIND=6;
 export const GI_SECONDARY_DELTA_DIELECTRIC_KIND=7;
 
@@ -33,8 +32,8 @@ export function giSecondaryDielectricProducerWgsl(program:NativeMaterialProgram)
   };
   const source=program.constants.length+2+Math.max(1,program.inputCount)*4;
   const constant=(i:number)=>`native_material_constant(base,${source+i}u)`;
-  const delta=program.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined;
-  const height=program.outputs[AUTHORED_HEIGHT_OUTPUT]!==undefined;
+  const delta=false;
+  const height=false;
   return /* wgsl */ `
     // Actual narrow supported source domain: ordinary nonmetal dielectric
     // or authenticated pure Glass. Never relabel alpha-blended, extended
@@ -59,10 +58,8 @@ export function giSecondaryDielectricProducerWgsl(program:NativeMaterialProgram)
     let glassA=authoredRough*authoredRough;
     let glassRough=${delta?"authoredRough":"min(max(authoredRough,sqrt(sqrt(glassA*glassA+variance))),1.0)"};
     let glassAlpha=${scalar("alpha","1.0")};
-    let glassNSource=${height?`ee_authored_height_normal(baseNormal,context.attributes.geometric.xyz,context.attributes.normal.xyz,
-      ${program.pointHeight?`select(${vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")},vec3f(0.0,${vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")}.yz),context.attributes.normal.w==2.0)`:vector(AUTHORED_HEIGHT_OUTPUT,"vec3f(0.0)")},${scalar(AUTHORED_HEIGHT_STRENGTH,"0.0")},
-      ${scalar(AUTHORED_HEIGHT_DISTANCE,"0.0")},1.0)`:"n"};
-    let glassN=${delta?"ee_authored_valid_specular_normal(hit.attributes.geometric.xyz,gi_hit_ray_outgoing(hit),glassNSource)":"glassNSource"};
+    let glassNSource=n;
+    let glassN=glassNSource;
     // KHR clearcoat is a distinct lobe over the already supported thin BSDF.
     // This is the standard neutral-tint 1.5 interface, not arbitrary Native
     // OpenPBR coating or an authored solid/dispersion/zero-rough delta layer.
@@ -81,8 +78,7 @@ export function giSecondaryDielectricProducerWgsl(program:NativeMaterialProgram)
           glassAlpha==1.0&&dispersion==0.0&&publishedT>0.0&&publishedT<=1.0&&glassT>=0.0&&glassT<=1.0&&
           glassIor>=1.0&&glassIor<=3.402823466e38&&publishedIor>=1.0&&publishedIor<=3.402823466e38&&
           thicknessIntent>=0.0&&thicknessIntent<=3.402823466e38&&authoredRough>=0.0&&authoredRough<=1.0&&glassRough>=0.0&&glassRough<=1.0&&eon==0.0&&
-          (thin||publishedIor==glassIor)&&ior==glassIor&&${scalar("specularWeight","1.0")}==1.0&&all(${vector("specularColor","vec3f(1.0)")}==vec3f(1.0))&&
-          ${delta?`${scalar(AUTHORED_DELTA_GLASS_OUTPUT,"0.0")}==1.0&&glassT==1.0&&glassRough==0.0`:"true"})||
+          (thin||publishedIor==glassIor)&&ior==glassIor&&${scalar("specularWeight","1.0")}==1.0&&all(${vector("specularColor","vec3f(1.0)")}==vec3f(1.0)))||
       !gi_secondary_finite3(sigma)||any(sigma<vec3f(0.0))||!gi_secondary_finite3(glassN)||
       dot(glassN,glassN)<0.999||!gi_secondary_finite3(color)||any(color<vec3f(0.0))){return unknown;}
     var extension:GiSecondaryMaterial;

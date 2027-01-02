@@ -1,9 +1,3 @@
-import {
-  AUTHORED_SKY_LUT_WORDS,
-  AUTHORED_SKY_WORDS,
-  authoredDirectionalSkyLutWgsl,
-  bakeAuthoredDirectionalSkyLut
-} from "../material/InternalAuthoredDirectionalSky.js";
 /**
  * LightDatabase：负责 GPU 资源、数据上传或 GPU 驱动渲染基础设施。
  */
@@ -19,7 +13,7 @@ import { StructType } from "../core/WgslStruct.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
-import { internalQuadraticSmooth, assertInternalLightRadiometryInput, internalAuthoredDirectionalEmitter, assertAuthoredRectGeometry, type AuthoredDirectionalEmitter } from "../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryInput } from "../light/InternalLightRadiometry.js";
 import type { PointLight } from "../light/PointLight.js";
 import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
@@ -157,12 +151,8 @@ export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
   light_point: POINT_LIGHT_RECORD_TYPE,
   light_directional: DIRECTIONAL_LIGHT_RECORD_TYPE,
   light_spot: SPOT_LIGHT_RECORD_TYPE,
-  light_rect_area: RECT_AREA_LIGHT_RECORD_TYPE,
-  light_rect_directional_profile: ArrayType.from(WGSL_f32, AUTHORED_SKY_WORDS),
-  light_rect_directional_lut: ArrayType.from(WGSL_u32, AUTHORED_SKY_LUT_WORDS)
+  light_rect_area: RECT_AREA_LIGHT_RECORD_TYPE
 });
-const AUTHORED_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_rect_directional_profile")!;
-const AUTHORED_LIGHT_LUT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_rect_directional_lut")!;
 
 export const POINT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_point")!;
 export const DIRECTIONAL_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_directional")!;
@@ -250,46 +240,19 @@ fn authored_light_sample_xi(pixel:vec2u,frame:u32,tuple:u32)->vec2f {
     return vec2f(f32(h>>8u),f32(authored_light_hash(h^0xa511e9b3u)>>8u))*(1.0/16777216.0);
 }
 fn authored_rect_needs_sample(light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref})->bool{
-    return (light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)!=0u || light.quadratic_smooth>0.0;
-}
-${authoredDirectionalSkyLutWgsl()}
-
-fn authored_rect_le(database:ptr<storage,array<u32>,read>,slot:u32,light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},wo:vec3f)->vec3f{
-    if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)==0u) { return light.color; }
-    let lookup=${AUTHORED_LIGHT_DESCRIPTOR.page_lookup_address}u+slot/${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u;
-    if(lookup>=arrayLength(database)){return vec3f(0.0);}
-    let page=(*database)[lookup];
-    if(page==0xffffffffu){return vec3f(0.0);}
-    let base=page+${AUTHORED_LIGHT_DESCRIPTOR.page_header_words}u+slot%${AUTHORED_LIGHT_DESCRIPTOR.elements_per_page}u*${AUTHORED_SKY_WORDS}u;
-    if(base+${AUTHORED_SKY_WORDS}u>arrayLength(database)){return vec3f(0.0);}
-    return ee_authored_sky_le(database,base,wo,-light.direction,select(1.0,0.0,dot(wo,light.direction)>0.0));
+    return light.quadratic_smooth>0.0;
 }
 
-fn authored_rect_lut_base(database: ptr<storage, array<u32>, read>, slot: u32) -> u32 {
-    let lookup = ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_lookup_address}u + slot / ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u;
-    if (lookup >= arrayLength(database)) {
-        return 0xffffffffu;
-    }
-    let page = (*database)[lookup];
-    if (page == 0xffffffffu) {
-        return 0xffffffffu;
-    }
-    let base = page + ${AUTHORED_LIGHT_LUT_DESCRIPTOR.page_header_words}u + (slot % ${AUTHORED_LIGHT_LUT_DESCRIPTOR.elements_per_page}u) * ${AUTHORED_SKY_LUT_WORDS}u;
-    if (base + ${AUTHORED_SKY_LUT_WORDS}u > arrayLength(database)) {
-        return 0xffffffffu;
-    }
-    return base;
+fn authored_rect_le(_database:ptr<storage,array<u32>,read>,_slot:u32,light:${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref},_wo:vec3f)->vec3f{
+    return light.color;
 }
 
-fn authored_rect_le_fast(database: ptr<storage, array<u32>, read>, slot: u32, light: ${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref}, wo: vec3f) -> vec3f {
-    if ((light.flags & ${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u) == 0u) {
-        return light.color;
-    }
-    let base = authored_rect_lut_base(database, slot);
-    if (base == 0xffffffffu) {
-        return vec3f(0.0);
-    }
-    return ee_authored_sky_lut_le(database, base, wo, -light.direction, select(1.0, 0.0, dot(wo, light.direction) > 0.0));
+fn authored_rect_lut_base(_database: ptr<storage, array<u32>, read>, _slot: u32) -> u32 {
+    return 0xffffffffu;
+}
+
+fn authored_rect_le_fast(_database: ptr<storage, array<u32>, read>, _slot: u32, light: ${RECT_AREA_LIGHT_RECORD_TYPE.wgsl_ref}, _wo: vec3f) -> vec3f {
+    return light.color;
 }
 
 fn get_directional_light_info(light: ${DIRECTIONAL_LIGHT_RECORD_TYPE.wgsl_ref}) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
@@ -794,12 +757,7 @@ export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightReco
   // Area-source visibility must correspond to the actual sampled endpoint.
   // A shifted projection is not evidence of a rectangle's visible measure.
   const castsShadow = light.casts_shadow;
-  const authored=internalAuthoredDirectionalEmitter(light);
-  if(authored){
-    if(light.twoSided)throw new Error("Authored directional rect requires its actual one-sided geometry");
-    assertAuthoredRectGeometry(light,rectPositionScratch,rectDirectionScratch,rectRightHalfScratch,rectUpHalfScratch);
-  }
-  const flags = (castsShadow ? LIGHT_FLAG_SOURCE_SHADOW : 0) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0) | (authored ? LIGHT_FLAG_AUTHORED_DIRECTIONAL : 0);
+  const flags = (castsShadow ? LIGHT_FLAG_SOURCE_SHADOW : 0) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0);
   return {
     position: rectPositionScratch,
     direction: rectDirectionScratch,
@@ -843,8 +801,7 @@ export interface SceneLightFacts {
 type SceneLightEntry =
   | { readonly light: PointLight; readonly kind: 0; readonly active: boolean; readonly slot: number }
   | { readonly light: SpotLight; readonly kind: 1; readonly active: boolean; readonly slot: number }
-  | { readonly light: RectAreaLight; readonly kind: 2; readonly active: boolean; readonly slot: number;
-      readonly authored: AuthoredDirectionalEmitter | undefined }
+  | { readonly light: RectAreaLight; readonly kind: 2; readonly active: boolean; readonly slot: number }
   | { readonly light: DirectionalLight; readonly kind: 3; readonly active: boolean; readonly slot: number };
 
 interface SceneLightSource extends SceneLightFacts {
@@ -894,10 +851,7 @@ function sceneLightSource(source: SceneLights): SceneLightSource {
       entry = { light:light as SpotLight,kind:1,slot:counts[1]++,active:packedRadiancePositive(light) };
     } else if ((light as RectAreaLight).isRectAreaLight === true) {
       const rect = light as RectAreaLight;
-      const authored = internalAuthoredDirectionalEmitter(rect);
-      // A directional profile has its own absolute emitted radiance; the
-      // analytic fallback color is not an emission-enable mask.
-      entry = { light:rect,kind:2,slot:counts[2]++,authored,active:authored!==undefined||packedRadiancePositive(light,rect) };
+      entry = { light:rect,kind:2,slot:counts[2]++,active:packedRadiancePositive(light,rect) };
     } else if ((light as DirectionalLight).isDirectionalLight === true) {
       entry = { light:light as DirectionalLight,kind:3,slot:counts[3]++,active:packedRadiancePositive(light) };
     } else continue;
@@ -915,7 +869,7 @@ function sceneLightSource(source: SceneLights): SceneLightSource {
     hasShadowedSpotCoverageRisk ||= entry.kind === 1 && light.casts_shadow;
     localShadowCasters ||= light.casts_shadow && supportsLocalShadowAtlas(light);
     if (entry.kind === 2 && light.casts_shadow) shadowedRect++;
-    if (internalQuadraticSmooth(light) > 0 || (entry.kind === 2 && entry.authored !== undefined)) {
+    if (internalQuadraticSmooth(light) > 0) {
       authoredRadiometry.push(light);
       authoredSourceShadowsRequired ||= light.casts_shadow;
     }
@@ -1068,9 +1022,6 @@ export class GPULightCollection {
     const spotTable = this.spotLights;
     const rectAreaTable = this.rectAreaLights;
     const directionalTable = this.directionalLights;
-    const authoredTable = this.database.get("light_rect_directional_profile") as GPUTypedTable<readonly number[]>;
-    const authoredLutTable = this.database.get("light_rect_directional_lut") as GPUTypedTable<ArrayLike<number>>;
-    const nextAuthoredSlots = new Set<number>();
     let armedShadowedSpotSources = false;
     const mapped:number[]=[], unresolved:number[]=[];
     const identities: number[][] = [[],[],[],[]];
@@ -1093,16 +1044,11 @@ export class GPULightCollection {
         }
       } else if (entry.kind === 2) {
         const record = packRectAreaLightRecord(entry.light);
-        if (entry.authored) {
-          authoredTable.set(slot,entry.authored.profile.words);
-          authoredLutTable.set(slot,bakeAuthoredDirectionalSkyLut(entry.authored.profile));
-          nextAuthoredSlots.add(slot);
-        }
         rectAreaTable.set(slot,record);
         if (active) {
           const tuple=localLightId(slot,2);
           if(localLightVisibilityRoute(record.flags,record.shadow_id)===LIGHT_VISIBILITY_ROUTE.exact)unresolved.push(tuple);
-          sourceRouteSemantics.push([tuple,record.flags,record.shadow_id,Number(record.quadratic_smooth>0),Number(entry.authored!==undefined)].join("/"));
+          sourceRouteSemantics.push([tuple,record.flags,record.shadow_id,Number(record.quadratic_smooth>0),0].join("/"));
         }
       } else {
         // Authored directional visibility is independent of the physical sun
@@ -1126,13 +1072,6 @@ export class GPULightCollection {
       const previousCount=previousSource?.counts[kind] ?? 0;
       for (let slot=facts.counts[kind]!;slot<previousCount;slot++) tables[kind]!.remove(slot);
     }
-    for (const slot of this.authoredSlots) {
-      if (!nextAuthoredSlots.has(slot)) {
-        authoredTable.remove(slot);
-        authoredLutTable.remove(slot);
-      }
-    }
-    this.authoredSlots = nextAuthoredSlots;
     this.database.update(command,true);
     this.publishedSource = facts;
     this.lastSourceVersion = facts.revision;

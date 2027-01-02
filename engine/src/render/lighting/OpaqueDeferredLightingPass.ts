@@ -537,8 +537,7 @@ export class OpaqueDeferredLightingPass {
           ? true
           : demand.hasPunctualLocalLights === true || demand.hasDirectionalLights === true || !hasRect;
       const hasInd = (demand?.hasIndependentSourceClosures ?? profile.hasIndependentSourceClosures) === true;
-      const hasAuthoredRect =
-        hasRect && (demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry) === true;
+      const hasAuthoredRect = false;
       const runSplitBoth = hasRect && hasPunctualOrDir;
       const directProfile: OpaqueDeferredLightingDescriptorProfile = {
         ...profile,
@@ -2053,7 +2052,7 @@ export class OpaqueDeferredLightingPass {
       const hasPunctualOrDir =
         frame.hasPunctualLocalLights !== false || frame.hasDirectionalLights === true || !hasRectLights;
       const hasIndLocal = frame.hasIndependentSourceClosures === true;
-      const hasAuthoredRect = hasRectLights && frame.hasAuthoredSourceRadiometry === true;
+      const hasAuthoredRect = false;
       const admittedCount = frame.admittedLocalLightCount ?? 25;
       const runSplitBoth = hasRectLights && hasPunctualOrDir;
       // Capture-only lightingTerms PSO compiles lazily; while compiling, kick async compile and keep the

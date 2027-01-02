@@ -1,5 +1,3 @@
-import { AUTHORED_DELTA_GLASS_OUTPUT, AUTHORED_HEIGHT_OUTPUTS } from "../../material/InternalAuthoredHeightMaterial.js";
-import { AUTHORED_SKY_INPUT } from "../../material/InternalAuthoredDirectionalSky.js";
 import {
   createNativeCoverageBindings,
   createNativeMaterialBindings,
@@ -18,9 +16,6 @@ export function giUnsupportedHitInputs(graph: CompiledAppearanceGraph): string[]
   if(local&&graph.inputs.some(i=>i.name==="uv1"))unsupported.push("geometry:sourceObjectPosition+uv1");
   for (const input of graph.inputs) {
     if (input.domain === "dynamic") continue;
-    // This private input lowers exclusively to the real ray/face geometry and immutable
-    // source coefficients. Unbound pseudo-inputs are rejected by the graph compiler.
-    if (input.name === AUTHORED_SKY_INPUT && graph.authoredSky && input.domain === "geometry" && input.width === 3) continue;
     const supported =
       (input.domain === "surface" || input.domain === "geometry") &&
       GI_HIT_INPUTS.some((name) => name === input.name) &&
@@ -39,26 +34,8 @@ function supportsHitInputs(graph: CompiledAppearanceGraph): boolean {
   return giUnsupportedHitInputs(graph).length === 0;
 }
 
-/** Only the authenticated exact source emitter with no other physical closure.
- * Check the complete graph BEFORE selecting the world shading roots. */
-export function giIsTerminalAuthoredSky(graph: CompiledAppearanceGraph): boolean {
-  if (!graph.authoredSky) return false;
-  const roots = graph.outputs;
-  const emission = roots.emissive;
-  if (emission?.length !== 3 || !emission.every((id,channel) => {
-    const n=graph.instructions[id];
-    return n?.kind === "input" && n.input === AUTHORED_SKY_INPUT && n.channel === channel;
-  })) return false;
-  const zero = (name:string,width:number,optional=false) => {
-    const refs=roots[name];
-    return refs === undefined ? optional : refs.length===width && refs.every(id => {
-      const n=graph.instructions[id]; return n?.kind==="constant" && !n.dataConstant && n.value===0;
-    });
-  };
-  // Deliberately reject additional output families: their absence from the
-  // projected hit program is not evidence that their physical response is zero.
-  const allowed=new Set(["baseColor","alpha","metallic","roughness","occlusion","emissive","normalTS","normalTSValidity","ior","specularWeight","specularColor","coatWeight","coatRoughness","coatNormalTS","coatIor","coatDarkening","coatTint"]);
-  return Object.keys(roots).every(name=>allowed.has(name)) && zero("baseColor",3) && zero("metallic",1) && zero("specularWeight",1) && zero("coatWeight",1,true);
+export function giIsTerminalAuthoredSky(_graph: CompiledAppearanceGraph): boolean {
+  return false;
 }
 
 export type GiResolvedHitMaterialBindings =
@@ -116,10 +93,10 @@ export function giResolveHitMaterialBindings(
     "fuzzWeight","anisotropyStrength","translucencyWeight","transmission",
     ...(secondaryCoat?["coatRoughness","coatNormalTS","coatNormalTSValidity","coatIor","coatDarkening","coatTint"]:[]),
     ...(secondaryAniso?["anisotropyRotation"]:[]),
-    ...(secondaryDielectric?["alpha",AUTHORED_DELTA_GLASS_OUTPUT,...AUTHORED_HEIGHT_OUTPUTS]:[])];
+    ...(secondaryDielectric?["alpha"]:[])];
   const terminal=giIsTerminalAuthoredSky(source.graph);
   if(secondaryExact&&!independent&&!terminal&&!secondaryUnlit){
-    const known=new Set([...secondaryNames,"alpha",...(secondaryDielectric?[AUTHORED_DELTA_GLASS_OUTPUT,...AUTHORED_HEIGHT_OUTPUTS]:[])]);
+    const known=new Set([...secondaryNames,"alpha"]);
     const unsupported=Object.keys(source.graph.outputs).filter(n=>!known.has(n));
     if(unsupported.length)return {ok:false,reason:"unsupportedInput",unsupportedInputs:unsupported.map(n=>"secondaryOutput:"+n)};
   }

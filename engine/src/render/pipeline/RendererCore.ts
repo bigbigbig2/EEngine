@@ -1,6 +1,5 @@
 import { PrimaryVisibilityPass } from "../transport/PrimaryVisibilityPass.js";
 import { IncidentTransportPass } from "../transport/IncidentTransportPass.js";
-import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { ATMOSPHERE_SUN_ANGULAR_RADIUS, resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
@@ -54,7 +53,7 @@ import { FrameCoordinator, type FrameAdmissionProfile } from "../FrameCoordinato
 import { ViewManager } from "../ViewManager.js";
 import { View, type ViewOptions } from "../View.js";
 import { ViewRenderState } from "../ViewRenderState.js";
-import { internalQuadraticSmooth, internalAuthoredDirectionalEmitter, assertInternalLightRadiometryReady } from "../../light/InternalLightRadiometry.js";
+import { internalQuadraticSmooth, assertInternalLightRadiometryReady } from "../../light/InternalLightRadiometry.js";
 import { ViewOutputPass } from "../ViewOutputPass.js";
 import { WorldRenderState } from "../WorldRenderState.js";
 import type { FrameEncoding } from "../FrameCoordinator.js";
@@ -5524,8 +5523,7 @@ export class Renderer {
           source: environmentSource,
           exposure: this._authoredBackgroundExposure,
           blur: this._authoredBackgroundBlur,
-          timeSeconds: scene.physical_environment.timeSeconds,
-          solarDisc: authoredSolarDisc(scene.lights.environment, scene.physical_environment)
+          timeSeconds: scene.physical_environment.timeSeconds
         }),
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
@@ -6062,8 +6060,7 @@ export class Renderer {
       for(const observation of observations){const list=grouped.get(observation.scene);if(list)list.push(observation);else grouped.set(observation.scene,[observation]);}
       for (const [scene,family] of grouped) {
         const sourceSnapshot = scene.physical_environment.snapshot();
-        const authoredDisc=sourceSnapshot.source==="authored"?authoredSolarDisc(scene.lights.environment,sourceSnapshot):undefined;
-        const baseEnvSnapshot={...sourceSnapshot,sunAngularRadius:authoredDisc?authoredDisc.angularDiameter*0.5:sourceSnapshot.source==="physical"?ATMOSPHERE_SUN_ANGULAR_RADIUS:Math.atan(Math.max(0.0005,(this._vsmSettings.lightSize??1.0)*0.00465))};
+        const baseEnvSnapshot={...sourceSnapshot,sunAngularRadius:sourceSnapshot.source==="physical"?ATMOSPHERE_SUN_ANGULAR_RADIUS:Math.atan(Math.max(0.0005,(this._vsmSettings.lightSize??1.0)*0.00465))};
         const fogFroxelActive =
           scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled;
         const fogAnalyticActive =

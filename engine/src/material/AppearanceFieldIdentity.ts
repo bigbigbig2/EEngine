@@ -1,4 +1,3 @@
-import { AUTHORED_SKY_INPUT } from "./InternalAuthoredDirectionalSky.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 
 export interface AppearanceFieldIdentity {
@@ -104,7 +103,6 @@ export function appearanceFieldIdentity(
         default:
           throw new RangeError("Appearance identity requires the original source program");
       }
-      if (instruction.kind === "input" && instruction.input === AUTHORED_SKY_INPUT) semantic = [semantic, program.authoredSky!.key];
       ids.set(frame.ref, nodes.length);
       nodes.push([
         semantic,

@@ -90,6 +90,26 @@ const DEFAULT_LOAD_GLTF_LEDGER = new WebCookBudgetLedger({
   maxWasmBytes: 512 * 1024 * 1024
 });
 
+export interface PackedGltfDeformation {
+  readonly instanceIndex: number;
+  readonly nodeIndex: number;
+  readonly skinIndex: number;
+  readonly vertexCount: number;
+  /** Packed BaseVertex[vertexCount] (32 B/vtx: pos.xyz, 0, normal.xyz, windWeight=0) matching DeformationComputePass ABI. */
+  readonly baseVertices: Float32Array;
+  /** Packed SkinInfluence[vertexCount] (32 B/vtx: joints u32x4, weights f32x4) matching DeformationComputePass ABI. */
+  readonly skinData: ArrayBuffer;
+  /** Column-major mat4x4f per joint (`jointWorld * inverseBindMatrix`). */
+  readonly boneMatrices: Float32Array;
+  readonly jointNodeIndices: Uint32Array;
+  readonly inverseBindMatrices: Float32Array;
+  /** Packed morph POSITION deltas (up to 8 targets x vertexCount x vec4f). */
+  readonly morphDeltas: Float32Array;
+  readonly morphWeights: Float32Array;
+  readonly enableSkinning: boolean;
+  readonly enableMorph: boolean;
+}
+
 export interface PackedGltfSource {
   readonly geometries: readonly SourceGeometry[];
   readonly materials: readonly StandardMaterial[];
@@ -101,8 +121,8 @@ export interface PackedGltfSource {
   readonly boundsMax: Float32Array;
   readonly flags: Uint32Array;
   readonly debugIds: Uint32Array;
-  /** Optional per-instance N=3 SW-OMM baked for MASK glTF primitives with CPU RGBA8 baseColor images. */
   readonly opacityMicromaps?: readonly (SparseOpacityMicromapN3 | undefined)[];
+  readonly deformations?: readonly PackedGltfDeformation[];
 }
 
 function tryBuildGltfMaskOmm(
@@ -228,11 +248,173 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
   const debugIds: number[] = [];
   const ommCache = new Map<string, SparseOpacityMicromapN3 | undefined>();
   const instanceOmms: (SparseOpacityMicromapN3 | undefined)[] = [];
+  const deformations: PackedGltfDeformation[] = [];
   let hasAnyOmm = false;
+
+  const multiplyMat4ColMajor = (a: ArrayLike<number>, b: ArrayLike<number>, out: Float32Array, offset: number): void => {
+    for (let col = 0; col < 4; col++) {
+      const b0 = b[col * 4 + 0]!;
+      const b1 = b[col * 4 + 1]!;
+      const b2 = b[col * 4 + 2]!;
+      const b3 = b[col * 4 + 3]!;
+      out[offset + col * 4 + 0] = a[0]! * b0 + a[4]! * b1 + a[8]! * b2 + a[12]! * b3;
+      out[offset + col * 4 + 1] = a[1]! * b0 + a[5]! * b1 + a[9]! * b2 + a[13]! * b3;
+      out[offset + col * 4 + 2] = a[2]! * b0 + a[6]! * b1 + a[10]! * b2 + a[14]! * b3;
+      out[offset + col * 4 + 3] = a[3]! * b0 + a[7]! * b1 + a[11]! * b2 + a[15]! * b3;
+    }
+  };
+
+  const buildDeformationPayload = (
+    instanceIndex: number,
+    nodeIndex: number,
+    skinIndex: number,
+    meshIndex: number,
+    primitive: GltfPrimitive,
+    source: SourceGeometry
+  ): PackedGltfDeformation | null => {
+    const hasSkin = skinIndex >= 0 && doc.skins?.[skinIndex] !== undefined;
+    const rawTargets = primitive.targets ?? [];
+    const morphCount = Math.min(8, rawTargets.length);
+    if (!hasSkin && morphCount === 0) {
+      return null;
+    }
+    const vertexCount = source.vertexCount;
+    const posAttr = source.attributes.get("position");
+    const nrmAttr = source.attributes.get("normal");
+    const baseVertices = new Float32Array(vertexCount * 8);
+    for (let v = 0; v < vertexCount; v++) {
+      const dst = v * 8;
+      if (posAttr) {
+        baseVertices[dst + 0] = Number(posAttr.data[v * 3 + 0] ?? 0);
+        baseVertices[dst + 1] = Number(posAttr.data[v * 3 + 1] ?? 0);
+        baseVertices[dst + 2] = Number(posAttr.data[v * 3 + 2] ?? 0);
+      }
+      if (nrmAttr) {
+        baseVertices[dst + 4] = Number(nrmAttr.data[v * 3 + 0] ?? 0);
+        baseVertices[dst + 5] = Number(nrmAttr.data[v * 3 + 1] ?? 1);
+        baseVertices[dst + 6] = Number(nrmAttr.data[v * 3 + 2] ?? 0);
+      } else {
+        baseVertices[dst + 5] = 1;
+      }
+    }
+
+    const skinData = new ArrayBuffer(Math.max(1, vertexCount) * 32);
+    const skinView = new DataView(skinData);
+    const jointsAttr = source.attributes.get("joints");
+    const weightsAttr = source.attributes.get("weights");
+    const enableSkinning = hasSkin && jointsAttr !== undefined && weightsAttr !== undefined;
+    for (let v = 0; v < vertexCount; v++) {
+      const off = v * 32;
+      if (enableSkinning) {
+        const j0 = Number(jointsAttr.data[v * 4 + 0] ?? 0) >>> 0;
+        const j1 = Number(jointsAttr.data[v * 4 + 1] ?? 0) >>> 0;
+        const j2 = Number(jointsAttr.data[v * 4 + 2] ?? 0) >>> 0;
+        const j3 = Number(jointsAttr.data[v * 4 + 3] ?? 0) >>> 0;
+        let w0 = Number(weightsAttr.data[v * 4 + 0] ?? 0);
+        let w1 = Number(weightsAttr.data[v * 4 + 1] ?? 0);
+        let w2 = Number(weightsAttr.data[v * 4 + 2] ?? 0);
+        let w3 = Number(weightsAttr.data[v * 4 + 3] ?? 0);
+        const wSum = w0 + w1 + w2 + w3;
+        if (wSum > 1e-6) {
+          w0 /= wSum;
+          w1 /= wSum;
+          w2 /= wSum;
+          w3 /= wSum;
+        } else {
+          w0 = 1;
+          w1 = 0;
+          w2 = 0;
+          w3 = 0;
+        }
+        skinView.setUint32(off + 0, j0, true);
+        skinView.setUint32(off + 4, j1, true);
+        skinView.setUint32(off + 8, j2, true);
+        skinView.setUint32(off + 12, j3, true);
+        skinView.setFloat32(off + 16, w0, true);
+        skinView.setFloat32(off + 20, w1, true);
+        skinView.setFloat32(off + 24, w2, true);
+        skinView.setFloat32(off + 28, w3, true);
+      } else {
+        skinView.setFloat32(off + 16, 1, true);
+      }
+    }
+
+    const skin = hasSkin ? doc.skins![skinIndex]! : undefined;
+    const jointNodes = skin?.joints ?? [];
+    const jointCount = Math.max(1, jointNodes.length);
+    const inverseBindMatrices = new Float32Array(jointCount * 16);
+    const boneMatrices = new Float32Array(jointCount * 16);
+    for (let j = 0; j < jointCount; j++) {
+      inverseBindMatrices[j * 16 + 0] = 1;
+      inverseBindMatrices[j * 16 + 5] = 1;
+      inverseBindMatrices[j * 16 + 10] = 1;
+      inverseBindMatrices[j * 16 + 15] = 1;
+      boneMatrices[j * 16 + 0] = 1;
+      boneMatrices[j * 16 + 5] = 1;
+      boneMatrices[j * 16 + 10] = 1;
+      boneMatrices[j * 16 + 15] = 1;
+    }
+    if (skin && skin.inverseBindMatrices !== undefined && doc.accessors?.[skin.inverseBindMatrices]) {
+      const ibm = readAccessor(doc, skin.inverseBindMatrices, "inverseBindMatrices");
+      const count = Math.min(jointNodes.length, ibm.count);
+      for (let j = 0; j < count; j++) {
+        for (let k = 0; k < 16; k++) {
+          inverseBindMatrices[j * 16 + k] = Number(ibm.data[j * 16 + k] ?? 0);
+        }
+      }
+    }
+    for (let j = 0; j < jointNodes.length; j++) {
+      const jNode = nodes[jointNodes[j]!];
+      const jWorld = jNode?.worldMatrix;
+      if (jWorld && jWorld.length === 16) {
+        multiplyMat4ColMajor(
+          jWorld,
+          inverseBindMatrices.subarray(j * 16, j * 16 + 16),
+          boneMatrices,
+          j * 16
+        );
+      }
+    }
+
+    const morphDeltas = new Float32Array(Math.max(1, morphCount) * Math.max(1, vertexCount) * 4);
+    const morphWeights = new Float32Array(morphCount);
+    const weightSrc = nodes[nodeIndex]?.weights ?? meshes[meshIndex]?.weights;
+    for (let m = 0; m < morphCount; m++) {
+      morphWeights[m] = Number(weightSrc?.[m] ?? 0);
+      const posTargetAccessor = rawTargets[m]?.POSITION;
+      if (posTargetAccessor !== undefined && doc.accessors?.[posTargetAccessor]) {
+        const deltaAcc = readAccessor(doc, posTargetAccessor, `morph_pos_${m}`);
+        const n = Math.min(vertexCount, deltaAcc.count);
+        for (let v = 0; v < n; v++) {
+          const dst = (m * vertexCount + v) * 4;
+          morphDeltas[dst + 0] = Number(deltaAcc.data[v * 3 + 0] ?? 0);
+          morphDeltas[dst + 1] = Number(deltaAcc.data[v * 3 + 1] ?? 0);
+          morphDeltas[dst + 2] = Number(deltaAcc.data[v * 3 + 2] ?? 0);
+        }
+      }
+    }
+
+    return Object.freeze({
+      instanceIndex,
+      nodeIndex,
+      skinIndex,
+      vertexCount,
+      baseVertices,
+      skinData,
+      boneMatrices,
+      jointNodeIndices: Uint32Array.from(jointNodes),
+      inverseBindMatrices,
+      morphDeltas,
+      morphWeights,
+      enableSkinning,
+      enableMorph: morphCount > 0
+    });
+  };
 
   type NormalizedMeshPrimitive = Readonly<{
     source: SourceGeometry;
     materialIndex: number;
+    rawPrimitive?: GltfPrimitive;
   }>;
   const normalizedMeshes = new Map<number, readonly NormalizedMeshPrimitive[]>();
   const resolveMaterialIndex = (primitive: GltfPrimitive): number => {
@@ -246,11 +428,33 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     }
     return materialIndex;
   };
-  const normalizeMesh = (meshIndex: number): readonly NormalizedMeshPrimitive[] => {
-    const cached = normalizedMeshes.get(meshIndex);
-    if (cached !== undefined) return cached;
+  const normalizeMesh = (meshIndex: number, preserveDeformPrimitives: boolean): readonly NormalizedMeshPrimitive[] => {
+    if (!preserveDeformPrimitives) {
+      const cached = normalizedMeshes.get(meshIndex);
+      if (cached !== undefined) return cached;
+    }
     const mesh = meshes[meshIndex];
     if (mesh === undefined) throw new Error(`glTF references missing mesh ${meshIndex}`);
+    if (preserveDeformPrimitives || mesh.primitives.some((p) => (p.targets?.length ?? 0) > 0)) {
+      const direct = Object.freeze(
+        mesh.primitives.map((primitive, primitiveIndex) =>
+          Object.freeze({
+            source: primitiveToSourceGeometry(
+              doc,
+              primitive,
+              `${mesh.name ?? `mesh-${meshIndex}`}/primitive-${primitiveIndex}`,
+              geometryContext
+            ),
+            materialIndex: resolveMaterialIndex(primitive),
+            rawPrimitive: primitive
+          })
+        )
+      );
+      if (!preserveDeformPrimitives) {
+        normalizedMeshes.set(meshIndex, direct);
+      }
+      return direct;
+    }
     const groups = new Map<
       string,
       {
@@ -298,12 +502,8 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
   for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex++) {
     const node = nodes[nodeIndex]!;
     if (node.mesh === undefined) continue;
-    if (node.skin !== undefined) {
-      throw new Error(
-        `GpuRenderWorld does not support skinned glTF node ${nodeIndex}; animated rendering is outside the current product scope`
-      );
-    }
-    const normalized = normalizeMesh(node.mesh);
+    const skinIndex = node.skin !== undefined ? node.skin : -1;
+    const normalized = normalizeMesh(node.mesh, skinIndex >= 0);
     const world = node.worldMatrix;
     if (world === undefined || world.length !== 16) {
       throw new Error(`glTF node ${nodeIndex} has no validated world transform`);
@@ -318,6 +518,20 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
         geometryMap.set(geometryKey, geometryIndex);
       }
       const source = packedGeometries[geometryIndex]!;
+      const instanceIndex = geometryIndices.length;
+      if (product.rawPrimitive !== undefined) {
+        const deform = buildDeformationPayload(
+          instanceIndex,
+          nodeIndex,
+          skinIndex,
+          node.mesh,
+          product.rawPrimitive,
+          source
+        );
+        if (deform !== null) {
+          deformations.push(deform);
+        }
+      }
       const materialIndex = product.materialIndex;
       const material = packedMaterials[materialIndex]!;
       let instanceFlags = instanceShadowFlagsFromExtras(node.extras);
@@ -373,7 +587,8 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     boundsMax: Float32Array.from(boundsMax),
     flags: Uint32Array.from(flags),
     debugIds: Uint32Array.from(debugIds),
-    ...(hasAnyOmm ? { opacityMicromaps: Object.freeze(instanceOmms) } : {})
+    ...(hasAnyOmm ? { opacityMicromaps: Object.freeze(instanceOmms) } : {}),
+    ...(deformations.length > 0 ? { deformations: Object.freeze(deformations) } : {})
   });
 }
 

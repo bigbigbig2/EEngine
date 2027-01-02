@@ -3,7 +3,6 @@ import {GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES,GEOMETRY_QUERY_DIRECTORY_HEADER_B
 import {giSourceHeightHitBytes} from "../../shaders/gi/gi_source_height_context.js";
 import { sameGlobalWindSnapshot,GlobalWindPublicationPendingError,type GlobalWindBindings,type GlobalWindField } from "../foliage/GlobalWindField.js";
 import type { FoliageWindSnapshot } from "../foliage/WindState.js";
-import { authoredMaterialProfileForOptics, AUTHORED_MATERIAL_PROFILE_WORDS } from "../../gpu/GpuAuthoredMaterialProfile.js";
 import { worldWpoAuxPlan,worldWpoAssetMembership,type WorldWpoAuxPlan } from "../../gpu/WorldWpoAuxAbi.js";
 import { worldWpoAuxBuildWgsl } from "../../shaders/gi/gi_world_wpo.js";
 import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
@@ -3042,10 +3041,6 @@ export class GiSceneQuery extends GiGpuOwner {
       this.empty,
       this.physToOrdinal
     ];
-    const authored = authoredMaterialProfileForOptics(optics);
-    if (authored !== null) {
-      sources.push(authored);
-    }
 
     let bytes = 0;
     for (const source of sources) {
@@ -3222,9 +3217,7 @@ export class GiSceneQuery extends GiGpuOwner {
       this.empty,
       this.physToOrdinal
     ];
-    const authored=authoredMaterialProfileForOptics(optics);
-    const authoredIndex=authored===null?-1:sources.length;
-    if(authored!==null)sources.push(authored);
+    const authoredIndex=-1;
 
     let bytes=0;for(const source of sources)bytes+=source.size;
     const sameLayout=(item:CoreMetaSnapshot):boolean=>this.coreMetaLayoutMatches(item,sources,bytes);
@@ -3373,10 +3366,8 @@ export class GiSceneQuery extends GiGpuOwner {
         smooth ? Math.max(1, primCount) : 0,
         snapshot.offsets[8]!,
         this.physToOrdinalCount,
-        snapshot.authoredIndex >= 0 ? snapshot.offsets[snapshot.authoredIndex]! : 0,
-        snapshot.authoredIndex >= 0
-          ? (snapshot.staticSources[snapshot.authoredIndex - 6]?.size ?? 0) / (4 * AUTHORED_MATERIAL_PROFILE_WORDS)
-          : 0
+        0,
+        0
       ];
       const words = new Uint32Array(
         this.hasWindGeometry

@@ -12,7 +12,6 @@ import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompile
 import { appearanceFieldEquals } from "../material/AppearanceGraphCompiler.js";
 import { evaluateAppearanceOperation } from "../material/AppearanceGraph.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
-import { hasAuthoredDeltaGlass } from "../material/InternalAuthoredHeightMaterial.js";
 import {
   computeBeerLambertSigmaA,
   isMaterialWindAnimated,
@@ -440,8 +439,8 @@ export function nativeRefractiveSourceDomain(
     !(Number.isFinite(Math.fround(mat.ior_factor))&&mat.ior_factor>=1)||
     !(Number.isFinite(Math.fround(mat.thickness_factor))&&mat.thickness_factor>=0)||
     mat.dispersion_factor!==0||optics.absorptionSigmaA.some(x=>!(Number.isFinite(Math.fround(x))&&x>=0)))return {};
-  const delta=hasAuthoredDeltaGlass(mat.appearance_definition)&&graph.outputs._eeAuthoredDeltaGlass!==undefined;
-  if(graph.authoredSky||graph.outputs._eeClosureDistribution!==undefined||giUnsupportedHitInputs(graph).length!==0)return {};
+  const delta=false;
+  if(graph.outputs._eeClosureDistribution!==undefined||giUnsupportedHitInputs(graph).length!==0)return {};
   // Standard thin walls use the real declared zero thickness. An unrelated
   // custom graph or rounded-down positive volume thickness is not a thin wall.
   const thin=!delta&&mat.appearance_definition===undefined&&mat.thickness_factor===0;
@@ -2583,7 +2582,6 @@ export class GpuNativeMaterialScene {
         (fractionalF90 || (foliageOptics && hasTrans) ? 256 : 0);
       sources.push({
         materialSlot: source.materialSlot,
-        ...(source.graph.authoredSky ? {authoredSky:source.graph.authoredSky}:{}),
         sides: mp.sides,
         program,
         parameters,

@@ -1,5 +1,3 @@
-import { type AuthoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
-import { packAuthoredMaterialProfiles, attachAuthoredMaterialProfile, markAuthoredDeltaGlassForOptics } from "./GpuAuthoredMaterialProfile.js";
 import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
 import type { TransparencyOrder } from "../material/StandardMaterial.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
@@ -23,7 +21,6 @@ import {
 
 export interface NativeMaterialPublicationSource {
   readonly materialSlot: number;
-  readonly authoredSky?:AuthoredDirectionalSky;
   /** Bit 0 rasterizes single-sided instances, bit 1 double-sided instances. */
   readonly sides?: number;
   /** Compatible complete physical material resources, including Product payloads;
@@ -718,14 +715,12 @@ export class GpuNativeMaterialPublication {
     ) {
       throw new RangeError("Native material publication exceeds negotiated buffer limits");
     }
-    const authoredProfiles=packAuthoredMaterialProfiles(sources);
-    if(authoredProfiles.byteLength>maximum)throw new RangeError("Authored ray material profile exceeds negotiated limits");
     this.physicalBytes =
       NATIVE_PUBLICATION_HEADER_WORDS * 4 +
       constantBytes +
       directoryBytes +
       (sources.some((source) => source.forward) ? 2 : 1) * rasterDirectoryBytes +
-      rasterConstantBytes+authoredProfiles.byteLength;
+      rasterConstantBytes;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
     const descriptorPrograms = new Map<AppearanceProgramDescriptor, number>();
@@ -972,7 +967,7 @@ export class GpuNativeMaterialPublication {
       const hasTransparentOptics = sources.some((s) => s.shadowOptics !== undefined);
       this.hasTransparentShadowOptics = hasTransparentOptics;
       const hasSurfaceSummary = sources.some((s) => s.surfaceSummary !== undefined);
-      if (hasTransparentOptics || hasSurfaceSummary || authoredProfiles.length!==0) {
+      if (hasTransparentOptics || hasSurfaceSummary) {
         const opticsBytes = Math.max(48, directoryCount * 48);
         this.shadowOpticsBuffer = device.createBuffer({
           label: "Native/shadow optics (GiCwbvh8ShadowOptics)",
@@ -986,18 +981,10 @@ export class GpuNativeMaterialPublication {
         for(let slot=0;slot<directoryCount;slot++)packNativeLightingRecord({},optU32,slot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
         for(const source of sources)packNativeLightingRecord(source,optU32,source.materialSlot*NATIVE_LIGHTING_RECORD_WORDS,optF32);
         this.shadowOpticsBuffer.unmap();
-        if(sources.some(s=>s.surfaceSummary?.authoredDeltaGlass===true))markAuthoredDeltaGlassForOptics(this.shadowOpticsBuffer);
       } else {
         this.shadowOpticsBuffer = null;
       }
-      if(authoredProfiles.length!==0 && this.shadowOpticsBuffer!==null){
-        this.authoredRayProfileBuffer=device.createBuffer({label:"Native/authored ray material profile",size:authoredProfiles.byteLength,
-          usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,mappedAtCreation:true});
-        buffers.push(this.authoredRayProfileBuffer);
-        new Uint32Array(this.authoredRayProfileBuffer.getMappedRange()).set(authoredProfiles);
-        this.authoredRayProfileBuffer.unmap();
-        attachAuthoredMaterialProfile(this.shadowOpticsBuffer,this.authoredRayProfileBuffer);
-      }else{this.authoredRayProfileBuffer=null;}
+      this.authoredRayProfileBuffer=null;
       for (const buffer of buffers) {
         const handle = accounting?.created(
           {

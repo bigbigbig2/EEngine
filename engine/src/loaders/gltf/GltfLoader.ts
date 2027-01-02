@@ -118,6 +118,7 @@ export interface GltfNode {
   translation?: number[];
   rotation?: number[];
   scale?: number[];
+  weights?: number[];
   extensions?: {
     KHR_lights_punctual?: { light: number };
   };
@@ -129,6 +130,7 @@ export interface GltfNode {
 export interface GltfMesh {
   name?: string;
   primitives: GltfPrimitive[];
+  weights?: number[];
   aabb?: import("./gltfNodeWorld.js").GltfAabb3;
 }
 
@@ -137,6 +139,7 @@ export interface GltfPrimitive {
   indices?: number;
   material?: number;
   mode?: number;
+  targets?: Record<string, number>[];
 }
 
 export interface GltfScene {

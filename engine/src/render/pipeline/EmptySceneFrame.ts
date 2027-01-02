@@ -1,4 +1,3 @@
-import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 // Zero-geometry (empty scene) view frame: environment, temporal and present only.
 // Moved from Renderer (RendererCore.ts); Renderer owns all state and builds the context per call.
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
@@ -210,8 +209,7 @@ export function renderEmptySceneFrame(
       source,
       exposure: ctx.authoredBackgroundExposure,
       blur: ctx.authoredBackgroundBlur,
-      timeSeconds: snapshot.timeSeconds,
-      solarDisc: authoredSolarDisc(scene.lights.environment, snapshot)
+      timeSeconds: snapshot.timeSeconds
     }
   };
   const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}/${ctx.lensFlareEnabled}`;

@@ -1,7 +1,4 @@
-import { DIRECTIONAL_LIGHT_DESCRIPTOR, POINT_LIGHT_DESCRIPTOR, RECT_AREA_LIGHT_DESCRIPTOR, SPOT_LIGHT_DESCRIPTOR, LIGHT_FLAG_AUTHORED_DIRECTIONAL, LIGHT_DATABASE_DEFINITION } from "../../gpu/LightDatabase.js";
-
-import { AUTHORED_SKY_WORDS } from "../../material/InternalAuthoredDirectionalSky.js";
-const directionalProfile=LIGHT_DATABASE_DEFINITION.get("light_rect_directional_profile")!;
+import { DIRECTIONAL_LIGHT_DESCRIPTOR, POINT_LIGHT_DESCRIPTOR, RECT_AREA_LIGHT_DESCRIPTOR, SPOT_LIGHT_DESCRIPTOR } from "../../gpu/LightDatabase.js";
 
 // Both the material estimator and the exact geometry consumer reconstruct
 // the very same original authored source sample from the published tuple.
@@ -39,13 +36,6 @@ fn transport_sample_light(database:ptr<storage,array<u32>,read>,tuple:u32,world_
   }
   if(kind==2u){
     let src=${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(database,slot);
-    if (src.flags&${LIGHT_FLAG_AUTHORED_DIRECTIONAL}u)!=0u {
-      let lookup=${directionalProfile.page_lookup_address}u+slot/${directionalProfile.elements_per_page}u;
-      if lookup>=arrayLength(database){return transport_invalid_light_sample();}
-      let page=(*database)[lookup];if page==0xffffffffu{return transport_invalid_light_sample();}
-      let base=page+${directionalProfile.page_header_words}u+slot%${directionalProfile.elements_per_page}u*${AUTHORED_SKY_WORDS}u;
-      if base>arrayLength(database)||arrayLength(database)-base<${AUTHORED_SKY_WORDS}u{return transport_invalid_light_sample();}
-    }
     return authored_rect_sample_incident(database,slot,src,world_pos,xi);
   }
   if(kind==3u){

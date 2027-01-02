@@ -6,8 +6,7 @@ import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ViewRenderState } from "../ViewRenderState.js";
 import type { PhysicalEnvironmentRuntime } from "../environment/PhysicalEnvironmentRuntime.js";
-import type { EnvironmentResolveControls } from "../environment/InternalAuthoredSolarDisc.js";
-import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
+import type { EnvironmentResolveControls, EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import type { BloomPass } from "../passes/BloomPass.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 

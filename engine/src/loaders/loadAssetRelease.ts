@@ -1,4 +1,3 @@
-import { bindAuthoredEmitterRuntime } from "../light/InternalAuthoredEmitterBinding.js";
 import { AssetRelease, type AssetAccessObserver } from "../assets/AssetRelease.js";
 import { imageTextureHash, readImageTextureDirectory } from "../assets/ImageTextureProduct.js";
 import { ImageTextureSource } from "../assets/ImageTextureSource.js";
@@ -1455,7 +1454,6 @@ export class AssetReleaseScene {
             ids.push(input.ids);
             const runtime=set.addMany(input.matrices,input.flags);
             runtimeIds.push(runtime);
-            bindAuthoredEmitterRuntime(this,set,input.ids,runtime,input.matrices);
             if (this.#startup && index % 4 === 3) {
               await new Promise<void>((resolve) => setTimeout(resolve, 0));
               combined.throwIfAborted();

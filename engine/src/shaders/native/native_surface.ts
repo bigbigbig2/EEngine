@@ -1,7 +1,5 @@
-import { AUTHORED_SOURCE_CLOSURE_OUTPUTS } from "../../material/InternalAuthoredSourceGraph.js";
 import { sourceIndependentHasHeight, sourceIndependentNeedsInstanceScale, sourceIndependentNormalWgsl,sourceIndependentMaterialWgsl } from "./authored_source_closure.js";
 import { RAY_MATERIAL_INPUT } from "./native_ray_material_context.js";
-import { AUTHORED_HEIGHT_OUTPUTS, AUTHORED_HEIGHT_OUTPUT, AUTHORED_DELTA_GLASS_OUTPUT } from "../../material/InternalAuthoredHeightMaterial.js";
 import { SSSR_LOBE_COMPUTE_BINDING, sssrLobeStorageLayout, sssrLobeWriterWgsl } from "../reflections/refl_surface_lobes.js";
 import type { AmbientOcclusionConsumer } from "../../render/ao/AmbientOcclusionSettings.js";
 import { NATIVE_SURFACE_DEBUG_MODE, NATIVE_SURFACE_DEBUG_SIGNAL, nativeSurfaceRgbDebugModeWgsl } from "../../debug/NativeSurfaceDebug.js";
@@ -288,8 +286,7 @@ export function nativeSurfaceMaterialGraph(
   );
   if (!unlit) {
     for (const name of ["diffuseRoughness","f82Tint","coatTint","coatIor","coatDarkening","thinFilmWeight",
-      "thinFilmThicknessNm","thinFilmIor","fuzzWeight","fuzzRoughness","fuzzColor","anisotropyStrength","anisotropyRotation",
-      ...Object.keys(AUTHORED_SOURCE_CLOSURE_OUTPUTS)]) {
+      "thinFilmThicknessNm","thinFilmIor","fuzzWeight","fuzzRoughness","fuzzColor","anisotropyStrength","anisotropyRotation"]) {
       if (graph.outputs[name] !== undefined) consumed.add(name);
     }
   }
@@ -299,10 +296,6 @@ export function nativeSurfaceMaterialGraph(
     // publication. Retain authored transmission parameters here even when
     // this transmission-only surface has no ordinary forward raster draw.
     if(graph.outputs.transmission!==undefined) consumed.add("transmission");
-    if(graph.outputs[AUTHORED_DELTA_GLASS_OUTPUT]!==undefined) consumed.add(AUTHORED_DELTA_GLASS_OUTPUT);
-    if (graph.outputs[AUTHORED_HEIGHT_OUTPUT] !== undefined) {
-      for (const field of AUTHORED_HEIGHT_OUTPUTS) consumed.add(field);
-    }
   }
   const isLiteral = (name: string, expected: readonly number[]): boolean => {
     const refs = graph.outputs[name];
@@ -324,14 +317,7 @@ export function nativeSurfaceMaterialGraph(
     consumed.delete("coatNormalTS");
     consumed.delete("coatNormalTSValidity");
   }
-  if (!unlit && graph.outputs._eeClosureDistribution !== undefined) {
-    // Qualified authored closure owns all optical inputs. Do not retain and
-    // sample the old approximate Principled graph merely to overwrite it.
-    consumed.clear();
-    for (const name of Object.keys(AUTHORED_SOURCE_CLOSURE_OUTPUTS)) {
-      if(graph.outputs[name]!==undefined) consumed.add(name);
-    }
-  }
+  // Retired scene-specific authored closure overrides; standard OpenPBR graph outputs only.
   const selected = selectAppearanceProductProgram(
     graph,
     Object.fromEntries(Object.entries(graph.outputs).filter(([name]) => consumed.has(name)))

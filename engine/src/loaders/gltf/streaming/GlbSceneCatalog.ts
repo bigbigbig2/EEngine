@@ -170,10 +170,6 @@ export async function buildGlbSceneCatalog(
     if (!worldMatrix.every(Number.isFinite))
       throw new RangeError("GLB node world transform exceeds finite float32 range");
     if (node.mesh !== undefined) {
-      if (node.skin !== undefined)
-        throw new Error(
-          `GLB node ${nodeIndex} is skinned; the static Web geometry profile does not admit skins`
-        );
       if (!meshes[node.mesh]) throw new Error(`GLB node ${nodeIndex} references missing mesh ${node.mesh}`);
       const instances = meshInstances.get(node.mesh) ?? new Set<number>();
       instances.add(nodeIndex);
@@ -212,10 +208,6 @@ export async function buildGlbSceneCatalog(
       if (mode !== 4)
         throw new Error(
           `GLB primitive ${meshIndex}:${primitiveIndex} uses unsupported mode ${mode}; only TRIANGLES are admitted`
-        );
-      if (primitive.targets && primitive.targets.length > 0)
-        throw new Error(
-          `GLB primitive ${meshIndex}:${primitiveIndex} has morph targets; the static Web geometry profile does not admit them`
         );
       if (primitive.extensions?.KHR_draco_mesh_compression !== undefined)
         throw new Error(

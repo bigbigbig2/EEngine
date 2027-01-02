@@ -1,5 +1,3 @@
-import { AUTHORED_SKY_INPUT, evaluateAuthoredDirectionalSky } from "./InternalAuthoredDirectionalSky.js";
-import { RAY_MATERIAL_INPUT } from "../shaders/native/native_ray_material_context.js";
 import { evaluateAppearanceOperation } from "./AppearanceGraph.js";
 import type { AppearanceTextureBinding } from "./AppearanceGraph.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
@@ -22,7 +20,7 @@ export function evaluateCompiledAppearance(
   const sampled = new Map<number, readonly number[]>();
   const products = new Map<number, readonly number[]>(),
     normals = new Map<number, readonly number[]>();
-  const actualInputs = program.authoredSky ? { ...context.inputs, [AUTHORED_SKY_INPUT]: evaluateAuthoredDirectionalSky(program.authoredSky, context.inputs[RAY_MATERIAL_INPUT.outgoing] ?? [], context.inputs[RAY_MATERIAL_INPUT.geometricNormal] ?? [], context.inputs[RAY_MATERIAL_INPUT.front]?.[0] ?? NaN) } : context.inputs;
+  const actualInputs = context.inputs;
   for (const input of program.inputs) {
     const value = actualInputs[input.name];
     if (

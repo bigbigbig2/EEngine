@@ -1,5 +1,3 @@
-import { authoredDirectionalSky } from "../material/InternalAuthoredDirectionalSky.js";
-import { authoredEmitterPlacementIdentity } from "../light/InternalAuthoredEmitterBinding.js";
 import { GPU_INSTANCE_FLAGS } from "./GpuInstanceAbi.js";
 import { shadingGeometryProfileKey } from "./GeometryShadingInputs.js";
 import { GeometryPublicationColumns } from "./GeometryPublicationColumns.js";
@@ -71,7 +69,6 @@ interface Placement {
   readonly primitives: readonly Primitive[];
   readonly material?: StandardMaterial;
   readonly source?: RenderSource;
-  readonly authoredEmitterIdentity?: string;
 }
 interface Primitive {
   readonly id: number;
@@ -101,8 +98,7 @@ interface Row {
   readonly material: StandardMaterial;
 }
 function authoredRowFlags(row: Row): number {
-  const key=row.placement.authoredEmitterIdentity, graph=row.material.appearance_definition?.graph;
-  return row.primitive.flags | (key&&graph&&authoredDirectionalSky(graph)?.sourceGeometryIdentity===key?GPU_INSTANCE_FLAGS.AuthoredEmitterPlacement:0);
+  return row.primitive.flags;
 }
 interface Candidate {
   readonly revision: number;
@@ -1135,7 +1131,6 @@ export class ScenePublication {
       retain(content);
       const definition = content.definition;
       const root = records.transforms.subarray(i * 16, i * 16 + 16);
-      const boundEmitter=definition.primitives.length===1?authoredEmitterPlacementIdentity(source,id,root):undefined;
       const primitives = definition.primitives.map((primitive, ordinal) => {
         const impostorLayer = primitive.impostorLayer;
         return {
@@ -1172,7 +1167,7 @@ export class ScenePublication {
           ),
         };
       });
-      placements.set(id, { key: `${prefix}:${id}`, content, primitives, source,...(boundEmitter?{authoredEmitterIdentity:boundEmitter}:{}) });
+      placements.set(id, { key: `${prefix}:${id}`, content, primitives, source });
     }
     return placements;
   }

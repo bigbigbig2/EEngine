@@ -1,6 +1,10 @@
 import type { QuadraticSmoothProfile } from "../../engine/src/light/InternalLightRadiometry.ts";
-import type { AuthoredSolarDisc } from "../../engine/src/render/environment/InternalAuthoredSolarDisc.ts";
 export type Vec3 = readonly [number, number, number];
+export interface AuthoredSolarDisc {
+  readonly direction: Vec3;
+  readonly angularDiameter: number;
+  readonly irradiance: Vec3;
+}
 
 interface BlenderCameraMeta {
   readonly id: string;
@@ -42,12 +46,7 @@ export interface BlenderSceneMeta {
   readonly pixelAspect?: readonly [number, number];
   readonly unitScale?: number;
   readonly sourceIssues?: readonly string[];
-  /** Private exact authored material input; C may only admit a complete transport implementation. */
   readonly directionalPortalProfiles?: readonly unknown[];
-  readonly authoredPortalBinding?: import("./authored-portal-plan.ts").PortalProductBinding;
-  readonly sourceMaterialContracts?: readonly import("./source-material-plan.ts").SourceMaterialEnvelope[];
-  readonly sourceMaterialBinding?: import("./source-material-plan.ts").SourceMaterialBinding;
-  readonly authoredHeightProducts?: readonly import("./source-material-plan.ts").AuthoredHeightProduct[];
   readonly cook?: {readonly source?: {readonly sha256?:string}};
   readonly viewSettings?: { viewTransform: string; look: string; gamma: number; exposure: number };
   readonly sceneId: string;

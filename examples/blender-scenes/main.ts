@@ -1,5 +1,3 @@
-import { registerAuthoredSolarDisc } from "../../engine/src/render/environment/InternalAuthoredSolarDisc.ts";
-import { registerAuthoredEmitterPlacements } from "../../engine/src/light/InternalAuthoredEmitterBinding.ts";
 import {
   FirstPersonControls,
   PerspectiveCamera,
@@ -33,10 +31,7 @@ import { Sampler2D } from "../../engine/src/texture/Sampler2D.ts";
 import { encodeFloat16 } from "../../engine/src/core/Float16.ts";
 import { decodeRgbe } from "../../engine/src/loaders/rgbe.ts";
 import { sourceCamera, sourceLighting, sourceFrame, type BlenderSceneMeta, type Vec3 } from "./source-input.ts";
-import { configureAuthoredPortalMaterial } from "../../engine/src/material/InternalAuthoredPortalMaterial.ts";
-import { planAuthoredPortals,bindAuthoredPortalProduct } from "./authored-portal-plan.ts";
-import { bindSourceMaterialProduct,applySourceMaterialProduct } from "./source-material-plan.ts";
-import { setInternalAuthoredDirectionalEmitter, setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
+import { setInternalLightRadiometry } from "../../engine/src/light/InternalLightRadiometry.ts";
 
 const RESOURCE_BUDGET = Object.freeze({
   // All three Blender scenes have <= 26 MiB cooked geometry; 128 MiB unified pool leaves >4x headroom
@@ -264,7 +259,6 @@ async function applyBlenderSceneLighting(info: BlenderSceneMeta, assetBase: URL)
   const environment = scene.physical_environment;
   if (envFile) {
     scene.lights.environment = await loadBlenderWorldHdr(new URL(`cooked/${envFile}`, assetBase), envStrength, abort.signal, envSha256);
-    if (disk) registerAuthoredSolarDisc(scene.lights.environment, disk);
     environment.setSource("authored");
   } else if (background) {
     const sampler = Sampler2D.uint16(4, 16, 16);
@@ -595,61 +589,6 @@ async function start(): Promise<void> {
   }
   meta = (await infoRes.json()) as BlenderSceneMeta;
   if (meta.sceneId !== sceneSpec.id) throw new Error("Blender scene identity mismatch");
-  let portalMaterials: ReturnType<typeof bindAuthoredPortalProduct> | undefined;
-  let sourceMaterials: Awaited<ReturnType<typeof bindSourceMaterialProduct>>["materials"] | undefined;
-  let portalRelease: ReturnType<typeof loadAssetRelease> | undefined;
-  if (meta.directionalPortalProfiles?.length || meta.sourceIssues?.some(x => x.startsWith("material-face-dependent-emission-unresolved:"))) {
-    if (!meta.directionalPortalProfiles?.length || !meta.authoredPortalBinding)
-      throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: missing authenticated source/product binding");
-    const plan = planAuthoredPortals(meta.directionalPortalProfiles);
-    const variantNames = new Set(plan.variants.map(v=>v.exportMaterial));
-    const unresolvedPrefix="material-face-dependent-emission-unresolved:";
-    if (meta.sourceIssues?.some(x=>x.startsWith(unresolvedPrefix)&&!variantNames.has(x.slice(unresolvedPrefix.length))))
-      throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: unknown source face-dependent material");
-    portalRelease=loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
-    const source = await portalRelease;
-    try {
-      if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Authored portal release source mismatch");
-      portalMaterials=bindAuthoredPortalProduct(plan,meta.authoredPortalBinding,{releaseId:source.release.root.releaseId,
-        sourceSha256:source.product.source.sha256,materialId:source.product.material});
-      const variantNodes=new Map<string,string>();
-      const boundProfiles=new Map<string,import("../../engine/src/material/InternalAuthoredDirectionalSky.ts").AuthoredDirectionalSky>();
-      const placements=new Map<number,string>();
-      const boundMaterials=new Map(portalMaterials);
-      for(const n of plan.nodes){
-        // A product material variant must uniquely identify its original placement;
-        // a cloned/runtime instance is separately identified by actual row lineage.
-        if(variantNodes.has(n.variant))throw new Error("UNRESOLVED_DIRECTIONAL_EMISSION: shared source placement variant");
-        variantNodes.set(n.variant,n.nodeName);
-        const placement=meta.authoredPortalBinding.placements.find(p=>p.nodeName===n.nodeName)!;
-        const slot=placement.productMaterials[0]!, variant=boundMaterials.get(slot)!;
-        const key=source.release.root.releaseId+":"+placement.instanceId+":"+slot;
-        const profile=Object.freeze({...variant.profile,key:variant.profile.key+":"+key,sourceGeometryIdentity:key});
-        boundMaterials.set(slot,{...variant,profile});boundProfiles.set(n.nodeName,profile);placements.set(placement.instanceId,key);
-      }
-      portalMaterials=boundMaterials;
-      registerAuthoredEmitterPlacements(source,placements);
-      for(const p of plan.rects){
-        const light=new RectAreaLight();light.name=p.identity;light.width=p.width;light.height=p.height;
-        light.position.set(...p.position);orientNodePlusZ(light,p.direction,p.right);
-        light.areaRole="direct";light.casts_shadow=true;light.twoSided=false;light.radiance=1;
-        setInternalAuthoredDirectionalEmitter(light,{profile:boundProfiles.get(p.nodeName)!,geometryIdentity:p.identity,corners:p.corners,authoredNormal:p.normal,sourceTriangleIndices:p.sourceTriangleIndices});
-        scene.add(light);
-      }
-    } catch (error) { await source.close(); throw error; }
-  }
-  if (meta.sourceMaterialContracts?.length) {
-    if (!meta.sourceMaterialBinding) throw new Error("Missing authenticated source material product mapping");
-    portalRelease ??= loadAssetRelease(new URL("cooked/release.json",assetBase).href,abort.signal);
-    const source=await portalRelease;
-    try {
-      if(source.product.source.sha256!==meta.cook?.source?.sha256)throw new Error("Source material release source mismatch");
-      const bound=await bindSourceMaterialProduct(meta.sourceMaterialContracts,meta.sourceMaterialBinding,{
-        releaseId:source.release.root.releaseId,sourceSha256:source.product.source.sha256,materialId:source.product.material
-      },meta.authoredHeightProducts??[],assetBase,abort.signal);
-      sourceMaterials=bound.materials;closeSourceMaterials=bound.close;
-    } catch(error){await source.close();throw error;}
-  }
   await applyBlenderSceneLighting(meta, assetBase);
 
   cooked = await loadCookedScene(
@@ -658,15 +597,7 @@ async function start(): Promise<void> {
     new URL("cooked/", assetBase).href,
     abort.signal,
     setPhase,
-    RESOURCE_BUDGET.geometryCapacityBytes,
-    (portalMaterials||sourceMaterials) && ((materials,slot) => {
-      const variant=slot===undefined?undefined:portalMaterials?.get(slot);
-      const source=slot===undefined?undefined:sourceMaterials?.get(slot);
-      if(variant&&source)throw new Error("Conflicting authored material contracts");
-      if(variant) for(const material of materials) configureAuthoredPortalMaterial(material,variant.profile,variant.cameraVisible);
-      if(source) for(const material of materials) applySourceMaterialProduct(material,source);
-    }),
-    undefined,undefined,undefined,undefined,portalRelease
+    RESOURCE_BUDGET.geometryCapacityBytes
   );
   if (closing) return;
 

@@ -2,7 +2,6 @@ import { GPU_INSTANCE_FLAGS as F, GPU_INSTANCE_RECORD_OFFSETS as O, GPU_INSTANCE
 import type { GpuScene } from "../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { VirtualGeometryResidency } from "../gpu/VirtualGeometryResidency.js";
-import { hasAuthoredDeltaGlass } from "../material/InternalAuthoredHeightMaterial.js";
 import { materialOpticalMedium } from "../material/StandardMaterial.js";
 import type { GiSceneGeneration } from "./gi/GiSceneLease.js";
 
@@ -28,8 +27,7 @@ export function requestWorldVolumes(scene:GpuScene,runtime:GpuRenderWorldRuntime
     if((flags&(F.Active|F.VirtualGeometry|F.Transparent))!==(F.Active|F.VirtualGeometry|F.Transparent)||(flags&denied)!==0)continue;
     const slot=records.getUint32(ordinal*STRIDE+O.material_handle,true),material=runtime.materials[slot];
     if(!material||!Number.isFinite(material.transmission_factor)||material.transmission_factor<=0)continue;
-    const delta=hasAuthoredDeltaGlass(material.appearance_definition);
-    if(!delta&&!(materialOpticalMedium(material).thicknessFactor>0))continue;
+    if(!(materialOpticalMedium(material).thicknessFactor>0))continue;
     const product=products.get(source.geometryKeys[ordinal*3]!);
     const reference=source.geometryKeys[ordinal*3+2]!;
     if(!product||!product.publicationActive||product.productGeneration!==source.geometryKeys[ordinal*3+1]!)continue;
