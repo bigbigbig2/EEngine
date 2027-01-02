@@ -1336,14 +1336,7 @@ export class ViewGeometryExecution {
         this.#swTargetClearGroups = Math.max(1, Math.ceil(tileCount / 128));
         this.#swNeedsResizeClear = true;
       }
-      if (raster && role === "opaque") {
-        const specA = this.#pack.capabilities.atomicVec2uMinMax;
-        this.#swSurvivingCapacity = specA ? 0 : SW_SURVIVING_TRI_DEFAULT_CAPACITY;
-        this.#swSurviving = buffer(
-          specA ? "View SW surviving header stub" : "View Spec B SwSurvivingTri32B queue",
-          specA ? 16 : 16 + this.#swSurvivingCapacity * SW_SURVIVING_TRI_BYTES
-        );
-      }
+      // S1: Allocate Spec-B 16 MiB `#swSurviving` lazily inside `ensureSwTarget()` only when SW micro-tri raster is actually used.
       this.#dispatchArguments = buffer(
         "View geometry ordered dispatch arguments",
         VIEW_GEOMETRY_DISPATCH_BYTES,
@@ -2781,6 +2774,14 @@ export class ViewGeometryExecution {
         }
       }
     };
+    if (this.#swSurviving === undefined) {
+      this.#swSurvivingCapacity = specA ? 0 : SW_SURVIVING_TRI_DEFAULT_CAPACITY;
+      this.#swSurviving = this.allocate(
+        specA ? "View SW surviving header stub" : "View Spec B SwSurvivingTri32B queue",
+        specA ? 16 : 16 + this.#swSurvivingCapacity * SW_SURVIVING_TRI_BYTES,
+        storage
+      );
+    }
     this.#swTargetAllocation = allocation;
     this.#swTarget = next;
     this.#swDirtyTiles = nextDirty;

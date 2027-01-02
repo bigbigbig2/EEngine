@@ -23,6 +23,8 @@ import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
 import { GpuScene } from "./GpuScene.js";
 import { GpuRenderWorld } from "./GpuRenderWorld.js";
+import { GpuWorld } from "../world/GpuWorld.js";
+import { SharedTraversalWorkspace } from "../world/SharedTraversalWorkspace.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import { AppearanceStaticResidency } from "./AppearanceStaticResidency.js";
 import { TextureResidency } from "./TextureResidency.js";
@@ -86,6 +88,8 @@ export class GraphicsContext {
   private readonly sceneWindFields = new Map<object,GlobalWindField>();
   readonly impostorAtlas: OctahedralImpostorAtlas;
   private emptyFallbackBufferValue: GPUBuffer | undefined;
+  private gpuWorldValue: GpuWorld | undefined;
+  private sharedTraversalValue: SharedTraversalWorkspace | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
   private appearanceProgramsValue: AppearanceProgramRegistry | undefined;
@@ -204,6 +208,26 @@ export class GraphicsContext {
         highResolutionTextureBankCreated: textureResidency?.highResolutionArrayAllocated ?? false
       })
     });
+  }
+
+  /** Lazily creates the single authoritative Core-8 GpuWorld (Stage 2 / S1). */
+  get world(): GpuWorld {
+    this.gpuWorldValue ??= new GpuWorld(this.device, this.resource_accounting);
+    return this.gpuWorldValue;
+  }
+
+  get world_if_created(): GpuWorld | undefined {
+    return this.gpuWorldValue;
+  }
+
+  /** Lazily creates the single serially-reused traversal workspace across Main & Shadow views (Stage 2 / S1). */
+  get shared_traversal(): SharedTraversalWorkspace {
+    this.sharedTraversalValue ??= new SharedTraversalWorkspace(this.device, this.resource_accounting);
+    return this.sharedTraversalValue;
+  }
+
+  get shared_traversal_if_created(): SharedTraversalWorkspace | undefined {
+    return this.sharedTraversalValue;
   }
 
   /** Lazily creates the compact Instance table. */
@@ -570,6 +594,10 @@ export class GraphicsContext {
     this.textureResidencyValue = undefined;
     this.gpuSceneValue?.destroy();
     this.gpuSceneValue = undefined;
+    this.gpuWorldValue?.destroy();
+    this.gpuWorldValue = undefined;
+    this.sharedTraversalValue?.destroy();
+    this.sharedTraversalValue = undefined;
     if (this.emptyFallbackBufferValue !== undefined) {
       this.resource_accounting.destroyedPhysical(this.emptyFallbackBufferValue);
       this.emptyFallbackBufferValue.destroy();
