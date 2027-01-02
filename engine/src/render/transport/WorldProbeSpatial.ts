@@ -7,8 +7,9 @@ import { GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES, GEOMETRY_QUERY_DIRECTORY_CLUSTER
 import { geometryQueryIndex, GEOMETRY_QUERY_CLUSTER_BYTES } from "../../assets/geometry-product/GeometryQueryProduct.js";
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
-import { WORLD_PROBE_LIMIT, WORLD_PROBE_FINE_CELLS, WORLD_PROBE_GRID_HEADER, WORLD_PROBE_STATE_BYTES, WORLD_PROBE_BUILD_WGSL, worldProbeRasterWgsl } from "../../shaders/transport/world_probe_spatial.js";
+import { WORLD_PROBE_LIMIT, WORLD_PROBE_FINE_CELLS, WORLD_FINE_CELLS_PER_CASCADE, WORLD_PROBE_SPATIAL_WORDS, WORLD_PROBE_CASCADES, WORLD_PROBES_PER_CASCADE, WORLD_PROBE_GRID_HEADER, WORLD_PROBE_STATE_BYTES, WORLD_PROBE_BUILD_WGSL, worldProbeRasterWgsl } from "../../shaders/transport/world_probe_spatial.js";
 
+import {SDFGI_DISTANCE_TRANSFORM_WGSL} from "../../shaders/transport/sdfgi_distance.js";
 const BAD=0xffffffff;
 const DYNAMIC=GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.WindAnimated;
 const UNKNOWN=GPU_INSTANCE_FLAGS.GeometryPending|GPU_INSTANCE_FLAGS.WindAnimated|GPU_INSTANCE_FLAGS.AuthoredSourceHeight;
@@ -63,7 +64,7 @@ function makePlan(snapshot:WorldSceneQuerySnapshot,assets:Assets,moved:Set<numbe
  }
  return{staticTasks:Uint32Array.from(st),dynamicTasks:Uint32Array.from(dy),coverage,flags,geometryKeys:s.geometryKeys.slice(),physicalSlots:s.physicalSlots.slice(),revision:snapshot.epochs.geometryRevision};
 }
-type Programs=Readonly<{bounds:GPUComputePipeline;domain:GPUComputePipeline;unknown:GPUComputePipeline;raster:GPUComputePipeline;sweep:GPUComputePipeline}>;
+type Programs=Readonly<{bounds:GPUComputePipeline;unknown:GPUComputePipeline;raster:GPUComputePipeline;sweep:GPUComputePipeline;merge:GPUComputePipeline;scroll:GPUComputePipeline;distanceX:GPUComputePipeline;distanceY:GPUComputePipeline;distanceZ:GPUComputePipeline}>;
 const programCache=new WeakMap<GPUDevice,Map<number,Promise<Programs>>>();
 function compile(device:GPUDevice,banks:number):Promise<Programs>{
  let m=programCache.get(device);if(!m){m=new Map();programCache.set(device,m);}
@@ -72,16 +73,20 @@ function compile(device:GPUDevice,banks:number):Promise<Programs>{
  const b=device.createShaderModule({label:"WorldProbeSpatial/domain and geometry visibility",code:WORLD_PROBE_BUILD_WGSL});
  const g=device.createShaderModule({label:"WorldProbeSpatial/retained triangle SAT",code:worldProbeRasterWgsl(banks)});
  const p=(module:GPUShaderModule,entryPoint:string)=>queue.run(()=>device.createComputePipelineAsync({label:"WorldProbeSpatial/"+entryPoint,layout:"auto",compute:{module,entryPoint}}),"WorldProbeSpatial/"+entryPoint,PipelineCompilationPriority.Normal);
- const all=Promise.all([p(b,"bounds_reduce"),p(b,"domain"),p(b,"unknown_bounds"),p(g,"raster"),p(b,"sweep")]).then(([bounds,domain,unknown,raster,sweep])=>({bounds,domain,unknown,raster,sweep}));
+ const d=device.createShaderModule({label:"SDFGI/conservative distance transform",code:SDFGI_DISTANCE_TRANSFORM_WGSL});
+ const all=Promise.all([p(b,"bounds_reduce"),p(b,"unknown_bounds"),p(g,"raster"),p(b,"sweep"),p(b,"merge_occupancy"),p(b,"scroll_occupancy"),p(d,"transformX"),p(d,"transformY"),p(d,"transformZ")]).then(([bounds,unknown,raster,sweep,merge,scroll,distanceX,distanceY,distanceZ])=>({bounds,unknown,raster,sweep,merge,scroll,distanceX,distanceY,distanceZ}));
  m.set(banks,all);void all.catch(()=>m!.delete(banks));return all;
 }
-const SPATIAL_BYTES=(WORLD_PROBE_GRID_HEADER+WORLD_PROBE_FINE_CELLS)*4;
+const SPATIAL_BYTES=WORLD_PROBE_SPATIAL_WORDS*4;
+const LEVEL_SPATIAL_BYTES=(WORLD_PROBE_GRID_HEADER+WORLD_FINE_CELLS_PER_CASCADE)*4;
+const LEVEL_OCC_BYTES=WORLD_FINE_CELLS_PER_CASCADE*4;
 const OCC_BYTES=WORLD_PROBE_FINE_CELLS*4;
 const STATES_BYTES=WORLD_PROBE_LIMIT*WORLD_PROBE_STATE_BYTES;
-const allocationBytes=(tasks:number,ordinals:number)=>SPATIAL_BYTES+2*OCC_BYTES+STATES_BYTES+2*Math.max(16,tasks*4)+Math.max(16,ordinals*4)+48;
+const allocationBytes=(tasks:number,ordinals:number)=>SPATIAL_BYTES+5*OCC_BYTES+STATES_BYTES+2*Math.max(16,tasks*4)+Math.max(16,ordinals*4)+128;
 class Allocation extends GiGpuOwner{
  readonly spatial:GPUBuffer;readonly states:GPUBuffer;readonly staticOcc:GPUBuffer;readonly dynamicOcc:GPUBuffer;
  readonly staticTasks:GPUBuffer;readonly dynamicTasks:GPUBuffer;readonly coverage:GPUBuffer;readonly config:GPUBuffer;
+ readonly occupancy:GPUBuffer;readonly distance:GPUBuffer;readonly distanceScratch:GPUBuffer;readonly cascades:GPUBuffer;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly taskWords:number,readonly ordinals:number){
   super(device,"Transport/world probe spatial",allocationBytes(taskWords,ordinals),accounting);
   const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
@@ -93,7 +98,11 @@ class Allocation extends GiGpuOwner{
    this.staticTasks=this.allocate("retained exact static leaf tasks",taskWords*4,S);
    this.dynamicTasks=this.allocate("retained exact dynamic leaf tasks",taskWords*4,S);
    this.coverage=this.allocate("actual instance coverage policy",ordinals*4,S);
-   this.config=this.allocate("current geometry update controls",48,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+   this.config=this.allocate("previous cascade validity",64,S);
+   this.occupancy=this.allocate("actual merged cascaded occupancy",OCC_BYTES,S);
+   this.distance=this.allocate("conservative cascaded distance",OCC_BYTES,S);
+   this.distanceScratch=this.allocate("dirty distance transform scratch",OCC_BYTES,S);
+   this.cascades=this.allocate("camera-local cascade geometry",64,S|GPUBufferUsage.UNIFORM);
   }catch(e){void this.retire();throw e;}
  }
 }
@@ -108,11 +117,21 @@ export class WorldProbeSpatial{
  private retirement=Promise.resolve();private assets:Assets|null=null;private sourceSerial=-1;private moved=new Set<number>();
  private current:Plan|null=null;private prepared:{snapshot:WorldSceneQuerySnapshot;plan:Plan;full:boolean;dynamic:boolean}|null=null;
  private encoded:GPUCommandContext|null=null;private layoutEpoch=0;private geometryEpoch=0;
+ private levelEpoch=new Uint32Array(WORLD_PROBE_CASCADES);private origins:Float32Array|null=null;
+ private changed=false;private resetSources=false;private lastShift=new Int32Array(WORLD_PROBE_CASCADES*4);
  constructor(private readonly device:GPUDevice,private readonly accounting?:ResourceAccounting,private readonly governor?:GpuVramGovernor,private readonly wakeup?:()=>void){void device.lost.then(()=>this.destroy());}
  get error(){return this.failure;}
  get pendingWork():Promise<void>|null{return this.pending??this.compiling;}
  get byteLength(){return this.allocation?.byteLength??0;}
  get layoutGeneration(){return this.layoutEpoch;}
+ get geometryGeneration(){return this.geometryEpoch;}
+ get geometryChanged(){return this.changed;}
+ get sourceReset(){return this.resetSources;}
+ get cascadeOriginCells(){return this.origins?.slice()??new Float32Array(16);}
+ get cascadeShift(){return this.lastShift.slice();}
+ get occupancy(){if(!this.allocation)throw new Error("SDFGI occupancy unavailable");return this.allocation.occupancy;}
+ get distance(){if(!this.allocation)throw new Error("SDFGI distance unavailable");return this.allocation.distance;}
+ get cascades(){if(!this.allocation)throw new Error("SDFGI cascades unavailable");return this.allocation.cascades;}
  get spatial(){if(!this.allocation)throw new Error("World probe spatial unavailable");return this.allocation.spatial;}
  get states(){if(!this.allocation)throw new Error("World probe geometry states unavailable");return this.allocation.states;}
  observe(command:GPUCommandContext){this.allocation?.observe(command);}
@@ -155,7 +174,7 @@ export class WorldProbeSpatial{
   if(!a?.valid||a.taskWords<required||a.ordinals<g.source.count){
    if(this.pending)return false;
    const bytes=allocationBytes(required,g.source.count),limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
-   if(SPATIAL_BYTES>limit||required*4>limit||g.source.count*4>limit){this.failure=new RangeError("World probe spatial exceeds buffer limits");return false;}
+   if(SPATIAL_BYTES>limit||OCC_BYTES>limit||required*4>limit||g.source.count*4>limit){this.failure=new RangeError("World probe spatial exceeds buffer limits");return false;}
    if(a){this.allocation=null;this.current=null;this.prepared=null;this.retirement=Promise.all([this.retirement,a.retire()]).then(()=>undefined);}
    const create=async()=>{await this.retirement;return new Allocation(this.device,this.accounting,required,g.source.count);};
    const job=this.governor?this.governor.createTransportOwner(bytes,create):create();
@@ -164,52 +183,88 @@ export class WorldProbeSpatial{
   }
   this.prepared={snapshot,plan,full,dynamic};return true;
  }
- encode(command:GPUCommandContext,snapshot:WorldSceneQuerySnapshot,physicalEpoch:Epoch,_frameIndex:number):boolean{
-  if(command!==snapshot.command||!this.prepare(snapshot)||!this.prepared||!this.allocation||!this.programs)return false;
+ encode(command:GPUCommandContext,snapshot:WorldSceneQuerySnapshot,physicalEpoch:Epoch,_frameIndex:number,camera:readonly number[]):boolean{
+  if(command!==snapshot.command||!this.prepare(snapshot)||!this.prepared||!this.allocation||!this.programs||camera.length<3||!camera.slice(0,3).every(Number.isFinite))return false;
   if(this.encoded===command)return true;
   const a=this.allocation,p=this.programs,g=snapshot.generation!,geo=snapshot.query!.geometryAttributeResources!,prep=this.prepared;
-  let full=prep.full,dynamic=prep.dynamic;
-  // Wind/unknown bounds are already swept conservatively; ordinary static
-  // frames need no occupancy work. Changed rigid transforms affect dynamic.
-  if(!full&&!dynamic){this.current=prep.plan;this.encoded=command;this.observe(command);return true;}
+  const next=new Float32Array(16);const shifted:boolean[]=[];this.lastShift.fill(0);
+  for(let level=0;level<WORLD_PROBE_CASCADES;level++){
+   const cell=.2*2**level,spacing=cell*8;
+   for(let k=0;k<3;k++)next[level*4+k]=Math.floor(camera[k]!/spacing)*spacing-64*cell;
+   next[level*4+3]=cell;
+   const move=!this.origins||[0,1,2].some(k=>this.origins![level*4+k]!==next[level*4+k]);shifted.push(move);
+   for(let k=0;k<3;k++)this.lastShift[level*4+k]=this.origins?Math.round((next[level*4+k]!-this.origins[level*4+k]!)/cell):128;
+   this.lastShift[level*4+3]=Number(move);
+  }
+  const full=prep.full||!this.origins,dynamic=prep.dynamic;this.changed=full||dynamic||shifted.some(Boolean);
   this.observe(command);snapshot.query!.observe(command);
+  if(!this.changed){this.current=prep.plan;this.encoded=command;return true;}
   const dispatch=(name:string,program:GPUComputePipeline,entries:GPUBindGroupEntry[],groups:number)=>{
    if(groups===0)return;const max=this.device.limits.maxComputeWorkgroupsPerDimension,x=Math.min(groups,max),y=Math.ceil(groups/x);
-   if(y>max)throw new RangeError("World probe geometry dispatch exceeds limits");
-   const pass=command.beginComputePass({label:"WorldProbeSpatial/"+name},name==="eight visibility octants"?416:415);pass.setPipeline(program);
+   if(y>max)throw new RangeError("SDFGI geometry dispatch exceeds limits");
+   const pass=command.beginComputePass({label:"SDFGI/"+name},name==="actual visibility octants"?416:415);pass.setPipeline(program);
    pass.setBindGroup(0,this.device.createBindGroup({layout:program.getBindGroupLayout(0),entries}));pass.dispatchWorkgroups(x,y);pass.end();
   };
   const write=(buffer:GPUBuffer,words:Uint32Array<ArrayBuffer>)=>{if(words.byteLength)command.writeBuffer(buffer,0,words.buffer,0,words.byteLength);};
   const plan=prep.plan;const groups=Math.ceil(g.source.count/64);const epoch=++this.geometryEpoch;
-  if(full)++this.layoutEpoch;
+  if(full||shifted.some(Boolean))++this.layoutEpoch;
+  command.writeBuffer(a.cascades,0,next.buffer,0,next.byteLength);
   const moving=physicalEpoch.movingBounds;
   const localDirty=!full&&moving&&[...moving.min,...moving.max].every(Number.isFinite)&&moving.min.length>=3&&moving.max.length>=3&&moving.min.slice(0,3).every((v,i)=>v<=moving.max[i]!);
-  const configure=(classId:number)=>{
-   const cfg=new ArrayBuffer(48),u=new Uint32Array(cfg),f=new Float32Array(cfg);
-   u.set([g.source.count,classId,this.layoutEpoch,(epoch<<1)|Number(!localDirty)]);
+  this.resetSources=full||(dynamic&&!localDirty);
+  const config=(level:number,classId:number,all:boolean,shift:readonly number[]=[128,128,128])=>{
+   const cfg=new ArrayBuffer(64),u=new Uint32Array(cfg),f=new Float32Array(cfg);
+   u.set([g.source.count,classId,this.levelEpoch[level]!,(epoch<<1)|Number(all||!localDirty)]);u[12]=level;new Int32Array(cfg).set(shift.slice(0,3),13);
    if(localDirty){f.set(moving!.min.slice(0,3),4);f.set(moving!.max.slice(0,3),8);}
-   command.writeBuffer(a.config,0,cfg,0,48);
+   return command.allocateTransientBufferAndLoad(cfg,GPUBufferUsage.UNIFORM);
   };
-  if(full){
-   command.clearBuffer(a.spatial);command.clearBuffer(a.states);command.clearBuffer(a.staticOcc);
-   const header=new Uint32Array(WORLD_PROBE_GRID_HEADER);header.set([BAD,BAD,BAD,0,0,0],14);write(a.spatial,header);
-   configure(0);
-   dispatch("bounds",p.bounds,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(8,a.config)],groups);
-   dispatch("domain",p.domain,[binding(0,a.spatial),binding(8,a.config)],1);
-  }
+  if(full||shifted.some(Boolean)){write(a.staticTasks,plan.staticTasks);write(a.dynamicTasks,plan.dynamicTasks);}
+  else if(dynamic)write(a.dynamicTasks,plan.dynamicTasks);
   write(a.coverage,plan.coverage);
-  const raster=(tasks:Uint32Array<ArrayBuffer>,buffer:GPUBuffer,occ:GPUBuffer,classId:number)=>{
-   write(buffer,tasks);
-   dispatch("actual triangle SAT",p.raster,[...geo.banks.map((b,i)=>binding(i,b)),binding(4,geo.directories),binding(5,geo.transforms),binding(6,geo.sourceSnapshot),binding(7,buffer),binding(8,occ),binding(9,a.spatial)],tasks[0]!);
-   configure(classId);
-   dispatch("explicit unavailable geometry bounds",p.unknown,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(3,a.coverage),binding(4,occ),binding(8,a.config)],g.source.count);
-  };
-  if(full)raster(plan.staticTasks,a.staticTasks,a.staticOcc,3);
-  if(dynamic){command.clearBuffer(a.dynamicOcc);raster(plan.dynamicTasks,a.dynamicTasks,a.dynamicOcc,4);}
-  configure(0);
-  dispatch("eight visibility octants",p.sweep,[binding(0,a.spatial),binding(5,a.staticOcc),binding(6,a.dynamicOcc),binding(7,a.states),binding(8,a.config)],WORLD_PROBE_LIMIT);
-  this.current=plan;this.encoded=command;
-  command.observeSubmission({submitted:()=>{},aborted:()=>{this.current=null;this.prepared=null;this.encoded=null;},failed:()=>{this.current=null;this.prepared=null;this.encoded=null;}});
+  for(let level=0;level<WORLD_PROBE_CASCADES;level++){
+   const newLevel=full||!!shifted[level],doDynamic=dynamic||newLevel;
+   if(!newLevel&&!doDynamic)continue;
+   if(newLevel){
+    this.levelEpoch[level]!++;
+    command.copyBufferToBuffer(a.spatial,level*LEVEL_SPATIAL_BYTES+8*4,a.config,level*4,4);
+    command.clearBuffer(a.spatial,level*LEVEL_SPATIAL_BYTES,LEVEL_SPATIAL_BYTES);
+    command.clearBuffer(a.states,level*WORLD_PROBES_PER_CASCADE*WORLD_PROBE_STATE_BYTES,WORLD_PROBES_PER_CASCADE*WORLD_PROBE_STATE_BYTES);
+    if(full)command.clearBuffer(a.staticOcc,level*LEVEL_OCC_BYTES,LEVEL_OCC_BYTES);
+    else{
+     const shift=Array.from(this.lastShift.subarray(level*4,level*4+3));
+     dispatch("scroll retained exact geometry",p.scroll,[binding(5,a.staticOcc),binding(8,config(level,0,true,shift)),binding(9,a.occupancy),binding(10,a.config)],WORLD_FINE_CELLS_PER_CASCADE/256);
+     command.copyBufferToBuffer(a.occupancy,level*LEVEL_OCC_BYTES,a.staticOcc,level*LEVEL_OCC_BYTES,LEVEL_OCC_BYTES);
+    }
+    const header=new Uint32Array(WORLD_PROBE_GRID_HEADER),f=new Float32Array(header.buffer);
+    header.set([17,17,17,WORLD_PROBES_PER_CASCADE]);f.set(next.subarray(level*4,level*4+3),4);f[7]=next[level*4+3]!*8;
+    header.set([1,128,128,128],8);header[13]=this.levelEpoch[level]!;
+    if(level===0)header.set([BAD,BAD,BAD,0,0,0],14);
+    command.writeBuffer(a.spatial,level*LEVEL_SPATIAL_BYTES,header.buffer,0,header.byteLength);
+   }
+   const raster=(tasks:Uint32Array<ArrayBuffer>,buffer:GPUBuffer,occ:GPUBuffer,classId:number)=>{
+    const shift=classId===3&&!full?Array.from(this.lastShift.subarray(level*4,level*4+3)):[128,128,128];
+    const rr=command.allocateTransientBufferAndLoad(Int32Array.of(level,...shift).buffer,GPUBufferUsage.UNIFORM);
+    dispatch("actual retained triangle coverage",p.raster,[...geo.banks.map((b,i)=>binding(i,b)),binding(4,geo.directories),binding(5,geo.transforms),binding(6,geo.sourceSnapshot),binding(7,buffer),binding(8,occ),binding(9,a.spatial),binding(10,rr),binding(11,a.config)],tasks[0]!);
+    dispatch("explicit unknown geometry",p.unknown,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(3,a.coverage),binding(4,occ),binding(8,config(level,classId,newLevel,shift)),binding(10,a.config)],g.source.count);
+   };
+   if(newLevel)raster(plan.staticTasks,a.staticTasks,a.staticOcc,3);
+   if(doDynamic){command.clearBuffer(a.dynamicOcc,level*LEVEL_OCC_BYTES,LEVEL_OCC_BYTES);raster(plan.dynamicTasks,a.dynamicTasks,a.dynamicOcc,4);}
+   const cfg=config(level,0,newLevel);
+   dispatch("actual visibility octants",p.sweep,[binding(0,a.spatial),binding(5,a.staticOcc),binding(6,a.dynamicOcc),binding(7,a.states),binding(8,cfg)],WORLD_PROBES_PER_CASCADE);
+   dispatch("merge actual geometry",p.merge,[binding(5,a.staticOcc),binding(6,a.dynamicOcc),binding(8,cfg),binding(9,a.occupancy)],WORLD_FINE_CELLS_PER_CASCADE/256);
+   const off=level*WORLD_FINE_CELLS_PER_CASCADE,dp=command.allocateTransientBufferAndLoad(Uint32Array.of(off,off,off,0).buffer,GPUBufferUsage.UNIFORM);
+   dispatch("distance X",p.distanceX,[binding(0,dp),binding(1,a.occupancy),binding(3,a.distance)],256);
+   dispatch("distance Y",p.distanceY,[binding(0,dp),binding(2,a.distance),binding(3,a.distanceScratch)],256);
+   dispatch("distance Z",p.distanceZ,[binding(0,dp),binding(2,a.distanceScratch),binding(3,a.distance)],256);
+  }
+  // Actual global scene bounds are independently reduced; cascade exit alone is never sky.
+  if(full||dynamic||shifted[0]){
+   const boundsHeader=Uint32Array.of(BAD,BAD,BAD,0,0,0,0,0);
+   command.writeBuffer(a.spatial,14*4,boundsHeader.buffer,0,boundsHeader.byteLength);
+   dispatch("actual scene escape bounds",p.bounds,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(8,config(0,0,true))],groups);
+  }
+  this.current=plan;this.origins=next;this.encoded=command;
+  command.observeSubmission({submitted:()=>{},aborted:()=>{this.current=null;this.prepared=null;this.encoded=null;this.origins=null;},failed:()=>{this.current=null;this.prepared=null;this.encoded=null;this.origins=null;}});
   return true;
  }
  destroy():void{

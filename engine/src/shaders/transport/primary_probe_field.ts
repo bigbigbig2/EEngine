@@ -1,12 +1,13 @@
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
-import { WORLD_INCIDENT_FIELD_WGSL,worldProbeBindingsWgsl } from "./incident_directional_field.js";
+import { WORLD_INCIDENT_FIELD_WGSL } from "./incident_directional_field.js";
 import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 import { PROBE_INCIDENT_PROPOSAL_WGSL } from "./probe_incident_proposal.js";
 import { PRIMARY_PROBE_RECORD_WGSL, PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
 
 /** The current View's actual placed receiver probes own the independent
- * angular integral only where actual world directional support is absent.
- * A world-derived value never becomes an independent local observation. */
+ * angular integral from actual receiver-local voxel connections. World-space
+ * directional source products are consumed by the shared trace, never by
+ * interpolating incoming sky at a different position. */
 export const PRIMARY_PROBE_FIELD_WGSL=/* wgsl */`
 ${GI_SCENE_RAY_WGSL}
 ${WORLD_INCIDENT_FIELD_WGSL}
@@ -29,7 +30,6 @@ struct ViewProbeParams { previousVP:mat4x4f, control:vec4u, history:vec4u, camer
 @group(0) @binding(11) var rt1:texture_2d<f32>;
 @group(0) @binding(12) var rt2:texture_2d<u32>;
 @group(0) @binding(13) var<storage,read_write> priority:array<u32>;
-${worldProbeBindingsWgsl(0,14)}
 fn pg_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
@@ -71,7 +71,6 @@ fn pg_previous_tile(cur:Probe,t:vec2i,grid:vec2u,best:ptr<function,PgChoice>)->b
   // Geometry first; never fetch a full field only to reject its owner.
   let old=previousProbes[k];let d=pg_compatible(cur,old);
   if d<0.0{continue;}
-  if previousField[k].field.coeff[8].w<0.0{continue;}
   let count=previousField[k].field.coeff[0].w;let attempts=previousField[k].field.coeff[5].w;
   let observed=count>0.0;
   if !(observed||attempts>0.0){continue;}
@@ -104,21 +103,10 @@ fn pg_previous(cur:Probe)->u32{
  return best.index;
 }
 @compute @workgroup_size(64)
-fn gather_world(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if i>=header[7]||i>=p.control.z{return;}
- let r=probes[i];var current:ViewIncidentField;
- if r.identity.w!=0u&&r.identity.x!=0u&&abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)<=0.002{
-  current=worldProbeSample(r.positionRadius.xyz,r.geometric.xyz);
-  if world_field_available(current.field){current.field.coeff[8].w=-1.0;}
- }
- field[i]=current;
-}
-@compute @workgroup_size(64)
 fn initialize(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
  let r=probes[i];var local:ViewIncidentField;
  if r.identity.w==0u||r.identity.x==0u||abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)>0.002{field[i]=local;return;}
- if world_field_available(field[i].field)&&field[i].field.coeff[8].w<0.0{return;}
  let previous=pg_previous(r);
  if previous!=0xffffffffu{
   local=previousField[previous];

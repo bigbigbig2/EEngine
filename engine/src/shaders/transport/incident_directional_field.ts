@@ -48,7 +48,9 @@ fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
 // to the existing software triangle/Native endpoint service. No surface-card
 // address lookup or receiver-born source records. Godot's MIT fine occupancy
 // product owns geometry support separately from directional radiance.
-export const WORLD_PROBE_RAY_CAPACITY=8192;
+// The ordinary world directions now use the cheap geometric SDF and retained
+// directional source field. This is not an exact Native query capacity.
+export const WORLD_PROBE_RAY_CAPACITY=65536;
 export const WORLD_PROBE_RECORD_BYTES=416;
 export const WORLD_PROBE_RECORD_WGSL=`
 struct WorldProbeRecord{
