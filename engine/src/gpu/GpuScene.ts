@@ -2,7 +2,6 @@ import { InstanceSlotTable } from "./InstanceSlotTable.js";
 import { geometryInstanceDelta } from "./GeometrySceneDelta.js";
 import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.js";
 import type { CommandSubmissionObserver, GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import type { AssetHandle, GpuAssetStore } from "./GpuAssetStore.js";
 import { mat4 } from "gl-matrix";
 import {
   computePreviousFromCurrent,
@@ -53,7 +52,7 @@ export interface InstanceSource {
   /** Logical publication frame for new motion lifetimes; explicit numeric
    * fixtures without a frame supply their own previous-transform sample. */
   readonly motionFrameId?: number;
-  readonly geometryHandles: readonly AssetHandle[];
+  readonly geometryHandles?: readonly unknown[];
   /** Direct Product asset references for virtual geometry instances. */
   readonly virtualGeometry?: Readonly<{
     readonly productTableSlot: number;
@@ -579,7 +578,6 @@ export class GpuScene {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly assets: GpuAssetStore,
     private readonly resourceAccounting?: ResourceAccounting
   ) {
     this.physical = new InstanceSlotTable(Math.floor(this.storageLimit() / GPU_INSTANCE_RECORD_STRIDE));
@@ -2886,9 +2884,9 @@ export class GpuScene {
     const view = new DataView(bytes.buffer);
     const retainedView =
       retained && new DataView(retained.bytes.buffer, retained.bytes.byteOffset, retained.bytes.byteLength);
-    const geometryIdentities = source.geometryHandles.map((handle) =>
-      this.assets.publicationIdentity(handle)
-    );
+    if (source.virtualGeometry === undefined) {
+      throw new Error("GpuScene requires virtualGeometry Product publication (legacy GpuAssetStore retired)");
+    }
     for (let ordinal = 0; ordinal < (selected?.length ?? source.count); ordinal++) {
       const index = selected?.[ordinal] ?? ordinal;
       const base = index * GPU_INSTANCE_RECORD_STRIDE;
@@ -2898,28 +2896,19 @@ export class GpuScene {
         continue;
       }
       const geometryLocal = source.geometryIndices[index]!;
-      const geometryIdentity =
-        source.virtualGeometry === undefined ? geometryIdentities[geometryLocal] : undefined;
-      if (source.virtualGeometry === undefined && geometryIdentity === undefined) {
-        throw new RangeError(`geometryIndices[${index}] is outside geometryHandles`);
-      }
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index,
-        source.virtualGeometry === undefined ? geometryIdentity!.slot : geometryLocal,
+        geometryLocal,
         true
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.geometry_generation,
-        source.virtualGeometry === undefined
-          ? geometryIdentity!.generation
-          : (source.virtualGeometry.productGenerations?.[index] ?? source.virtualGeometry.productGeneration),
+        source.virtualGeometry.productGenerations?.[index] ?? source.virtualGeometry.productGeneration,
         true
       );
       view.setUint32(
         base + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot,
-        source.virtualGeometry === undefined
-          ? 0
-          : (source.virtualGeometry.productTableSlots?.[index] ?? source.virtualGeometry.productTableSlot),
+        source.virtualGeometry.productTableSlots?.[index] ?? source.virtualGeometry.productTableSlot,
         true
       );
       view.setUint32(
@@ -3597,11 +3586,8 @@ function validateInstanceSource(source: InstanceSource, selected?: readonly numb
   if (source.motionFrameId !== undefined) {
     assertU32(source.motionFrameId, "Instance motion publication frame");
   }
-  if (source.count > 0 && source.geometryHandles.length === 0 && source.virtualGeometry === undefined) {
-    throw new RangeError("Instance source must reference at least one geometry handle");
-  }
-  if (source.geometryHandles.length !== 0 && source.virtualGeometry !== undefined) {
-    throw new RangeError("Instance source cannot mix package and Product geometry references");
+  if (source.count > 0 && source.virtualGeometry === undefined) {
+    throw new RangeError("Instance source must provide virtualGeometry Product identity");
   }
   if (source.virtualGeometry !== undefined) {
     const product = source.virtualGeometry;

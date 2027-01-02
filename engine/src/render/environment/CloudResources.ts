@@ -784,7 +784,7 @@ export class CloudResources {
     const qAdvZ = Math.round(windAdvectXZ[1] / 4);
     const optical = resolveAtmosphereOpticalProfile(snapshot);
     const celestial = snapshot.celestial;
-    const revertCloudsIbl = captureAmortizationOff("revert.m5-clouds-ibl");
+    const revertCloudsIbl = false;
 
     const staticKey = JSON.stringify([
       weather.revision,

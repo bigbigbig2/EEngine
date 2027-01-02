@@ -1056,9 +1056,6 @@ export class FogView {
     // Only strictly isotropic source scattering may be shared between camera
     // froxel injection and an independent physical world ray direction.
     if(!fogRequiresDirectionalScattering(snapshot))flags|=FOG_FLAG_OFFAXIS_ISOTROPIC;
-    if (captureAmortizationOff("revert.m5-clouds-ibl")) {
-      flags |= FOG_FLAG_REVERT_W4_CLOUD_FLOOR;
-    }
 
     const uniformData = packFogParameters({
       invViewProj,

@@ -2,7 +2,6 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
-import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -138,7 +137,6 @@ export type {
   PackedVisibilityScheme2BContext,
   PreparedPackedVisibility,
   GeometryHierarchyView,
-  GpuAssetBindings,
   GpuSceneBindings,
   GpuRenderWorldRuntime
 };

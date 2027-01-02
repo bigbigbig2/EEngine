@@ -2,7 +2,6 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
-import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -29,7 +28,6 @@ import { visibilityBindingSet, type VisibilityBindingSet } from "../VisibilityBi
 
 export interface PackedVisibilityPrepareJob {
   readonly runtime: GpuRenderWorldRuntime;
-  readonly assets: GpuAssetBindings;
   readonly scene: GpuSceneBindings;
   readonly countersEnabled: boolean;
   readonly width: number;
@@ -773,13 +771,13 @@ export class PackedVisibilityPass {
         }
         return {
           instances: job.prepared.execution.instances,
-          meshlets: job.assets.meshletRecords,
+          meshlets: this.graphics.emptyFallbackBuffer,
           meshletWork: job.prepared.execution.refs,
           residentClusters: job.prepared.execution.resident,
           materials: publication.rasterDirectory,
           instanceCount: job.scene.highWaterCount,
-          geometryRecordCount: job.assets.highWaterCounts.geometryRecords,
-          meshletRecordCount: job.assets.highWaterCounts.meshletRecords,
+          geometryRecordCount: 0,
+          meshletRecordCount: 0,
           materialCapacity: publication.materialSlotCount,
           meshletWorkCapacity: job.prepared.execution.capacity.refs
         };

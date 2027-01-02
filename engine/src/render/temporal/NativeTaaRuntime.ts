@@ -4608,7 +4608,7 @@ export class NativeTaaRuntime {
 
   /** M6 V1/§2.5 contract query for L1 oracle & diagnostics: true when dual-gated Post-TSR/R5 RCAS is active. */
   hasDualGatedRcas(): boolean {
-    return !captureAmortizationOff("revert.m6-edge-rcas");
+    return true;
   }
 
   get generation(): number {
@@ -4867,8 +4867,8 @@ export class NativeTaaRuntime {
     const phaseCount = fsr3JitterPhaseCount(frame.width, outputWidth);
 
     const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
-    const revertUnified = captureAmortizationOff("revert.m6-unified-tsr");
-    const revertResurrection = captureAmortizationOff("revert.m6-resurrection-history");
+    const revertUnified = false;
+    const revertResurrection = false;
 
     const hasAnySnapshot = this.snapSlotEpochs.some((e) => e > 0);
     const hasMatrices =
@@ -4945,7 +4945,7 @@ export class NativeTaaRuntime {
     this.uniformU32[19] = frame.hasTransparencyMask ? 1 : 0;
     this.uniformF32[20] = 2.5;
     this.uniformF32[21] = avgLanczosScale;
-    this.uniformF32[22] = captureAmortizationOff("revert.taa-shadow-shift-unlock") ? 1.0 : 0.0;
+    this.uniformF32[22] = 0.0;
     this.uniformF32[23] = halfViewportWidth;
     this.uniformF32[24] = 8.0; // knee_k: strictly linear on [0, 8.0] (preserves 3-4 nit wires), C1 log knee above 8.0 up to 65504
     this.uniformF32[25] = phaseCount;
@@ -6047,7 +6047,6 @@ export class NativeTaaRuntime {
         const strength = data.input.resolveStrength?.() ?? data.input.strength ?? 0.55;
         const disabled =
           captureAmortizationOff("t2.taa-passthrough") ||
-          captureAmortizationOff("revert.m6-edge-rcas") ||
           !(strength > 1e-4);
         if (disabled) {
           command.gpu_encoder.copyTextureToTexture(

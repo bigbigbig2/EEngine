@@ -8,8 +8,6 @@ const GPU_SUBMIT_OWNER_BY_LABEL = new Map<string, GpuSubmitOwnerKind>([
   ["GraphicsContext/one-shot-maintenance", "one-shot"],
   ["GPUCameraState/copy", "tool"],
   ["GPUDatabase/read", "debug-readback"],
-  ["GPUCollectionLimits/read", "debug-readback"],
-  ["GPUIndexedRecordTable/read", "debug-readback"],
   ["GPUTextureContext/resize-copy", "recovery"],
   ["MipmapGenerator/generate", "one-shot"],
   ["Renderer/GpuRenderWorld/residency-transaction", "tool"],

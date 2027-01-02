@@ -2426,14 +2426,8 @@ export class NativeSurface {
       const vbaoCbY = ((frame.vbaoParams?.noiseIndex ?? 0) >> 1) & 1;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] =
         (Number(frame.diagnostic?.borders ?? false) |
-          (Number(captureAmortizationOff("revert.comp-dielectric-energy")) << 5) |
-          (Number(captureAmortizationOff("revert.comp-single-spec")) << 6) |
-          (Number(captureAmortizationOff("revert.m1-openpbr-closure")) << 8) |
-          (Number(captureAmortizationOff("revert.m1-spec-aa")) << 9) |
-          (Number(captureAmortizationOff("revert.m1-khr-specular")) << 10) |
           (vbaoCbX << 11) |
-          (vbaoCbY << 12) |
-          (Number(captureAmortizationOff("revert.m3-vbao-fixes")) << 13)) >>> 0;
+          (vbaoCbY << 12)) >>> 0;
       floats[5] = 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       this.currentHasDebugView = (frame.diagnostic?.mode ?? 0) !== 0;
@@ -3428,7 +3422,7 @@ export class NativeSurface {
         // (skipped when Scheme 2B TileClosurePreAlloc already cleared and populated Wave 0 headers for this frame).
         const plan = state.deferredGbuf.closurePoolPlan;
         const needSlabPrealloc=this.scheme2bClosureClearedFrameIndex !== cur;
-        const finalEon=plan.eonBytes>0&&state.publication.hasConstantDeferredEon&&!captureAmortizationOff("revert.m1-openpbr-closure");
+        const finalEon = plan.eonBytes > 0 && state.publication.hasConstantDeferredEon;
         if(needSlabPrealloc){
           encoder.clearBuffer(state.deferredGbuf.closureCtrl, 0, 16);
           encoder.clearBuffer(

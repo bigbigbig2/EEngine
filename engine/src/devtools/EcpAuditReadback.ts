@@ -1394,7 +1394,7 @@ export class EcpAuditReadback {
     camera.update();
     const proj = audit.jitteredProjectionMatrix ?? camera.projectionMatrix;
     const aoMode = audit.aoSettings.mode;
-    const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+    const revertVbao = false;
     const aoProfile = AO_PROFILES[aoMode];
     const packed = packInlineVbaoParams({
       width: w,

@@ -7,7 +7,6 @@ import { GPUSamplerCache } from "./GPUSamplerCache.js";
 import { GPUBufferAllocator, GPUNativeBufferAllocator } from "./GPUBufferAllocator.js";
 import { GPUTextureAllocator } from "./GPUTextureAllocator.js";
 import { GPUStagingBufferAllocator } from "./GPUStagingBufferAllocator.js";
-import { GPUCollectionLimits } from "./GPUCollectionLimits.js";
 import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
   BindGroupCache,
@@ -15,17 +14,13 @@ import {
   PipelineLayoutCache,
   RenderPipelineCache,
   ShaderModuleCache,
-  type PipelineCacheObserver,
   type CachedComputePipelineDescriptor,
   type CachedPipelineLayoutDescriptor,
   type CachedRenderPipelineDescriptor
 } from "./GPUDescriptorCaches.js";
-import { GPUBufferWrapper } from "./GPUBufferWrapper.js";
-import { GPU_INDEXED_RECORD_UPLOAD_PIPELINE } from "./GPUIndexedRecordTable.js";
 import { RendererInstrumentation } from "../devtools/RendererInstrumentation.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { RendererDiagnosticExperiment } from "../render/RendererConfig.js";
-import { GpuAssetStore, type GpuAssetStoreOptions } from "./GpuAssetStore.js";
 import { GpuScene } from "./GpuScene.js";
 import { GpuRenderWorld } from "./GpuRenderWorld.js";
 import { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
@@ -71,7 +66,6 @@ export interface GraphicsOwnerCreationEvidence {
 export class GraphicsContext {
   readonly isGraphicsContext = true;
   readonly device: GPUDevice;
-  private readonly collectionLimitsValue: GPUCollectionLimits;
   readonly buffer_allocator_main: GPUBufferAllocator;
   readonly buffer_allocator_native: GPUNativeBufferAllocator;
   readonly buffer_allocator_staging: GPUStagingBufferAllocator;
@@ -91,7 +85,7 @@ export class GraphicsContext {
   readonly globalWind: GlobalWindField;
   private readonly sceneWindFields = new Map<object,GlobalWindField>();
   readonly impostorAtlas: OctahedralImpostorAtlas;
-  private assetStoreValue: GpuAssetStore | undefined;
+  private emptyFallbackBufferValue: GPUBuffer | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
   private appearanceProgramsValue: AppearanceProgramRegistry | undefined;
@@ -99,7 +93,6 @@ export class GraphicsContext {
   private textureResidencyValue: TextureResidency | undefined;
   private imageTranscoderValue: Promise<ImageTextureTranscoder> | undefined;
   private imageTranscoderResolved: ImageTextureTranscoder | undefined;
-  private readonly assetStoreOptions: Readonly<GpuAssetStoreOptions>;
   private readonly pendingFrameUploads: Array<(command: GPUCommandContext) => void> = [];
   private timerIncrementValue = 0;
   private destroyed = false;
@@ -107,7 +100,7 @@ export class GraphicsContext {
   constructor(
     device: GPUDevice,
     instrumentation = new RendererInstrumentation(),
-    assetStoreOptions: Readonly<GpuAssetStoreOptions> = {},
+    _legacyResidencyOptions: Readonly<Record<string, unknown>> = {},
     private readonly frameGeometryOwnerMaxBytes?: number,
     private readonly virtualTextureSettings?: Partial<VirtualTextureSettings>,
     private readonly imageKernelSource?: ImageKernelSource,
@@ -122,10 +115,8 @@ export class GraphicsContext {
     this.globalWind = new GlobalWindField(device, this.resource_accounting);
     this.impostorAtlas = new OctahedralImpostorAtlas(device, this.resource_accounting);
     this.instrumentation = instrumentation;
-    this.assetStoreOptions = assetStoreOptions;
     instrumentation.attach(device, this.resource_accounting);
     PipelineCompilationQueue.forDevice(device).diagnostics = instrumentation.runtime;
-    this.collectionLimitsValue = new GPUCollectionLimits(device);
     this.buffer_allocator_main = new GPUBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_native = new GPUNativeBufferAllocator(device, this.resource_accounting);
     this.buffer_allocator_staging = new GPUStagingBufferAllocator(device, this.resource_accounting);
@@ -156,17 +147,23 @@ export class GraphicsContext {
     );
     this.textures = new GPUTextureManager(this);
     this.samplers = new GPUSamplerCache(device);
-    if (typeof device.createComputePipelineAsync === "function") {
-      void this.compute_pipelines.prepare(GPU_INDEXED_RECORD_UPLOAD_PIPELINE).catch(() => undefined);
-    }
   }
 
   get timer_increment(): number {
     return this.timerIncrementValue;
   }
 
-  get collection_limits(): GPUCollectionLimits {
-    return this.collectionLimitsValue;
+  get emptyFallbackBuffer(): GPUBuffer {
+    if (this.emptyFallbackBufferValue === undefined) {
+      const buffer = this.device.createBuffer({
+        label: "GraphicsContext/empty-fallback-64b",
+        size: 64,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      this.resource_accounting.trackBuffer(buffer, "GraphicsContext", "resident");
+      this.emptyFallbackBufferValue = buffer;
+    }
+    return this.emptyFallbackBufferValue;
   }
 
   increment_time(): void {
@@ -189,19 +186,6 @@ export class GraphicsContext {
     }
   }
 
-  createBuffer(descriptor: GPUBufferDescriptor): GPUBufferWrapper {
-    const buffer = this.device.createBuffer(descriptor);
-    const accounting = this.resource_accounting.created({
-      kind: "buffer",
-      owner: descriptor.label?.split("/", 1)[0] || "graphics",
-      bytes: descriptor.size,
-      label: descriptor.label
-    });
-    return GPUBufferWrapper.from(descriptor, buffer, () => {
-      this.resource_accounting.destroyed(accounting);
-    });
-  }
-
   profilingResourceSnapshot(): ResourceAccountingSnapshot {
     return this.resource_accounting.snapshot();
   }
@@ -212,7 +196,7 @@ export class GraphicsContext {
     return Object.freeze({
       schemaVersion: 2,
       renderWorld: Object.freeze({
-        assetStoreCreated: this.assetStoreValue !== undefined,
+        assetStoreCreated: false,
         instanceTableCreated: this.gpuSceneValue !== undefined,
         sceneRegistryCreated: this.renderWorldValue !== undefined,
         textureResidencyCreated: this.textureResidencyValue !== undefined,
@@ -222,19 +206,9 @@ export class GraphicsContext {
     });
   }
 
-  /** Lazily creates the package residency owner. */
-  get assets(): GpuAssetStore {
-    this.assetStoreValue ??= new GpuAssetStore(this.device, this.resource_accounting, this.assetStoreOptions);
-    return this.assetStoreValue;
-  }
-
-  get assets_if_created(): GpuAssetStore | undefined {
-    return this.assetStoreValue;
-  }
-
   /** Lazily creates the compact Instance table. */
   get gpu_scene(): GpuScene {
-    this.gpuSceneValue ??= new GpuScene(this.device, this.assets, this.resource_accounting);
+    this.gpuSceneValue ??= new GpuScene(this.device, this.resource_accounting);
     return this.gpuSceneValue;
   }
 
@@ -358,13 +332,6 @@ export class GraphicsContext {
     this.bind_groups.update();
     this.increment_time();
     this.allocator_textures.update();
-    if (sampleCollectionLimits) {
-      void this.collectionLimitsValue.update(command, this.buffer_allocator_main).catch((error: unknown) => {
-        if (!command.isAborted && !this.destroyed) {
-          console.error("Collection limit readback failed", error);
-        }
-      });
-    }
     this.buffer_allocator_main.update();
   }
 
@@ -420,7 +387,6 @@ export class GraphicsContext {
       this.sceneWindAllocatedBytes +
       this.viewGeometryBytes +
       geometryProductGpuBudgetEvidence(this.device).totalBytes +
-      (this.assetStoreValue?.evidence().allocatedBytes ?? 0) +
       (this.gpuSceneValue?.evidence().allocatedBytes ?? 0) +
       (this.renderWorldValue?.evidence().flatWorkBytes ?? 0) +
       (this.renderWorldValue?.appearanceMemoryEvidence().allocatedBytes ?? 0) +
@@ -467,7 +433,6 @@ export class GraphicsContext {
 
   /** Internal observability seam used by renderer evidence; it owns no resources. */
   memoryEvidence(): GraphicsMemoryEvidence {
-    const assets = this.assetStoreValue?.evidence();
     const scene = this.gpuSceneValue?.evidence();
     const appearance = this.renderWorldValue?.appearanceMemoryEvidence();
     const staticAppearance = this.appearanceStaticValue?.evidence();
@@ -481,28 +446,23 @@ export class GraphicsContext {
     const residentTextureBytes = textureResidency?.logicalResidentBytes ?? 0;
     const retiringTextureBytes = textureResidency?.retiringTextureBytes ?? 0;
     const longLivedAllocatedBytes =
-      (assets?.allocatedBytes ?? 0) +
       (scene?.allocatedBytes ?? 0) +
       (appearance?.allocatedBytes ?? 0) +
       (staticAppearance?.allocatedBytes ?? 0) +
       (textureResidency?.allocatedBytes ?? 0) +
-      (virtualTextures?.allocatedBytes ?? 0) +
-      0;
+      (virtualTextures?.allocatedBytes ?? 0);
     const residentLogicalBytes =
-      (assets?.residentBytes ?? 0) +
       (scene?.residentBytes ?? 0) +
       (appearance?.residentBytes ?? 0) +
       (staticAppearance?.residentBytes ?? 0) +
       residentTextureBytes +
       (virtualTextures?.residentBytes ?? 0);
     const retiringBytes =
-      (assets?.retiringBytes ?? 0) +
       (scene?.retiringBytes ?? 0) +
       (appearance?.retiringBytes ?? 0) +
       (staticAppearance?.retiringBytes ?? 0) +
       retiringTextureBytes;
     const reclaimableBytes =
-      (assets?.reclaimableBytes ?? 0) +
       (scene?.reclaimableBytes ?? 0) +
       buffers.reclaimableBytes +
       textures.reclaimableBytes;
@@ -546,10 +506,10 @@ export class GraphicsContext {
         staticAppearance: Object.freeze({ ...staticAppearance }),
         viewGeometry: Object.freeze({ allocatedBytes: this.viewGeometryBytes }),
         assets: Object.freeze({
-          allocatedBytes: assets?.allocatedBytes ?? 0,
-          residentBytes: assets?.residentBytes ?? 0,
-          retiringBytes: assets?.retiringBytes ?? 0,
-          reclaimableBytes: assets?.reclaimableBytes ?? 0
+          allocatedBytes: 0,
+          residentBytes: 0,
+          retiringBytes: 0,
+          reclaimableBytes: 0
         }),
         scene: Object.freeze({
           allocatedBytes: scene?.allocatedBytes ?? 0,
@@ -610,13 +570,15 @@ export class GraphicsContext {
     this.textureResidencyValue = undefined;
     this.gpuSceneValue?.destroy();
     this.gpuSceneValue = undefined;
-    this.assetStoreValue?.destroy();
-    this.assetStoreValue = undefined;
+    if (this.emptyFallbackBufferValue !== undefined) {
+      this.resource_accounting.destroyedPhysical(this.emptyFallbackBufferValue);
+      this.emptyFallbackBufferValue.destroy();
+      this.emptyFallbackBufferValue = undefined;
+    }
     this.buffer_allocator_main.destroy();
     this.buffer_allocator_native.destroy();
     this.buffer_allocator_staging.destroy();
     this.allocator_textures.destroy();
     this.textures.destroy();
-    this.collectionLimitsValue.destroy();
   }
 }

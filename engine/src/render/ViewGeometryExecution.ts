@@ -3134,12 +3134,7 @@ export class ViewGeometryExecution {
       this.#mrtParamFloats[0] = frame.scheme2b?.mipBias ?? 0;
       this.#mrtParamWords[1] = (frame.scheme2b?.frameIndex ?? 0) >>> 0;
       this.#mrtParamWords[2] = (frame.scheme2b?.lightingMode ?? 0) >>> 0;
-      this.#mrtParamWords[3] =
-        (Number(!!frame.scheme2b?.temporalActive) |
-          (Number(captureAmortizationOff("revert.m1-openpbr-closure")) << 2) |
-          (Number(captureAmortizationOff("revert.m1-spec-aa")) << 3) |
-          (Number(captureAmortizationOff("revert.m1-khr-specular")) << 4)) >>>
-        0;
+      this.#mrtParamWords[3] = Number(!!frame.scheme2b?.temporalActive) >>> 0;
       device.queue.writeBuffer(this.#rasterView, 160, this.#mrtParamWords);
       if (this.#vtFeedbackRoutes.length > 0) {
         const fbW = Math.max(1, Math.ceil(vpW / 8));

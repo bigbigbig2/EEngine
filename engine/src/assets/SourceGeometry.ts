@@ -4,7 +4,7 @@
  * change package identity or validation results.
  */
 
-import { decodeGeometryVertexComponent } from "./GeometryAssetPackage.js";
+import { decodeGeometryVertexComponent } from "./VertexComponentDecode.js";
 
 export const SOURCE_DEFAULT_MATERIAL_ID = 0xffffffff;
 

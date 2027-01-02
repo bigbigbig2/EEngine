@@ -190,10 +190,6 @@ export class GPUCommandContext {
     context.#graphics = graphics;
     context.#label = label;
     context.#encoder = graphics.device!.createCommandEncoder({ label });
-    const compileQueue = PipelineCompilationQueue.forDevice(graphics.device!);
-    if (compileQueue.shouldObserveFirstUse) {
-      compileQueue.attachEncoderFirstUseObserver(context.#encoder, context);
-    }
     openContextCount++;
     openContexts.push(context);
 

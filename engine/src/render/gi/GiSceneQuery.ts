@@ -1051,15 +1051,14 @@ export class GiSceneQuery extends GiGpuOwner {
    * competition, and a failed immutable query profile is not retried per frame. */
   get opticalScreenSeedReady(): boolean {
     return this.valid && this.leasesValid && this.screenCandidateTrace !== null &&
-      !captureAmortizationOff("revert.transport-screen-candidate") &&
-      !captureAmortizationOff("revert.transport-certified-query-wave");
+      true &&
+      true;
   }
   prepareOpticalScreenSeed(): Promise<boolean> {
     if (this.opticalScreenSeedReady) return Promise.resolve(true);
     if (this.opticalScreenSeedPreparation) return this.opticalScreenSeedPreparation;
     if (!this.valid || !this.leasesValid || !this.clusterHeadersEnabled || this.stackOptions !== undefined ||
-        !this.standaloneTraceSupported || captureAmortizationOff("revert.transport-screen-candidate") ||
-        captureAmortizationOff("revert.transport-certified-query-wave")) return Promise.resolve(false);
+        !this.standaloneTraceSupported) return Promise.resolve(false);
     const depth = giCertifiedIndirectStackDepth(this.retainedStackCertificate?.maxEntries ?? null,
       this.stackDepth, this.maxWaves, this.leafCount);
     // Bind only the actual Distance/domain products, while preserving the same
@@ -1084,14 +1083,14 @@ export class GiSceneQuery extends GiGpuOwner {
   }
   private readonly compactFactPairs=new Map<number,TracePipelinePair>();
   private readonly compactFactPending=new Map<number,Promise<boolean>>();
-  private compactFactKey(solidSpawn:boolean,screenCandidate:boolean,prefilledFacts=false,selectedOrder=false,currentAddressHints=false):number{return Number(solidSpawn)+2*Number(screenCandidate)+4*Number(captureAmortizationOff("revert.transport-certified-query-wave"))+8*Number(prefilledFacts)+16*Number(selectedOrder)+32*Number(currentAddressHints);}
+  private compactFactKey(solidSpawn:boolean,screenCandidate:boolean,prefilledFacts=false,selectedOrder=false,currentAddressHints=false):number{return Number(solidSpawn)+2*Number(screenCandidate)+8*Number(prefilledFacts)+16*Number(selectedOrder)+32*Number(currentAddressHints);}
   compactFactTraceReady(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false,currentAddressHints=false):boolean{return this.compactFactPairs.has(this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder,currentAddressHints));}
   prepareCompactFactTrace(solidSpawn=false,screenCandidate=false,allowPrefilledFacts=false,selectedOrder=false,currentAddressHints=false):Promise<boolean>{
     const key=this.compactFactKey(solidSpawn,screenCandidate,allowPrefilledFacts,selectedOrder,currentAddressHints);
     if(this.compactFactPairs.has(key))return Promise.resolve(true);
     const prior=this.compactFactPending.get(key);if(prior)return prior;
     if(this.stackOptions!==undefined||!this.standaloneTraceSupported||screenCandidate&&(!this.clusterHeadersEnabled||!this.rasterSpawnRows))return Promise.resolve(false);
-    const diagnostics=captureAmortizationOff("revert.transport-certified-query-wave");
+    const diagnostics=false;
     if(allowPrefilledFacts&&(!this.clusterHeadersEnabled||this.distance!==undefined||this.domain!==undefined||diagnostics))return Promise.resolve(false);
     const specialization:GiExactTraceSpecialization={distance:this.distance!==undefined,domain:this.domain!==undefined,opticalClosest:true,accountWork:diagnostics,prefilledFacts:allowPrefilledFacts};
     const depth=diagnostics?null:giCertifiedIndirectStackDepth(this.retainedStackCertificate?.maxEntries??null,this.stackDepth,this.maxWaves,this.leafCount);
@@ -1115,7 +1114,7 @@ export class GiSceneQuery extends GiGpuOwner {
     if (!solidSpawn && screenCandidates && screenCandidates.size >= count * 16 && this.opticalScreenSeedReady && this.rasterSpawnRows) {
       return this.screenCandidateTrace;
     }
-    return captureAmortizationOff("revert.transport-certified-query-wave") ? null : solidSpawn ? this.productionIndirectSolidSpawnTrace : this.productionIndirectTrace;
+    return solidSpawn ? this.productionIndirectSolidSpawnTrace : this.productionIndirectTrace;
   }
   private solidSpawnPending:Promise<void>|null=null;
   get solidSpawnTraceReady():boolean{return this.solidSpawnTrace!==null;}
@@ -1181,7 +1180,7 @@ export class GiSceneQuery extends GiGpuOwner {
   private prepareCertifiedQueryWave():boolean{
     const proof=this.retainedStackCertificate,layout=this.multiWaveLayout;
     if(!proof||proof.maxEntries>this.stackDepth||this.leafCount>65536||!layout||layout.maxWaves<=1||
-      captureAmortizationOff("revert.transport-certified-query-wave"))return false;
+      false)return false;
     if(this.certifiedWaveConfig===null){
       if(this.byteLength+16>this.maximumBytes)return false;
       const cfg=this.allocate("CWBVH-8 certified one-wave guard",16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
@@ -2577,7 +2576,7 @@ export class GiSceneQuery extends GiGpuOwner {
       sortedPipelines !== undefined &&
       sortedPipelines.multiWave === tracePair.multiWave;
 
-    const reuseStaging=!captureAmortizationOff("revert.transport-exact-query-staging");
+    const reuseStaging=true;
     const useMultiWave = tracePair.multiWave;
     let certifiedWave=shared?this.sharedPrepared!.certifiedWave:specialized!==null&&!specialized.multiWave;
     let multiWaveLayout: QueryArenaLayout | null = null;

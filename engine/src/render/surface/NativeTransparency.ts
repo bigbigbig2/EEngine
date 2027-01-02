@@ -1191,7 +1191,7 @@ export class NativeTransparency {
     const writeIdx: 0 | 1 = readIdx === 0 ? 1 : 0;
 
     const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
-    const revertR5 = captureAmortizationOff("revert.m6-r5-motion-reproj");
+    const revertR5 = false;
     let cameraMotionFactor = 0;
     if (frame.resetHistory) {
       this.separateHistoryValid = false;

@@ -182,7 +182,7 @@ export class GiSceneMaterials extends GiGpuOwner {
   private attributeDemandCount=0;
   get qualifiedAttributeDemandSlots():number{return this.attributeDemandCount;}
   geometryAttributeDemand(command:GPUCommandContext):GPUBuffer|undefined{
-    if(!this.valid||!this.attributeDemand||captureAmortizationOff("revert.transport-material-attribute-demand"))return undefined;
+    if(!this.valid||!this.attributeDemand)return undefined;
     this.observe(command);return this.attributeDemand;
   }
   private secondaryFailure:string|null=null;
@@ -212,7 +212,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     if(this.coverageVirtual&&feedback===undefined)return false;
     const routes=this.passes[1];
     return routes.length===1||(routes.length>1&&indirect!==undefined&&gate!==undefined&&
-      routes.every(route=>route.fanoutSettings!==undefined)&&!captureAmortizationOff("revert.transport-coverage-fanout"));
+      routes.every(route=>route.fanoutSettings!==undefined));
   }
   get hitCapacity(): number { return Math.min(this.capacity,this.secondaryProfile?.capacity??this.capacity); }
   /** Exclusive in-place evaluation owns no per-ray queue slot. The true
@@ -221,7 +221,7 @@ export class GiSceneMaterials extends GiGpuOwner {
   private directSpanLimit(phase:0|1):number {
     const routes=this.passes[phase];
     const exclusive=routes.length===1||((phase===1||this.exactEvaluator)&&routes.length>1&&routes.every(r=>r.fanoutSettings!==undefined)&&
-      !captureAmortizationOff(phase===1?"revert.transport-coverage-fanout":"revert.transport-secondary-fanout"));
+      true);
     if(!exclusive)return this.capacity;
     const l=this.device.limits;
     const bytes=Math.min(l.maxStorageBufferBindingSize,l.maxBufferSize);
@@ -429,7 +429,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     // The actual route directory and same compact queue now own groups.
     let linkedGroups=0;
     const linkPhase=exactEvaluator?0:1;const linkedBefore=routes[linkPhase].length;const linkedPlanGroups:unknown[]=[],linkedPlanCandidates:unknown[]=[];
-    if(!disableLinked&&!captureAmortizationOff(exactEvaluator?"revert.transport-linked-secondary-routes":"revert.transport-linked-coverage-routes")&&routes[linkPhase].length>1){
+    if(!disableLinked&&routes[linkPhase].length>1){
       const original=routes[linkPhase].slice(),oldDirectory=directory.slice(),unused=new Set(original.map((_,i)=>i));
       const grouped:Route[]=[];
       const same=(a:Route,b:Route)=>a.bindings.program.virtualTextures===b.bindings.program.virtualTextures&&
@@ -985,7 +985,7 @@ export class GiSceneMaterials extends GiGpuOwner {
     const exactFanout=this.exactEvaluator&&!coverage&&secondaryOutput!==undefined;
     const fanout=(coverage||exactFanout)&&indirectDispatch!==undefined&&sharedNonEmptyIndirect!==undefined&&timestampWrites===undefined&&
       fanoutRoutes.length>1&&fanoutRoutes.every(route=>route.fanoutSettings!==undefined)&&
-      !captureAmortizationOff(coverage?"revert.transport-coverage-fanout":"revert.transport-secondary-fanout");
+      true;
     const exclusive=fanoutRoutes.length===1||fanout;
     const admitted=exclusive?this.directSpanLimit(phase):this.capacity;
     if (!Number.isSafeInteger(count) || count < 0 || count > admitted ||

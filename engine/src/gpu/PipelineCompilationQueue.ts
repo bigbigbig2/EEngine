@@ -458,162 +458,21 @@ export class PipelineCompilationQueue {
     }
   }
 
-  /** Observe during active compilation or recent pending bind/nonempty work.
-   * Idle disarm preserves zero encoder/pass wrapping and zero closures in steady state. */
+  /** Encoder monkey-patching removed in S0: steady-state command encoders are never wrapped. */
   get shouldObserveFirstUse(): boolean {
-    if (this.active > 0 || this.waiting.length > 0) return true;
-    if (this.pendingFirstUseCount <= 0 && this.pendingFirstWorkCount <= 0) return false;
-    return this.idleFramesSinceActivity < FIRST_USE_IDLE_DISARM_FRAMES;
+    return false;
   }
 
-  /** Re-arm pass-level `firstUse` observation (for example on hot-toggle or newly requested render state). */
-  armFirstUseObservation(): void {
-    this.idleFramesSinceActivity = 0;
-  }
+  /** No-op retained for call-site compatibility after removing encoder monkey-patching in S0. */
+  armFirstUseObservation(): void {}
 
-  /** Advance frame counter for `firstUseFrame` attribution and steady-state observation auto-disarm. */
+  /** Advance frame counter for compilation diagnostics without monkey-patching command encoders. */
   setCurrentFrame(frameIndex: number): void {
     this.currentFrameIndex = frameIndex;
-    if (this.active === 0 && this.waiting.length === 0 && (this.pendingFirstUseCount > 0 || this.pendingFirstWorkCount > 0)) {
-      if (this.idleFramesSinceActivity < FIRST_USE_IDLE_DISARM_FRAMES) {
-        this.idleFramesSinceActivity++;
-      }
-    } else if (this.active > 0 || this.waiting.length > 0) {
-      this.idleFramesSinceActivity = 0;
-    }
   }
 
-/** Cold-start observer. A setPipeline proves only a bind; positive direct
-   * counts prove encoded work, and only the existing submission/fence proves
-   * that command's completion. GPU-written indirect counts remain unknown. */
-  attachEncoderFirstUseObserver(encoder: GPUCommandEncoder, context?: CompilationSubmissionContext): void {
-    if (!this.shouldObserveFirstUse) return;
-    const queue = this;
-    const rawCompute = encoder.beginComputePass.bind(encoder);
-    const rawRender = encoder.beginRenderPass.bind(encoder);
-    this.encoderWrapCount++;
-    const direct = context ? new Map<MutableCompilationRecord, { at: number; frame: number }>() : null;
-    const indirect = context ? new Set<MutableCompilationRecord>() : null;
-    const recordWork = (pipeline: object | null, nonempty: boolean, isIndirect = false): void => {
-      if (!pipeline) return;
-      const rec = queue.pipelineToRecord.get(pipeline);
-      if (!rec) return;
-      const at = performance.now(), frame = queue.currentFrameIndex;
-      if (isIndirect) {
-        if (rec.firstIndirectEncodedAt === null) {
-          rec.firstIndirectEncodedAt = at;
-          queue.idleFramesSinceActivity = 0;
-        }
-        if (rec.firstIndirectSubmittedAt === null) indirect?.add(rec);
-      } else if (nonempty) {
-        if (rec.firstNonEmptyEncodedAt === null) {
-          rec.firstNonEmptyEncodedAt = at;
-          rec.firstNonEmptyEncodedFrame = frame;
-          queue.idleFramesSinceActivity = 0;
-        }
-        if (rec.firstNonEmptyWorkAt === null && direct && !direct.has(rec)) direct.set(rec, { at, frame });
-      }
-    };
-    if (context && direct && indirect) {
-      context.observeSubmission({
-        submitted(fence) {
-          const submittedAt = context.submittedAtMs ?? performance.now();
-          for (const rec of indirect) {
-            rec.firstIndirectSubmittedAt ??= submittedAt;
-          }
-          for (const [rec, observed] of direct) {
-            if (rec.firstNonEmptyWorkAt !== null) continue;
-            rec.firstNonEmptyWorkAt = observed.at;
-            rec.firstNonEmptyWorkFrame = observed.frame;
-            rec.firstNonEmptySubmittedAt = submittedAt;
-            queue.firstNonEmptySubmittedCount++;
-            if (rec.firstUseTracked && queue.pendingFirstWorkCount > 0) queue.pendingFirstWorkCount--;
-            queue.idleFramesSinceActivity = 0;
-            void fence.then(
-              () => { rec.firstNonEmptyGpuCompletedAt = performance.now(); },
-              (error) => { rec.firstNonEmptyGpuCompletionError = String(error); }
-            );
-          }
-        },
-        // An abandoned command never upgrades an encoded attempt to submitted work.
-        aborted() {},
-        failed() {}
-      });
-    }
-
-    encoder.beginComputePass = ((descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder => {
-      const pass = rawCompute(descriptor);
-      if (queue.shouldObserveFirstUse) {
-        let pipeline: GPUComputePipeline | null = null;
-        const rawSet = pass.setPipeline.bind(pass);
-        pass.setPipeline = ((value: GPUComputePipeline): void => {
-          rawSet(value);
-          pipeline = value;
-          queue.recordFirstUse(value);
-        }) as typeof pass.setPipeline;
-        if (typeof pass.dispatchWorkgroups === "function") {
-          const raw = pass.dispatchWorkgroups.bind(pass);
-          pass.dispatchWorkgroups = ((...args: Parameters<GPUComputePassEncoder["dispatchWorkgroups"]>) => {
-            raw(...args);
-            const [x, y = 1, z = 1] = args;
-            recordWork(pipeline, x > 0 && y > 0 && z > 0);
-          }) as typeof pass.dispatchWorkgroups;
-        }
-        if (typeof pass.dispatchWorkgroupsIndirect === "function") {
-          const raw = pass.dispatchWorkgroupsIndirect.bind(pass);
-          pass.dispatchWorkgroupsIndirect = ((...args: Parameters<GPUComputePassEncoder["dispatchWorkgroupsIndirect"]>) => {
-            raw(...args);
-            recordWork(pipeline, false, true);
-          }) as typeof pass.dispatchWorkgroupsIndirect;
-        }
-      }
-      return pass;
-    }) as typeof encoder.beginComputePass;
-
-    encoder.beginRenderPass = ((descriptor: GPURenderPassDescriptor): GPURenderPassEncoder => {
-      const pass = rawRender(descriptor);
-      if (queue.shouldObserveFirstUse) {
-        let pipeline: GPURenderPipeline | null = null;
-        const rawSet = pass.setPipeline.bind(pass);
-        pass.setPipeline = ((value: GPURenderPipeline): void => {
-          rawSet(value);
-          pipeline = value;
-          queue.recordFirstUse(value);
-        }) as typeof pass.setPipeline;
-        if (typeof pass.draw === "function") {
-          const raw = pass.draw.bind(pass);
-          pass.draw = ((...args: Parameters<GPURenderPassEncoder["draw"]>) => {
-            raw(...args);
-            const [vertices, instances = 1] = args;
-            recordWork(pipeline, vertices > 0 && instances > 0);
-          }) as typeof pass.draw;
-        }
-        if (typeof pass.drawIndexed === "function") {
-          const raw = pass.drawIndexed.bind(pass);
-          pass.drawIndexed = ((...args: Parameters<GPURenderPassEncoder["drawIndexed"]>) => {
-            raw(...args);
-            const [indices, instances = 1] = args;
-            recordWork(pipeline, indices > 0 && instances > 0);
-          }) as typeof pass.drawIndexed;
-        }
-        if (typeof pass.drawIndirect === "function") {
-          const raw = pass.drawIndirect.bind(pass);
-          pass.drawIndirect = ((...args: Parameters<GPURenderPassEncoder["drawIndirect"]>) => {
-            raw(...args);
-            recordWork(pipeline, false, true);
-          }) as typeof pass.drawIndirect;
-        }
-        if (typeof pass.drawIndexedIndirect === "function") {
-          const raw = pass.drawIndexedIndirect.bind(pass);
-          pass.drawIndexedIndirect = ((...args: Parameters<GPURenderPassEncoder["drawIndexedIndirect"]>) => {
-            raw(...args);
-            recordWork(pipeline, false, true);
-          }) as typeof pass.drawIndexedIndirect;
-        }
-      }
-      return pass;
-    }) as typeof encoder.beginRenderPass;
-  }
+  /** No-op: S0 removed per-pass encoder monkey-patching (`beginComputePass` / `beginRenderPass` / `setPipeline`). */
+  attachEncoderFirstUseObserver(_encoder: GPUCommandEncoder, _context?: CompilationSubmissionContext): void {}
 
   /** Associate one or more compiled GPU pipeline objects (direct or wrapped in `{ pipeline }` / `{ pipelines }` / arrays) with `jobId`. */
   private registerCompiledValue(jobId: number, value: unknown, depth = 0): void {

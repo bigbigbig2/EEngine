@@ -306,7 +306,7 @@ export type {
   PhysicalLightingDiagnostic,
   EnvironmentSource,
 } from "./render/environment/PhysicalEnvironmentState.js";
-export type { VsmResourceBudget } from "./render/vsm/VsmCapabilities.js";
+export type { ShadowResourceBudget, ShadowResourceBudget as VsmResourceBudget } from "./render/shadows/ShadowCapabilities.js";
 export {
   VSM_DEFAULT_SETTINGS,
   type VsmSettings,

@@ -1016,7 +1016,7 @@ export class WeatherController {
     }
 
     // 6. Three-segment unified fog (W2-R) + M5 Marshall-Palmer (1948) rain/snow optical extinction coupling
-    const revertClipmapCoat = captureAmortizationOff("revert.m5-weather-clipmap-coat");
+    const revertClipmapCoat = false;
     const precipExtinctionAdd =
       !revertClipmapCoat && effPrecipIntensity > 1e-4
         ? effPrecipType === "rain"

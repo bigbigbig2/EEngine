@@ -175,10 +175,10 @@ import {
 } from "../environment/PhysicalEnvironmentRuntime.js";
 import { type PreExposureContract } from "../RadiometryContract.js";
 import {
-  negotiateVsmCapabilities,
-  type VsmCapabilities,
-  type VsmResourceBudget
-} from "../vsm/VsmCapabilities.js";
+  negotiateShadowCapabilities,
+  type ShadowCapabilities,
+  type ShadowResourceBudget
+} from "../shadows/ShadowCapabilities.js";
 import { UnifiedShadowSystem, UNIFIED_SHADOW_ATLAS_SIZE } from "../shadows/UnifiedShadowSystem.js";
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "../vsm/VsmSettings.js";
 import type { LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
@@ -188,7 +188,7 @@ import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATI
 import { renderEmptySceneFrame } from "./EmptySceneFrame.js";
 
 export interface RendererInitializeOptions {
-  vsmResourceBudget?: VsmResourceBudget;
+  vsmResourceBudget?: ShadowResourceBudget;
   context?: GPUCanvasContext;
   adapter?: GPUAdapter;
   device?: GPUDevice;
@@ -1709,8 +1709,8 @@ export class Renderer {
    * persistent `lastPoll` evidence is not re-counted on every render frame. No GPU
    * frame-time source is wired into streaming pressure today; do not present an
    * always-zero value as live GPU pressure. */
-  private _vsmCapabilities: VsmCapabilities | null = null;
-  private _vsmRequest: VsmResourceBudget | undefined;
+  private _vsmCapabilities: ShadowCapabilities | null = null;
+  private _vsmRequest: ShadowResourceBudget | undefined;
   private _lastLocalVsmPlan: LocalVsmFramePlan | null = null;
 
   private _vsmSettings: Readonly<VsmSettings> = VSM_DEFAULT_SETTINGS;
@@ -3315,7 +3315,7 @@ export class Renderer {
     const device = options.device ?? await adapter.requestDevice({
       requiredFeatures: [...devicePlan.features], requiredLimits: devicePlan.limits
     });
-    let vsmCapabilities: VsmCapabilities | null = null;
+    let vsmCapabilities: ShadowCapabilities | null = null;
     try {
       devicePlan.verifyDevice(device);
       const canvas = context.canvas as HTMLCanvasElement;
@@ -3327,7 +3327,7 @@ export class Renderer {
       });
       if (config.enableVsm !== false && config.enablePhysicalEnvironment !== false) {
         const atlasMiB = Math.min(options.vsmResourceBudget?.atlasMiB ?? 64, (envelope.budgetBytes ?? Infinity) / 1024 ** 2);
-        vsmCapabilities = negotiateVsmCapabilities(device, { ...options.vsmResourceBudget, atlasMiB });
+        vsmCapabilities = negotiateShadowCapabilities(device, { ...options.vsmResourceBudget, atlasMiB });
         if (vsmCapabilities.profile === "shadow-disabled") throw new RangeError(vsmCapabilities.reason);
       }
     } catch (error) {
@@ -3663,6 +3663,7 @@ export class Renderer {
       present: this.presentFor(state.format),
       environmentResolve: this._environmentResolve,
       localLightWork: state.localLights,
+      emptyFallbackBuffer: this._graphics.emptyFallbackBuffer
     };
   }
 
@@ -5239,7 +5240,6 @@ export class Renderer {
       });
       const prepareJob = {
         runtime,
-        assets: bindings.assets,
         scene: bindings.scene,
         countersEnabled: sampleGeometryCounters,
         width,
@@ -5412,7 +5412,7 @@ export class Renderer {
               weatherSnap.precipitation.type === "rain" ? weatherSnap.precipitation.intensity : 0,
             timeSeconds: envSnap.timeSeconds,
             deltaSeconds: timeDeltaSeconds,
-            revertClipmapCoat: captureAmortizationOff("revert.m5-weather-clipmap-coat"),
+            revertClipmapCoat: false,
             snowSlopeThreshold: weatherSnap.surfaceTuning.snowSlopeThreshold,
             puddleScale: weatherSnap.surfaceTuning.puddleScale,
             rippleIntensity: weatherSnap.surfaceTuning.rippleIntensity,

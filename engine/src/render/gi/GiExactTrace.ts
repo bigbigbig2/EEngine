@@ -171,7 +171,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       externalPass?{pass:externalPass,reset:this.pipelines[5],resetGate}:undefined,solidSpawn,false,false,undefined,screenCandidates,true,allowPrefilledFacts,selectedIndices,currentAddressHints);
   }
   canTraceRawQualified(command:GPUCommandContext,query:GiSceneQuery):boolean {
-    return query.hasQualifiedZeroAlphaGeometry(command)&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+    return query.hasQualifiedZeroAlphaGeometry(command);
   }
   trace(
     command: GPUCommandContext,
@@ -218,7 +218,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     // With a current zero-Alpha proof, initial closest hit IS the final physical
     // hit. Resolve any required source-height sidecar in this one final attr pass.
     const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
-    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
+    const skipMask=qualifiedZeroAlpha;
     const fused =
       externalPass !== undefined ||
       (timings === undefined &&
@@ -226,7 +226,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
         indirectDispatch !== undefined &&
         actualGate !== undefined &&
         !(screenCandidates !== undefined && !skipMask) &&
-        !captureAmortizationOff("revert.transport-shared-exact-pass") &&
+        true &&
         query.prepareSharedIndirect(command, count, solidSpawn,screenCandidates));
     const ownPass =
       externalPass === undefined && fused
@@ -247,7 +247,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     const coverageBytes = count * GI_SCENE_MATERIAL_BYTES;
     const clearCoverage=(dispatch?:GPUBuffer,offset=0,gate?:GPUBuffer)=>{
       const exclusive=timings===undefined&&actualCountIndirect&&dispatch!==undefined&&
-        !captureAmortizationOff("revert.transport-coverage-clear")&&materials.hasExclusiveCoverageWriter(feedback,dispatch,gate);
+        materials.hasExclusiveCoverageWriter(feedback,dispatch,gate);
       query.recordExactCoverageClear(command,exclusive);
       // MASK continuation consumes coverage only on actual Alpha hits; the
       // exclusive current Native path overwrites every such status, while

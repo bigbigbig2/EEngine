@@ -299,6 +299,9 @@ export class ModelInstance extends Node3D {
     );
   }
 
+  readonly #scratchLocal = new Float32Array(16);
+  readonly #scratchChain: number[] = [];
+
   /** Writes a requested part only; no per-instance default hierarchy table. */
   nodeWorldMatrix(id: number, out: Float32Array): Float32Array {
     const definition = this.definition;
@@ -307,14 +310,17 @@ export class ModelInstance extends Node3D {
       if (!out.every(Number.isFinite)) throw new RangeError("Model pose world transform overflow");
       return out;
     }
-    const chain: number[] = [];
+    const chain = this.#scratchChain;
+    chain.length = 0;
     for (let node = definition.node(id); ; node = definition.node(node.parentId!)) {
       chain.push(node.id);
       if (node.parentId === null) break;
     }
     out.set(this.worldMatrix);
-    const local = new Float32Array(16);
-    for (let i = chain.length - 1; i >= 0; i--) mat4Multiply(out, out, this.localMatrixFor(chain[i]!, local));
+    const local = this.#scratchLocal;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      mat4Multiply(out, out, this.localMatrixFor(chain[i]!, local));
+    }
     if (!out.every(Number.isFinite)) throw new RangeError("Model pose world transform overflow");
     return out;
   }

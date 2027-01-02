@@ -1,7 +1,7 @@
 import { compileMaterialUsage } from "../MaterialUsage.js";
 import { INSTANCE_CASTS_SHADOW, INSTANCE_RECEIVES_SHADOW } from "../../core/InstanceShadowSemantics.js";
 import type { Geometry } from "../../geometry/Geometry.js";
-import { decodeGeometryVertexComponent } from "../GeometryAssetPackage.js";
+import { decodeGeometryVertexComponent } from "../VertexComponentDecode.js";
 import type { SourceVertexStream } from "../SourceGeometry.js";
 import type { Mesh } from "../../scene/Mesh.js";
 import type { Scene } from "../../scene/Scene.js";

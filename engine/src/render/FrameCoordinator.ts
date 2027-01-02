@@ -113,10 +113,7 @@ export class FrameCoordinator {
     return this.deferredSceneMutation;
   }
   private hasPendingSceneMutation(): boolean {
-    return (
-      (this.graphics.gpu_scene_if_created?.hasPendingMutation ?? false) ||
-      (this.graphics.assets_if_created?.hasPendingMutation ?? false)
-    );
+    return this.graphics.gpu_scene_if_created?.hasPendingMutation ?? false;
   }
   private readonly slots: (FrameEncoding | null)[] = [null, null, null];
   private profile: FrameAdmissionProfile = "latency";

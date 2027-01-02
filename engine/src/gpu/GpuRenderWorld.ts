@@ -23,7 +23,6 @@ import type { Scene } from "../scene/Scene.js";
 import type { Mesh } from "../scene/Mesh.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import type { TextureResidencyBindings } from "./TextureResidency.js";
-import type { GpuAssetBindings } from "./GpuAssetStore.js";
 import type {
   GpuSceneBindings,
   InstancePatchBatch,
@@ -783,9 +782,8 @@ export class GpuRenderWorld {
     return result;
   }
 
-  bindings(): { assets: GpuAssetBindings; scene: GpuSceneBindings } {
+  bindings(): { scene: GpuSceneBindings } {
     return {
-      assets: this.graphics.assets.bindings(),
       scene: this.graphics.gpu_scene.bindings(),
     };
   }

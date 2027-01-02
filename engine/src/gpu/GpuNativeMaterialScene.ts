@@ -1245,7 +1245,7 @@ export class GpuNativeMaterialScene {
       }catch{return [];}
     });
     const coverageChoices=new Map<number,{original:NativeMaterialBindings;candidate:NativeMaterialBindings}>();
-    if(eligible.length>1&&!captureAmortizationOff("revert.transport-canonical-coverage-profile")){
+    if(eligible.length>1){
       try{
         const profiles=planNativeMaterialPhysicalBanks(eligible.map(({banks,limit})=>({banks,limit})));
         const candidates=eligible.flatMap((e,i)=>{
@@ -1366,7 +1366,7 @@ export class GpuNativeMaterialScene {
       const mp = this.materialProfiles[index]!;
       const set = sets.find((candidate) => candidate.id === source.textureBindingSetId);
       const baseEligible = !mp.transparent && set !== undefined && isUberStandardMaterial(source.material, mp, source.graph)&&
-        (!secondaryExact||(!captureAmortizationOff("revert.transport-exact-secondary-uber")&&uberExactSecondaryNeutralSource(source.material,lease.sources[index]?.parameters)&&
+        (!secondaryExact||(uberExactSecondaryNeutralSource(source.material,lease.sources[index]?.parameters)&&
           source.graph.outputs.normalTSValidity===undefined&&source.graph.outputs._eeClosureDistribution===undefined&&source.graph.outputs._eeAuthoredHeight===undefined&&source.graph.outputs._eeAuthoredDeltaGlass===undefined));
       const samples: readonly CanonicalTextureSample[] = baseEligible
         ? compileCanonicalMaterial(source.material).samples

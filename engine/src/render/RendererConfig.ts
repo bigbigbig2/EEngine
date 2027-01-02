@@ -260,15 +260,15 @@ export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({
   autoExposure: true,
   exposure: STANDARD_EXPOSURE_SETTINGS,
   ambientOcclusion: Object.freeze({
-    enabled: true,
+    enabled: false,
     mode: "directional",
     radiusMeters: 1,
     metersPerWorldUnit: 1,
     strength: 1,
     finalValuePower: 1.2
   }),
-  screenSpaceReflections:Object.freeze({enabled:true}),
-  globalIllumination:Object.freeze({enabled:true}),
+  screenSpaceReflections: Object.freeze({ enabled: false }),
+  globalIllumination: Object.freeze({ enabled: true }),
   bloom: true,
   toneMapping: "engine",
   postProcess: STANDARD_POST_PROCESS_SETTINGS
@@ -389,11 +389,20 @@ function mergeRendererConfigLayer(base: RendererConfig, override: RendererConfig
 }
 
 export function mergeRendererConfig(base: RendererConfig, override?: RendererConfig): RendererConfig {
-  if (base === DEFAULT_RENDERER_CONFIG && (!override || Object.keys(override).length === 0)) override = { preset: "standard" };
-  if (!override) return base;
+  if (!override || Object.keys(override).length === 0) {
+    return base === DEFAULT_RENDERER_CONFIG
+      ? mergeRendererConfigLayer(base, STANDARD_RENDERER_CONFIG)
+      : base;
+  }
+  const effectivePreset =
+    override.preset !== undefined
+      ? override.preset
+      : base === DEFAULT_RENDERER_CONFIG
+        ? "standard"
+        : undefined;
   const presetBase =
-    override.preset !== undefined && RENDERER_PRESETS[override.preset]
-      ? mergeRendererConfigLayer(base, RENDERER_PRESETS[override.preset])
+    effectivePreset !== undefined && RENDERER_PRESETS[effectivePreset]
+      ? mergeRendererConfigLayer(base, RENDERER_PRESETS[effectivePreset])
       : base;
   return mergeRendererConfigLayer(presetBase, override);
 }

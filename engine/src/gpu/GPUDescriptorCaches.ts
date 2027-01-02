@@ -64,7 +64,7 @@ export interface PipelineCacheObserver {
   onPipelineFirstUse?(kind: "render" | "compute"): void;
 }
 
-class iu implements GPUBindGroupLayoutDescriptor {
+class BindGroupLayoutDescriptorState implements GPUBindGroupLayoutDescriptor {
   readonly entries: readonly GPUBindGroupLayoutEntry[];
   readonly #label: string;
 
@@ -82,7 +82,7 @@ class iu implements GPUBindGroupLayoutDescriptor {
   }
 }
 
-class zu implements GPUPrimitiveState {
+class PrimitiveDescriptorState implements GPUPrimitiveState {
   topology: GPUPrimitiveTopology;
   stripIndexFormat: GPUIndexFormat | undefined;
   frontFace: GPUFrontFace;
@@ -98,7 +98,7 @@ class zu implements GPUPrimitiveState {
   }
 }
 
-class hu implements GPUDepthStencilState {
+class DepthStencilDescriptorState implements GPUDepthStencilState {
   format: GPUTextureFormat;
   depthWriteEnabled: boolean;
   depthCompare: GPUCompareFunction;
@@ -124,7 +124,7 @@ class hu implements GPUDepthStencilState {
   }
 }
 
-class xu implements GPUMultisampleState {
+class MultisampleDescriptorState implements GPUMultisampleState {
   count: GPUSize32;
   mask: GPUSampleMask;
   alphaToCoverageEnabled: boolean;
@@ -136,7 +136,7 @@ class xu implements GPUMultisampleState {
   }
 }
 
-class bu implements GPUColorTargetState {
+class ColorTargetDescriptorState implements GPUColorTargetState {
   label: string;
   format: GPUTextureFormat;
   blend: GPUBlendState | undefined;
@@ -343,7 +343,7 @@ export class PipelineLayoutCache {
     const normalized = normalizeBindGroupLayoutDescriptor(descriptor);
     const key = new DescriptorKey(normalized);
     return this.bindGroupLayouts.getOrCompute(key, () => {
-      const originalDescriptor = new iu(normalized);
+      const originalDescriptor = new BindGroupLayoutDescriptorState(normalized);
       const layout = this.device.createBindGroupLayout(originalDescriptor);
       this.originatingDescriptors.set(layout, originalDescriptor);
       return layout;
@@ -588,20 +588,20 @@ export class RenderPipelineCache {
     const native: GPURenderPipelineDescriptor = {
       label: descriptor.label,
       layout: this.layouts.obtainPipelineLayout(descriptor.layout),
-      primitive: descriptor.primitive === undefined ? undefined : new zu(descriptor.primitive),
-      depthStencil: descriptor.depthStencil === undefined ? undefined : new hu(descriptor.depthStencil),
+      primitive: descriptor.primitive === undefined ? undefined : new PrimitiveDescriptorState(descriptor.primitive),
+      depthStencil: descriptor.depthStencil === undefined ? undefined : new DepthStencilDescriptorState(descriptor.depthStencil),
       vertex: {
         ...descriptor.vertex,
         module: this.shaders.obtain(descriptor.vertex.module),
       },
-      multisample: descriptor.multisample === undefined ? undefined : new xu(descriptor.multisample),
+      multisample: descriptor.multisample === undefined ? undefined : new MultisampleDescriptorState(descriptor.multisample),
     };
     if (descriptor.fragment !== undefined) {
       native.fragment = {
         ...descriptor.fragment,
         module: this.shaders.obtain(descriptor.fragment.module),
         targets: Array.from(descriptor.fragment.targets, (target) =>
-          target == null ? target : new bu(target),
+          target == null ? target : new ColorTargetDescriptorState(target),
         ),
       };
     }

@@ -513,7 +513,7 @@ export class OpaqueDeferredLightingPass {
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
     if (primaryEnvProfile.ambientOcclusion !== "off") {
-      const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+      const revertVbao = false;
       const vbaoProfile =
         demand?.aoMode !== undefined
           ? AO_PROFILES[demand.aoMode]
@@ -2813,7 +2813,7 @@ export class OpaqueDeferredLightingPass {
     }
     if (hasAo) {
       const vbaoRes = this.ensureVbaoHalfResources(frame.width, frame.height);
-      const revertVbao = captureAmortizationOff("revert.m3-vbao-fixes");
+      const revertVbao = false;
       const vbaoProfile = AO_PROFILES[frame.vbaoParams?.mode ?? "fast"];
       const vbaoSlices = revertVbao ? INLINE_VBAO_SLICES : vbaoProfile.slices;
       const vbaoSteps = revertVbao ? INLINE_VBAO_STEPS_PER_SIDE : vbaoProfile.steps;

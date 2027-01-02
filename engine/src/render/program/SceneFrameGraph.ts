@@ -79,6 +79,7 @@ export type SceneFrameGraphOwners = Readonly<{
   debug: RenderDebugViewPass;
   environmentResolve: EnvironmentResolvePass;
   localLightWork: LocalLightWorkGenerator;
+  emptyFallbackBuffer: GPUBuffer;
 }>;
 
 type SceneBind = <T extends object>(name: string, resolve: (bindings: SceneFrameBindings) => T) => T;
@@ -539,7 +540,7 @@ export function compileSceneFrameGraph(
   const vertexPayload = graph.import_resource(
     "vertex-payload",
     { kind: "imported", label: "geometry vertex payload" },
-    bind("vertex-payload", (bindings) => bindings.job.assets.sparseShading.vertexPayloadHeap)
+    bind("vertex-payload", () => owners.emptyFallbackBuffer)
   );
   const virtualMetadata = request.virtualGeometry
     ? graph.import_resource(
@@ -3095,7 +3096,7 @@ export function compileSceneFrameGraph(
         bindDynamic: bind("present-post", (bindings) => {
           const post = bindings.postProcess;
           const t2Passthrough = captureAmortizationOff("t2.taa-passthrough");
-          const revertEdgeRcas = captureAmortizationOff("revert.m6-edge-rcas");
+          const revertEdgeRcas = false;
           // M6 §2.5: Upscaling RCAS moved to Post-R5 / Pre-DoF dual-gated pass (`Scope 398`), so Present RCAS
           // is strictly off in production at <1.0x and off at 1:1 default (`rcasAtNative: false`).
           // Arming `revert.m6-edge-rcas` disables Pre-DoF dual-gated RCAS and restores legacy Present RCAS.
