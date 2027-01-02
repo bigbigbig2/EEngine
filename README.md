@@ -10,11 +10,11 @@ GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度�
 - `site/`：独立的双语官网与示例画廊，当前为首批视觉评审实现，见 [site/README.md](site/README.md)；不加载引擎或复制本地模型产物。
 - `validation/`：独立浏览器验证、性能 workload 与诊断 artifact 协议。
 - `tools/`：构建、格式化、真实 GPU oracle 与可复现的上游 shader 移植工具。
-- `docs/`：[三层架构与六大合同 v2](docs/ARCHITECTURE.md)、[第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md)、[产品目标](docs/PRODUCT.md)、稳定技术合同/来源；archive 内母稿仅为原始历史资料，不是施工入口。
+- `docs/`：[全引擎架构总纲与第三阶段算法设计](docs/ARCHITECTURE.md)、[第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md)、[产品目标](docs/PRODUCT.md)、[WebGPU 能力合同](docs/WEBGPU.md) 与稳定技术规范/来源；`docs/archive/` 内母稿仅为原始历史资料，不是施工入口。
 
-生产链以源码为准：Scene / Asset → Content / Cook / Product → GPU Scene / Residency → Virtual Geometry → Visibility → SceneFrameShape / SceneFrameGraph / FrameGraph → Surface / Lighting → Temporal / Presentation。
+生产链以源码为准：Scene / Asset (OEGPACK 7) → GpuWorld（唯一世界事实、实例/材质/光源、VG/VT 驻留、GPU 动态形变、串行共享遍历池） → Shared Physical Primitives（Core-8 空间查询、按需特化 OpenPBR 1.1 SurfaceInteraction、统一光源与参与介质原语） → Demand-Driven Light Transport & FrameGraph → Spatiotemporal Reconstruction & HDR Presentation。
 
-> **当前阶段检查点（进入第二阶段第一棒 S0–S2）：** 已完成第一阶段全引擎审计与诊断冻结，详见 [第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md) 与 [三层架构与六大合同 v2](docs/ARCHITECTURE.md)。当前正在推进第二阶段第一棒（S0 所有权重置、S1 唯一 `GpuWorld` 与 Core-8 ABI、S2 共享物理查询原语），不在即将于 S3/S4 切除的旧链上反复局部修补。
+> **当前阶段检查点（第二阶段唯一生产骨架收口 → 第三阶段核心渲染算法与全局计算效率革命）：** 第二阶段已完成近 2 万行历史包袱与错误光传输/静态 OIT 切除，在严格通用 WebGPU Core-8（`maxStorageBuffersPerShaderStage = 8`）下打通四大旗舰场景与动态形变骨架；终极契约微收口完成后即按 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 第三阶段总纲开展多尺度统一光传输与全帧 GPU 效率攻坚。
 
 ## Development
 
@@ -71,7 +71,7 @@ renderer.destroy();
 scene.dispose();
 ```
 
-`transforms` / `movedTransforms` 是应用提供的完整列主序 affine matrices；GLB 当前支持范围和拒绝条件以 loader 为准，不承诺 skin/morph 已实现。普通 Mesh、ModelInstance 和 InstanceSet 共用正式 Product / residency 链，不需要 upload/resync。相机或离屏输出有独立历史时，使用 `renderer.createView(...)`，同帧 `renderer.render([main, inspection])`。
+`transforms` / `movedTransforms` 是应用提供的完整列主序 affine matrices；GLB 静态与动态形变（骨骼蒙皮 Skinning / Morph Targets）支持范围和拒绝条件以实际 loader 与 `GpuWorld` 生产合同为准。普通 Mesh、ModelInstance 和 InstanceSet 共用正式 Product / residency 链，不需要 upload/resync。相机或离屏输出有独立历史时，使用 `renderer.createView(...)`，同帧 `renderer.render([main, inspection])`。
 
 带编码纹理的模型需要在 `RendererConfig.imageTextureKernels` 中显式提供固定 revision、适用 scope 的 kernel 源。引擎不把本机评估许可变成分发许可，也不暗中下载 CDN kernel。资源/能力不足会明确失败，不静默缩小工作量。
 

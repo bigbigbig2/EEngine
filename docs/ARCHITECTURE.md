@@ -1,6 +1,6 @@
-# EEngine 全引擎架构总纲：三层唯一骨架、六大物理合同与第三阶段算法革命
+# EEngine 全引擎架构总纲：唯一物理骨架与第三阶段统一自适应光传输攻坚方案
 
-> **文档地位**：全引擎唯一现行施工架构依据（取代 `docs/archive/` 下的历史实验母稿）。一切架构、算法与代码去留裁决，均以 [产品目标](PRODUCT.md)、[WebGPU 能力约束](WEBGPU.md)、[第一阶段全引擎审计](STAGE1_ENGINE_AUDIT.md) 及目标硬件（GTX 1650 Ti 4GB）真实生产实测证据为准。
+> **文档地位**：全引擎唯一现行施工架构依据（取代 `docs/archive/` 历史母稿）。一切架构、算法与代码去留裁决，均以 [AGENTS.md](../AGENTS.md)、[产品目标](PRODUCT.md)、[WebGPU 能力合同](WEBGPU.md)、[第一阶段全引擎审计](STAGE1_ENGINE_AUDIT.md) 及目标硬件真实生产实测证据为准。
 
 ---
 
@@ -16,154 +16,186 @@
 - **最少必要计算、遍历、采样、访存、存储、调度和中间数据**。
 - **极致精简、清晰、正交、统一且可扩展的生产架构**。
 
-> **挑战基准口径（非能力封顶）**：以 **GTX 1650 Ti 4GB** 等无硬件 RT 的通用 WebGPU Core 设备（`maxStorageBuffersPerShaderStage = 8` Core 下限）、原生 **1920×1080 DPR 1** 作为现实硬骨头挑战基准；历史中庭 `12.4 ms`、对独立物理参考静态 `FLIP ≤ 0.05`、动态 `JOD ≥ 9.5` 为可证伪挑战线，绝非性能上限或降质理由。设备特化共享同一物理语义，在保住通用 Core-8 原生兼容底座的同时，允许合法利用更高硬件能力逼近实际设备物理极限。
+> **挑战基准口径（非能力封顶）**：以 **GTX 1650 Ti 4GB** 等无硬件 RT 的通用 WebGPU Core 设备（`maxStorageBuffersPerShaderStage = 8` Core 下限）、原生 **1920×1080 DPR 1** 作为现实硬骨头挑战基准；历史中庭 `≤ 12.4 ms`、对独立物理参考静态 `FLIP ≤ 0.05`、动态 `JOD ≥ 9.5` 为可证伪挑战线，绝非性能上限或降质理由。设备特化共享同一物理语义，在保住通用 Core-8 原生兼容底座的同时，允许合法利用更高硬件能力逼近实际设备物理极限。
 
-### 0.2 大一统核心铁律
-1. **统一物理与数据事实，不强制同一种计算形式**：全引擎对几何、实例变换、动态形变、材质参数、光源、参与介质和动态失效各仅维护 **1 份权威事实**；不同光学频率（漫反射、粗糙反射、镜面、折射、介质）允许采用高度专业化的 GPU 内核求解，严禁塞入低效巨型 Uber-Shader，也严禁把旧上帝类拆成六个新的大 Manager。
-2. **三态传输铁律（严禁“未知 / 截断 = 天空 / 黑 / 固定比例补偿”）**：所有几何、遮挡或辐射查询必须严格遵循三态物理协议：
-   - `RESOLVED`：真实命中不透明表面/光源，或**确认穿出场景包围域**真实逃逸至天空环境；
-   - `TRANSPARENT(T)`：穿越真实透射/Alpha/介质界面并完成必要的后方遮挡连续追踪验证，携带精确入射角 Fresnel 与 Beer-Lambert 物理光谱透射率 $T$（未确认透明物后方无不透明遮挡并穿出场景根包围盒前，严禁提前判定为天空逃逸）；
-   - `UNRESOLVED`：资源未驻留、超过透明穿透步数上限、射程在场景域内截断或超出近似结构表达能力——必须如实标记未决并触发精确查询/驻留反馈或受控保守处理，**严禁当作 100% 室外天空漏光，严禁拍脑袋给 `0.3× / 0.5 / 0.72` 等经验魔数**。
-3. **原生 Core-8 紧凑 ABI，源头消灭二次镜像**：场景几何、实例、材质、光源与空间加速元数据自生产源头按 `≤ 8` storage buffers 布局组织，禁止发布后再分配第二块镜像缓冲整包 `copyBufferToBuffer`。
-4. **按真实需求生成工作，以实测净 GPU 成本裁决执行组织**：
-   - 无透明物零透明 Pass/缓冲，无形变物零形变 Pass/缓冲，无复杂光学瓣不执行复杂闭包，局部动态变化只更新受影响区域；
-   - **反教条队列原则**：不强制所有算法套用 Wavefront / Queue / Compaction；当队列创建、扫描、压紧与数据搬运开销高于直接特化计算时，一切以目标 GPU 实测整帧净毫秒数裁决融合或拆分。
+### 0.2 核心物理与工程铁律
+1. **物理事实只生产一次，计算形式按负载高度专业化**：全引擎对几何、实例变换、动态形变、材质参数、光源、参与介质和动态变化各仅维护 **1 份权威事实**；不强制一个巨型 Uber-Shader、一个万能缓存、一条全局射线队列或单一求解算法。
+2. **从“更快地算所有光线”转向“从源头消灭不必要的独立光线与积分”**：光学信息只在确有接收需求或物理变化时生成，并跨直接光、漫反射 GI、反射、折射与参与介质最大化复用；昂贵精确求交仅承担廉价机制无法覆盖的高频与残差信息。
+3. **三态传输铁律（严禁“未知 / 截断 = 天空 / 黑 / 经验魔数”）**：一切几何、遮挡与光路查询严格区分：
+   - `RESOLVED`：确认命中真实不透明几何/光源，或确认穿出场景包围域逃逸至天空；
+   - `TRANSPARENT(T)`：穿越真实透射/Alpha/介质界面并完成必要的后方遮挡连续追踪验证，携带精确入射角 Fresnel 与 Beer-Lambert 物理光谱透射率 $T$（未确认透明物后方无实心遮挡并穿出场景根包围盒前，严禁提前标为天空逃逸）；
+   - `UNRESOLVED`：资源未驻留、超过透明穿透步数上限、射程域内截断或近似表达不足——必须触发必要补查、驻留反馈或受控保守处理，严禁当成天空漏光，严禁硬塞 `0.3× / 0.5 / 0.72` 等经验常数。
+4. **原生 Core-8 紧凑布局与 $\min T_{\mathrm{frame}}$ 净成本裁决**：数据结构自源头满足每阶段 `≤ 8` storage buffers 零镜像复制；Kernel 融合、瓦片分类、Workgroup 复用或 Wavefront 队列的取舍，一律以包含构建、维护、压紧、同步与重建在内的**同品质整帧 GPU 净时间 $\min T_{\mathrm{frame}}$** 实测裁决。
 
 ---
 
-## 1. 三层唯一生产骨架与六大物理合同（Three-Layer Skeleton + Six Contracts）
+## 1. 总体技术架构：三层骨架、六大物理合同与完整生产帧逻辑流
+
+第三阶段在第二阶段已正式封版的三层唯一物理骨架之上，全面推进 **GPU-Native 物理事件与需求驱动的多尺度自适应统一光传输体系（GPU-Native Adaptive Unified Light Transport）**：
 
 ```mermaid
 flowchart TB
-  subgraph L1["第一层：唯一权威物理世界与资源底座（Authoritative GPU World）"]
-    W["Asset / Cook (OEGPACK 7 / loadModel GLB) → GpuWorld（唯一实例/身份/材质/光源/动态形变/发布代际）"]
-    R["VG Meshlet Residency · VT Page Residency · SharedTraversalWorkspace（串行视图物理复用）"]
+  subgraph L1["L1 · 唯一权威 GPU 世界（GpuWorld）"]
+    W1["几何 / VG (OEGPACK 7 / loadModel GLB) · 材质 / VT · 唯一灯光库 · 动态变形 (Skin/Morph/Wind) · 参与介质 · 增量脏区/扫掠边界"]
   end
 
-  subgraph L2["第二层：共享物理查询与表面求值原语（Shared Physical Primitives）"]
-    Q1["SpatialQueryPrimitives\n单份 Core-8 几何与空间结构：屏幕近场查询 + 世界粗细求交 + 严格三态与多层透明穿透验证"]
-    Q2["SurfaceInteraction & Consumer-Specialized OpenPBR 1.1\n同一材质事实与物理数学，按主表面 / 阴影 / GI 命中 / 镜面玻璃需求特化求值"]
-    Q3["LightAndMediumPrimitives & PrimaryVisibilityAndFeedback\n统一光源采样/直接可见性 · 唯一参与介质段积分 · 静态结构无 Fragment UAV 保 Early-Z"]
+  subgraph L2["L2 · 共享物理计算原语（Shared Physical Primitives）"]
+    P1["统一空间查询\nScreen (Hi-Z) / Hierarchy / CWBVH-8"]
+    P2["统一表面求值\nSurfaceInteraction / 特化 BSDF·BTDF"]
+    P3["统一光源求值\nSampling / PDF / Visibility"]
+    P4["统一介质传输\nTransmittance / Scattering"]
   end
 
-  subgraph L3["第三层：需求驱动的光传输求解与成像生产者（Demand-Driven Producers）"]
-    P1["主可见性 & Post-Vis VT反馈"]
-    P2["直接光影（CSM/VSM + 采样复用）"]
-    P3["普通光传输（漫反射 GI + 宽瓣反射）"]
-    P4["高频镜面 & 实体玻璃折射"]
-    P5["稀疏透明层 & 耦合参与介质"]
-    P6["统一运动/身份驱动的时空重建 & HDR 成像"]
+  subgraph L3["L3 · 统一自适应光传输（Adaptive Unified Light Transport）"]
+    D0["实际光学需求与物理变化驱动（按空间、方向、材质光学瓣、光源与时域变化分配工作）"]
+    M1["层次化传输 & 稀疏物理表面辐射\n减少独立物理未知量与重复着色"]
+    M2["跨模块有效样本复用\n共享光源分布/出射辐射/可见性"]
+    M3["廉价主体积分 + 精确自适应残差求解\n处理高频镜面/薄几何/折射与必要余项"]
+    O1["直接光/阴影 · 漫反射 GI · 宽瓣反射 · 镜面/清漆 · 实体玻璃折射/稀疏焦散 · 耦合介质/稀疏透明"]
+    D0 --> M1 & M2 & M3 --> O1
   end
 
-  H["横向共享基础设施：WebGpuDevicePlan (Core-8) · FrameGraph · PreparedPipeline · RuntimePipelineAudit · ResourceAccounting"]
+  subgraph L4["统一重建与最终物理成像 + 全域自适应 GPU 执行"]
+    R1["共享时域事实（表面身份/几何运动/反射虚拟运动/光学失效）→ 按信号专业化时空重建 → 物理合成/曝光/Present"]
+    E1["横向贯穿：FrameGraph · 资源驻留 · 共享遍历池 · Kernel 融合 / 稀疏瓦片分类 / 按需 Wavefront · RuntimePipelineAudit"]
+  end
 
-  L1 --> L2 --> L3
-  H -.支撑.-> L1
-  H -.支撑.-> L2
-  H -.支撑.-> L3
+  L1 --> L2 --> L3 --> L4
 ```
 
-### 六大物理合同（现役封版基线与阶段三/四演进边界）
+### 1.1 六大物理合同与契约演进规则
 
-| 合同 | 核心职责与唯一事实边界 | 硬不变量（区分已封版基线与阶段三/四收敛指标） |
+| 合同 | 权威职责边界 | 核心硬约束与第三阶段演进规则 |
 | --- | --- | --- |
-| **1. World Contract** | `Scene` → `GpuWorld` 统一驱动每帧材质准备、实例增量 Patch、光源更新、标准 `loadModel` / `ModelInstance` 动态形变自动挂载同步、空间查询生命周期与场景销毁释放 | **已封版**：Loader 零长期 GPU 资源，删除测试双轨材质/光源表、`GpuAssetStore`、V4 解码链与 `InternalAuthored*` 后门；单一发布代际驱动下游增量更新，移除实例后 0 B 泄漏 |
-| **2. Geometry Contract** | 单一 `OEGPACK 7` VG 驻留池 + 统一 `DeformationComputePass`（Skinning / Morph `"weights"` / Wind，64 B/48 B 顶点含 `UV0` 与切线）+ 串行复用 `SharedTraversalWorkspace` + Core-8 空间查询 | **已封版**：主视图与阴影视图串行复用遍历工作区（闲置 `#swSurviving` 严格 `0 B`），主光栅无 Fragment UAV 静态结构保障 Early-Z，原地零镜像 `CoreMeta`<br>**阶段三深化**：VG 层级簇与空间加速结构跨模块深度共享、高面数动态几何局部增量 TLAS/BLAS 更新 |
-| **3. Surface Contract** | 统一 `SurfaceInteraction`（`oct16` 高精度法线、显式 IOR 电介质 `F0`、Kulla-Conty 多重散射能量守恒、Coat/Sheen 基底衰减、`RT1.a` 平方粗糙度规范编解码）+ **按消费者特化求值** | **核心原则**：同一材质事实（普通 VG 与动态形变几何共享一致 OpenPBR 表面编码与 `StandardMaterial` 贴图采样），不同消费者按需特化——主表面求值完整可见闭包，阴影仅求取必要 Alpha/透射，GI 二次命中恢复吸收/反射与出射辐射，镜面/玻璃求取高频 BRDF/BTDF |
-| **4. Light Contract** | 唯一 `LightDatabase` + 统一光源辐射度、采样 PDF、几何衰减与直接光可见性契约 | **核心原则**：主表面、GI 源表面、反射与参与介质共享同一光源事实；保留高效硬件光栅阴影（CSM / Local VSM），与近场精确空间查询、透明光谱透射阴影统一于同一可见性语义（不盲目废除光栅阴影） |
-| **5. Transport Contract** | 永久多通道传输契约（**漫反射入射辐照度与天光可见性、镜面入射辐射度、有限米制几何命中距离 `≥ 0` / `-1` 无命中、无量纲镜面方向可见性 `[0,1]`、三态比例严格分离**，严禁拿 `hitDistance / 65000` 充当可见性或将天空哨兵混入米制距离双边插值）+ 唯一 `evaluate_medium_segment` | **已封版**：正式 `UnifiedTransportProduct` 契约与多层透明连续穿透三态原语，Pass 2B 零额外 storage buffer 消费<br>**阶段三主战场**：在保持下游消费契约稳定的前提下，用多尺度高复用光传输求解器替换阶段二临时暴力光线基线 |
-| **6. Frame Contract** | 声明式 `FrameGraph` + 真实运行时管线内省 `RuntimePipelineAudit`（严格区分 `preparedPipelineCount` 与 `executedInLastFrameCount`）+ 统一运动矢量/表面身份驱动的时空重建与成像 | **已封版**：零双轨混跑、零编码器猴补丁、运行时动态校验每阶段 `storageBuffers ≤ 8` 与主光栅静态无 Fragment UAV<br>**阶段三/四持续收敛**：随透明（`R5History` 淘汰）与时域重建模块升级，将 `RendererCore` 与 `SceneFrameGraph` 持续瘦身为极薄声明式组合层 |
+| **1. World Contract** | `GpuWorld` 统一驱动每帧材质准备、实例增量 Patch、光源更新、标准 `loadModel` / `ModelInstance` 动态形变自动挂载同步、空间查询与场景释放 | **已封版**：唯一数据源头，零双轨测试表、零 `GpuAssetStore` / V4 / `InternalAuthored*` 遗产，移除实例后 `0 B` 泄漏；动态变化产出精确脏区与新旧位置扫掠边界（Swept Bounds） |
+| **2. Geometry Contract** | 单一 VG 驻留池 + `DeformationComputePass`（含 `UV0` 与切线）+ 串行复用 `SharedTraversalWorkspace` + 统一空间加速结构 | **已封版**：主视图与阴影串行物理复用遍历缓冲池（闲置 `#swSurviving` 严格 `0 B`），主光栅静态结构 0 Fragment UAV 保硬件 Early-Z；静态与动态几何共享唯一查询入口，禁止另建独立 GI / 反射 / 玻璃几何世界 |
+| **3. Surface Contract** | 统一 `SurfaceInteraction`（`oct16` 法线、显式 IOR、Kulla-Conty 多重散射补偿、`RT1.a` 平方粗糙度规范编解码）+ 按消费者特化编译 | **核心原则**：同一材质事实（普通 VG 与动态形变几何共享一致 OpenPBR 表面编码与贴图采样），主表面求完整可见闭包、阴影仅求 Alpha/透射、二次光线命中盘活并收编现役 `GiHitMaterial` + `encodeInlineCore8ShadeGroup`（走 `texture_2d_array` 零额外 storage buffer 采样真实贴图反照率/发光/粗糙度） |
+| **4. Light Contract** | 唯一 `LightDatabase` + 统一光源辐射度、采样 PDF、重要性分布与直接可见性契约 | **核心原则**：主表面、GI 命中点、反射命中点与体积介质共享同一光源事实；严格划分 0 跳直接光与 1+ 跳间接光，发光几何 BSDF 命中与显式光源采样执行正确 MIS 或互斥划分，杜绝双倍直接光计数 |
+| **5. Transport Contract** | 唯一 `UnifiedTransportPass` 生产所有权 + 物理量严格正交的传输信号 + 唯一 `evaluate_medium_segment` | **契约演进裁决**：严禁维护第二套兼容光传输链；入射辐射亮度、无量纲方向可见性 `[0,1]` 与有限米制几何命中距离（`≥ 0`，无命中 `-1` 严禁参与双边距离混合或除以 `65000` 冒充可见性）严格分离；允许在第三阶段按多层材质瓣（如 Clearcoat + 各向异性基底）的真实物理需求扩展或精简内部传输信号 |
+| **6. Frame Contract** | 声明式 `FrameGraph` + `RuntimePipelineAudit`（严格区分 `prepared` 与 `executedInLastFrame`）+ 共享时域事实重建 | 每阶段 `storageBuffers ≤ 8` 动态实测验证；共享相机、实例身份、真实变形速度与反射虚拟速度，不同光学信号采用各自匹配的重建核，严禁靠降内部分辨率上采样冒充原生 1080p 达标 |
+
+### 1.2 完整生产帧的八步逻辑依赖流（逻辑顺序，非强制独立 Pass 数）
+1. **发布世界变化**：`GpuWorld` 仅增量发布真实发生变化的几何、材质、实例、灯光、介质与动态变形。
+2. **生成实际主表面**：虚拟几何簇选择、主可见性光栅（Early-Z）、HZB 构建、Post-Vis VT 反馈与必要表面材质信息。
+3. **发现真实光学需求**：依据光源分布、材质光学瓣（漫反射/宽瓣/窄瓣镜面/多层清漆/透射）、明暗边界、新显露区与历史方差分类实际工作。
+4. **生产共享源侧光学信息**：增量维护真实受光表面的稀疏辐射、必要方向分布、光源重要性候选与多尺度空间遮挡支持。
+5. **普通低成本传输**：高复用求解直接光、普通多次反弹漫反射 GI 与宽瓣粗糙反射。
+6. **必要的精确自适应求解**：按真实光学事件稀疏求解高频光滑镜面、近场接触遮挡、实体玻璃双界面折射与廉价近似未覆盖的残差项。
+7. **介质及稀疏透明光学合成**：按真实路径、有效瓦片层序与光谱透射率完成参与介质与半透明层物理合成。
+8. **时空重建与最终成像**：基于严格有效性验证累积历史，完成物理合成、曝光与显示输出。
 
 ---
 
-## 2. 传统光影效果的统一物理归属（推翻效果拼接，保留高效硬件/屏幕算子）
+## 2. 全模块技术采用战略与传统光影效果物理归属
 
-从渲染方程出发：
-$$L_o(x,\omega_o) = L_e(x,\omega_o) + \int_{\Omega} f_s(x,\omega_i,\omega_o)\,L_i(x,\omega_i)\,|\mathbf{n}\cdot\omega_i|\,\mathrm{d}\omega_i$$
+### 2.1 三级技术采用战略（成熟移植 · 融合重构 · 原创攻坚）
+遵循 [docs/porting/README.md](porting/README.md) 纪律：凡有成熟高水准公开算法（涵盖 MIT / Apache-2.0 / BSD / MPL / GPLv3 等全部合法开源许可，登记版本与许可证，不闭门重造基础算子，亦不退化搬运粗糙教学玩具），优先忠实核移植；局部机制成熟但需适配统一世界的进行融合重构；现有方案无法满足通用 WebGPU 软件查询极限效率的开展原创攻坚（若研究发现成熟实现即可达标则直接采用，不把“为了原创而原创”当成额外负担）：
 
-EEngine 彻底取消传统延迟渲染器“各算各的遮挡和反射、最后靠经验乘子糊在一起”的独立效果系统，按真实物理贡献与 GPU 净成本重新归位：
+| 技术模块 | 采用策略 | 首选与对照研究来源（跨语言：WGSL / HLSL / GLSL / Rust / C++ / CUDA） |
+| --- | --- | --- |
+| **虚拟几何、Meshlet、LOD** | 成熟移植（现役深化） | 现役 Nyx / `OEGPACK 7`、`meshoptimizer`、`NVIDIA vk_lod_clusters`、`Bevy Meshlet` |
+| **材质基础数学与闭包** | 成熟移植（现役深化） | `OpenPBR 1.1`、`Google Filament`、`PBRT-v4`、`MaterialX` |
+| **纹理压缩与虚拟纹理流送** | 成熟移植（现役深化） | 现役 `TextureResidency`、`Basis Universal` |
+| **屏幕空间高频射线查询** | **成熟移植（优先迁入）** | **`AMD FidelityFX SSSR`**（Hi-Z 层次遍历、瓦片分类、可信命中判定）、McGuire 透视正确 DDA |
+| **软件 BVH 内核与相干遍历** | 融合重构 | 现役 `CWBVH-8` 对照 `TinyBVH`、`pmndrs/bvh`、`AMD HIPRT`（光线分桶相干排序、栈压缩、局部 Refit） |
+| **直接光照与阴影可见性** | 融合重构 | 现役 `LightDatabase` / Clustered / LTC / CSM / Local VSM，对照 `Filament`、`NVIDIA RTXDI`、`Stochastic Lightcuts`、`Timberdoodle` |
+| **动态世界与加速结构增量更新** | 融合重构 | 现役 `GpuWorld` + `DeformationComputePass`，融合 `pmndrs/bvh` / `HIPRT` 动态 BLAS Refit 与 TLAS 增量维护 |
+| **几何与光学联合多尺度空间表示** | **原创攻坚** | 融合现役 `VG Cluster Hierarchy` + `CWBVH-8` 内节点 + `AMD Brixelizer` 稀疏距离/占空跳空思想 |
+| **普通间接光传输（未知量降维）** | **原创攻坚（头号战役）** | 融合竞争 **`Frostbite GIBS`**、`Webgiya`、`Embark Kajiya`、`pmndrs/gi`、**`Chandra`（Split Radiance Cascades）** |
+| **自适应稀疏空间与方向辐射表达** | **原创攻坚** | **`NVIDIA SHaRC`**（多尺度空间哈希）、`Split Radiance Cascades`（近场密空间/远场高角分辨率） |
+| **跨模块物理样本与辐射复用** | **原创攻坚** | **`World-Space Persistent Reservoirs`（WSR）**、`GRIS`、`ReSTIR DI/GI`、层次化光交换（Hierarchical Radiosity） |
+| **廉价近似主体 + 精确残差求解** | **原创攻坚（核心数学）** | **`Two-Level Monte Carlo`（`Mishok43/IVD_NIRC` 控制变量残差积分思想，以非神经物理缓存作廉价基态 $g$）** |
+| **高频镜面反射与实体玻璃折射** | 融合重构 | `AMD SSSR` + `PBRT-v4` / `Mitsuba 3`（精确双界面 Snell / Fresnel / TIR / GGX VNDF & BTDF / Beer-Lambert 吸收） |
+| **稀疏事件驱动光学焦散** | 原创攻坚（受控预算） | `Specular Manifold Sampling (SMS)`、`SMS Spatiotemporal Path Reuse`（仅限高能会聚事件稀疏触发，禁全屏暴力迭代） |
+| **稀疏按瓦片透明分层** | 融合重构 | `NVIDIA vk_order_independent_transparency`、按活跃瓦片稀疏有界分层光学积分（淘汰独立 `R5History`） |
+| **大气与参与介质散射** | 融合重构 | `Bruneton Atmospheric Scattering`、`Frostbite Physically Based Volumetric Rendering`、`Mitsuba 3` |
+| **共享事实时空重建与降噪** | 融合重构 | `NVIDIA NRD`（REBLUR/RELAX 命中距离与虚拟运动引导数学）、`SVGF`、`AMD FSR2`、`Bevy Solari` |
+| **GPU 自适应工作分类与执行** | 原创攻坚 | `AMD FidelityFX Classifier` / `SPD` / `Parallel Sort`、`PBRT-v4 Wavefront`（严格适配单队列 Core-8） |
 
-| 传统独立效果 | EEngine 统一物理归属与执行策略 |
+### 2.2 传统独立光影效果的统一归宿
+彻底废除传统引擎各效果维护独立世界、独立历史与经验暗化乘子的拼接模式，保留其中高效的数学与硬件算子：
+- **SSAO / GTAO / VBAO**：永久取消独立全屏暗化系统（已切除 VBAO，防止双重压暗）；宏观与近场几何遮挡由真实间接光积分承担；材质微结构 AO 仅补偿几何未解析微腔且严禁与已解析几何遮挡重复叠加。
+- **SSSR / SSR / SSGI**：取消独立反射/屏幕 GI 效果体系与平行材质历史，**移植 `AMD SSSR` 核心 Hi-Z 遍历算子作为全引擎共享的第一级低成本屏幕空间交点查询原语**。
+- **CSM / VSM / Contact Shadow**：保留高效硬件光栅/虚拟阴影贴图作为直接光大尺度可见性加速器，与近场精确空间查询、透明光谱透射阴影统一于 `Light Contract`。
+
+---
+
+## 3. 第三阶段核心技术突破域与极限 GPU 执行设计
+
+### 3.1 核心算术起点：为什么必须是数量级计算规模突破？
+阶段二封版 GTX 1650 Ti 实测基线（`f83563962`）揭示了两个必须同时正视的硬事实：
+1. **临时暴力软件光追成本占比高达 85%–95%**：在修复 `RT1.a` 平方粗糙度解码（真实触发光滑/中等粗糙表面镜面追踪）与透明多层连续穿透验证后，`UnifiedTransportPass` 仅算 0 弹可见性就在 `sponza` 1080p 耗时 **`110.22 ms`**、`lone-monk` 1440×1080 耗时 **`157.17 ms`**、`barcelona` 720p 耗时 **`124.92 ms`**、`classroom` 1080p 耗时 **`49.46 ms`**！单靠优化 10%–20% 的 BVH 遍历杯水车薪，必须实现 **25–35× 的有效射线与独立未知量削减**，同时补齐真实多弹次间接光回弹。
+2. **其余渲染骨架必须同步瘦身提效**：当前除光传输外的其余骨架在 `sponza` 1080p 为 **`9.36 ms`**、`classroom` 1080p 为 **`9.02 ms`**、`lone-monk` 为 **`8.40 ms`**、`barcelona` 720p 为 **`10.65 ms`**。面对 `sponza` 1080p **`≤ 12.4 ms`** 的整帧挑战目标，若其余骨架停在 `9.36 ms`，留给全部新增光传输的余量仅剩 **`3.04 ms`**！因此**光传输算法突破（目标 `3.5–4.5 ms`）与全帧其余骨架联合优化（目标压至 `6.0–7.5 ms`）必须同步贯穿第三阶段**。
+
+### 3.2 五大核心算法突破方向
+
+#### 方向一：统一多尺度空间查询 + 动态几何并入 `CWBVH-8`（释放 Core-8 槽位）
+- **三级按需查询阶梯**：
+  1. **视图内首查（Screen / Hi-Z）**：利用移植的 `AMD SSSR` HZB 遍历低成本拦截屏幕内可信近场交点与遮挡；
+  2. **多尺度保守空间跳空与粗查询**：探索直接复用现役 VG（`Canonical Geometry ID`、Cluster 包围盒/法线锥、驻留页状态）与 `CWBVH-8` 上层节点（对照 `Brixelizer` 稀疏距离块净收益），快速跳过确定空域或完成远场宽瓣查询（严格区分“几何 LOD”与“光照变化率”，薄壁与信息不足区一律返回 `UNRESOLVED` 升级精确查询）；
+  3. **精确三角形与界面求交（`CWBVH-8`）**：仅服务局部薄几何遮挡、光滑镜面首交点、实体玻璃折射界面及残差光线。
+- **动态几何局部增量更新（生死级 Core-8 槽位清理）**：阶段二临时采用 `3-buffer` 动态三角形叠层（`DeformedTransportOverlay`），连同 `CWBVH-8` 的 `4` 个基础 buffer 已占满 `7/8` 槽位（仅剩 1 槽）且高面数蒙皮无法线性扩展。`3.1` 必须优先实现**动态变形簇/BLAS 的局部 Refit 与实例级 TLAS 增量更新**，让静态与动态几何共享同一 `4-buffer` 查询入口，**彻底淘汰 `3-buffer` 动态叠层，为第三阶段光传输腾出完整的 `4/8` 可用 storage buffer 槽位**，并用新旧位置 `Swept Bounds` 驱动局部光学失效。
+
+#### 方向二：普通间接光传输突破 —— 减少场景独立物理未知量
+- **稀疏表面辐射 × 多尺度方向表达（开放竞争，严禁预设强制绑定答案）**：重点竞争融合 **真实表面锚定表达（`GIBS / Webgiya / Kajiya` 稀疏 Surfel + `SHaRC` 多尺度空间哈希，计算只分配在真实存在且有光学需求的表面）** 与 **空间-角度级联思想（`Chandra / Split Radiance Cascades`，近场高空间密度保遮挡、远场粗空间高方向精度）**。
+- **按消费者频率自适应表达**：缓存字段严禁无消费者空转；普通漫反射消费低频/半球辐射，宽瓣粗糙反射消费方向辐射分布，绝不为迁就镜面把全场景缓存拔高至极高角分辨率，也绝不强迫光滑镜面吞咽糊成一片的低频漫反射照度。
+- **光学支持域驱动的自适应接收（Adaptive Final Gather）**：摒弃固定均匀网格追踪；同时依据**几何/法线突变、BRDF 角频率、明暗阴影边界与间接亮事件、新显露区、历史估计方差**分配采样密度（绝不仅凭深度+法线相同就盲目跨阴影边界插值）。
+
+#### 方向三：两层蒙特卡洛 —— 廉价主体积分 + 精确残差求解（Two-Level Monte Carlo）
+将真实光传输积分 $I = \int f(x)\,\mathrm{d}x$ 分解为低成本近似表达的解析/确定性积分 $G = \int g(x)\,\mathrm{d}x$ 与蒙特卡洛残差修正：
+$$I = G + \mathbb{E}_{x \sim p}\left[\frac{f(x) - g(x)}{p(x)}\right]$$
+- **工程硬准则**：① 廉价近似 $g$（来自稀疏表面/簇辐射、多尺度方向基或合格屏幕信息）本身构建与读取必须极度轻量，且真正大幅压低残差 $|f - g|$ 方差；② 精确采样分布 $p(x)$ 必须覆盖近场遮挡、窄瓣镜面与近似失准区；③ **严禁截断负残差（$f - g < 0$）伪造无噪假象**（截断负残差必然导致系统性能量偏亮漏光！）；④ 若普通表面仍大面积触发昂贵精确补查，直接判定近似基态 $g$ 失败并更换机制，禁止靠堆缓存容量打补丁。
+
+#### 方向四：跨模块物理计算复用与全域变化驱动传播
+- **跨模块共享高价值中间物理量**：在主表面直接光、GI 二次命中、镜面反射命中与参与介质之间，在严格满足各自接收可见性与 BRDF 权重的前提下，最大化共享**真实光源重要性分布、有效光源样本及 PDF（`World-Space Persistent Reservoirs / Lightcuts`）、已验证几何交点与 `SurfaceInteraction`、真实方向出射辐射、以及光谱透射衰减**。
+- **变化驱动的全域增量传播**：摒弃固定轮转盲刷；当光源变化或物体发生位移变形时，立即高优先级重算受影响源表面的出射辐射，并沿多次反弹光交换关系向远端受影响区域继续传播（绝不用固定短半径硬截断真实远距离间接光变化）。
+
+#### 方向五：复杂光学（多层反射、实体玻璃、事件焦散、稀疏透明、耦合介质）
+- **多瓣镜面与清漆**：融合 GGX VNDF、`AMD SSSR` 与世界精确查询；针对 Clearcoat、各向异性、薄膜等材质按各自真实波瓣法线与粗糙度分别求值或按需分派，不拿单一基础粗糙度一刀切。
+- **实体玻璃与多界面折射**：基于 `PBRT-v4 / Mitsuba 3` 精确实现双界面进出 Snell 折射、精确电介质 Fresnel、全内反射（TIR）、粗糙 GGX BTDF 与真实传播距离 Beer-Lambert 吸收，复用同一世界几何查询，仅对含折射像素稀疏触发。
+- **稀疏事件驱动焦散**：参考 `SMS` 及其时空路径复用思想，仅由真实高能反射/折射会聚事件稀疏驱动（在核心帧预算内量力而行，严禁全屏执行高成本牛顿流形迭代）。
+- **按瓦片稀疏透明分层**：拒绝 1080p 全屏固定 4 层（`63.3–126.6 MiB`）与无界链表；仅对存在透明几何的活跃瓦片按真实层数分配与排序合成，区分薄混合透明与实体折射，层数超限时受控有序透射合成不静默丢光，彻底淘汰独立 `R5History`。
+- **参与介质双向耦合**：保留高效 Froxel / LUT 积分（`Bruneton` + `Frostbite`），直接消费统一光源表、阴影与方向性世界辐射（禁止将表面漫反射辐照度直接冒充各向异性体积入射光）。
+
+### 3.3 自适应 GPU 执行体系、Core-8 布局纪律与时域重建
+- **自适应混合执行模型**：相干连续计算采用 **Kernel Fusion**（寄存器内直传，省显存往返）；稀疏高复杂度材质/光学事件采用 **Tile / Work Classification**（`AMD Classifier` 思路，空瓦片 0 派发）；局部邻域查询采用 **Workgroup Shared Memory 协同复用**；仅对高分歧长路径使用紧凑 **Wavefront** 阶段划分（严禁照搬依赖跨工作组全局同步、裸指针或 64 位原子的非标实现）。
+- **Core-8 槽位纪律**：通过消除 `3-buffer` 动态叠层、源头结构体紧凑打包、优先使用采样/存储纹理承载光学场产物、以及合理切分“纯几何求交阶段”与“表面着色/缓存更新阶段”，确保所有最终 WGSL 管线经 `RuntimePipelineAudit` 实测严格 `≤ 8` storage buffers。
+- **共享事实时空重建**：演进 `NativeTaaRuntime`（吸收 `NRD` 命中距离与虚拟运动引导滤波、`SVGF` 方差引导、`FSR2` 显露与活性掩码、`Bevy Solari` 净收益取舍），所有信号共享相机、实例身份与运动事实，但漫反射 GI、镜面反射（虚拟命中重投影）、折射背景、光源水塘与体积介质各自采用适配自身有效性的重建逻辑，绝不靠过度历史模糊掩盖物理错误。
+
+---
+
+## 4. 第三阶段连续攻坚工作线（`3.0 → 3.5`）与硬性验收标准
+
+不拆碎为僵化形式主义小卡，按 6 条连续工作线推进（**`3.4 GPU 全域联合优化` 从 `3.1` 起全程同步并行**）：
+
+| 工作线 | 核心攻坚任务与交付目标 |
 | --- | --- |
-| **SSAO / GTAO / VBAO** | **永久取消独立全局暗化系统**（已物理切除 VBAO，杜绝与真实间接光双重压暗）。大尺度与近场几何遮挡由统一入射辐射积分自然形成；廉价屏幕空间深度遮挡仅在实测净收益成立时作为局部近场查询算子；材质 AO 仅表达几何未解析的微结构遮蔽且严禁重复计入 |
-| **CSM / VSM / Contact Shadows** | **保留高效光栅阴影算法，统一直接光可见性语义**。太阳大范围阴影与局部阴影继续发挥光栅/虚拟阴影贴图的硬件吞吐优势，与近场接触精确空间查询、面光源软阴影积分、玻璃彩色透射阴影共同实现同一光源可见性契约 |
-| **SSR / SSSR / SSGI** | **取消独立反射/屏幕 GI 效果体系与配置层，保留高效屏幕空间层次追踪能力**。屏幕空间 HZB 光线步进作为统一光传输体系**最廉价的第一级查询原语**：屏幕内可信命中直接复用已有表面辐射；屏幕外、背面或遮挡未决（`UNRESOLVED`）无缝移交世界空间查询 |
-| **漫反射 GI / Probe GI** | **归入普通光传输求解域**。针对宽瓣低频特性最大化空间、时间、方向与表面间的光学相关性复用，绝不让普通漫反射承担镜面级逐像素独立追踪成本 |
-| **光追镜面反射** | **归入高频方向性光传输**。按粗糙度与投影立体角自适应分流：宽瓣粗糙反射与 GI 共享辐射信息，窄瓣光滑镜面走屏幕首级查询 + 世界精确几何求交并输出真实反射虚拟运动向量 |
-| **实体玻璃折射与焦散** | **归入统一光学界面传输**。依据真实入界/出界几何法线、IOR、精确 Fresnel、全反射（TIR）与真实介质路径长度 Beer-Lambert 吸收求解，按实际复杂光路需求稀疏触发 |
-| **半透明与复杂光学层** | **稀疏按需层管理**。严格区分 Alpha Cutout 覆盖率、混合薄半透明与物理折射透射；无透明物体时 `0 B / 0 Pass`，有透明物体时仅对含透明像素区域稀疏分配有界资源（严禁全屏固定多层百兆显存膨胀） |
-| **体积雾 / 云 / 大气** | **统一光源与参与介质散射积分**。共享唯一光源表、阴影遮挡与合法方向性世界辐射信息，统一积分消光透射与内散射，严禁把二维表面 GI 值直接贴作三维体积光照 |
-| **Denoiser / TAA** | **统一动态事实，按信号专业化时空重建**。全域共享真实运动矢量、实例/表面几何身份与历史失效范围；时域滤波仅用于复用合法历史信号，绝不充当掩盖漏光、过期阴影或物理错误的遮羞布 |
+| **`3.0` 第二阶段交接与基线冻结** | 确认阶段二封版提交（`f83563962`）与可复核基线；复核六大物理合同真实生产消费者；基于固化诊断工具剖析当前临时光传输的射线工作量、BVH 遍历节点/访存成本及独立 Cycles 全分量参考对齐状态（不重复无意义全仓审计） |
+| **`3.1` 公共空间查询与光学原语攻坚** | **成熟移植与底座提效优先**：① 迁入 `AMD FidelityFX SSSR` 核心 Hi-Z 屏幕空间遍历与可信命中分类原语；② 盘活并统一 `GiHitMaterial` + `encodeInlineCore8ShadeGroup` 为 L2 二次命中真实贴图材质求值、采样与 PDF 原语（0 额外 storage buffer）；③ 完成动态几何局部 BLAS Refit / TLAS 增量更新并入统一 4-buffer `CWBVH-8`（淘汰 `3-buffer` 动态叠层，释放 Core-8 槽位）及光线相干性优化；④ 实测验证基于 VG 簇层次的多尺度保守空间跳空净收益 |
+| **`3.2` 核心统一光传输算法突破** | **最高优先级数量级攻坚**：围绕“稀疏表面辐射复用（`GIBS/Webgiya/Kajiya/SHaRC`）”、“多尺度空间-方向级联（`Chandra`）”、“两层蒙特卡洛残差积分（`Two-Level MC`）”与“跨模块样本复用（`Persistent Reservoirs`）”开展最小原型实机证伪竞争（硬门槛：证伪无净收益方案即刻淘汰，禁止叠加双套大缓存）；胜出机制正式替换临时零弹次暴力核，达成真实多次反弹间接光与数量级耗时下降 |
+| **`3.3` 完整光学效果全域融合** | 在统一核心光传输之上闭合：直接光与阴影采样共享（按场景复杂度自适应确定性积分 / Clustered / Lightcuts / Reservoir）、多层宽瓣与高频镜面反射（Coat/各向异性）、实体玻璃双界面折射与吸收、按瓦片稀疏透明分层（淘汰 `R5History`）、受控事件焦散、以及大气/体积雾与世界辐射的双向耦合；彻底删除一切临时零弹次基线代码 |
+| **`3.4` GPU 全域联合极限优化** | **全程贯穿 `3.1–3.3`**：基于硬件 Timestamp、Nsight 硬件性能计数器（DRAM 带宽、SM 占用率、寄存器压力、Warp Stall/分歧）与 Perfetto `gpu.dawn` 提交间隙追踪，联合削减非 GI 主骨架（从 `8.40–10.65 ms` 下压）与光传输 Pass 数量、中间纹理物化、冷启动 PSO 编译及流送动态长尾 |
+| **`3.5` 完整产品真实验收** | 以唯一生产链在真实复杂静态+动态场景集上完成同品质物理参考、P50/P95/P99 整帧 GPU 耗时、显存峰值与首个完整光学帧总验收 |
+
+### 第三阶段硬性验收挑战标准
+- **整帧性能挑战**：GTX 1650 Ti 4GB 原生 `1920×1080 DPR 1`（严禁降分辨率上采样冒充），`sponza` 完整多弹次统一光传输整帧 GPU 耗时挑战 **`≤ 12.4 ms`**，同时完整汇报 `lone-monk`、`classroom`、`barcelona` 及动态场景的 P50 / P95 / P99 与硬件瓶颈剖析。
+- **物理与动态品质挑战**：严格同场景、同相机、同曝光独立 Cycles 全分量参考下，静态挑战 **`FLIP ≤ 0.05`**，动态序列挑战 **`JOD ≥ 9.5`**（响应相机急转、新显露、物体变形运动与光源突变，零穿墙漏光、零双倍直接光、零陈旧残影）。
+- **光学与几何完备度**：必须同时覆盖复杂室内多次反弹 GI、动态光源/动态遮挡、高密度流式 VG 与缺页处理、光滑镜面/清漆/各向异性、Alpha 薄几何与动态风吹植被、实体玻璃粗糙/光滑双界面折射与稀疏透明层、参与介质散射耦合。
+- **通用能力与架构精简度**：通用基础主路径严格满足 WebGPU Core **`≤ 8`** storage buffers/stage（`RuntimePipelineAudit` 当帧执行实测），零平行世界、零无界固定巨型缓存。
 
 ---
 
-## 3. 第三阶段总纲：核心渲染算法突破与全局计算效率革命
+## 5. 第二阶段正式封版状态与 GTX 1650 Ti Core-8 实机基线（`S0 → S4` 已准出）
 
-### 3.1 核心算术矛盾：光传输数量级降本 + 全帧骨架协同攻坚
-阶段二封版实机基线已经彻底暴露出第三阶段必须同时打赢的两场硬仗：
-1. **光传输计算复杂度的数量级突破（头号主战场）**：在修复 `RT1.a = sqrt(roughness)` 线性粗糙度还原与透明多层连续穿透验证后，阶段二无缓存、无粗加速的诚实软件光线追踪基线在 `lone-monk`（1440×1080）上耗时 **`157.17 ms`**、`sponza`（1920×1080）耗时 **`110.22 ms`**（占整帧 92%–95%）。第三阶段必须从根本上把“每像素大量独立昂贵软件光线查询”转化为**“源侧出射辐射跨模块共享 + 自适应多尺度空间查询 + 屏幕/世界残差互补 + 时空有效样本复用”**，在计入全部缓存构建、更新、查询与重建总成本且真实多弹次物理画质达标的前提下，将光传输整体压入 **`3.6 – 4.8 ms`** 挑战区间（~25–35× 净效率跨越）。
-2. **非 GI 渲染骨架同步提效（不可忽视的硬约束）**：当前除光传输外的其余主骨架耗时稳定在 **`8.40 – 10.65 ms`**（1080p `sponza` `9.36 ms`、`classroom` `9.02 ms`、1440×1080 `lone-monk` `8.40 ms`、720p `barcelona` `10.65 ms`），距离原生 1080p **`≤ 12.4 ms`** 历史挑战预算仅剩 **`1.7 – 4.0 ms`** 余量。因此第三阶段绝不能只做 GI，必须同步对主可见性、材质求值、直接光采样、透明与时域重建进行全帧访存、带宽、分歧与 Pass 屏障瘦身。
-
-#### GTX 1650 Ti 4GB（原生 1920×1080 DPR 1）全帧挑战预算（待实测证伪/证实）
-
-| 逻辑阶段 | 阶段一旧链 (`sponza` / `lone-monk`) | 阶段二唯一骨架封版基线 (`sponza` / `lone-monk`) | 阶段三/四挑战预算（1080p 原生） | 核心降本杠杆（不降物理品质） |
-| --- | --- | --- | --- | --- |
-| L1：`GpuWorld` 增量更新 + 动态形变 | 0.15 / 0.25 ms | 已纳入主骨架（静态 0 形变开销） | **0.2 – 0.4 ms** | 仅脏实例增量上传与局部空间结构更新 |
-| L2/L3：主可见性 + HZB + Post-Vis VT 反馈 | 3.98 / 6.34 ms | 主骨架合计 **9.36 ms** (`sponza`) / **8.40 ms** (`lone-monk`) / **9.02 ms** (`classroom`) | **1.6 – 2.2 ms** | 保持 0 Fragment UAV Early-Z、压减冗余裁剪/路由屏障 |
-| L2/L3：表面材质特化求值 | 0.60 / 0.70 ms | 见上（含 Split-MRT + 稀疏闭包） | **0.5 – 0.8 ms** | 按实际消费者与可见光学瓣特化，消除无效闭包读写 |
-| L3：直接光与统一阴影可见性 | 3.03 / 1.78 ms | 见上（含共享遍历池 VSM/CSM） | **1.4 – 2.0 ms** | 静态阴影瓦片缓存 + 多光源按场景复杂度自适应采样/聚类 |
-| L3：统一光传输（GI + 反射 + 折射 + 透明 + 介质） | 5.12 / 10.17 ms（严重漏光/物理错误） | 临时暴力基线 `110.22 / 157.17 ms`（0 弹诚实基线） | **3.6 – 4.8 ms** | **阶段三核心突破**：多尺度表示 + 源辐射跨域复用 + 屏幕首级查询 + 按需精确求交 |
-| L3：专业化时空重建 + HDR 成像 | 1.90 / 1.59 ms | 已纳入主骨架 | **1.2 – 1.6 ms** | 共享运动/身份有效性，消除多套滤波器重复全屏读写 |
-| **整帧 GPU P50 合计 / 显存控制线** | 15.33 / 20.83 ms · 507–690 MiB | 主骨架 `8.40–10.65 ms` · **440–611 MiB**（系统 `1.14–1.46 GiB`） | **8.5 – 11.8 ms（挑战 ≤ 12.4 ms）** · **记账 ≤ 540 MiB** | 在 4 GB 显卡上保住 > 2.4 GiB 系统安全余量并达成高品质实时帧率 |
-
-### 3.2 开放算法竞争方向（不预设强制绑定答案，以实测物理品质与净成本决胜）
-
-> **明确声明**：**Sparse Brick SDF、Surfel、Mesh Card、ReSTIR、K-Buffer 等一切具体空间加速结构、辐射缓存或重采样机制，均为第三阶段开放竞争的候选方案，而非预设强制绑定答案**。所有候选方案均在 `L1/L2` 统一底座与 `UnifiedTransportProduct` 契约之上自由竞争、组合或淘汰；严禁在未经最小独立原型与目标硬件微基准证伪前，将某一种缓存或场结构写死为永久包袱。
-
-| 核心攻坚域 | 开放竞争的技术假设与候选路线（非预设绑定答案） | 物理与硬件裁决红线 |
-| --- | --- | --- |
-| **1. 高密度几何与多尺度空间查询** | • 复用现有 VG 多级 Cluster / LOD 层次直接加速粗细级光学遮挡与表面表达<br>• 有界 LRU 稀疏距离场 / 体素块空域跳过（候选如 Sparse Brick SDF / 层次占空网格）<br>• CWBVH-8 遍历布局、栈压缩、线程方向一致性排序与动态几何局部增量更新<br>• 屏幕空间 HZB 层次步进作为第一级低成本近场查询 | 显存严格有界（永不重演固定哈希表溢出崩溃）；粗级未知或薄壁欠采样区必须诚实返回 `UNRESOLVED` 移交精确级；由每秒有效光线查询净吞吐与带宽裁决 |
-| **2. 漫反射 GI 与源侧辐射共享** | • 稀疏表面辐射缓存（候选如 Sparse Surfel / Mesh Card / Surface Radiance Cache）：一次求值受光表面出射辐射，跨漫反射 GI、宽瓣反射与参与介质共享<br>• 自适应空间辐射场 / 层次化光交换：按空间梯度分配表达粒度，合并相似远场光学作用<br>• 自适应 Final Gather / 残差积分 / ReSTIR-GRIS 路径重采样复用：仅对廉价近似未覆盖的残差投入精确射线 | 严禁退回“效果不好就盲目堆探针密度、扩固定大缓存、乘经验常数”的老路；必须天然具备真实多弹次能量回弹、接触遮挡与动态光源/移动物体及时响应 |
-| **3. 直接光照扩展采样** | • 少灯场景：零额外开销的确定性精确积分<br>• 多局部光 / 复杂面光源场景：竞争 3D Clustered/Tiled 重要性采样 vs. 时空 ReSTIR DI + 阴影可见性验证 | 绝不允许因为相邻像素选了同一盏灯就跳过真实几何遮挡验证；所有光源事实与 GI 二次表面照明完全共享 |
-| **4. 镜面反射、实体玻璃与稀疏透明** | • 粗糙度与立体角自适应分流（屏幕 HZB 首查 → 共享世界辐射场 → 精确几何光线）<br>• 实体玻璃双界面折射/全反射/真实距离吸收按活跃光学瓦片稀疏派发<br>• 薄半透明：竞争按瓦片稀疏有界层排序 / 稀疏 K-Buffer vs. 自适应深度分层（彻底淘汰 `R5History`） | 1080p 全屏固定 4 层（`63–127 MiB`）严禁采用，透明缓冲必须随实际透明覆盖率稀疏分配（无透明 `0 B`，常规场景 `≤ 32–48 MiB`） |
-
-### 3.3 算法研发与移植纪律
-1. **成熟算法移植改造为主，针对 EEngine 自主创新为辅**：深入研究公开成熟渲染内核及兼容许可源码，结合 EEngine 的 VG 层级几何、Core-8 限制与单队列特征深度改造；不重复闭门造车发明已知基础算子，也不照搬上游缺陷或引入无许可代码。
-2. **最小独立原型先行证伪**：重大算法假设（如新的表面辐射表达或粗加速结构）必须先用最小独立 GPU 实验验证物理收敛性与毫秒级净收益潜能；失败方案果断淘汰，胜出方案正式合入唯一生产链并同步彻底删除被替换的旧基线代码。
-
-### 3.4 第三阶段六步施工顺序与完成准出标准
-
-1. **步骤一：物理基础闭合与可信参考标定** —— 第二阶段唯一生产骨架与 4 项终极契约微收口已正式封版；建立四大代表场景独立 Cycles 全分量 AOV 可信对标基线。
-2. **步骤二：普通光传输核心算法突破（最核心战役）** —— 攻坚漫反射 GI 与宽瓣粗糙反射的多尺度表示、源辐射共享、采样复用与时空滤波，实现相对 `110–157 ms` 暴力基线的数量级降本与真实多弹次间接光回弹。
-3. **步骤三：高频几何与复杂光路协同** —— 打通光滑镜面精确反射（屏幕 HZB + 世界精确接力 + 反射虚拟运动向量）、动态高密度几何局部增量空间更新与实体玻璃双界面折射/吸收。
-4. **步骤四：完整光学功能统一接入** —— 完成稀疏有界半透明层（淘汰独立 `R5History`）、复杂多层 OpenPBR 材质闭包及参与介质/大气与世界方向辐射的双向耦合。
-5. **步骤五：时空复用与全帧 GPU 极限效率攻坚** —— 基于硬件时间戳与 GPU Profiling（访存带宽、寄存器/占用率、线程分歧、Pass 屏障），联合压降主可见性、材质、直接光、光传输与时域重建全帧净成本。
-6. **步骤六：唯一生产链集中替换与真实验收** —— 彻底删除临时暴力光线基线及一切过渡代码，在 GTX 1650 Ti 原生分辨率下对静态与复杂动态场景完成独立物理参考（`FLIP / JOD`）、显存峰值与 P50/P95 帧耗总验收（随后移交第四阶段跨设备大规模极限打磨）。
-
----
-
-## 4. 第二阶段正式封版状态与 GTX 1650 Ti Core-8 实机基线（S0 → S4 已准出）
-
-> **封版状态**：第二阶段唯一生产骨架（`S0 → S4` 深度统一收口 + 4 项终极物理/生产契约微收口）已全部闭环并通过 GTX 1650 Ti 4GB 严格 Core-8 实机复验（较阶段一 `f41b5b1aa` 净削减 **> 18,000 LOC**），现正式封版作为第三阶段核心算法攻坚的唯一干净底座。
-
-### 4.1 已封版的唯一生产骨架（L1 / L2 / L3 真实源码接线）
-
-| 层面 | 已落地的真实生产模块与唯一接线事实 | 实机与运行时内省证据 |
-| --- | --- | --- |
-| **L1 唯一权威世界底座** | `GpuWorld`（`engine/src/world/GpuWorld.ts`）通过 `prepareSceneFrame()` / `releaseScene()` 统一持有并驱动每场景 `WorldSceneQuery`、`UnifiedTransportPass`、GPU 动态形变及 `GpuRenderWorld` / `LightDatabase` / `SharedTraversalWorkspace` 帧发布；已物理删除 `GpuAssetStore`、V4 解码链、`VsmCapabilities`、7 个 `InternalAuthored*`、双轨测试表 `publishMaterialAndLightTables`、`PrimaryVisibilityPass`（`>= 9` 死链）及 11-binding `encodeInlineShadowGroup` | 全库 `git grep` 0 处双轨表、0 处 `>= 9` 绕行门禁、0 处额外回退 `CoreMeta` 镜像分配；四大旗舰场景均在严格 `maxStorageBuffersPerShaderStage === 8` 下 0 报错运行 |
-| **L2 共享物理原语生产接管** | `engine/src/primitives/*` 四大模块均已真实接管生产 Shader/Pass：<br>• `SurfaceInteraction` → `deferred_surface_read.ts`、`lighting_brdf.ts`、`opaque_deferred_lighting.ts`、`DeformedGeometryPass.ts`<br>• `LightAndMediumPrimitives` → `light_attenuation.ts`、`height_fog.ts`、`native_transparency.ts`、`native_local_lighting.ts`、`opaque_deferred_lighting.ts`、`EnvironmentResolvePass.ts`<br>• `SpatialQueryPrimitives` → `UnifiedTransportPass.ts`、`SharedShadowVolumePass.ts`、`GiCore8AlphaTrace.ts`（含命中三角精确世界法线 `abs(dot(n, dir))` Fresnel 与最多 3 层透明连续穿透遮挡验证，彻底杜绝玻璃后方实心墙漏天光）<br>• `PrimaryVisibilityAndFeedback` → `NativePacketPipelines.ts`、`DeformedGeometryPass.ts`（主光栅 0 Fragment UAV 强校验） | 真实 GTX 1650 Ti GPU Oracle 全通（`postDestroyLiveBytes = 0`）；`oct16` 法线误差 `< 0.01°`；掠射角 `cos_theta` Fresnel 透射单调衰减已实机验证 |
-| **L2→L3 永久光传输契约** | `UnifiedTransportPass` 确立 3 纹理 `UnifiedTransportProduct` 契约（Pass 2B 占 `0` 个额外 storage buffer）；统一调用 `deferred_decode_base_roughness` / `deferred_decode_specular_f0` 解码 `RT1`，将**镜面入射辐射度（`specularIncident.rgb`）、有限米制几何命中距离（`specularIncident.a >= 0`，无命中 `-1` 绝不参与双边距离混合）、镜面方向可见性 `[0, 1]`（`status.a`）**三个物理量严格分离（废除 `hitDistance / 65000` 充当可见性）；以 `cwbvh8_ray_aabb_exit_distance` 严格区分真实天空逃逸与场景域内截断 `UNRESOLVED` | `lone-monk` 拱顶 12 m 截断漏天光彻底消除（`vault-ceiling-left` `skyVisibility = 0.0, specularVisibility = 0.0`，命中 `2.877 m`）；`classroom` 门楣玻璃窗后方走廊实心墙零穿墙漏光 |
-| **L1→L3 标准 `loadModel` 动态贴图闭环与管线执行内省** | 打通标准 `await loadModel(glb)` → `new ModelInstance(asset)` → `scene.add(instance)` → `instance.updateAnimation(dt)` 自动形变挂载、同步与卸载释放闭环；`DeformedGeometryPass` 支持 64 B/48 B 顶点 `UV0` + 切线空间 + `StandardMaterial` 贴图（Albedo/AlphaCutoff、Normal、ORM、Occlusion、Emissive，静态场景 `0 B / 0 Pass`）；`RuntimePipelineAudit.ts` 严格区分 `preparedPipelineCount`（已编译登记）与 `executedInLastFrameCount`（当帧实际绑定执行） | Early-Z 合规注明为**静态结构保障**（主光栅布局 `0` 可写 storage binding 且 WGSL `0` `var<storage, read_write>` UAV；硬件计数器实测需外部 Nsight Graphics）；`scene.remove(instance)` 后形变缓冲与贴图 `0` 泄漏 |
-
-### 4.2 GTX 1650 Ti 4GB 严格 Core-8 封版实机基线账本
-
-> 可复核验收脚本与精简结构化基线摘要已固化入仓（不含截图二进制）：
+> **封版状态（`f83563962`）**：第二阶段唯一生产骨架（`S0 → S4` 深度统一收口 + 4 项终极物理/生产契约微收口）已全部闭环并通过 GTX 1650 Ti 4GB 严格 Core-8 实机复验（较阶段一 `f41b5b1aa` 净削减 **> 18,000 LOC**），正式作为第三阶段 `3.0` 的唯一干净起点。
+>
+> **仓库内可复核验收脚本与实机基线摘要**：
 > - 四大旗舰场景验收：[tools/diagnostics/verify-stage2-flagship-scenes.mjs](../tools/diagnostics/verify-stage2-flagship-scenes.mjs)
 > - 标准 `loadModel` 动态贴图 GLB 验收：[tools/diagnostics/verify-stage2-dynamic-loadmodel.mjs](../tools/diagnostics/verify-stage2-dynamic-loadmodel.mjs)
 > - Core-8 原语 GPU Oracle：[engine/tests/oracle/stage2-s1-s2-core8-gpu.mjs](../engine/tests/oracle/stage2-s1-s2-core8-gpu.mjs)
 > - 实机基线摘要 JSON：[tools/diagnostics/baselines/stage2-gtx1650ti-core8-baseline.json](../tools/diagnostics/baselines/stage2-gtx1650ti-core8-baseline.json)
 
-| 场景（原生分辨率） | 已准备 / 当帧执行管线 (`prepared / executed`) · 峰值 Storage (`obs / exec`) · 静态无 Fragment UAV | 整帧 GPU P50 / P95 | **其余主骨架 P50（不含临时暴力追踪）** | 临时 `UnifiedTransportPass` P50（阶段三替换靶心） | 引擎记账显存 / 系统峰值显存 | 实机状态 |
+| 场景（原生分辨率，GTX 1650 Ti Core-8） | 已准备 / 当帧执行管线 (`prepared / executed`) · 峰值 Storage (`obs / exec`) · 静态无 Fragment UAV | 阶段二整帧 GPU P50 / P95 | **其余主骨架 P50（`3.4` 协同压降起点）** | **临时暴力 0 弹追踪 P50（`3.2` 数量级替换靶心）** | 引擎记账显存 / 系统峰值显存 | 实机状态 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **`sponza`** (`1920×1080`) | `31 / 14` · **`6 / 5 ≤ 8`** · `true` | 119.57 / 127.22 ms | **9.36 ms** | 110.22 ms（修复 `RT1.a` 平方粗糙度后真实追踪镜面射线） | **439.56 MiB** / **1406 MiB** | **PASS** · 222 帧 · 0 错 · 0 NaN/Inf |
 | **`lone-monk`** (`1440×1080`) | `27 / 10` · **`6 / 5 ≤ 8`** · `true` | 165.57 / 172.18 ms | **8.40 ms** | 157.17 ms | **610.95 MiB** / **1457 MiB** | **PASS** · 180 帧 · 0 错 · 拱顶假天光清零 |
@@ -171,13 +203,15 @@ EEngine 彻底取消传统延迟渲染器“各算各的遮挡和反射、最后
 | **`barcelona`** (`1280×720`) | `46 / 14` · **`6 / 5 ≤ 8`** · `true` | 135.57 / 140.56 ms | **10.65 ms** | 124.92 ms | **440.90 MiB** / **1139 MiB** | **PASS** · 181 帧 · 0 错 · 命中距离与可见性分离 |
 | **`loadModel` 动态贴图 GLB** (`640×480`) | `30 / 13` · **`7 / 7 ≤ 8`** · `true` | 16 帧骨骼 + Morph `"weights"` 连续动画 | — | 含动态三角叠层命中 | 移除实例后 **0 B 泄漏** | **PASS（13/13 项）** · Albedo/Normal/ORM/阴影/速度全闭环 |
 
+> *注：Early-Z 合规在 `RuntimePipelineAudit` 中明确标注为静态结构保障（深度写入主光栅布局 `0` 可写 storage binding 且 WGSL `0` `var<storage, read_write>` UAV）；硬件级 Early-Z 剔除效率计数器验证在 `3.4` 借助外部 Nsight Graphics 执行。*
+
 ---
 
-## 5. 稳定规范与审计索引
+## 6. 稳定规范与审计索引
 
-- 产品目标与口径：[PRODUCT.md](PRODUCT.md)
-- 第一阶段全引擎深度审计与模块处置总表：[STAGE1_ENGINE_AUDIT.md](STAGE1_ENGINE_AUDIT.md)
+- 最高工程纪律与产品目标：[AGENTS.md](../AGENTS.md) · [PRODUCT.md](PRODUCT.md)
+- 第一阶段全引擎深度审计总表：[STAGE1_ENGINE_AUDIT.md](STAGE1_ENGINE_AUDIT.md)
 - WebGPU 能力边界与可移植合同：[WEBGPU.md](WEBGPU.md)
 - 稳定资产与 ABI 规范：[specs/README.md](specs/README.md)
-- 成熟算法移植来源记录：[porting/README.md](porting/README.md)
+- 成熟算法移植与来源账本：[porting/README.md](porting/README.md)
 - 按需诊断与物理标定工具链：[tools/diagnostics/README.md](../tools/diagnostics/README.md)

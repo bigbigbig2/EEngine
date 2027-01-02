@@ -45,7 +45,7 @@ Host 按 `adapter.limits` 和必要使用集请求，最终核对 `device.limits
 | Limit | Core 默认下限 | 示例值（非默认假设） | EEngine 架构策略 |
 | --- | ---: | ---: | --- |
 | `maxStorageTexturesPerShaderStage` | `4` | `8` 以上 | 按需协商至 `<= 8`；不假设超过 adapter 上限 |
-| `maxStorageBuffersPerShaderStage` | `8` | `10`–`16`+ | 桌面管线按需协商（如 `10`–`16`），尽量收紧以减少绑定税 |
+| `maxStorageBuffersPerShaderStage` | `8` | `10`–`16`+ | 源头数据结构按通用 Core 下限 `<= 8` 紧凑设计（消除因槽位不足引发的二次镜像复制与绑定税）；桌面/高上限设备按实际 Kernel 净收益与 `adapter.limits` 合法协商，不按型号静默降级 |
 | `maxSampledTexturesPerShaderStage` | `16` | `32`–`64`+ | 材质 `texture_2d_array` Bank 默认控制在 `<= 16`（保最大兼容），必要时按 `adapter.limits` 扩展 |
 | `maxColorAttachmentBytesPerSample` | `32 B` | `64 B`+ | WebGPU 规范中 `rgba8unorm` 计为 **`8 B`**（非 4 B）、`rg32uint = 8 B`、`rgba32uint = 16 B`：**Fast Opaque MRT (`RT0+RT1+RT2`) = `24 B <= 32 B Core`** 吃满硬件 DCC；原 40 B 全屏 Extended MRT (`+RT3`) 已永久退役，由 `8×8` 稀疏闭包池替代 |
 
@@ -91,7 +91,7 @@ Immediate Data 与 Transient Attachments 已进入 2026 WebGPU/WGSL 规范并在
 
 1. **通用 Bindless / `GPUResourceTable`**：W3C 提案 `proposals/bindless.md` 已定稿主干，Dawn/Chrome 155–158 正在推进 `--enable-unsafe-webgpu` 下的实验特性 `chromium-experimental-sampling-resource-table`（初期仅覆盖采样纹理与采样器，不含异构 storage buffer）。架构对策：使用 `texture_2d_array` 物理 Bank + 按需少量 Draw 分箱，预留未来平滑替换为 `GPUResourceTable` 的接口边界。
 2. **Multi-Draw-Indirect（MDI）**：Chrome 131 起仅以 `--enable-unsafe-webgpu` 实验特性 `chromium-experimental-multi-draw-indirect` 存在，尚未标准化稳定发布。架构对策：通过极少数（4–12 次）独立 `drawIndexedIndirect` 驱动大三角材质分箱。
-3. **Mesh / Task Shaders** 与 **Hardware Ray Tracing（BVH / RT Core / RayQuery）**：W3C 路线图明确将其排在 Bindless 稳定之后，目前无稳定标准与浏览器实现。架构对策：坚持 Compute Cluster Culling + Hybrid SW/HW 光栅，以及硬件三线性 3D SDF + 屏幕空间 HiZ + Surface Cache 软光追 GI/反射。
+3. **Mesh / Task Shaders** 与 **Hardware Ray Tracing（BVH / RT Core / RayQuery）**：W3C 路线图明确将其排在 Bindless 稳定之后，目前无稳定标准与浏览器实现。架构对策：以 Compute Cluster Culling + Hybrid SW/HW 可见性与基于统一物理事实的多尺度软件空间查询/辐射复用逼近硬件极限（具体空间加速与光传输求解器见 [ARCHITECTURE.md](ARCHITECTURE.md)，按实测净成本与物理品质开放竞争，不硬绑定单一 SDF/Cards 算法）。
 4. **Buffer Device Address（原始 GPU 指针）与 跨工作组全局相干内存（Coherent Global Memory）**：安全模型禁止裸指针，亦缺乏 DX12/Vulkan 式单 Pass 全局相干 SPD（因此原生 2–3 Pass TSR 比强行移植 14-Pass FSR3 更契合 WebGPU）。
 5. **通用 64-bit 整数算术（`u64`/`i64`）与通用 64-bit 原子加减**：仅 `atomic-vec2u-min-max`（64-bit 原子 min/max）进入标准，不要假设通用 `u64` 类型或 `atomicAdd(u64)`。
 6. **显式多队列 Async Compute**：WebGPU 仅暴露单逻辑 `GPUQueue`，无法像 DX12/Vulkan 显式在异步计算队列重叠阴影/GI 与主光栅。因此在 WebGPU 中**大幅削减 Pass 数量与 UAV 屏障（将 56–65+ Pass 压至 ~18–22 Pass）**是决定帧率的核心杠杆。
