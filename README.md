@@ -10,11 +10,11 @@ GPU-Driven WebGPU Rendering Engine，面向现代实时渲染与高几何密度�
 - `site/`：独立的双语官网与示例画廊，当前为首批视觉评审实现，见 [site/README.md](site/README.md)；不加载引擎或复制本地模型产物。
 - `validation/`：独立浏览器验证、性能 workload 与诊断 artifact 协议。
 - `tools/`：构建、格式化、真实 GPU oracle 与可复现的上游 shader 移植工具。
-- `docs/`：[大一统架构设计 v2](docs/ARCHITECTURE.md)、[第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md)、[产品目标](docs/PRODUCT.md)、稳定技术合同/来源；archive 内母稿仅为原始历史资料，不是施工入口。
+- `docs/`：[三层架构与六大合同 v2](docs/ARCHITECTURE.md)、[第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md)、[产品目标](docs/PRODUCT.md)、稳定技术合同/来源；archive 内母稿仅为原始历史资料，不是施工入口。
 
 生产链以源码为准：Scene / Asset → Content / Cook / Product → GPU Scene / Residency → Virtual Geometry → Visibility → SceneFrameShape / SceneFrameGraph / FrameGraph → Surface / Lighting → Temporal / Presentation。
 
-> **当前阶段检查点（阶段一审计与架构定型完成）：** 已完成全引擎诊断系统收口、全仓源码审计、GTX 1650 Ti 实机取证及六域大一统架构设计，详见 [第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md) 与 [大一统架构设计 v2](docs/ARCHITECTURE.md)。第二阶段将直接按迁移顺序开展整体生产骨架重构，不在即将替换的旧链上反复局部修补。
+> **当前阶段检查点（进入第二阶段第一棒 S0–S2）：** 已完成第一阶段全引擎审计与诊断冻结，详见 [第一阶段全引擎审计](docs/STAGE1_ENGINE_AUDIT.md) 与 [三层架构与六大合同 v2](docs/ARCHITECTURE.md)。当前正在推进第二阶段第一棒（S0 所有权重置、S1 唯一 `GpuWorld` 与 Core-8 ABI、S2 共享物理查询原语），不在即将于 S3/S4 切除的旧链上反复局部修补。
 
 ## Development
 

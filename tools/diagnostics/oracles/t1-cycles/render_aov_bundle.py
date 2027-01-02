@@ -472,8 +472,13 @@ def main():
             return h_obj.hexdigest()
         glb_sha = _sha256_file(glb_abs)
         si_sha = _sha256_file(si_abs)
+        cams = scene_info.get("cameras") if isinstance(scene_info.get("cameras"), list) else []
+        active_cam = next((c for c in cams if isinstance(c, dict) and c.get("active") is True), None)
+        if active_cam is None and cams and isinstance(cams[0], dict):
+            active_cam = cams[0]
         cam_view = str(
-            (scene_info.get("camera") or {}).get("name")
+            (active_cam.get("id") if active_cam else None)
+            or (scene_info.get("camera") or {}).get("name")
             or (scene.camera.name if scene.camera else "")
             or "default"
         )

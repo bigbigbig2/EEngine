@@ -116,7 +116,11 @@ function expectedCyclesIdentityHash(opts, viewport, glbPath, sceneInfoPath) {
   let cameraView = "default";
   try {
     const si = JSON.parse(fs.readFileSync(sceneInfoPath, "utf8"));
-    if (si?.camera?.name) cameraView = String(si.camera.name);
+    const activeCam = Array.isArray(si?.cameras)
+      ? si.cameras.find((c) => c?.active === true) ?? si.cameras[0]
+      : null;
+    if (activeCam?.id) cameraView = String(activeCam.id);
+    else if (si?.camera?.name) cameraView = String(si.camera.name);
   } catch {
     cameraView = "default";
   }
