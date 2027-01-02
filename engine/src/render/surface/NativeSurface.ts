@@ -402,9 +402,9 @@ interface ExtentAllocation {
 export class NativeSurface {
   private primaryGather:PrimaryIncidentGather|null=null;
   get primaryIncidentGather():PrimaryIncidentGather|null{return this.primaryGather;}
-  preparePrimaryIncidentGather(width:number,height:number):boolean{
+  preparePrimaryIncidentGather(width:number,height:number,physicalSun=true,hasSunMask=true):boolean{
     this.primaryGather??=new PrimaryIncidentGather(this.device,this.graphics?.resource_accounting,this.graphics?.vram_governor);
-    return this.primaryGather.prepare(width,height);
+    return this.primaryGather.prepare(width,height,physicalSun,hasSunMask);
   }
   releasePrimaryIncidentGather():void{this.primaryGather?.destroy();this.primaryGather=null;}
   private readonly bindGroups = new GpuBindGroupCache();

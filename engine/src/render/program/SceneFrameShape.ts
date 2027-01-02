@@ -157,6 +157,7 @@ export function frameUsesInlineTemporalClassification(request: {
   const policy = frameTemporalPolicy(request);
   const temporalDebug =
     request.debugView === RenderDebugViewValue.Velocity ||
+    request.debugView === RenderDebugViewValue.TemporalDisocclusion ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
   return policy !== "bypass" && !frameHasOit(request) && !request.clouds && !temporalDebug;

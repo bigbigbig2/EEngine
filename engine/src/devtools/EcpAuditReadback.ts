@@ -33,6 +33,13 @@ import type { SunShadowProbeInputs } from "../render/lighting/OpaqueDeferredLigh
 import type { Renderer } from "../render/pipeline/RendererCore.js";
 import { unprojectReverseZPixel } from "./AgentBridge.js";
 import { captureTapRecord, captureTapState } from "./CaptureTaps.js";
+import {
+  captureBoundedSpatialSnapshot,
+  readPixelTransportAndClosure,
+  type EcpDataProvenance
+} from "./TransportPixelDiagnostic.js";
+
+export type { EcpDataProvenance };
 
 export type EcpAovChannel =
   | "linear_hdr"
@@ -191,17 +198,17 @@ export const ECP_PRODUCT_CATALOG: Readonly<Record<EcpAovChannel, EcpProductDescr
   term_emit: TERM("term_emit", "surface emission"),
   term_sun: TERM("term_sun", "physical sun / moon direct (diffuse + specular + coat + subsurface)"),
   term_local: TERM("term_local", "local-light direct incl. folded rect-light ambient fill"),
-  term_diff_ind: TERM("term_diff_ind", "analytical environment diffuse and authored IBL, incl. surface subsurface lobe"),
-  term_spec_ind: TERM("term_spec_ind", "analytical environment specular IBL, base + coat")
+  term_diff_ind: TERM("term_diff_ind", "indirect diffuse contribution (world/screen GI + sky/environment bounce + subsurface lobe)"),
+  term_spec_ind: TERM("term_spec_ind", "indirect specular contribution (screen/world glossy + exact mirror/environment reflection, base + coat)")
   ,
-  term_total: TERM("term_total", "the composition's own total (direct + env) of the same pixel: closure reference"),
+  term_total: TERM("term_total", "the composition's own total (direct + indirect) of the same pixel: Stage A closure reference"),
   term_local_diff: TERM("term_local_diff", "RGB DIFFUSE lobe of term_local (Direct + ReSTIR Mode A/B local diffuse + ambient-fill diffuse); sub-term: term_local_diff + term_local_spec == term_local"),
   term_local_spec: TERM("term_local_spec", "RGB SPECULAR lobe of term_local (Direct + ReSTIR Mode A/B local specular + ambient-fill specular); sub-term: term_local_diff + term_local_spec == term_local"),
   term_sun_diff: TERM("term_sun_diff", "RGB DIFFUSE + subsurface lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
   term_sun_spec: TERM("term_sun_spec", "RGB SPECULAR (base GGX + coat) lobe of term_sun; sub-term: term_sun_diff + term_sun_spec == term_sun"),
-  term_env_diff: TERM("term_env_diff", "RGB 0-frame environment direct (SkyCloudField / IBL) portion of term_diff_ind; sub-term: term_env_diff == term_diff_ind in the current analytical environment path"),
+  term_env_diff: TERM("term_env_diff", "RGB indirect diffuse portion recorded as env_diff (matches term_diff_ind in unified transport)"),
 
-  term_env_spec: TERM("term_env_spec", "RGB 0-frame environment direct (SkyCloudIBL / IBL) portion of term_spec_ind; sub-term: term_env_spec == term_spec_ind in the current analytical environment path"),
+  term_env_spec: TERM("term_env_spec", "RGB indirect specular portion recorded as env_spec (matches term_spec_ind in unified transport)"),
 
   term_media: D({
     channel: "term_media",
@@ -244,6 +251,10 @@ export interface EcpChannelStats {
 export interface EcpAovChannelResult {
   readonly channel: EcpAovChannel;
   readonly available: boolean;
+  readonly provenance?: EcpDataProvenance;
+  readonly frameIndex?: number;
+  readonly resourceLabel?: string;
+  readonly coordinateSpace?: string;
   readonly reason?: string;
   readonly width?: number;
   readonly height?: number;
@@ -1512,7 +1523,7 @@ export class EcpAuditReadback {
 
     try {
       for (const ch of requested) {
-        results[ch] = await this.extractSingleChannel(
+        const extracted = await this.extractSingleChannel(
           device,
           pipes,
           audit,
@@ -1526,6 +1537,26 @@ export class EcpAuditReadback {
           includeBinary,
           forceFloat32
         );
+        const provenance: EcpDataProvenance = !extracted.available
+          ? "unavailable"
+          : ch === "ao"
+            ? "independent_replay"
+            : ch === "sun_shadow_probe" || ch === "depth_linear" || ch === "velocity"
+              ? "posthoc_recomputed"
+              : "actual_captured";
+        const frameIdx =
+          ch.startsWith("term_") && ch !== "term_media" && ch !== "term_transmission"
+            ? (audit.surface.deferredLightingAudit.lightingTerms?.frame ?? audit.frameIndex)
+            : ch === "term_media" || ch === "term_transmission"
+              ? (audit.multiDomainTerms?.frame ?? audit.frameIndex)
+              : audit.frameIndex;
+        results[ch] = {
+          ...extracted,
+          provenance,
+          frameIndex: frameIdx,
+          resourceLabel: ECP_PRODUCT_CATALOG[ch].producer,
+          coordinateSpace: "EEngine right-handed Y-up"
+        };
       }
     } finally {
       aoShot?.texture.destroy();
@@ -2203,13 +2234,70 @@ export class EcpAuditReadback {
         instanceId: (flags & 128) !== 0 ? u32[37]! : null,
         visibility: vis,
         mesh: identity?.mesh ?? null,
-        material: identity?.material ?? null
+        material: identity?.material ?? null,
+        frameIndex: audit.frameIndex,
+        coordinateSpace: "EEngine right-handed Y-up",
+        provenance: {
+          gbuffer: (flags & 1) !== 0 ? "actual_captured" : "unavailable",
+          worldPosAndDistance: unproj.hit ? "posthoc_recomputed" : "unavailable",
+          localDirect: (flags & 4) !== 0 ? "actual_captured" : "unavailable",
+          sunShadow: (flags & 64) !== 0 ? "actual_captured" : "unavailable",
+          preTaaHdr: (flags & 256) !== 0 ? "actual_captured" : "unavailable",
+          postTaaHdr: (flags & 32) !== 0 ? "actual_captured" : "unavailable"
+        }
       };
     } finally {
       paramBuf.destroy();
       outBuf.destroy();
       stagingBuf.destroy();
     }
+  }
+
+  async inspectPixelPipeline(
+    renderer: Renderer,
+    camera: PerspectiveCamera,
+    args: Record<string, unknown>,
+    resolveIdentity: (instanceSlot: number) => {
+      mesh: Record<string, unknown> | null;
+      material: Record<string, unknown> | null;
+    } | null
+  ): Promise<Record<string, unknown>> {
+    const base = await this.inspectPixelFull(renderer, camera, args, resolveIdentity);
+    const pixel = base.pixel as [number, number];
+    const worldPos = (base.worldPos as number[] | null) ?? null;
+    const gbuf = (base.gbuffer as { geoNormal?: number[] } | null) ?? null;
+    const preExp = typeof base.preExposure === "number" ? base.preExposure : 1;
+    const preTaa = (base.hdrPreTaaRec709CdM2 as number[] | null) ?? null;
+    const transportDetails = await readPixelTransportAndClosure(
+      renderer,
+      pixel[0],
+      pixel[1],
+      worldPos,
+      gbuf?.geoNormal ?? null,
+      preExp,
+      preTaa
+    );
+    return {
+      protocol: "ecp-pixel-pipeline-v1",
+      ...base,
+      transport: transportDetails
+    };
+  }
+
+  async captureSpatialSnapshot(
+    renderer: Renderer,
+    camera: PerspectiveCamera,
+    args: Record<string, unknown>,
+    resolveIdentity: (instanceSlot: number) => {
+      mesh: Record<string, unknown> | null;
+      material: Record<string, unknown> | null;
+    } | null
+  ): Promise<Record<string, unknown>> {
+    let focusPixel: Record<string, unknown> | null = null;
+    if ((typeof args.x === "number" && typeof args.y === "number") || (typeof args.u === "number" && typeof args.v === "number")) {
+      focusPixel = await this.inspectPixelPipeline(renderer, camera, args, resolveIdentity);
+    }
+    return captureBoundedSpatialSnapshot(renderer, camera, args, focusPixel);
   }
 
   async auditFrameGraph(renderer: Renderer): Promise<Record<string, unknown>> {

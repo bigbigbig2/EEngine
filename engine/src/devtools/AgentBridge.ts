@@ -2034,8 +2034,15 @@ export class EngineAgentBridge {
           throw new Error(`RenderDebugView '${view}' is currently unavailable: ${portEntry.reason}`);
         }
         renderer.render_debug_view = view;
-        renderer.invalidateTemporalHistory();
-        return { active: renderer.render_debug_view };
+        const preserveHistory = args.preserveHistory === true;
+        if (!preserveHistory) {
+          renderer.invalidateTemporalHistory();
+        }
+        return {
+          active: renderer.render_debug_view,
+          temporalHistoryInvalidated: !preserveHistory,
+          note: "For non-invasive temporal/dynamic diagnostics, use set_lighting_terms and set_capture_taps instead of switching debug views"
+        };
       }
       case "set_ui_visible": {
         const visible = Boolean(args.visible);
@@ -2088,6 +2095,22 @@ export class EngineAgentBridge {
       }
       case "inspect_pixel_full": {
         return this.auditReadback.inspectPixelFull(
+          renderer,
+          this.requireCamera(),
+          args,
+          (slot) => this.resolveInstanceIdentity(slot)
+        );
+      }
+      case "inspect_pixel_pipeline": {
+        return this.auditReadback.inspectPixelPipeline(
+          renderer,
+          this.requireCamera(),
+          args,
+          (slot) => this.resolveInstanceIdentity(slot)
+        );
+      }
+      case "spatial_snapshot": {
+        return this.auditReadback.captureSpatialSnapshot(
           renderer,
           this.requireCamera(),
           args,

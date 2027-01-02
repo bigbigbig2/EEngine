@@ -16,11 +16,17 @@ import { GPU_COMPUTE_MATERIAL_ABI_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VIS_MESH_CLEAR_SENTINEL } from "../render/VisibilityBufferContract.js";
 import {
+  NATIVE_TEMPORAL_GROUND_COVER_SENTINEL,
+  NATIVE_TEMPORAL_IMPOSTOR_SENTINEL,
   NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  NATIVE_TEMPORAL_SKY_SENTINEL,
   TEMPORAL_SEED_CODEC_WGSL,
   temporalMotionHelperWgsl
 } from "../gpu/FinalPixelAbi.js";
 import { FULLSCREEN_PASS_VERTEX_WGSL } from "./fullscreen_triangle.js";
+import { DEFERRED_CODEC_WGSL } from "./deferred_surface_read.js";
+import { HDDA_SPARSE_GEOMETRY_WGSL, hddaSparseGeometryBindingsWgsl } from "./transport/hdda_sparse_geometry.js";
+import { TRANSPORT_PACKING_WGSL, worldProbeFieldBindingsWgsl } from "./transport/world_probe_field.js";
 
 export function nativeSurfaceDebugWgsl(mode: number): string {
   return /* wgsl */ `
@@ -478,5 +484,262 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(1.0 - facts.g, facts.g * (1.0 - facts.b), facts.b, 1.0);
   }
   return vec4f(vec3f(facts.r), 1.0);
+}
+`;
+
+export const HZB_DEBUG_WGSL = /* wgsl */ `
+${FULLSCREEN_PASS_VERTEX_WGSL}
+${DEBUG_VIEW_SETTINGS_WGSL}
+
+@group(0) @binding(0) var hzb_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> settings: DebugViewSettings;
+
+${DEBUG_VIEW_COORDINATE_WGSL}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let dims = textureDimensions(hzb_tex, 0);
+  let coord = source_coordinate(position.xy, dims);
+  let d = textureLoad(hzb_tex, coord, 0).r;
+  let enhanced = select(0.0, pow(clamp(d, 0.0, 1.0), 0.25), d > 0.0);
+  return vec4f(vec3f(enhanced * 0.85, enhanced, enhanced * 1.05), 1.0);
+}
+`;
+
+export const TEMPORAL_DISOCCLUSION_DEBUG_WGSL = /* wgsl */ `
+${FULLSCREEN_PASS_VERTEX_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+${TEMPORAL_SEED_CODEC_WGSL}
+
+${DEBUG_VIEW_SETTINGS_WGSL}
+
+@group(0) @binding(0) var source: texture_2d<u32>;
+@group(0) @binding(1) var temporal_mask: texture_2d<f32>;
+@group(0) @binding(2) var surface_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> settings: DebugViewSettings;
+@group(0) @binding(4) var surface_identity: texture_2d<u32>;
+@group(0) @binding(5) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(6) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(7) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+
+${DEBUG_VIEW_COORDINATE_WGSL}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let dims = textureDimensions(surface_depth);
+  let coord = source_coordinate(position.xy, dims);
+  let depth_z = textureLoad(surface_depth, coord, 0);
+  let id = textureLoad(surface_identity, coord, 0).r;
+  let mask = textureLoad(temporal_mask, coord, 0);
+  if (depth_z <= 0.0 || id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u) {
+    return vec4f(0.10, 0.14, 0.22, 1.0);
+  }
+  if (seed_view.control.z == 0u || id == 0u) {
+    return vec4f(0.96, 0.12, 0.12, 1.0);
+  }
+  if (mask.g < 0.5) {
+    return vec4f(1.0, 0.35, 0.05, 1.0);
+  }
+  if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u || id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u) {
+    return vec4f(0.92, 0.72, 0.10, 1.0);
+  }
+  let slot = id - 1u;
+  var rev_flags = 1u;
+  if (slot < seed_view.rev_control.z && seed_view.rev_control.x + slot < arrayLength(&instance_revs)) {
+    rev_flags = instance_revs[seed_view.rev_control.x + slot].w;
+  }
+  if ((rev_flags & 1u) == 0u) {
+    return vec4f(0.96, 0.12, 0.12, 1.0);
+  }
+  if ((rev_flags & 4u) != 0u && seed_view.control.w != 0u && textureLoad(source, coord, 0).y != 0u) {
+    return vec4f(0.18, 0.48, 0.98, 1.0);
+  }
+  if ((rev_flags & 2u) != 0u) {
+    return vec4f(0.10, 0.85, 0.92, 1.0);
+  }
+  return vec4f(0.12, 0.58, 0.28, 1.0);
+}
+`;
+
+const WORLD_DEBUG_SHARED_WGSL = /* wgsl */ `
+${FULLSCREEN_PASS_VERTEX_WGSL}
+${DEFERRED_CODEC_WGSL}
+
+struct WorldDebugParams {
+  invViewProj: mat4x4f,
+  dimsMode: vec4u,   // x=outW, y=outH, z=mode(0=worldGeo,1=surfAlbedo,2=surfRad,3=worldProbes), w=active
+  exposurePad: vec4f, // x=exposure
+}
+
+fn wdbg_tonemap(rad: vec3f, exp: f32) -> vec3f {
+  let x = max(rad * exp, vec3f(0.0));
+  let y = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+  let lo = y * 12.92;
+  let hi = 1.055 * pow(max(y, vec3f(1.0e-5)), vec3f(1.0 / 2.4)) - vec3f(0.055);
+  return select(lo, hi, y > vec3f(0.0031308));
+}
+`;
+
+// 7 read-only storage buffers (<= WebGPU default 8 per fragment stage): HDDA sparse geometry + Surface Cache.
+export const WORLD_SURFACE_DEBUG_WGSL = /* wgsl */ `
+${WORLD_DEBUG_SHARED_WGSL}
+${TRANSPORT_PACKING_WGSL}
+${HDDA_SPARSE_GEOMETRY_WGSL}
+${hddaSparseGeometryBindingsWgsl(0, 4, 7)}
+
+@group(0) @binding(0) var surface_depth: texture_depth_2d;
+@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(2) var<uniform> params: WorldDebugParams;
+@group(0) @binding(3) var<uniform> domain: HddaDomain;
+@group(0) @binding(8) var<storage, read> coarseFaces: array<u32>;
+@group(0) @binding(9) var<storage, read> surfaceMaterials: array<vec4u>;
+@group(0) @binding(10) var<storage, read> surfaceRadiance: array<u32>;
+
+fn wdbg_pick_face(slot: u32, ng: vec3f) -> u32 {
+  if (slot >= arrayLength(&coarseFaces)) {
+    return 6u;
+  }
+  let mask = coarseFaces[slot];
+  if (mask == 0u) {
+    return 6u;
+  }
+  var best = 6u;
+  var bestScore = -2.0;
+  for (var f = 0u; f < 6u; f++) {
+    if ((mask & (1u << f)) == 0u) {
+      continue;
+    }
+    let s = dot(hdda_face_normal(f), ng);
+    if (s > bestScore) {
+      bestScore = s;
+      best = f;
+    }
+  }
+  return best;
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let dims = textureDimensions(surface_depth);
+  let outSize = max(params.dimsMode.xy, vec2u(1u));
+  let coord = min(vec2u(position.xy) * dims / outSize, dims - vec2u(1u));
+  let depth = textureLoad(surface_depth, vec2i(coord), 0);
+  if (!(depth > 0.0 && depth <= 1.0)) {
+    return vec4f(0.03, 0.04, 0.06, 1.0);
+  }
+  if (params.dimsMode.w == 0u) {
+    return vec4f(0.10, 0.06, 0.22, 1.0);
+  }
+  let uv = (vec2f(coord) + vec2f(0.5)) / vec2f(dims);
+  let ndc = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  let wp4 = params.invViewProj * ndc;
+  if (abs(wp4.w) <= 1.0e-12) {
+    return vec4f(1.0, 0.0, 1.0, 1.0);
+  }
+  let worldPos = wp4.xyz / wp4.w;
+  let rt2 = textureLoad(deferred_rt2, vec2i(coord), 0).xy;
+  let ng = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+  let mode = params.dimsMode.z;
+  let exp = max(params.exposurePad.x, 1.0e-5);
+
+  let cellW = domain.originCell.w;
+  let rDims = domain.regionDimensions.xyz;
+  if (!(cellW > 0.0) || any(rDims == vec3u(0u))) {
+    return vec4f(0.95, 0.05, 0.85, 1.0);
+  }
+  let rel = (worldPos - domain.originCell.xyz) / cellW;
+  let q = vec3i(floor(rel));
+  let cDims = vec3i(rDims * 8u);
+  if (any(q < vec3i(0)) || any(q >= cDims)) {
+    return vec4f(0.95, 0.05, 0.85, 1.0);
+  }
+  let coarse = vec3u(q);
+  let found = hdda_find_region(domain, hdda_region_key(coarse >> vec3u(3u), rDims));
+  var slot = HDDA_NONE;
+  if (found.y == 0u && found.x != HDDA_NONE) {
+    slot = hdda_coarse_slot(found.x, coarse & vec3u(7u));
+  }
+  if (slot == HDDA_NONE) {
+    let q2 = vec3i(floor((worldPos + ng * (cellW * 0.25) - domain.originCell.xyz) / cellW));
+    if (all(q2 >= vec3i(0)) && all(q2 < cDims)) {
+      let c2 = vec3u(q2);
+      let f2 = hdda_find_region(domain, hdda_region_key(c2 >> vec3u(3u), rDims));
+      if (f2.y == 0u && f2.x != HDDA_NONE) {
+        slot = hdda_coarse_slot(f2.x, c2 & vec3u(7u));
+      }
+    }
+  }
+  if (slot == HDDA_NONE) {
+    return vec4f(0.95, 0.05, 0.85, 1.0);
+  }
+  let face = wdbg_pick_face(slot, ng);
+  let addr = slot * 6u + face;
+  let fFrac = fract(rel);
+  let edgeDist = min(min(min(fFrac.x, 1.0 - fFrac.x), min(fFrac.y, 1.0 - fFrac.y)), min(fFrac.z, 1.0 - fFrac.z));
+  let gridLine = select(1.0, 0.65, edgeDist < 0.06);
+
+  if (mode == 0u) {
+    let hasFace = face < 6u && addr < arrayLength(&surfaceMaterials);
+    let captured = hasFace && ((surfaceMaterials[addr].z & 1u) != 0u);
+    let baseC = select(select(vec3f(0.95, 0.20, 0.15), vec3f(0.95, 0.78, 0.12), hasFace), vec3f(0.14, 0.82, 0.36), captured);
+    return vec4f(baseC * gridLine, 1.0);
+  }
+  if (face >= 6u || addr >= arrayLength(&surfaceMaterials) || addr >= arrayLength(&surfaceRadiance)) {
+    return vec4f(0.55, 0.05, 0.10, 1.0);
+  }
+  let mat = surfaceMaterials[addr];
+  if ((mat.z & 1u) == 0u) {
+    return vec4f(0.55, 0.05, 0.10, 1.0);
+  }
+  if (mode == 1u) {
+    let alb = transport_unpack_rgb9e5(mat.x);
+    let em = transport_unpack_rgb9e5(mat.y);
+    return vec4f(clamp(alb + wdbg_tonemap(em, exp), vec3f(0.0), vec3f(1.0)), 1.0);
+  }
+  let rawRad = surfaceRadiance[addr];
+  if (rawRad == 0u) {
+    return vec4f(0.45, 0.15, 0.05, 1.0);
+  }
+  return vec4f(wdbg_tonemap(transport_unpack_rgb9e5(rawRad), exp), 1.0);
+}
+`;
+
+// 3 read-only storage buffers (<= WebGPU default 8 per fragment stage): World Probe Field SH irradiance.
+export const WORLD_PROBE_DEBUG_WGSL = /* wgsl */ `
+${WORLD_DEBUG_SHARED_WGSL}
+${worldProbeFieldBindingsWgsl(0, 3)}
+
+@group(0) @binding(0) var surface_depth: texture_depth_2d;
+@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(2) var<uniform> params: WorldDebugParams;
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let dims = textureDimensions(surface_depth);
+  let outSize = max(params.dimsMode.xy, vec2u(1u));
+  let coord = min(vec2u(position.xy) * dims / outSize, dims - vec2u(1u));
+  let depth = textureLoad(surface_depth, vec2i(coord), 0);
+  if (!(depth > 0.0 && depth <= 1.0)) {
+    return vec4f(0.03, 0.04, 0.06, 1.0);
+  }
+  if (params.dimsMode.w == 0u) {
+    return vec4f(0.10, 0.06, 0.22, 1.0);
+  }
+  let uv = (vec2f(coord) + vec2f(0.5)) / vec2f(dims);
+  let ndc = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  let wp4 = params.invViewProj * ndc;
+  if (abs(wp4.w) <= 1.0e-12) {
+    return vec4f(1.0, 0.0, 1.0, 1.0);
+  }
+  let worldPos = wp4.xyz / wp4.w;
+  let rt2 = textureLoad(deferred_rt2, vec2i(coord), 0).xy;
+  let ng = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
+  let exp = max(params.exposurePad.x, 1.0e-5);
+  let wp = worldProbeSampleIrradiance(worldPos, ng);
+  if (!(wp.w > 0.0)) {
+    return vec4f(0.85, 0.05, 0.65, 1.0);
+  }
+  return vec4f(wdbg_tonemap(wp.rgb * TRANSPORT_INV_PI, exp), 1.0);
 }
 `;

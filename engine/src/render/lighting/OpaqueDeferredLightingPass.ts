@@ -25,10 +25,8 @@ import {
   OPAQUE_DEFERRED_FOG_INSCATTER_BINDING,
   OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_BINDING,
   OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,
-  OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,
   OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
   OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
@@ -1682,8 +1680,7 @@ export class OpaqueDeferredLightingPass {
         ? [texture(OPAQUE_DEFERRED_VBAO_HALF_BINDING, "uint")]
         : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
-      ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),texture(OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,"uint"),
-        read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)]:[]),
+      ...(profile.incidentTransport ? [read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)] : []),
       ...(profile.incidentTransport&&profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint"),
         read(OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
@@ -2041,6 +2038,7 @@ export class OpaqueDeferredLightingPass {
       encoder.clearBuffer(primaryBuffer);
     }else if(this.primaryVisibilityBuffer){this.releaseTracked(this.primaryVisibilityBuffer);this.primaryVisibilityBuffer=null;}
     let ranLocalPass = false;
+    let localTermsReady = true;
 
     // Pass 2A: Current clustered local direct and atlas/selected exact visibility.
     if (
@@ -2053,8 +2051,6 @@ export class OpaqueDeferredLightingPass {
         frame.profile.localShadows &&
         frame.hasActiveLocalShadows !== false &&
         frame.lightingEntries.some((entry) => entry.binding === 10));
-      const localTerms = lightingTerms;
-      const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const hasShadowedRect = frame.hasShadowedRectAreaLights === true && localShadows;
       const hasUnshadowedRect = frame.hasUnshadowedRectAreaLights === true;
       const hasRectLights=frame.hasShadowedRectAreaLights===true||hasUnshadowedRect;
@@ -2064,6 +2060,25 @@ export class OpaqueDeferredLightingPass {
       const hasAuthoredRect = hasRectLights && frame.hasAuthoredSourceRadiometry === true;
       const admittedCount = frame.admittedLocalLightCount ?? 25;
       const runSplitBoth = hasRectLights && hasPunctualOrDir;
+      // Capture-only lightingTerms PSO compiles lazily; while compiling, kick async compile and keep the
+      // already-warm production Pass 2A active for this frame so live RAF/diagnostic toggles never throw.
+      const localTermsProfile: OpaqueDeferredLightingDescriptorProfile | null = lightingTerms
+        ? {
+            ...frame.profile,
+            localShadows,
+            primaryVisibility: primary !== undefined,
+            hasRectAreaLights: hasRectLights,
+            hasIndependentSourceClosures: hasIndLocal,
+            lightingTerms: true
+          }
+        : null;
+      const localTermsCompiled =
+        localTermsProfile !== null ? this.getReadyLocalOrKickAsync(localTermsProfile) : null;
+      const localTerms = lightingTerms && localTermsCompiled !== null;
+      if (lightingTerms && !localTerms) {
+        localTermsReady = false;
+      }
+      const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
         localShadows === frame.profile.localShadows && (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
         localTerms === (frame.profile.lightingTerms === true) &&
@@ -2642,9 +2657,62 @@ export class OpaqueDeferredLightingPass {
           };
     // Seamless inlineAerial/inlineAnalyticFog fallback: if the inline PSO is still compiling asynchronously,
     // fall back to inlineAerial=false (so EnvironmentResolvePass runs fs_aerial on this frame with 0 glitch).
+    // Likewise, for strictly diagnostic-only variants (lightingTerms / debugView), kick lazy compilation and
+    // seamlessly run the already-warm production PSO until ready (0 impact on production; lightingTermsInfo stays null).
     let envProfile = envProfileBase;
-    if (this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile)) === null) {
-      if (wantInlineAerial || wantInlineAnalyticFog) {
+    let activeLightingTerms = lightingTerms && localTermsReady;
+    const readyRequestedEnv = this.getReadyEnvOrKickAsync(envProfile, envProfileKey(envProfile));
+    if (readyRequestedEnv === null || (lightingTerms && !localTermsReady)) {
+      if (lightingTerms || debugView) {
+        const prodAo = environmentAo(
+          frame.profile,
+          frame.incidentSamples !== undefined,
+          effectiveSunShadows,
+          false,
+          false
+        );
+        const prodWantInlineAerial =
+          frame.profile.physicalSun &&
+          frame.inlineAerial !== undefined &&
+          frame.profile.ambientOcclusion === "off" &&
+          !clouds;
+        const prodWantInlineFog =
+          frame.profile.physicalSun &&
+          frame.inlineFog !== undefined &&
+          frame.profile.ambientOcclusion === "off" &&
+          !clouds;
+        const prodBase: OpaqueDeferredLightingDescriptorProfile = {
+          ...envProfileBase,
+          ambientOcclusion: prodAo,
+          hasCoat: frame.hasCoat ?? frame.profile.hasCoat ?? true,
+          hasSlab2: frame.hasSlab2 ?? frame.profile.hasSlab2 ?? true,
+          hasThinFilm: frame.hasThinFilm ?? frame.profile.hasThinFilm ?? true,
+          inlineAerial: prodWantInlineAerial,
+          inlineAnalyticFog: prodWantInlineFog,
+          debugView: false,
+          lightingTerms: false
+        };
+        const prodNoAerial: OpaqueDeferredLightingDescriptorProfile = {
+          ...prodBase,
+          inlineAerial: false,
+          inlineAnalyticFog: false
+        };
+        const fallbackCandidate =
+          this.envPipelines.get(envProfileKey(prodBase))?.pipeline !== undefined
+            ? prodBase
+            : this.envPipelines.get(envProfileKey(prodNoAerial))?.pipeline !== undefined
+              ? prodNoAerial
+              : null;
+        if (fallbackCandidate !== null) {
+          envProfile = fallbackCandidate;
+          activeLightingTerms = false;
+        } else {
+          if (effectiveAo === "off") {
+            this.destroyVbaoHalfResources();
+          }
+          return null;
+        }
+      } else if (wantInlineAerial || wantInlineAnalyticFog) {
         const nonAerialProfile: OpaqueDeferredLightingDescriptorProfile = {
           ...envProfileBase,
           inlineAerial: false,
@@ -2674,13 +2742,13 @@ export class OpaqueDeferredLightingPass {
     }
     const envG0Entries: GPUBindGroupEntry[] = [
       ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,resource:{buffer:primaryBuffer}}]:[]),
-      ...(frame.incidentSamples?[
-        {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
-        {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field,size:frame.incidentSamples.fieldBytes}},
-        {binding:OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,resource:createNativeTextureView(frame.incidentSamples.visibility)},
-        ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)},
-          {binding:OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received!}}]:[])
-      ]:[]),
+      ...(frame.incidentSamples ? [
+        { binding: OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING, resource: { buffer: frame.incidentSamples.field, size: frame.incidentSamples.fieldBytes } },
+        ...(frame.incidentSamples.opticalMap ? [
+          { binding: OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING, resource: createNativeTextureView(frame.incidentSamples.opticalMap) },
+          { binding: OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING, resource: { buffer: frame.incidentSamples.received! } }
+        ] : [])
+      ] : []),
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbuf.rt0View },
       { binding: 2, resource: depthView },
@@ -2697,7 +2765,7 @@ export class OpaqueDeferredLightingPass {
       { binding: 10, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
       { binding: OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING, resource: { buffer: closureCtrlBuffer } }
     ];
-    if (lightingTerms) {
+    if (activeLightingTerms) {
       if (this.lightingTermsBuffer === null || this.lightingTermsBuffer.size !== termsBytes) {
         this.releaseTracked(this.lightingTermsBuffer);
         this.lightingTermsBuffer = this.trackBuffer(
@@ -2741,10 +2809,11 @@ export class OpaqueDeferredLightingPass {
         { binding: OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING, resource: { buffer: this.lightingTermsExtBuffer } }
       );
     } else if (
-      this.lightingTermsBuffer !== null ||
-      this.lightingTermsExtBuffer !== null ||
-      this.localTermsTexture !== null ||
-      this.neutralLocalTermsTexture !== null
+      !lightingTerms &&
+      (this.lightingTermsBuffer !== null ||
+        this.lightingTermsExtBuffer !== null ||
+        this.localTermsTexture !== null ||
+        this.neutralLocalTermsTexture !== null)
     ) {
       this.destroyLightingTerms();
     }
@@ -2852,8 +2921,8 @@ export class OpaqueDeferredLightingPass {
       entries: envG1Entries
     });
     const canSplitEnv =
-      !lightingTerms &&
-      !debugView &&
+      !activeLightingTerms &&
+      envProfile.debugView !== true &&
       compiledEnv.fastPipeline !== undefined &&
       compiledEnv.extPipeline !== undefined &&
       compiledEnv.fastLayouts !== undefined &&
@@ -2909,7 +2978,7 @@ export class OpaqueDeferredLightingPass {
       pass.dispatchWorkgroups(groupsX, groupsY);
       pass.end();
     }
-    if (lightingTerms) {
+    if (activeLightingTerms) {
       this.lightingTermsInfo = { width: frame.width, height: frame.height, frame: ++this.lightingTermsFrame };
     }
     this.appliedInlineAerial =

@@ -23,6 +23,10 @@ import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
 import {
   DEPTH_DEBUG_WGSL,
+  HZB_DEBUG_WGSL,
+  TEMPORAL_DISOCCLUSION_DEBUG_WGSL,
+  WORLD_SURFACE_DEBUG_WGSL,
+  WORLD_PROBE_DEBUG_WGSL,
   ambientOcclusionDebugWgsl,
   MESHLET_ID_DEBUG_WGSL,
   PACKED_VISIBILITY_DEBUG_RESOLVE_WGSL,
@@ -39,13 +43,23 @@ import {
   LINEAR_HDR_DEBUG_WGSL,
   nativeSurfaceDebugWgsl
 } from "../../shaders/render_debug_view.js";
+import type { WorldProbeTransport } from "../transport/WorldProbeTransport.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
+
+export type WorldTransportDebugContext = Readonly<{
+  rt2View: GPUTextureView | null;
+  invViewProjection: Float32Array;
+  exposure: number;
+  world: ReturnType<WorldProbeTransport["diagnosticHandles"]>;
+}>;
 
 export type RenderDebugViewResources = {
   nativeSurface?: ResourceId;
   visibilityKey: ResourceId;
   packedVisibility: PackedVisibilityDebugSource | null;
   depth: ResourceId;
+  hzb?: ResourceId | null;
+  worldTransport?: { readonly resolve: () => WorldTransportDebugContext | null } | null;
   ambientOcclusion: ResourceId | null;
   aoConsumer?: AmbientOcclusionConsumer;
   velocity: ResourceId | null;
@@ -66,6 +80,11 @@ export type RenderDebugViewResources = {
 
 export class RenderDebugViewPass {
   private readonly nativeSurfacePipelines = new Map<number, CachedRenderPipelineDescriptor>();
+  private worldSurfacePipeline?: CachedRenderPipelineDescriptor;
+  private worldProbePipeline?: CachedRenderPipelineDescriptor;
+  private dummyWorldUniform?: GPUBuffer;
+  private dummyWorldStorage?: GPUBuffer;
+  private dummyRt2Tex?: GPUTexture;
   async preparePipelines(
     view: RenderDebugView,
     ambientOcclusion: boolean,
@@ -111,6 +130,37 @@ export class RenderDebugViewPass {
         this.nativeSurfacePipelines.set(nativeMode, pipeline);
       }
       return pipeline;
+    }
+    if (isWorldTransportDebugView(view)) {
+      if (view === RenderDebugViewValue.GiWorldProbeIrradiance) {
+        if (!this.worldProbePipeline) {
+          this.worldProbePipeline = createPipeline("Render debug/World Probe X-Ray", WORLD_PROBE_DEBUG_WGSL, [
+            depthTextureEntry(0),
+            uintTextureEntry(1),
+            uniformEntry(2, 96),
+            storageBufferEntry(3),
+            storageBufferEntry(4),
+            storageBufferEntry(5)
+          ]);
+        }
+        return this.worldProbePipeline;
+      }
+      if (!this.worldSurfacePipeline) {
+        this.worldSurfacePipeline = createPipeline("Render debug/World Surface X-Ray", WORLD_SURFACE_DEBUG_WGSL, [
+          depthTextureEntry(0),
+          uintTextureEntry(1),
+          uniformEntry(2, 96),
+          uniformEntry(3, 48),
+          storageBufferEntry(4),
+          storageBufferEntry(5),
+          storageBufferEntry(6),
+          storageBufferEntry(7),
+          storageBufferEntry(8),
+          storageBufferEntry(9),
+          storageBufferEntry(10)
+        ]);
+      }
+      return this.worldSurfacePipeline;
     }
     if (aoConsumer !== "directional" && ambientOcclusion && this.scalarAoPipelines.has(view)) {
       return this.scalarAoPipelines.get(view)!;
@@ -178,6 +228,31 @@ export class RenderDebugViewPass {
           "Render debug/Reverse-Z depth",
           DEPTH_DEBUG_WGSL,
           [depthTextureEntry(0), uniformEntry(1)],
+          surfaceProfile
+        )
+      ],
+      [
+        RenderDebugViewValue.HzbMip,
+        createPipeline("Render debug/HZB depth pyramid", HZB_DEBUG_WGSL, [
+          floatTextureEntry(0),
+          uniformEntry(1)
+        ])
+      ],
+      [
+        RenderDebugViewValue.TemporalDisocclusion,
+        createPipeline(
+          "Render debug/Temporal disocclusion",
+          TEMPORAL_DISOCCLUSION_DEBUG_WGSL,
+          [
+            uintTextureEntry(0),
+            floatTextureEntry(1),
+            depthTextureEntry(2),
+            uniformEntry(3),
+            uintTextureEntry(4),
+            uniformEntry(5, NATIVE_TEMPORAL_SEED_VIEW_BYTES),
+            storageBufferEntry(6),
+            storageBufferEntry(7)
+          ],
           surfaceProfile
         )
       ],
@@ -373,6 +448,7 @@ export class RenderDebugViewPass {
         outputWidth,
         outputHeight,
         packedVisibility,
+        worldTransport: resources.worldTransport ?? null,
         packedMaterialOnly: view === RenderDebugViewValue.MaterialId,
         meshletId: view === RenderDebugViewValue.MeshletId
       },
@@ -396,44 +472,89 @@ export class RenderDebugViewPass {
           ).buffer,
           GPUBufferUsage.UNIFORM
         );
-        const bindings: GPUBindingResource[] = inputIds.map((id) => resolveTextureView(resolved.get(id)));
-        if (data.meshletId && lookup !== null) {
-          bindings.push({ buffer: lookup.residentClusters });
-        } else if (lookup !== null) {
-          bindings.push({ buffer: lookup.residentClusters }, { buffer: lookup.materials });
-        }
-        bindings.push({ buffer: settings });
-        if (view === RenderDebugViewValue.Velocity) {
-          const dummies = this.obtainVelocityDummies();
-          bindings.push(
-            resources.identity != null ? resolveTextureView(resolved.get(resources.identity)) : dummies.identityView,
-            {
-              buffer:
-                resources.seedView != null ? (resolved.get(resources.seedView) as GPUBuffer) : dummies.seedView,
-              size: NATIVE_TEMPORAL_SEED_VIEW_BYTES
-            },
-            {
-              buffer:
-                resources.instanceRevs != null
-                  ? (resolved.get(resources.instanceRevs) as GPUBuffer)
-                  : dummies.instanceRevs
-            },
-            {
-              buffer:
-                resources.sourceInstances != null
-                  ? (resolved.get(resources.sourceInstances) as GPUBuffer)
-                  : dummies.sourceInstances
-            }
-          );
-        }
-        if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
-        const mode = nativeSurfaceDebugMode(view) === 0 ? debugMode(view) : null;
-        if (mode !== null) {
-          const modeBuffer = command.allocateTransientBufferAndLoad(
-            new Uint32Array([mode, 0, 0, 0]).buffer,
-            GPUBufferUsage.UNIFORM
-          );
-          bindings.push({ buffer: modeBuffer });
+        let bindings: GPUBindingResource[];
+        if (isWorldTransportDebugView(view)) {
+          const wtCtx = data.worldTransport?.resolve() ?? null;
+          const wtDummies = this.obtainWorldTransportDummies();
+          const wt = wtCtx?.world ?? null;
+          const hdda = wt?.hdda ?? null;
+          const surf = wt?.surfaces ?? null;
+          const active = Boolean(wt && hdda && surf && wtCtx?.rt2View);
+          const pRaw = new ArrayBuffer(96);
+          if (wtCtx?.invViewProjection) {
+            new Float32Array(pRaw, 0, 16).set(wtCtx.invViewProjection);
+          }
+          new Uint32Array(pRaw, 64, 4).set([
+            data.outputWidth,
+            data.outputHeight,
+            worldTransportDebugMode(view),
+            active ? 1 : 0
+          ]);
+          new Float32Array(pRaw, 80, 4).set([wtCtx?.exposure ?? 1, 0, 0, 0]);
+          const pBuf = command.allocateTransientBufferAndLoad(pRaw, GPUBufferUsage.UNIFORM);
+          bindings =
+            view === RenderDebugViewValue.GiWorldProbeIrradiance
+              ? [
+                  resolveTextureView(resolved.get(resources.depth)),
+                  wtCtx?.rt2View ?? wtDummies.rt2View,
+                  { buffer: pBuf },
+                  { buffer: wt?.spatial ?? wtDummies.storage },
+                  { buffer: wt?.states ?? wtDummies.storage },
+                  { buffer: wt?.field ?? wtDummies.storage }
+                ]
+              : [
+                  resolveTextureView(resolved.get(resources.depth)),
+                  wtCtx?.rt2View ?? wtDummies.rt2View,
+                  { buffer: pBuf },
+                  { buffer: hdda?.domain ?? wtDummies.uniform },
+                  { buffer: hdda?.keys ?? wtDummies.storage },
+                  { buffer: hdda?.regionData ?? wtDummies.storage },
+                  { buffer: hdda?.microRecords ?? wtDummies.storage },
+                  { buffer: wtDummies.storage },
+                  { buffer: hdda?.coarseFaces ?? wtDummies.storage },
+                  { buffer: surf?.materialCache ?? wtDummies.storage },
+                  { buffer: surf?.radiance ?? wtDummies.storage }
+                ];
+        } else {
+          bindings = inputIds.map((id) => resolveTextureView(resolved.get(id)));
+          if (data.meshletId && lookup !== null) {
+            bindings.push({ buffer: lookup.residentClusters });
+          } else if (lookup !== null) {
+            bindings.push({ buffer: lookup.residentClusters }, { buffer: lookup.materials });
+          }
+          bindings.push({ buffer: settings });
+          if (view === RenderDebugViewValue.Velocity || view === RenderDebugViewValue.TemporalDisocclusion) {
+            const dummies = this.obtainVelocityDummies();
+            bindings.push(
+              resources.identity != null ? resolveTextureView(resolved.get(resources.identity)) : dummies.identityView,
+              {
+                buffer:
+                  resources.seedView != null ? (resolved.get(resources.seedView) as GPUBuffer) : dummies.seedView,
+                size: NATIVE_TEMPORAL_SEED_VIEW_BYTES
+              },
+              {
+                buffer:
+                  resources.instanceRevs != null
+                    ? (resolved.get(resources.instanceRevs) as GPUBuffer)
+                    : dummies.instanceRevs
+              },
+              {
+                buffer:
+                  resources.sourceInstances != null
+                    ? (resolved.get(resources.sourceInstances) as GPUBuffer)
+                    : dummies.sourceInstances
+              }
+            );
+          }
+          if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
+          const mode = nativeSurfaceDebugMode(view) === 0 ? debugMode(view) : null;
+          if (mode !== null) {
+            const modeBuffer = command.allocateTransientBufferAndLoad(
+              new Uint32Array([mode, 0, 0, 0]).buffer,
+              GPUBufferUsage.UNIFORM
+            );
+            bindings.push({ buffer: modeBuffer });
+          }
         }
         const pass = command.constructRenderPass(
           {
@@ -457,7 +578,7 @@ export class RenderDebugViewPass {
       }
     );
     for (const input of inputIds) builder.read(input);
-    if (view === RenderDebugViewValue.Velocity) {
+    if (view === RenderDebugViewValue.Velocity || view === RenderDebugViewValue.TemporalDisocclusion) {
       if (resources.identity != null) builder.read(resources.identity);
       if (resources.seedView != null) builder.read(resources.seedView);
       if (resources.instanceRevs != null) builder.read(resources.instanceRevs);
@@ -516,12 +637,49 @@ export class RenderDebugViewPass {
     };
   }
 
+  private obtainWorldTransportDummies(): {
+    uniform: GPUBuffer;
+    storage: GPUBuffer;
+    rt2View: GPUTextureView;
+  } {
+    const device = this.graphics.device!;
+    if (!this.dummyWorldUniform) {
+      this.dummyWorldUniform = device.createBuffer({
+        label: "RenderDebugView/dummy world domain",
+        size: 64,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      this.graphics.resource_accounting.trackBuffer(this.dummyWorldUniform, "RenderDebugViewPass", "profiler");
+      this.dummyWorldStorage = device.createBuffer({
+        label: "RenderDebugView/dummy world storage",
+        size: 256,
+        usage: GPUBufferUsage.STORAGE
+      });
+      this.graphics.resource_accounting.trackBuffer(this.dummyWorldStorage, "RenderDebugViewPass", "profiler");
+      this.dummyRt2Tex = device.createTexture({
+        label: "RenderDebugView/dummy rt2",
+        size: [1, 1],
+        format: "rg32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.graphics.resource_accounting.trackTexture(this.dummyRt2Tex, 8, "RenderDebugViewPass", "profiler");
+    }
+    return {
+      uniform: this.dummyWorldUniform,
+      storage: this.dummyWorldStorage!,
+      rt2View: this.dummyRt2Tex!.createView()
+    };
+  }
+
   destroy(): void {
     for (const res of [
       this.dummyIdentity,
       this.dummySeedView,
       this.dummyInstanceRevs,
-      this.dummySourceInstances
+      this.dummySourceInstances,
+      this.dummyWorldUniform,
+      this.dummyWorldStorage,
+      this.dummyRt2Tex
     ]) {
       this.graphics.resource_accounting.destroyedPhysical(res);
       res?.destroy();
@@ -530,6 +688,33 @@ export class RenderDebugViewPass {
     this.dummySeedView = undefined;
     this.dummyInstanceRevs = undefined;
     this.dummySourceInstances = undefined;
+    this.dummyWorldUniform = undefined;
+    this.dummyWorldStorage = undefined;
+    this.dummyRt2Tex = undefined;
+  }
+}
+
+function isWorldTransportDebugView(view: RenderDebugView): boolean {
+  return (
+    view === RenderDebugViewValue.GiWorldGeometry ||
+    view === RenderDebugViewValue.GiSurfaceCacheAlbedo ||
+    view === RenderDebugViewValue.GiSurfaceCacheRadiance ||
+    view === RenderDebugViewValue.GiWorldProbeIrradiance
+  );
+}
+
+function worldTransportDebugMode(view: RenderDebugView): number {
+  switch (view) {
+    case RenderDebugViewValue.GiWorldGeometry:
+      return 0;
+    case RenderDebugViewValue.GiSurfaceCacheAlbedo:
+      return 1;
+    case RenderDebugViewValue.GiSurfaceCacheRadiance:
+      return 2;
+    case RenderDebugViewValue.GiWorldProbeIrradiance:
+      return 3;
+    default:
+      return 0;
   }
 }
 
@@ -542,6 +727,9 @@ function inputResourceIds(
     if (resources.nativeSurface === undefined) throw new Error("Native debug requires the real opaque Surface output");
     return [resources.nativeSurface, resources.depth];
   }
+  if (isWorldTransportDebugView(view)) {
+    return [resources.depth];
+  }
   if (retiredAoDiagnosticViews.has(view)) {
     throw new Error(`RenderDebugViewPass '${view}' retired (32-bit VBAO replaced legacy AO passes)`);
   }
@@ -553,11 +741,14 @@ function inputResourceIds(
       return packedVisibility ? [resources.visibilityKey] : [resources.visibilityKey, resources.depth];
     case RenderDebugViewValue.Depth:
       return [resources.depth];
+    case RenderDebugViewValue.HzbMip:
+      return [requireOptionalTexture(view, resources.hzb ?? null)];
     case RenderDebugViewValue.AmbientOcclusion:
       return resources.ambientOcclusion === null
         ? [resources.depth]
         : [resources.ambientOcclusion, resources.depth];
     case RenderDebugViewValue.Velocity:
+    case RenderDebugViewValue.TemporalDisocclusion:
       if (resources.velocity === null) {
         throw new Error("RenderDebugViewPass requires a velocity resource");
       }

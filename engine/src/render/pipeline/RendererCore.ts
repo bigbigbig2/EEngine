@@ -118,6 +118,7 @@ import {
   nativeSurfaceDebugMode
 } from "../../debug/NativeSurfaceDebug.js";
 import {
+  isRenderableRenderDebugView,
   RenderDebugView as RenderDebugViewValue,
   type RenderDebugView
 } from "../../debug/RenderDebugView.js";
@@ -395,6 +396,7 @@ export class Renderer {
     const debug = this._render_debug_view;
     const temporalDebug =
       debug === RenderDebugViewValue.Velocity ||
+      debug === RenderDebugViewValue.TemporalDisocclusion ||
       debug === RenderDebugViewValue.HistoryValidity ||
       debug === RenderDebugViewValue.Reactive;
     const hasMicroVis = publication.bins.some(
@@ -2241,6 +2243,10 @@ export class Renderer {
     if (!surface) {
       return null;
     }
+    const activeScene = this.defaultView?.scene;
+    const worldState = activeScene ? this.worldStates.get(activeScene) : undefined;
+    const incidentDiag = worldState?.incident?.diagnosticHandles() ?? null;
+    const screenProbeDiag = state.surface.primaryIncidentGather?.diagnosticHandles() ?? null;
     return {
       surface,
       taaHdr: state.nativeTaa.lastOutputTexture,
@@ -2257,7 +2263,12 @@ export class Renderer {
       multiDomainTerms: this._environmentResolve.lastMultiDomainTerms,
       exposureBuffer: state.exposure.lastExposureBuffer,
       aoSettings: this.ambientOcclusionSettings,
-      transport: this.transportAvailability(this.defaultView?.scene),
+      transport: this.transportAvailability(activeScene),
+      transportDiagnostics: {
+        screenProbes: screenProbeDiag,
+        world: incidentDiag?.world ?? null,
+        optical: incidentDiag?.optical ?? null
+      },
       internalWidth: state.width,
       internalHeight: state.height,
       outputWidth: state.outputWidth,
@@ -3729,9 +3740,10 @@ export class Renderer {
         if(!activeQuery?.standaloneReady||!activeQuery.fullMaterials?.materials.secondaryExact)pending.push("current physical directional incident source");
       }
     }
-    const debug=this._render_debug_view;
-    if(/(?:ssr|sssr|reflection|^gi-|refract|caustic)/i.test(String(debug))&&debug!==RenderDebugViewValue.None)
-      missing.push("requested optical diagnostic");
+    const debug = this._render_debug_view;
+    if (debug !== RenderDebugViewValue.None && !isRenderableRenderDebugView(debug)) {
+      missing.push(`requested unsupported diagnostic view '${String(debug)}'`);
+    }
     return Object.freeze({complete:missing.length===0&&pending.length===0&&limited.length===0,missing:Object.freeze(missing),pending:Object.freeze(pending),limited:Object.freeze(limited)});
   }
 
@@ -4639,13 +4651,13 @@ export class Renderer {
       const ordinaryIncidentWanted=this._globalIlluminationSettings.enabled&&material.hasOpaqueLit&&
         runtime.activeShadingSummary.textureSetRefCounts.some(count=>count>0);
       const glassWanted=runtime.refractiveInstanceCount>0&&!material.hasUnsupportedRefractiveTransport;
-      let primaryGatherReady=true,primaryPhaseCapacity=0;
+      let primaryGatherReady=true;
+      const primarySunMaskActive = sunRaster && world.unifiedShadows !== null;
       for(const observation of group.observations){
         const state=observation.state;
         if(ordinaryIncidentWanted){
-          const ready=state.surface.preparePrimaryIncidentGather(state.width,state.height);
+          const ready=state.surface.preparePrimaryIncidentGather(state.width,state.height,world.physical!==null,primarySunMaskActive);
           if(!ready){primaryGatherReady=false;this.observePendingWakeup(state.surface.primaryIncidentGather?.pendingWork??null);}
-          else primaryPhaseCapacity=Math.max(primaryPhaseCapacity,state.surface.primaryIncidentGather!.phaseCapacity);
         }else state.surface.releasePrimaryIncidentGather();
       }
       const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;
@@ -4686,7 +4698,7 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null,primaryPhaseCapacity);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({

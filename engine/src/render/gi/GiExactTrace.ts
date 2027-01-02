@@ -215,12 +215,17 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       throw new Error("GI raw facts require current exact zero-Alpha proof and no resolved attribute sidecar");
     this.observe(command);
     this.beginBindings(command);
+    // With a current zero-Alpha proof, initial closest hit IS the final physical
+    // hit. Resolve any required source-height sidecar in this one final attr pass.
+    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
+    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
     const fused =
       externalPass !== undefined ||
       (timings === undefined &&
         actualCountIndirect &&
         indirectDispatch !== undefined &&
         actualGate !== undefined &&
+        !(screenCandidates !== undefined && !skipMask) &&
         !captureAmortizationOff("revert.transport-shared-exact-pass") &&
         query.prepareSharedIndirect(command, count, solidSpawn,screenCandidates));
     const ownPass =
@@ -235,10 +240,6 @@ fn main(@builtin(global_invocation_id) id:vec3u){
       sharedPass.setBindGroup(0,this.groups.create(this.device,{layout:this.groupLayouts[4]!,entries:[{binding:0,resource:{buffer}}]}));
       sharedPass.dispatchWorkgroups(1);
     };
-    // With a current zero-Alpha proof, initial closest hit IS the final physical
-    // hit. Resolve any required source-height sidecar in this one final attr pass.
-    const qualifiedZeroAlpha=query.hasQualifiedZeroAlphaGeometry(command);
-    const skipMask=qualifiedZeroAlpha&&!captureAmortizationOff("revert.transport-exact-zero-alpha");
     const resolveHeightWithFirst=skipMask&&sourceHeightContext&&timings===undefined;
     const currentDemand=skipMask&&timings===undefined&&resolveAttributes?(materialDemand??materials.geometryAttributeDemand?.(command)):undefined;
     if(currentDemand)void query.prepareAttributeDemand(resolveHeightWithFirst);

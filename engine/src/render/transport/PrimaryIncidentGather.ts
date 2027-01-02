@@ -1,248 +1,475 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GpuVramGovernor } from "../../gpu/GpuVramGovernor.js";
-import type { WorldProbeTransport,WorldProbeLightingInput,WorldProbeWork } from "./WorldProbeTransport.js";
-import { GpuGeometryDemandReadbackRingV1 } from "../../gpu/GeometryDemandReadbackRing.js";
-import { PipelineCompilationQueue, PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
+import type { WorldProbeLightingInput, WorldProbeTransport } from "./WorldProbeTransport.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
-import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
-import { VIEW_INCIDENT_FIELD_BYTES,WORLD_PROBE_DISPATCH_WGSL } from "../../shaders/transport/incident_directional_field.js";
-import { PRIMARY_INCIDENT_GATHER_WGSL,PRIMARY_PROBE_BYTES } from "../../shaders/transport/primary_incident_gather.js";
-import { PRIMARY_PROBE_FIELD_WGSL } from "../../shaders/transport/primary_probe_field.js";
-import { PRIMARY_INCIDENT_DISPLAY_BYTES } from "../../shaders/transport/primary_incident_display.js";
-import { PRIMARY_PROBE_SPATIAL_WGSL } from "../../shaders/transport/primary_probe_spatial.js";
+import {
+  SCREEN_PROBE_FILTER_PARAMS_BYTES,
+  SCREEN_PROBE_FILTER_WGSL,
+  SCREEN_PROBE_HISTORY_BYTES,
+  SCREEN_PROBE_OUTPUT_BYTES,
+  SCREEN_PROBE_TILE,
+  SCREEN_PROBE_TRACE_PARAMS_BYTES,
+  screenProbeTraceWgsl
+} from "../../shaders/transport/screen_probe_gather.js";
 
-const PROBE_BYTES=PRIMARY_PROBE_BYTES;
-const HEADER_BYTES=32;
-const TILE=8;
-const MACRO=16;
-const PHASE_FINE_PARTITION=8;
-const PROBE_MAX_ADAPTIVE=4;
+const traceCache = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
+const filterCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
 
-type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;world:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
-const programCache=new WeakMap<GPUDevice,Promise<Programs>>();
-function obtainPrograms(device:GPUDevice):Promise<Programs>{
- const existing=programCache.get(device);if(existing)return existing;
- const q=PipelineCompilationQueue.forDevice(device);
- const placement=device.createShaderModule({label:"PrimaryIncident/physical placement",code:PRIMARY_INCIDENT_GATHER_WGSL});
- const field=device.createShaderModule({label:"PrimaryIncident/physical current/history field",code:PRIMARY_PROBE_FIELD_WGSL});
- const args=device.createShaderModule({label:"PrimaryIncident/actual angular dispatch",code:WORLD_PROBE_DISPATCH_WGSL});
- const spatial=device.createShaderModule({label:"PrimaryIncident/physical compatible angular reconstruction",code:PRIMARY_PROBE_SPATIAL_WGSL});
- const compile=(module:GPUShaderModule,entryPoint:string)=>q.run(()=>device.createComputePipelineAsync({label:"PrimaryIncident/"+entryPoint,layout:"auto",compute:{module,entryPoint}}),"PrimaryIncident/"+entryPoint,PipelineCompilationPriority.Normal);
- const p=Promise.all([compile(placement,"place"),compile(placement,"dispatch_args"),compile(field,"gather_world"),compile(field,"initialize"),compile(field,"request"),compile(args,"main"),compile(spatial,"main")]).then(([place,extent,world,initialize,request,dispatch,spatial])=>({place:place!,extent:extent!,world:world!,initialize:initialize!,request:request!,dispatch:dispatch!,spatial:spatial!}));
- programCache.set(device,p);void p.catch(()=>programCache.delete(device));return p;
+function compileTrace(device: GPUDevice, physicalSun: boolean, hasSunMask: boolean): Promise<GPUComputePipeline> {
+  let map = traceCache.get(device);
+  if (!map) {
+    map = new Map();
+    traceCache.set(device, map);
+  }
+  const key = `${Number(physicalSun)}/${Number(hasSunMask)}`;
+  const existing = map.get(key);
+  if (existing) {
+    return existing;
+  }
+  const label = `ScreenProbe/place_and_trace(${key})`;
+  const task = PipelineCompilationQueue.forDevice(device).run(
+    () =>
+      device.createComputePipelineAsync({
+        label,
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ label, code: screenProbeTraceWgsl(physicalSun, hasSunMask) }),
+          entryPoint: "place_and_trace"
+        }
+      }),
+    label,
+    PipelineCompilationPriority.Normal
+  );
+  map.set(key, task);
+  void task.catch(() => map!.delete(key));
+  return task;
 }
 
-type HistoryBuffers={probes:GPUBuffer;subcells:GPUBuffer;field:GPUBuffer;header:GPUBuffer};
-function bufferSizes(base:number,capacity:number):number[]{
- const phase=Math.ceil(base/PHASE_FINE_PARTITION);
- return [capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
-  capacity*PROBE_BYTES,base*16,capacity*VIEW_INCIDENT_FIELD_BYTES,HEADER_BYTES,
-  phase*GI_SCENE_RAY_BYTES,(8+7*phase)*4,32,16,phase*4,capacity*4];
-}
-class ViewAllocation extends GiGpuOwner{
- readonly histories:readonly [HistoryBuffers,HistoryBuffers];
- readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly extent:GPUBuffer;readonly proposalInverse:GPUBuffer;readonly priority:GPUBuffer;
- readonly base:number;readonly phaseCapacity:number;
- constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly width:number,readonly height:number,readonly capacity:number){
-  const base=Math.ceil(width/TILE)*Math.ceil(height/TILE),sizes=bufferSizes(base,capacity);
-  super(device,"Transport/primary incident gather",sizes.reduce((sum,x)=>sum+Math.max(16,x),0),accounting);
-  this.base=base;this.phaseCapacity=Math.ceil(base/PHASE_FINE_PARTITION);
-  const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
-  try{
-   const history=(name:string):HistoryBuffers=>({
-    probes:this.allocate(name+" actual compatible surface probes",capacity*PROBE_BYTES,S),
-    subcells:this.allocate(name+" adaptive source placement",base*16,S),
-    field:this.allocate(name+" actual incident SH and angular sample",capacity*VIEW_INCIDENT_FIELD_BYTES,S),
-    header:this.allocate(name+" real placement extent and overflow",HEADER_BYTES,S)
-   });
-   this.histories=[history("A"),history("B")];
-   this.rays=this.allocate("actual compact primary probe connections",this.phaseCapacity*GI_SCENE_RAY_BYTES,S);
-   this.work=this.allocate("actual primary angular work and radiance", (8+7*this.phaseCapacity)*4,S);
-   this.args=this.allocate("actual primary angular dispatch",32,S|GPUBufferUsage.INDIRECT);
-   this.proposalInverse=this.allocate("actual solid-angle inverse proposal density",this.phaseCapacity*4,S);
-   this.priority=this.allocate("actual independent angular priority queue",capacity*4,S);
-   // Separate indirect record: placement extent publication writes the header and
-   // WebGPU prohibits a buffer being writable storage and indirect input
-   // within the same compute pass, even if the bytes are disjoint.
-   this.extent=this.allocate("actual placement indirect extent",16,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT);
-  }catch(error){void this.retire();throw error;}
- }
+function compileFilter(device: GPUDevice): Promise<GPUComputePipeline> {
+  const existing = filterCache.get(device);
+  if (existing) {
+    return existing;
+  }
+  const label = "ScreenProbe/spatial_filter_and_project";
+  const task = PipelineCompilationQueue.forDevice(device).run(
+    () =>
+      device.createComputePipelineAsync({
+        label,
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({ label, code: SCREEN_PROBE_FILTER_WGSL }),
+          entryPoint: "spatial_filter_and_project"
+        }
+      }),
+    label,
+    PipelineCompilationPriority.Normal
+  );
+  filterCache.set(device, task);
+  void task.catch(() => filterCache.delete(device));
+  return task;
 }
 
-export type PrimaryIncidentGatherInput=WorldProbeLightingInput & {readonly representativeMap:GPUTextureView;readonly cameraPosition:readonly number[];readonly cameraCut?:boolean};
-type Publication={readonly allocation:ViewAllocation;readonly index:0|1;readonly source:WorldProbeTransport;readonly physical:string;readonly lighting:string;readonly geometryRevision:number;readonly mappingGeneration:number;readonly sequence:number;readonly vp:Float32Array<ArrayBuffer>;readonly frameIndex:number};
-type PendingPublication=Publication&{readonly command:GPUCommandContext};
+function viewAllocationBytes(probeCount: number): number {
+  return probeCount * (SCREEN_PROBE_HISTORY_BYTES * 2 + SCREEN_PROBE_OUTPUT_BYTES);
+}
 
-/** One real View owner. Placement is a compact 16x16 coarse representative,
- * restricted 8x8 fine repair, then restricted 4x4 child repair. History is world-reprojected, not previous pixel
- * RGB. The actual independent low-frequency directions use the scene's existing
- * angular solve callback only where the world probe field has no support. */
-export class PrimaryIncidentGather{
- private programs:Programs|null=null;
- private compile:Promise<void>|null=null;
- private allocation:ViewAllocation|null=null;
- private pending:Promise<void>|null=null;
- private retired:Promise<void>=Promise.resolve();
- private published:Publication|null=null;
- private encoding:PendingPublication|null=null;
- private failure:unknown=null;
- private stopped=false;
- private demand=0;
- private currentWidth=0;
- private currentHeight=0;
- private serial=0;
- private ring:GpuGeometryDemandReadbackRingV1|null=null;
- private evidence:Readonly<{attempted:number;overflow:number;validBase:number;adaptive:number;extent:number}>|null=null;
- get pendingWork():Promise<void>|null{return this.pending??this.compile;}
- get byteLength():number{return this.allocation?.byteLength??0;}
- get capacity():number{return this.allocation?.capacity??0;}
- get phaseCapacity():number{return this.allocation?.phaseCapacity??0;}
- get error():unknown{return this.failure;}
- get demandEvidence(){return this.evidence;}
- constructor(private readonly device:GPUDevice,private readonly accounting?:ResourceAccounting,
-  private readonly governor?:GpuVramGovernor,private readonly wakeup?:()=>void){void device.lost.then(()=>this.destroy());}
- private release(a:ViewAllocation):void{
-  this.retired=Promise.all([this.retired,a.retire()]).then(()=>undefined);
-  void this.retired.then(()=>this.wakeup?.());
- }
- private startAllocation(width:number,height:number,capacity:number):void{
-  const old=this.allocation;
-  const bytes=bufferSizes(Math.ceil(width/TILE)*Math.ceil(height/TILE),capacity).reduce((sum,x)=>sum+Math.max(16,x),0);
-  const create=async()=>new ViewAllocation(this.device,this.accounting,width,height,capacity);
-  const task=this.governor?this.governor.createTransportOwner(bytes,create):create();
-  this.pending=task.then(next=>{
-   if(this.stopped){this.release(next);return;}
-   this.allocation=next;this.published=null;
-   if(old)this.release(old);
-  });
-  void this.pending.then(()=>{this.pending=null;this.wakeup?.();},error=>{this.pending=null;this.failure=error;this.wakeup?.();});
- }
- prepare(width:number,height:number):boolean{
-  if(this.stopped||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<=0||height<=0)return false;
-  if(this.failure!==null)throw this.failure;
-  if(!this.programs&&!this.compile){
-   this.compile=obtainPrograms(this.device).then(p=>{if(!this.stopped)this.programs=p;}).finally(()=>{this.compile=null;});
-   void this.compile.then(()=>this.wakeup?.(),error=>{this.failure=error;this.wakeup?.();});
-  }
-  if(this.pending||this.encoding)return false;
-  if(width!==this.currentWidth||height!==this.currentHeight){
-   this.currentWidth=width;this.currentHeight=height;this.demand=0;this.evidence=null;
-  }
-  const gx=Math.ceil(width/TILE),gy=Math.ceil(height/TILE),base=gx*gy;
-  if(!Number.isSafeInteger(base)||gx>this.device.limits.maxComputeWorkgroupsPerDimension||gy>this.device.limits.maxComputeWorkgroupsPerDimension)return false;
-  const old=this.allocation,compatible=old?.valid&&old.width===width&&old.height===height;
-  const limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
-  const possible=base*(1+PROBE_MAX_ADAPTIVE)+Math.ceil(width/MACRO)*Math.ceil(height/MACRO);
-  // All actual representatives are compact. Start at the fine tile count;
-  // grow on observed real demand (including coarse), not an implicit base prefix.
-  const desired=Math.max(compatible?old.capacity:0,base,Math.min(possible,Math.ceil(this.demand*1.15)));
-  let capacity=Math.min(0x3ffff,possible,desired,Math.floor(limit/VIEW_INCIDENT_FIELD_BYTES),Math.floor(limit/PROBE_BYTES),this.device.limits.maxComputeWorkgroupsPerDimension*64);
-  if(capacity<base||bufferSizes(base,capacity).some(x=>Math.max(16,x)>limit))return false;
-  const bytes=(n:number)=>bufferSizes(base,n).reduce((sum,x)=>sum+Math.max(16,x),0);
-  if(this.governor){
-   const free=this.governor.transportAvailableBytes;
-   while(capacity>base&&bytes(capacity)>free)capacity=Math.max(base,Math.floor(capacity*0.8));
-   if(bytes(capacity)>free&&(!compatible||old.capacity<base)){
-    // Release old incompatible dimensions behind their actual users before
-    // retrying; never allocate both at once under a tight governor.
-    if(old?.valid){this.allocation=null;this.published=null;this.release(old);}
-    return false;
-   }
-  }
-  if(compatible&&capacity<=old.capacity)return !!this.programs;
-  if(!compatible||capacity>old.capacity){this.startAllocation(width,height,capacity);return false;}
-  return !!this.programs;
- }
- private observeDemand(command:GPUCommandContext,a:ViewAllocation,header:GPUBuffer):void{
-  const ring=this.ring??=new GpuGeometryDemandReadbackRingV1({device:this.device,bytesPerSlot:HEADER_BYTES});
-  const serial=++this.serial,slot=ring.encode(command.gpu_encoder,header,serial,HEADER_BYTES);if(slot===undefined)return;
-  command.observeSubmission({submitted:fence=>{
-   if(this.stopped){ring.cancel(slot);return;}ring.commit(slot);
-   void fence.then(()=>this.stopped?[]:ring.poll(serial+1)).then(rows=>{
-    if(this.stopped)return;
-    for(const row of rows){try{
-     const h=new Uint32Array(row.bytes);
-     if(this.currentWidth!==a.width||this.currentHeight!==a.height)continue;
-     this.evidence=Object.freeze({attempted:h[0]!,overflow:h[1]!,validBase:h[2]!,adaptive:h[3]!,extent:h[7]!});
-     if(h[0]!>this.demand){this.demand=h[0]!;if(this.demand>a.capacity)this.wakeup?.();}
-    }finally{ring.release(row.slotIndex);}}
-   },error=>{if(!this.stopped){this.failure=error;this.wakeup?.();}});
-  },aborted:()=>ring.cancel(slot),failed:()=>ring.cancel(slot)});
- }
- encode(input:PrimaryIncidentGatherInput,source:WorldProbeTransport,resolveLocal:(work:WorldProbeWork)=>void):{field:GPUBuffer;fieldBytes:number}|undefined{
-  const {command,width,height}=input;
-  if(this.stopped||command.closed||input.snapshot.command!==command||input.viewProjection.length!==16||input.inverseViewProjection.length!==16)return undefined;
-  const a=this.allocation,p=this.programs;if(!a?.valid||a.width!==width||a.height!==height||!p||this.pending)return undefined;
-  if(this.encoding)return undefined;
-  const sky=input.physical?input.environment?.ibl:input.lights.authoredIbl;
-  if(!sky)return undefined;
-  const previous=this.published,physical=source.physicalIdentity,lighting=source.lightingIdentity,geometryRevision=source.geometryRevision;
-  const mappingGeneration=source.mappingGeneration;
-  const history=!!previous&&previous.allocation===a&&previous.source===source&&previous.physical===physical&&input.cameraCut!==true;
-  const provisional=history&&(previous!.lighting!==lighting||previous!.geometryRevision!==geometryRevision);
-  const sequence=history?(previous!.sequence+1)>>>0:0;
-  const index:0|1=previous?.index===0?1:0;
-  const cur=a.histories[index],old=a.histories[index===0?1:0];
-  a.observe(command);source.observe(command);
-  const b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
-  const t=(binding:number,resource:GPUTextureView|GPUSampler):GPUBindGroupEntry=>({binding,resource});
-  const dispatch=(name:string,program:GPUComputePipeline,entries:GPUBindGroupEntry[],x:number,y=1,indirect?:Readonly<{buffer:GPUBuffer;offset:number}>)=>{
-   const pass=command.beginComputePass({label:"PrimaryIncident/"+name},414);
-   pass.setPipeline(program);pass.setBindGroup(0,this.device.createBindGroup({layout:program.getBindGroupLayout(0),entries}));
-   if(indirect)pass.dispatchWorkgroupsIndirect(indirect.buffer,indirect.offset);else pass.dispatchWorkgroups(x,y);
-   pass.end();
-  };
-  const view=new ArrayBuffer(80),vf=new Float32Array(view),vu=new Uint32Array(view);
-  vf.set(input.inverseViewProjection,0);vu.set([width,height,input.frameIndex>>>0,a.capacity],16);
-  const vp=command.allocateTransientBufferAndLoad(view,GPUBufferUsage.UNIFORM);
-  command.clearBuffer(cur.header);command.clearBuffer(a.work,0,32);
-  const tileX=Math.ceil(width/MACRO),tileY=Math.ceil(height/MACRO);
-  dispatch("actual hierarchical physical probes and local support",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header),t(8,input.representativeMap)],tileX,tileY);
-  dispatch("actual compact placement extent",p.extent,[b(0,vp),b(5,cur.probes),b(7,cur.header),b(11,a.extent)],1);
-  const extent={buffer:a.extent,offset:0};
-  const h=new ArrayBuffer(112),hf=new Float32Array(h),hu=new Uint32Array(h);
-  if(history)hf.set(previous!.vp,0);
-  hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,Number(history&&previous!.mappingGeneration!==mappingGeneration)],20);
-  hf.set(input.cameraPosition.slice(0,3),24);
-  const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
-  const hdda=source.hddaGeometry;
-  const sourceEpoch=command.allocateTransientBufferAndLoad(Uint32Array.of(source.hddaSourceEpoch,0,0,0).buffer,GPUBufferUsage.UNIFORM);
-  dispatch("shared world directional product and actual near source replacement",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field),
-   b(17,hdda.domain),b(18,hdda.keys),b(19,hdda.regionData),b(20,hdda.microRecords),b(21,hdda.candidateFaces),b(22,source.hddaSourceRecords),b(23,hdda.coarseFaces),b(24,source.hddaDemandMarks),b(25,source.hddaDemandQueue),b(26,sourceEpoch),b(27,hdda.unresolvedBounds)],0,1,extent);
-  dispatch("only unsupported probes own independent local history",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
-  dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2),b(13,a.priority)],Math.ceil(a.phaseCapacity/64));
-  dispatch("actual compact view angular count",p.dispatch,[b(0,a.work),b(1,a.args)],1);
-  const parameters=new ArrayBuffer(48),f=new Float32Array(parameters),u=new Uint32Array(parameters);
-  u.set([source.capacity,sequence,input.lights.activeLocalLightIds.length,Number(input.solarEnabled)],0);
-  f.set(input.sunDirection,4);f[7]=input.sunCosHalfAngle;f[8]=input.sunTanAngularRadius;
-  f[9]=Number(provisional);f[10]=Number(input.physicalEpoch.hasMovingInstances===true);f[11]=a.phaseCapacity;
-  const params=command.allocateTransientBufferAndLoad(parameters,GPUBufferUsage.UNIFORM);
-  resolveLocal({rays:a.rays,work:a.work,args:a.args,count:a.phaseCapacity,field:cur.field,params,viewField:true,proposalInverse:a.proposalInverse});
-  // All reads of the previous independent field have finished. Reuse that
-  // bank as this frame's display-only spatial reconstruction, keeping cur
-  // untouched for the next independent physical/history solve.
-  const spatialSettings=new ArrayBuffer(32),sf=new Float32Array(spatialSettings),su=new Uint32Array(spatialSettings);
-  su.set([width,height,a.capacity,((sequence<<1)>>>0)|Number(history&&!provisional)],0);
-  sf.set(input.cameraPosition.slice(0,3),4);su[7]=input.frameIndex>>>0;
-  const sp=command.allocateTransientBufferAndLoad(spatialSettings,GPUBufferUsage.UNIFORM);
-  dispatch("geometry-compatible directional spatial reconstruction",p.spatial,[b(0,sp),b(1,cur.probes),b(2,cur.subcells),b(3,cur.header),b(4,cur.field),{binding:5,resource:{buffer:old.field,size:a.capacity*PRIMARY_INCIDENT_DISPLAY_BYTES}},t(6,input.rt0),t(7,input.rt1),t(8,input.rt2),b(9,input.closurePool),t(10,source.transferView),t(11,sky.sampler)],0,1,extent);
-  this.observeDemand(command,a,cur.header);
+class ScreenProbeAllocation extends GiGpuOwner {
+  readonly histories: readonly [GPUBuffer, GPUBuffer];
+  readonly output: GPUBuffer;
+  readonly gx: number;
+  readonly gy: number;
+  readonly probeCount: number;
 
+  constructor(
+    device: GPUDevice,
+    accounting: ResourceAccounting | undefined,
+    readonly width: number,
+    readonly height: number
+  ) {
+    const gx = Math.ceil(width / SCREEN_PROBE_TILE);
+    const gy = Math.ceil(height / SCREEN_PROBE_TILE);
+    const probeCount = gx * gy;
+    super(device, "Transport/uniform 8x8 screen probe gather", viewAllocationBytes(probeCount), accounting);
+    this.gx = gx;
+    this.gy = gy;
+    this.probeCount = probeCount;
+    const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    try {
+      this.histories = [
+        this.allocate("screen probe history bank A", probeCount * SCREEN_PROBE_HISTORY_BYTES, S),
+        this.allocate("screen probe history bank B", probeCount * SCREEN_PROBE_HISTORY_BYTES, S)
+      ];
+      this.output = this.allocate("filtered screen probe L1 and 4x4 hemi-oct output", probeCount * SCREEN_PROBE_OUTPUT_BYTES, S);
+    } catch (error) {
+      void this.retire();
+      throw error;
+    }
+  }
+}
 
-  const receipt:PendingPublication={allocation:a,index,source,physical,lighting,geometryRevision,mappingGeneration,sequence,vp:Float32Array.from(input.viewProjection),frameIndex:input.frameIndex,command};
-  this.encoding=receipt;
-  command.observeSubmission({
-   submitted:()=>{if(this.encoding===receipt){this.published=receipt;this.encoding=null;}},
-   aborted:()=>{if(this.encoding===receipt)this.encoding=null;},
-   failed:()=>{if(this.encoding===receipt){this.published=null;this.encoding=null;}}
-  });
-  return{field:old.field,fieldBytes:a.capacity*PRIMARY_INCIDENT_DISPLAY_BYTES};
- }
- destroy():void{
-  if(this.stopped)return;this.stopped=true;const a=this.allocation,ring=this.ring;
-  this.allocation=null;this.published=null;this.encoding=null;this.ring=null;
-  if(a)this.release(a);void this.retired.then(()=>ring?.destroy());
- }
- async retire():Promise<void>{const task=this.pending;this.destroy();await task?.catch(()=>undefined);await this.retired;}
+export type PrimaryIncidentGatherInput = WorldProbeLightingInput & {
+  readonly cameraPosition: readonly number[];
+  readonly cameraCut?: boolean;
+};
+
+type Publication = Readonly<{
+  allocation: ScreenProbeAllocation;
+  index: 0 | 1;
+  source: WorldProbeTransport;
+  physical: string;
+  lighting: string;
+  geometryRevision: number;
+  sequence: number;
+  vp: Float32Array<ArrayBuffer>;
+}>;
+type PendingPublication = Publication & { readonly command: GPUCommandContext };
+
+const b = (binding: number, buffer: GPUBuffer): GPUBindGroupEntry => ({ binding, resource: { buffer } });
+const t = (binding: number, resource: GPUTextureView | GPUSampler): GPUBindGroupEntry => ({ binding, resource });
+
+/**
+ * View-owned uniform 8x8 Screen Probe Gather.
+ * Eliminates the old 56 MB 16/8/4 adaptive hierarchy, representativeMap, and
+ * Core8 local-ray fallback in favor of a lean 2-pass gather (~11 MB at 1080p).
+ */
+export class PrimaryIncidentGather {
+  private tracePipelines = new Map<string, GPUComputePipeline>();
+  private compilingTrace = new Map<string, Promise<void>>();
+  private filterPipeline: GPUComputePipeline | null = null;
+  private compilingFilter: Promise<void> | null = null;
+  private allocation: ScreenProbeAllocation | null = null;
+  private pending: Promise<void> | null = null;
+  private retired: Promise<void> = Promise.resolve();
+  private published: Publication | null = null;
+  private encoding: PendingPublication | null = null;
+  private failure: unknown = null;
+  private stopped = false;
+
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting,
+    private readonly governor?: GpuVramGovernor,
+    private readonly wakeup?: () => void
+  ) {
+    void device.lost.then(() => this.destroy());
+  }
+
+  get pendingWork(): Promise<void> | null {
+    const firstTrace = this.compilingTrace.values().next().value as Promise<void> | undefined;
+    return this.pending ?? this.compilingFilter ?? firstTrace ?? null;
+  }
+
+  diagnosticHandles(): Readonly<{
+    output: GPUBuffer;
+    history: GPUBuffer;
+    gx: number;
+    gy: number;
+    probeCount: number;
+    sequence: number;
+  }> | null {
+    const pub = this.published ?? this.encoding;
+    const alloc = pub?.allocation ?? this.allocation;
+    if (!alloc?.valid) {
+      return null;
+    }
+    const idx = pub?.index ?? 0;
+    return {
+      output: alloc.output,
+      history: alloc.histories[idx],
+      gx: alloc.gx,
+      gy: alloc.gy,
+      probeCount: alloc.probeCount,
+      sequence: pub?.sequence ?? 0
+    };
+  }
+  get byteLength(): number {
+    return this.allocation?.byteLength ?? 0;
+  }
+  get capacity(): number {
+    return this.allocation?.probeCount ?? 0;
+  }
+  get phaseCapacity(): number {
+    return 0;
+  }
+  get error(): unknown {
+    return this.failure;
+  }
+
+  private release(a: ScreenProbeAllocation): void {
+    this.retired = Promise.all([this.retired, a.retire()]).then(() => undefined);
+    void this.retired.then(() => this.wakeup?.());
+  }
+
+  prepare(width: number, height: number, physicalSun = true, hasSunMask = true): boolean {
+    if (this.stopped || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+      return false;
+    }
+    if (this.failure !== null) {
+      throw this.failure;
+    }
+    if (!this.filterPipeline && !this.compilingFilter) {
+      this.compilingFilter = compileFilter(this.device)
+        .then(
+          (p) => {
+            if (!this.stopped) {
+              this.filterPipeline = p;
+            }
+          },
+          (e) => {
+            this.failure = e;
+          }
+        )
+        .finally(() => {
+          this.compilingFilter = null;
+          this.wakeup?.();
+        });
+    }
+    const traceKey = `${Number(physicalSun)}/${Number(hasSunMask)}`;
+    if (!this.tracePipelines.has(traceKey) && !this.compilingTrace.has(traceKey)) {
+      const task = compileTrace(this.device, physicalSun, hasSunMask)
+        .then(
+          (p) => {
+            if (!this.stopped) {
+              this.tracePipelines.set(traceKey, p);
+            }
+          },
+          (e) => {
+            this.failure = e;
+          }
+        )
+        .finally(() => {
+          this.compilingTrace.delete(traceKey);
+          this.wakeup?.();
+        });
+      this.compilingTrace.set(traceKey, task);
+    }
+    if (this.pending || this.encoding) {
+      return false;
+    }
+    const old = this.allocation;
+    if (!old?.valid || old.width !== width || old.height !== height) {
+      const probeCount = Math.ceil(width / SCREEN_PROBE_TILE) * Math.ceil(height / SCREEN_PROBE_TILE);
+      const bytes = viewAllocationBytes(probeCount);
+      if (this.governor && bytes > this.governor.transportAvailableBytes + (old?.byteLength ?? 0)) {
+        if (old?.valid) {
+          this.allocation = null;
+          this.published = null;
+          this.release(old);
+        }
+        return false;
+      }
+      const create = async () => {
+        await this.retired;
+        return new ScreenProbeAllocation(this.device, this.accounting, width, height);
+      };
+      const task = this.governor ? this.governor.createTransportOwner(bytes, create) : create();
+      this.pending = task
+        .then(
+          (next) => {
+            if (this.stopped) {
+              this.release(next);
+              return;
+            }
+            this.allocation = next;
+            this.published = null;
+            if (old) {
+              this.release(old);
+            }
+          },
+          (e) => {
+            this.failure = e;
+          }
+        )
+        .finally(() => {
+          this.pending = null;
+          this.wakeup?.();
+        });
+      return false;
+    }
+    return !!this.filterPipeline && this.tracePipelines.has(traceKey);
+  }
+
+  encode(
+    input: PrimaryIncidentGatherInput,
+    source: WorldProbeTransport
+  ): { field: GPUBuffer; fieldBytes: number } | undefined {
+    const { command, width, height } = input;
+    const physicalSun = input.environment !== null;
+    const hasSunMask = physicalSun && input.sunMask !== undefined;
+    if (
+      this.stopped ||
+      command.closed ||
+      input.snapshot.command !== command ||
+      input.viewProjection.length !== 16 ||
+      input.inverseViewProjection.length !== 16 ||
+      !this.prepare(width, height, physicalSun, hasSunMask)
+    ) {
+      return undefined;
+    }
+    const a = this.allocation!;
+    const tracePso = this.tracePipelines.get(`${Number(physicalSun)}/${Number(hasSunMask)}`)!;
+    const filterPso = this.filterPipeline!;
+    if (this.encoding) {
+      return undefined;
+    }
+    const sky = input.physical ? input.environment?.ibl : input.lights.authoredIbl;
+    if (!sky) {
+      return undefined;
+    }
+
+    const previous = this.published;
+    const physical = source.physicalIdentity;
+    const lighting = source.lightingIdentity;
+    const geometryRevision = source.geometryRevision;
+    const hasHistory =
+      !!previous &&
+      previous.allocation === a &&
+      previous.source === source &&
+      previous.physical === physical &&
+      input.cameraCut !== true;
+    const lightingChanged = hasHistory && previous!.lighting !== lighting;
+    const geometryChanged = hasHistory && previous!.geometryRevision !== geometryRevision;
+    const sequence = hasHistory ? ((previous!.sequence + 1) >>> 0) : 0;
+    const index: 0 | 1 = previous?.index === 0 ? 1 : 0;
+    const curHist = a.histories[index];
+    const prevHist = a.histories[index === 0 ? 1 : 0];
+    if (!hasHistory) {
+      command.clearBuffer(prevHist);
+    }
+
+    a.observe(command);
+    source.observe(command);
+
+    const traceData = new ArrayBuffer(SCREEN_PROBE_TRACE_PARAMS_BYTES);
+    const tf = new Float32Array(traceData);
+    const tu = new Uint32Array(traceData);
+    tf.set(input.viewProjection, 0);
+    tf.set(input.inverseViewProjection, 16);
+    tf.set(hasHistory ? previous!.vp : input.viewProjection, 32);
+    tf.set([input.cameraPosition[0]!, input.cameraPosition[1]!, input.cameraPosition[2]!, 0.0], 48);
+    // Column-major viewMatrix row 2 => linear viewDepth = -dot(viewRow2, vec4(worldPos, 1)).
+    tf.set([input.viewMatrix[2]!, input.viewMatrix[6]!, input.viewMatrix[10]!, input.viewMatrix[14]!], 52);
+    tf.set([input.sunDirection[0]!, input.sunDirection[1]!, input.sunDirection[2]!, 0.0], 56);
+    const hasLocalLights = input.lights.activeLocalLightIds.length > 0;
+    const flags =
+      Number(hasHistory) |
+      (Number(lightingChanged) << 1) |
+      (Number(geometryChanged) << 2) |
+      (Number(hasLocalLights) << 3) |
+      (Number(input.solarEnabled && physicalSun) << 4);
+    tu.set([width, height, input.frameIndex >>> 0, flags], 60);
+    tu.set([a.gx, a.gy, sequence, 0], 64);
+    const traceParams = command.allocateTransientBufferAndLoad(traceData, GPUBufferUsage.UNIFORM);
+
+    const hdda = source.hddaGeometry;
+    const traceEntries: GPUBindGroupEntry[] = [
+      b(0, traceParams),
+      t(1, input.depth),
+      t(2, input.rt0),
+      t(3, input.rt2),
+      b(4, prevHist),
+      b(5, curHist),
+      b(6, source.spatial),
+      b(7, source.states),
+      b(8, source.field),
+      b(9, hdda.domain),
+      b(10, hdda.keys),
+      b(11, hdda.regionData),
+      b(12, hdda.microRecords),
+      b(13, hdda.unresolvedBounds),
+      b(14, hdda.coarseFaces),
+      b(15, source.surfaceRadiance),
+      t(16, sky.views.specular),
+      t(17, sky.sampler),
+      ...(physicalSun ? [b(18, input.environment!.parameters)] : []),
+      ...(hasSunMask ? [t(19, input.sunMask!)] : [])
+    ];
+    const wgX = Math.ceil(a.gx / 8);
+    const wgY = Math.ceil(a.gy / 8);
+
+    {
+      const pass = command.beginComputePass({ label: "PrimaryIncident/place_and_trace" }, 414);
+      pass.setPipeline(tracePso);
+      pass.setBindGroup(0, this.device.createBindGroup({ layout: tracePso.getBindGroupLayout(0), entries: traceEntries }));
+      pass.dispatchWorkgroups(wgX, wgY);
+      pass.end();
+    }
+
+    const filterData = new ArrayBuffer(SCREEN_PROBE_FILTER_PARAMS_BYTES);
+    new Uint32Array(filterData).set([a.gx, a.gy, 0, 0, 0, 0, 0, 0]);
+    const filterParams = command.allocateTransientBufferAndLoad(filterData, GPUBufferUsage.UNIFORM);
+    {
+      const pass = command.beginComputePass({ label: "PrimaryIncident/spatial_filter_and_project" }, 414);
+      pass.setPipeline(filterPso);
+      pass.setBindGroup(
+        0,
+        this.device.createBindGroup({
+          layout: filterPso.getBindGroupLayout(0),
+          entries: [b(0, filterParams), b(1, curHist), b(2, a.output)]
+        })
+      );
+      pass.dispatchWorkgroups(wgX, wgY);
+      pass.end();
+    }
+
+    const receipt: PendingPublication = {
+      allocation: a,
+      index,
+      source,
+      physical,
+      lighting,
+      geometryRevision,
+      sequence,
+      vp: Float32Array.from(input.viewProjection),
+      command
+    };
+    this.encoding = receipt;
+    command.observeSubmission({
+      submitted: () => {
+        if (this.encoding === receipt) {
+          this.published = receipt;
+          this.encoding = null;
+        }
+      },
+      aborted: () => {
+        if (this.encoding === receipt) {
+          this.encoding = null;
+        }
+      },
+      failed: () => {
+        if (this.encoding === receipt) {
+          this.published = null;
+          this.encoding = null;
+        }
+      }
+    });
+
+    return {
+      field: a.output,
+      fieldBytes: a.probeCount * SCREEN_PROBE_OUTPUT_BYTES
+    };
+  }
+
+  destroy(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.stopped = true;
+    const a = this.allocation;
+    this.allocation = null;
+    this.published = null;
+    this.encoding = null;
+    if (a) {
+      this.release(a);
+    }
+  }
+
+  async retire(): Promise<void> {
+    const task = this.pending;
+    this.destroy();
+    await task?.catch(() => undefined);
+    await this.retired;
+  }
 }

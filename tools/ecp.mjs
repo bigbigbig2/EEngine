@@ -29,6 +29,8 @@ Usage:
   node tools/ecp.mjs sweep --start-pos x,y,z --end-pos x,y,z --start-target x,y,z --end-target x,y,z [--steps 12] [--out file.png]
   node tools/ecp.mjs pick [u] [v] [--x px --y py]
   node tools/ecp.mjs pixel [u] [v] [--x px --y py]
+  node tools/ecp.mjs pixel-pipeline [u] [v] [--x px --y py]
+  node tools/ecp.mjs spatial-snapshot [--x px --y py] [--radius 24] [--max-probes 2048] [--max-cells 4096] [--out file.json]
   node tools/ecp.mjs scan-hdr [--threshold 100]
   node tools/ecp.mjs undo
   node tools/ecp.mjs redo
@@ -286,7 +288,8 @@ async function main() {
       return;
     }
     case "pick":
-    case "pixel": {
+    case "pixel":
+    case "pixel-pipeline": {
       const args = {};
       if (flags.x !== undefined && flags.y !== undefined) {
         args.x = Number(flags.x);
@@ -298,8 +301,33 @@ async function main() {
       const result =
         cmd === "pick"
           ? await daemonRpc("spatial", "pick", args)
-          : await daemonRpc("visual", "inspect_pixel", args);
+          : cmd === "pixel-pipeline"
+            ? await daemonRpc("visual", "inspect_pixel_pipeline", args)
+            : await daemonRpc("visual", "inspect_pixel", args);
       printJson(result);
+      return;
+    }
+    case "spatial-snapshot": {
+      const args = {
+        radius: flags.radius ? Number(flags.radius) : 24,
+        maxProbes: flags["max-probes"] ? Number(flags["max-probes"]) : 2048,
+        maxCells: flags["max-cells"] ? Number(flags["max-cells"]) : 4096
+      };
+      if (flags.x !== undefined && flags.y !== undefined) {
+        args.x = Number(flags.x);
+        args.y = Number(flags.y);
+      } else if (positionals.length >= 2) {
+        args.u = Number(positionals[0]);
+        args.v = Number(positionals[1]);
+      }
+      const result = await daemonRpc("visual", "spatial_snapshot", args);
+      if (typeof flags.out === "string") {
+        fs.mkdirSync(path.dirname(path.resolve(flags.out)), { recursive: true });
+        fs.writeFileSync(path.resolve(flags.out), JSON.stringify(result, null, 2));
+        printJson({ saved: path.resolve(flags.out), worldProbes: result.worldProbes?.returned ?? 0, surfaceVoxels: result.surfaceVoxels?.returned ?? 0 });
+      } else {
+        printJson(result);
+      }
       return;
     }
     case "scan-hdr": {

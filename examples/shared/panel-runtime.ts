@@ -110,18 +110,37 @@ function hexToRgb(hex: string): [number, number, number] {
 function debugViewCategory(view: string): string {
   if (view === "none") return "最终画面";
   if (view.startsWith("ao-") || view.startsWith("ambient-occlusion")) return "32-bit VBAO";
-  if (view.startsWith("screen-space-reflection-")) return "混合反射";
-  if (view.startsWith("gi-")) return "GI 全局光照";
   if (view.startsWith("vt-")) return "虚拟纹理 (VT)";
   if (
+    view === "gi-world-geometry" ||
+    view === "gi-surface-cache-albedo" ||
+    view === "gi-surface-cache-radiance" ||
+    view === "gi-world-probe-irradiance"
+  ) {
+    return "世界几何与表面缓存";
+  }
+  if (view.startsWith("gi-") || view === "indirect-diffuse" || view === "indirect-specular") {
+    return "GI 全局光照";
+  }
+  if (view.startsWith("optical-") || view.startsWith("media-")) {
+    return "精确光学与介质";
+  }
+  if (
+    view.startsWith("direct-") ||
+    view === "sun-shadow-visibility" ||
+    view === "lighting-total-split"
+  ) {
+    return "直接光与阴影";
+  }
+  if (
     view === "linear-hdr" ||
-    view === "indirect-diffuse" ||
-    view === "indirect-specular" ||
+    view === "energy-closure-error" ||
     view === "velocity" ||
+    view === "temporal-disocclusion" ||
     view === "history-validity" ||
     view === "reactive"
   ) {
-    return "光照与时域";
+    return "时域与能量闭合";
   }
   return "几何与材质";
 }
@@ -902,23 +921,22 @@ function mountDiagnostics(
   const eligible = RENDER_DEBUG_VIEW_OPTIONS.filter(
     (view) =>
       view.status === "supported" &&
-      !view.view.startsWith("screen-space-reflection-") &&
-      !view.view.startsWith("gi-") &&
       (!view.view.startsWith("vt-") || includeVt) &&
       (!options.nativeBaseline ||
         (!view.view.startsWith("ao-") &&
           !view.view.startsWith("ambient-occlusion") &&
-          !view.view.startsWith("screen-space-reflection-") &&
           !view.view.startsWith("gi-")))
   );
 
   const GROUP_ORDER = [
     "最终画面",
     "几何与材质",
-    "光照与时域",
-    "32-bit VBAO",
-    "SSSR 反射",
+    "直接光与阴影",
+    "世界几何与表面缓存",
     "GI 全局光照",
+    "精确光学与介质",
+    "时域与能量闭合",
+    "32-bit VBAO",
     "虚拟纹理 (VT)"
   ];
 
