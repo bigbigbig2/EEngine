@@ -7,7 +7,7 @@ import { GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES, GEOMETRY_QUERY_DIRECTORY_CLUSTER
 import { geometryQueryIndex, GEOMETRY_QUERY_CLUSTER_BYTES } from "../../assets/geometry-product/GeometryQueryProduct.js";
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
-import { WORLD_PROBE_LIMIT, WORLD_PROBE_FINE_CELLS, WORLD_PROBE_GRID_HEADER, WORLD_PROBE_STATE_BYTES, WORLD_PROBE_BUILD_WGSL, WORLD_PROBE_SPATIAL_WORDS, WORLD_PROBE_STATE_OFFSET_WORDS, WORLD_PROBE_RECORD_OFFSET_WORDS, WORLD_PROBE_DATA_BYTES, WORLD_PROBE_RECORD_BYTES, WORLD_PROBE_DIRECTORY_CELLS, WORLD_PROBE_CORNER_FLAGS, worldProbeRasterWgsl } from "../../shaders/transport/world_probe_spatial.js";
+import { WORLD_PROBE_LIMIT, WORLD_PROBE_FINE_CELLS, WORLD_PROBE_GRID_HEADER, WORLD_PROBE_STATE_BYTES, WORLD_PROBE_BUILD_WGSL, worldProbeRasterWgsl } from "../../shaders/transport/world_probe_spatial.js";
 
 const BAD=0xffffffff;
 const DYNAMIC=GPU_INSTANCE_FLAGS.DynamicShadowCaster|GPU_INSTANCE_FLAGS.MotionNonIdentity|GPU_INSTANCE_FLAGS.WindAnimated;
@@ -63,8 +63,7 @@ function makePlan(snapshot:WorldSceneQuerySnapshot,assets:Assets,moved:Set<numbe
  }
  return{staticTasks:Uint32Array.from(st),dynamicTasks:Uint32Array.from(dy),coverage,flags,geometryKeys:s.geometryKeys.slice(),physicalSlots:s.physicalSlots.slice(),revision:snapshot.epochs.geometryRevision};
 }
-type Programs=Readonly<{bounds:GPUComputePipeline;domain:GPUComputePipeline;unknown:GPUComputePipeline;raster:GPUComputePipeline;sweep:GPUComputePipeline;
- clearDynamic:GPUComputePipeline;markCorners:GPUComputePipeline;recycle:GPUComputePipeline;enumerateFree:GPUComputePipeline;assignSparse:GPUComputePipeline;clearNew:GPUComputePipeline}>;
+type Programs=Readonly<{bounds:GPUComputePipeline;domain:GPUComputePipeline;unknown:GPUComputePipeline;raster:GPUComputePipeline;sweep:GPUComputePipeline}>;
 const programCache=new WeakMap<GPUDevice,Map<number,Promise<Programs>>>();
 function compile(device:GPUDevice,banks:number):Promise<Programs>{
  let m=programCache.get(device);if(!m){m=new Map();programCache.set(device,m);}
@@ -73,21 +72,22 @@ function compile(device:GPUDevice,banks:number):Promise<Programs>{
  const b=device.createShaderModule({label:"WorldProbeSpatial/domain and geometry visibility",code:WORLD_PROBE_BUILD_WGSL});
  const g=device.createShaderModule({label:"WorldProbeSpatial/retained triangle SAT",code:worldProbeRasterWgsl(banks)});
  const p=(module:GPUShaderModule,entryPoint:string)=>queue.run(()=>device.createComputePipelineAsync({label:"WorldProbeSpatial/"+entryPoint,layout:"auto",compute:{module,entryPoint}}),"WorldProbeSpatial/"+entryPoint,PipelineCompilationPriority.Normal);
- const all=Promise.all([p(b,"bounds_reduce"),p(b,"domain"),p(b,"unknown_bounds"),p(g,"raster"),p(b,"sweep"),p(b,"clear_dynamic"),p(b,"mark_corners"),p(b,"recycle"),p(b,"enumerate_free"),p(b,"assign_sparse"),p(b,"clear_new_bricks")]).then(([bounds,domain,unknown,raster,sweep,clearDynamic,markCorners,recycle,enumerateFree,assignSparse,clearNew])=>({bounds,domain,unknown,raster,sweep,clearDynamic,markCorners,recycle,enumerateFree,assignSparse,clearNew}));
+ const all=Promise.all([p(b,"bounds_reduce"),p(b,"domain"),p(b,"unknown_bounds"),p(g,"raster"),p(b,"sweep")]).then(([bounds,domain,unknown,raster,sweep])=>({bounds,domain,unknown,raster,sweep}));
  m.set(banks,all);void all.catch(()=>m!.delete(banks));return all;
 }
-const SPATIAL_BYTES=WORLD_PROBE_SPATIAL_WORDS*4;
+const SPATIAL_BYTES=(WORLD_PROBE_GRID_HEADER+WORLD_PROBE_FINE_CELLS)*4;
 const OCC_BYTES=WORLD_PROBE_FINE_CELLS*4;
 const STATES_BYTES=WORLD_PROBE_LIMIT*WORLD_PROBE_STATE_BYTES;
-const allocationBytes=(tasks:number,ordinals:number)=>WORLD_PROBE_DATA_BYTES+2*OCC_BYTES+2*Math.max(16,tasks*4)+Math.max(16,ordinals*4)+48;
+const allocationBytes=(tasks:number,ordinals:number)=>SPATIAL_BYTES+2*OCC_BYTES+STATES_BYTES+2*Math.max(16,tasks*4)+Math.max(16,ordinals*4)+48;
 class Allocation extends GiGpuOwner{
- readonly spatial:GPUBuffer;readonly staticOcc:GPUBuffer;readonly dynamicOcc:GPUBuffer;
+ readonly spatial:GPUBuffer;readonly states:GPUBuffer;readonly staticOcc:GPUBuffer;readonly dynamicOcc:GPUBuffer;
  readonly staticTasks:GPUBuffer;readonly dynamicTasks:GPUBuffer;readonly coverage:GPUBuffer;readonly config:GPUBuffer;
  constructor(device:GPUDevice,accounting:ResourceAccounting|undefined,readonly taskWords:number,readonly ordinals:number){
   super(device,"Transport/world probe spatial",allocationBytes(taskWords,ordinals),accounting);
   const S=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC;
   try{
-   this.spatial=this.allocate("actual sparse geometry directory, shared probe states and directional records",WORLD_PROBE_DATA_BYTES,S);
+   this.spatial=this.allocate("actual octant packed visibility and domain",SPATIAL_BYTES,S);
+   this.states=this.allocate("actual probe geometry states",STATES_BYTES,S);
    this.staticOcc=this.allocate("immutable rigid triangle coverage",OCC_BYTES,S);
    this.dynamicOcc=this.allocate("changed moving triangle coverage",OCC_BYTES,S);
    this.staticTasks=this.allocate("retained exact static leaf tasks",taskWords*4,S);
@@ -113,10 +113,8 @@ export class WorldProbeSpatial{
  get pendingWork():Promise<void>|null{return this.pending??this.compiling;}
  get byteLength(){return this.allocation?.byteLength??0;}
  get layoutGeneration(){return this.layoutEpoch;}
- get data():GPUBuffer{if(!this.allocation)throw new Error("World physical data unavailable");return this.allocation.spatial;}
- get spatialBinding():GPUBufferBinding{return{buffer:this.data,size:SPATIAL_BYTES};}
- get stateBinding():GPUBufferBinding{return{buffer:this.data,offset:WORLD_PROBE_STATE_OFFSET_WORDS*4,size:STATES_BYTES};}
- get fieldBinding():GPUBufferBinding{return{buffer:this.data,offset:WORLD_PROBE_RECORD_OFFSET_WORDS*4,size:WORLD_PROBE_LIMIT*WORLD_PROBE_RECORD_BYTES};}
+ get spatial(){if(!this.allocation)throw new Error("World probe spatial unavailable");return this.allocation.spatial;}
+ get states(){if(!this.allocation)throw new Error("World probe geometry states unavailable");return this.allocation.states;}
  observe(command:GPUCommandContext){this.allocation?.observe(command);}
  prepare(snapshot:WorldSceneQuerySnapshot):boolean{
   if(this.stopped||this.failure||!snapshot.generation||!snapshot.query||!snapshot.epochsConsistent||snapshot.command.device!==this.device)return false;
@@ -157,7 +155,7 @@ export class WorldProbeSpatial{
   if(!a?.valid||a.taskWords<required||a.ordinals<g.source.count){
    if(this.pending)return false;
    const bytes=allocationBytes(required,g.source.count),limit=Math.min(this.device.limits.maxStorageBufferBindingSize,this.device.limits.maxBufferSize);
-   if(WORLD_PROBE_DATA_BYTES>limit||required*4>limit||g.source.count*4>limit){this.failure=new RangeError("World probe spatial exceeds buffer limits");return false;}
+   if(SPATIAL_BYTES>limit||required*4>limit||g.source.count*4>limit){this.failure=new RangeError("World probe spatial exceeds buffer limits");return false;}
    if(a){this.allocation=null;this.current=null;this.prepared=null;this.retirement=Promise.all([this.retirement,a.retire()]).then(()=>undefined);}
    const create=async()=>{await this.retirement;return new Allocation(this.device,this.accounting,required,g.source.count);};
    const job=this.governor?this.governor.createTransportOwner(bytes,create):create();
@@ -193,40 +191,23 @@ export class WorldProbeSpatial{
    command.writeBuffer(a.config,0,cfg,0,48);
   };
   if(full){
-   command.clearBuffer(a.spatial);command.clearBuffer(a.staticOcc);
+   command.clearBuffer(a.spatial);command.clearBuffer(a.states);command.clearBuffer(a.staticOcc);
    const header=new Uint32Array(WORLD_PROBE_GRID_HEADER);header.set([BAD,BAD,BAD,0,0,0],14);write(a.spatial,header);
    configure(0);
-   dispatch("bounds",p.bounds,[{binding:0,resource:this.spatialBinding},binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(8,a.config)],groups);
-   dispatch("domain",p.domain,[{binding:0,resource:this.spatialBinding},binding(8,a.config)],1);
+   dispatch("bounds",p.bounds,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(8,a.config)],groups);
+   dispatch("domain",p.domain,[binding(0,a.spatial),binding(8,a.config)],1);
   }
   write(a.coverage,plan.coverage);
-  if(full)write(a.staticTasks,plan.staticTasks);if(dynamic)write(a.dynamicTasks,plan.dynamicTasks);
   const raster=(tasks:Uint32Array<ArrayBuffer>,buffer:GPUBuffer,occ:GPUBuffer,classId:number)=>{
-   dispatch("actual triangle SAT",p.raster,[...geo.banks.map((b,i)=>binding(i,b)),binding(4,geo.directories),binding(5,geo.transforms),binding(6,geo.sourceSnapshot),binding(7,buffer),binding(8,occ),{binding:9,resource:this.spatialBinding}],tasks[0]!);
+   write(buffer,tasks);
+   dispatch("actual triangle SAT",p.raster,[...geo.banks.map((b,i)=>binding(i,b)),binding(4,geo.directories),binding(5,geo.transforms),binding(6,geo.sourceSnapshot),binding(7,buffer),binding(8,occ),binding(9,a.spatial)],tasks[0]!);
    configure(classId);
-   dispatch("explicit unavailable geometry bounds",p.unknown,[{binding:0,resource:this.spatialBinding},binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(3,a.coverage),binding(4,occ),binding(8,a.config)],g.source.count);
+   dispatch("explicit unavailable geometry bounds",p.unknown,[binding(0,a.spatial),binding(1,geo.sourceSnapshot),binding(2,g.transforms.bounds),binding(3,a.coverage),binding(4,occ),binding(8,a.config)],g.source.count);
   };
-  const directoryGroups=Math.ceil(WORLD_PROBE_DIRECTORY_CELLS/64),slotGroups=Math.ceil(WORLD_PROBE_LIMIT/64);
-  const mode=(coarse:boolean,dynamicClass:boolean)=>command.writeBuffer(a.spatial,24*4,Uint32Array.of(Number(coarse),dynamicClass?2:1).buffer,0,8);
-  // Mark coarse geometry occupancy and allocate only the physically used
-  // fine bricks. This is a geometry event, never a per-view or per-frame
-  // whole-space radiance population. The old dense geometry field is gone.
-  if(full){mode(true,false);raster(plan.staticTasks,a.staticTasks,a.staticOcc,3);}
-  if(dynamic){
-   if(!full)dispatch("retire old dynamic cell coverage",p.clearDynamic,[{binding:0,resource:this.spatialBinding}],directoryGroups);
-   mode(true,true);raster(plan.dynamicTasks,a.dynamicTasks,a.dynamicOcc,4);
-  }
-  command.clearBuffer(a.spatial,WORLD_PROBE_CORNER_FLAGS*4,WORLD_PROBE_DIRECTORY_CELLS*4);
-  command.clearBuffer(a.spatial,26*4,24);
-  dispatch("actual occupied cells mark shared corners",p.markCorners,[{binding:0,resource:this.spatialBinding}],directoryGroups);
-  dispatch("retire unowned cell and corner addresses",p.recycle,[{binding:0,resource:this.spatialBinding},{binding:7,resource:this.stateBinding}],directoryGroups);
-  dispatch("available physical slot pool",p.enumerateFree,[{binding:0,resource:this.spatialBinding}],slotGroups);
-  dispatch("assign actual sparse cell and corner addresses",p.assignSparse,[{binding:0,resource:this.spatialBinding},{binding:7,resource:this.stateBinding}],directoryGroups);
-  dispatch("initialize newly assigned physical bricks",p.clearNew,[{binding:0,resource:this.spatialBinding},binding(5,a.staticOcc),binding(6,a.dynamicOcc)],WORLD_PROBE_LIMIT);
-  if(full){mode(false,false);raster(plan.staticTasks,a.staticTasks,a.staticOcc,3);}
-  if(dynamic){command.clearBuffer(a.dynamicOcc);mode(false,true);raster(plan.dynamicTasks,a.dynamicTasks,a.dynamicOcc,4);}
+  if(full)raster(plan.staticTasks,a.staticTasks,a.staticOcc,3);
+  if(dynamic){command.clearBuffer(a.dynamicOcc);raster(plan.dynamicTasks,a.dynamicTasks,a.dynamicOcc,4);}
   configure(0);
-  dispatch("eight visibility octants",p.sweep,[{binding:0,resource:this.spatialBinding},binding(5,a.staticOcc),binding(6,a.dynamicOcc),{binding:7,resource:this.stateBinding},binding(8,a.config)],WORLD_PROBE_LIMIT);
+  dispatch("eight visibility octants",p.sweep,[binding(0,a.spatial),binding(5,a.staticOcc),binding(6,a.dynamicOcc),binding(7,a.states),binding(8,a.config)],WORLD_PROBE_LIMIT);
   this.current=plan;this.encoded=command;
   command.observeSubmission({submitted:()=>{},aborted:()=>{this.current=null;this.prepared=null;this.encoded=null;},failed:()=>{this.current=null;this.prepared=null;this.encoded=null;}});
   return true;

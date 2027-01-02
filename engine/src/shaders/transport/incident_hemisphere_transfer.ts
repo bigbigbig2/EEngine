@@ -137,14 +137,6 @@ fn iht_dot(t:IhtTransfer,m:IhtMoments)->vec3f{
  return t.lo.x*m.m0+t.lo.y*m.mz+t.lo.z*m.mx+t.lo.w*m.m2z+t.hi.x*m.mxz+t.hi.y*m.m2xy;
 }
 // Evaluate exactly the same represented kernel used in the field dot.
-// The represented kernel is independent of incident RGB. Apply the same
-// precomputed transfer to a different true spatial mixture without another
-// LUT fetch or material projection. Its residual still uses the exact kernel.
-fn iht_apply_projection(f:WorldIncidentField,t:IncidentHemisphereTransferResult)->vec3f{
- if !t.supported{return vec3f(0.0);}
- var h=iht_moments(f,t.normal,t.tangent);if t.projectionMode==2u{h=iht_spherical_moments(h);}
- return t.kernel[0]*h.m0+t.kernel[1]*h.mz+t.kernel[2]*h.mx+t.kernel[3]*h.m2z+t.kernel[4]*h.mxz+t.kernel[5]*h.m2xy;
-}
 fn iht_kernel_projected(t:IncidentHemisphereTransferResult,wi:vec3f)->vec3f{
  if !t.supported{return vec3f(0.0);}
  let b=iht_kernel_weights(t.normal,t.tangent,t.projectionMode,wi);

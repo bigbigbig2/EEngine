@@ -1,5 +1,5 @@
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
-import { WORLD_PROBE_SPATIAL_WGSL, worldProbeSpatialBindingsWgsl, WORLD_PROBE_LIMIT,WORLD_PROBE_RECORD_OFFSET_WORDS,WORLD_PROBE_RECORD_BYTES } from "./world_probe_spatial.js";
+import { WORLD_PROBE_SPATIAL_WGSL, worldProbeSpatialBindingsWgsl, WORLD_PROBE_LIMIT } from "./world_probe_spatial.js";
 export const WORLD_INCIDENT_FIELD_BYTES=144;
 export const VIEW_INCIDENT_FIELD_BYTES=272;
 
@@ -49,7 +49,7 @@ fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
 // address lookup or receiver-born source records. Godot's MIT fine occupancy
 // product owns geometry support separately from directional radiance.
 export const WORLD_PROBE_RAY_CAPACITY=8192;
-export { WORLD_PROBE_RECORD_BYTES };
+export const WORLD_PROBE_RECORD_BYTES=416;
 export const WORLD_PROBE_RECORD_WGSL=`
 struct WorldProbeRecord{
  field:WorldIncidentField,
@@ -58,27 +58,15 @@ struct WorldProbeRecord{
 }
 `;
 
-export function worldProbeBindingsWgsl(group:number,binding:number,combined=false,shared=false):string{return /* wgsl */`
-${WORLD_PROBE_SPATIAL_WGSL}${worldProbeSpatialBindingsWgsl(group,binding,combined)}
+export function worldProbeBindingsWgsl(group:number,binding:number):string{return /* wgsl */`
+${WORLD_PROBE_SPATIAL_WGSL}${worldProbeSpatialBindingsWgsl(group,binding)}
 ${WORLD_PROBE_RECORD_WGSL}
-${combined?`fn wp_record_count()->u32{return ${WORLD_PROBE_LIMIT}u;}
-fn wp_raw_record4(a:u32)->vec4u{return vec4u(spatial[a],spatial[a+1u],spatial[a+2u],spatial[a+3u]);}
-fn wp_record_epoch(i:u32)->vec4u{return wp_raw_record4(${WORLD_PROBE_RECORD_OFFSET_WORDS}u+i*104u+100u);}
-fn wp_record_available(i:u32)->bool{return bitcast<f32>(spatial[${WORLD_PROBE_RECORD_OFFSET_WORDS}u+i*104u+3u])>0.0;}
-fn wp_record(i:u32)->WorldProbeRecord{
- let at=${WORLD_PROBE_RECORD_OFFSET_WORDS}u+i*104u;var r:WorldProbeRecord;
- for(var j=0u;j<9u;j++){r.field.coeff[j]=bitcast<vec4f>(wp_raw_record4(at+4u*j));}
- for(var j=0u;j<8u;j++){r.samples[j]=IncidentAngularSample(bitcast<vec4f>(wp_raw_record4(at+36u+j*8u)),bitcast<vec4f>(wp_raw_record4(at+40u+j*8u)));}
- r.epochs=wp_raw_record4(at+100u);return r;
-}`:`@group(${group}) @binding(${binding+2}) var<storage,read> worldProbeRecords:array<WorldProbeRecord>;
-fn wp_record_count()->u32{return arrayLength(&worldProbeRecords);}
-fn wp_record_epoch(i:u32)->vec4u{return worldProbeRecords[i].epochs;}
-fn wp_record_available(i:u32)->bool{return world_field_available(worldProbeRecords[i].field);}
-fn wp_record(i:u32)->WorldProbeRecord{return worldProbeRecords[i];}`}
+@group(${group}) @binding(${binding+2}) var<storage,read> worldProbeRecords:array<WorldProbeRecord>;
 fn worldProbeValid(i:u32)->bool{
- if i>=wp_state_count()||i>=wp_record_count(){return false;}
- let s=wp_state(i);let epoch=wp_record_epoch(i);
- return s.position.w>0.0&&s.status.y!=0u&&epoch.x==s.status.y&&epoch.y==s.status.x&&wp_record_available(i);
+ if i>=arrayLength(&probeStates)||i>=arrayLength(&worldProbeRecords){return false;}
+ let s=probeStates[i];let r=worldProbeRecords[i];
+ return s.position.w>0.0&&s.status.y!=0u&&r.epochs.x==s.status.y&&r.epochs.y==s.status.x&&
+ world_field_available(r.field);
 }
 fn worldProbeMoments(point:vec3f,normal:vec3f)->WorldIncidentField{
  var f:WorldIncidentField;let near=worldProbeInfluence(point,normal);
@@ -87,7 +75,7 @@ fn worldProbeMoments(point:vec3f,normal:vec3f)->WorldIncidentField{
   let w=near.weight[j];let i=near.index[j];
   if !(w>0.0){continue;}
   if !worldProbeValid(i){unsupported+=w;continue;}
-  let v=wp_record(i).field;total+=w;
+  let v=worldProbeRecords[i].field;total+=w;
   for(var k=0u;k<9u;k++){f.coeff[k]+=w*v.coeff[k];}
   known=known&&world_field_known(v);
  }
@@ -100,103 +88,15 @@ fn worldProbeMoments(point:vec3f,normal:vec3f)->WorldIncidentField{
  f.coeff[8].w=-1.0;
  return f;
 }
-${shared?`// Two actual cells for a coherent 8x8 tile. Edge pixels in other real
-// cells read their OWN records; the shared cache is never a support limit.
-var<workgroup> wp_tile_cells:array<u32,64>;
-var<workgroup> wp_tile_first:atomic<u32>;
-var<workgroup> wp_tile_second:atomic<u32>;
-var<workgroup> wp_tile_keys:array<u32,2>;
-var<workgroup> wp_tile_records:array<WorldProbeRecord,16>;
-var<workgroup> wp_tile_maxima:array<atomic<u32>,16>;
-// The physical per-receiver geometry is computed ONCE for the proposal and
-// the actual shading mixture; no second world lookup for cached pixels.
-var<workgroup> wp_tile_weights:array<array<f32,8>,64>;
-var<workgroup> wp_tile_support:array<vec2f,64>;
-struct WorldTileDraw{sample:IncidentAngularSample,source:u32,factor:f32}
-var<workgroup> wp_tile_draws:array<WorldTileDraw,8>;
-fn wp_tile_index(cell:u32)->u32{
- if cell!=0u&&cell==wp_tile_keys[0]{return 0u;}if cell!=0u&&cell==wp_tile_keys[1]{return 1u;}return 2u;
-}
-fn wp_tile_prefetch(point:vec3f,normal:vec3f,lane:u32,seed:u32){
- let key=wp_cell(point);wp_tile_cells[lane]=key;
- if lane==0u{atomicStore(&wp_tile_first,64u);atomicStore(&wp_tile_second,64u);wp_tile_keys[0]=0u;wp_tile_keys[1]=0u;}
- workgroupBarrier();
- if key!=0u{atomicMin(&wp_tile_first,lane);}workgroupBarrier();
- let first=atomicLoad(&wp_tile_first);var firstKey=0u;if first<64u{firstKey=wp_tile_cells[first];}
- if key!=0u&&key!=firstKey{atomicMin(&wp_tile_second,lane);}workgroupBarrier();
- let second=atomicLoad(&wp_tile_second);var secondKey=0u;if second<64u{secondKey=wp_tile_cells[second];}
- if lane==0u{wp_tile_keys[0]=firstKey;wp_tile_keys[1]=secondKey;}
- if lane<16u{
-  let cell=select(firstKey,secondKey,lane>=8u);var r:WorldProbeRecord;
-  if cell!=0u{let d=vec3u(spatial[0],spatial[1],spatial[2]);let pc=wp_coord(cell-1u,d-1u)+wp_corner(lane&7u);
-   let slot=spatial[WP_CORNER_MAP+wp_index(pc,d)];if slot>0u&&worldProbeValid(slot-1u){r=wp_record(slot-1u);}}
-  wp_tile_records[lane]=r;atomicStore(&wp_tile_maxima[lane],0u);
- }
- workgroupBarrier();
- let tile=wp_tile_index(key);var w:array<f32,8>;var total=0.0;var unknown=0.0;
- if tile<2u{
-  let near=worldProbeInfluence(point,normal);
-  for(var i=0u;i<8u;i++){if near.weight[i]>0.0{if worldProbeValid(near.index[i]){w[i]=near.weight[i];total+=w[i];}else{unknown+=near.weight[i];}}}
-  if total>0.0{for(var i=0u;i<8u;i++){if w[i]>0.0{w[i]/=total;atomicMax(&wp_tile_maxima[tile*8u+i],bitcast<u32>(w[i]));}}}
- }
- wp_tile_weights[lane]=w;wp_tile_support[lane]=vec2f(total,unknown);
- workgroupBarrier();
- // A real max-envelope proposal covers EVERY positive actual receiver
- // mixture in this tile/cell. For each disjoint group, q(i,k) is
- // max_j p_j(i) * storedMass(i,k). The finite integer ticket proposal
- // is compensated exactly for the receiver; it never clips an inverse PDF.
- if lane<8u{
-  let c=lane/4u;let group=lane%4u;var ceiling=0.0;
-  var q:array<f32,16>;var tickets:array<u32,16>;
-  for(var i=0u;i<8u;i++){
-   let mx=bitcast<f32>(atomicLoad(&wp_tile_maxima[c*8u+i]));let r=wp_tile_records[c*8u+i];
-   for(var j=0u;j<2u;j++){let w=mx*r.samples[group+j*4u].weightedLi.w;q[i*2u+j]=w;ceiling=max(ceiling,w);}
-  }
-  var total=0u;
-  if ceiling>0.0{for(var j=0u;j<16u;j++){if q[j]>0.0{tickets[j]=max(1u,u32(ceil(q[j]/ceiling*1048576.0)));total+=tickets[j];}}}
-  var draw:WorldTileDraw;
-  if total>0u{
-   // Integer tickets guarantee all positive finite proposal support even
-   // below the random float's precision; exactly compensate that discrete
-   // distribution, not the unquantized ideal. Rejection removes modulo bias.
-   let reject=(0u-total)%total;var h=incident_sample_hash(seed^incident_sample_hash(lane+0x8562d1u));
-   loop{if h>=reject{break;}h=incident_sample_hash(h+0x9e3779b9u);}
-   var u=h%total;
-   for(var j=0u;j<16u;j++){
-    if u<tickets[j]{let i=j/2u;let sample=wp_tile_records[c*8u+i].samples[group+(j&1u)*4u];
-     draw=WorldTileDraw(sample,i,sample.weightedLi.w*f32(total)/f32(tickets[j]));break;}
-    u-=tickets[j];
-   }
-  }
-  wp_tile_draws[lane]=draw;
- }
- workgroupBarrier();
-}
-fn wp_tile_sample(tile:u32,lane:u32)->ViewIncidentField{
- var f:ViewIncidentField;let support=wp_tile_support[lane];if support.x<=0.0{return f;}
- let weights=wp_tile_weights[lane];var known=true;
- for(var j=0u;j<8u;j++){
-  let w=weights[j];if !(w>0.0){continue;}let r=wp_tile_records[tile*8u+j];
-  for(var k=0u;k<9u;k++){f.field.coeff[k]+=w*r.field.coeff[k];}known=known&&world_field_known(r.field);
- }
- for(var j=0u;j<4u;j++){let draw=wp_tile_draws[tile*4u+j];f.samples[j]=draw.sample;f.samples[j].weightedLi.w=weights[draw.source]*draw.factor;}
- f.field.coeff[1].w=select(2.0,1.0,known&&support.y==0.0);
- f.field.coeff[7].w=max(clamp(f.field.coeff[7].w,0.0,1.0),support.y/(support.x+support.y));f.field.coeff[8].w=-1.0;return f;
-}
-fn wp_sample_record(i:u32,corner:u32,cell:u32)->WorldProbeRecord{
- if cell!=0u&&cell==wp_tile_keys[0]{return wp_tile_records[corner];}
- if cell!=0u&&cell==wp_tile_keys[1]{return wp_tile_records[8u+corner];}
- return wp_record(i);
-}`:`fn wp_sample_record(i:u32,corner:u32,cell:u32)->WorldProbeRecord{return wp_record(i);}`}
 fn worldProbeSample(point:vec3f,normal:vec3f)->ViewIncidentField{
- var f:ViewIncidentField;let near=worldProbeInfluence(point,normal);let cell=wp_cell(point);
+ var f:ViewIncidentField;let near=worldProbeInfluence(point,normal);
  var total=0.0;var unsupported=0.0;var known=true;var mass:array<f32,4>;
  let seed=incident_sample_hash(bitcast<u32>(point.x)^incident_sample_hash(bitcast<u32>(point.y))^incident_sample_hash(bitcast<u32>(point.z)));
  for(var j=0u;j<8u;j++){
   let w=near.weight[j];let i=near.index[j];
   if !(w>0.0){continue;}
   if !worldProbeValid(i){unsupported+=w;continue;}
-  let r=wp_sample_record(i,j,cell);total+=w;
+  let r=worldProbeRecords[i];total+=w;
   for(var k=0u;k<9u;k++){f.field.coeff[k]+=w*r.field.coeff[k];}
   known=known&&world_field_known(r.field);
   // Stratified mixture of the exact same full-sphere estimator. Adjacent
@@ -221,7 +121,7 @@ fn worldProbeSample(point:vec3f,normal:vec3f)->ViewIncidentField{
 export const WORLD_PROBE_SELECT_WGSL=/* wgsl */`
 ${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_SPATIAL_WGSL}${WORLD_PROBE_RECORD_WGSL}
 @group(0) @binding(0) var<uniform> p:vec4u; // sequence, reset/lighting/moving flags
-@group(0) @binding(1) var<storage,read_write> states:array<WorldProbeState>;
+@group(0) @binding(1) var<storage,read> states:array<WorldProbeState>;
 @group(0) @binding(2) var<storage,read_write> records:array<WorldProbeRecord>;
 @group(0) @binding(3) var<storage,read_write> work:array<atomic<u32>>;
 @group(0) @binding(4) var<storage,read_write> priority:array<u32>;
@@ -239,8 +139,6 @@ ${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_SPATIAL_WGSL}${WORLD_PROBE_RECORD_WGSL
   // Keep temporal estimates provisional and limit their effective age;
   // genuinely changed local geometry above discards incompatible samples.
   r.field.coeff[2].w=min(r.field.coeff[2].w,8.0);
-  r.field.coeff[0].w=min(r.field.coeff[0].w,8.0);
-  r.field.coeff[7].w=1.0;
   r.field.coeff[1].w=2.0;
  }
  records[i]=r;

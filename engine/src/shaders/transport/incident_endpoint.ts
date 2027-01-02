@@ -15,9 +15,11 @@ import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../lighting_b
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereUniformSunWgsl } from "../atmosphere/runtime.js";
 import { PRIMARY_VISIBILITY_INCIDENT_WGSL } from "./primary_visibility.js";
+import { VSM_SAMPLING_TYPES_WGSL } from "../vsm/vsm_sampling.js";
+import { SHARED_WORLD_SUN_VISIBILITY_WGSL } from "../lighting/world_sun_visibility.js";
 import { INCIDENT_BRDF_CONSTANTS_WGSL,INCIDENT_SOURCE_BRDF_WGSL } from "./incident_source_math.js";
 
-export const INCIDENT_ENDPOINT_PARAMS_BYTES = 32;
+export const INCIDENT_ENDPOINT_PARAMS_BYTES = 80;
 export const INCIDENT_ENDPOINT_STATE_BYTES = 32;
 export const INCIDENT_ENDPOINT_RESULT_BYTES = 16;
 export const INCIDENT_ENDPOINT_WORKGROUP = 64;
@@ -32,8 +34,10 @@ export const INCIDENT_ENDPOINT_WORKGROUP = 64;
 const PARAMS_AND_STATE_WGSL = /* wgsl */ `
 struct IncidentEndpointParams {
   control: vec4u, // count, active local tuple count, random frame seed, flags (bit0 physical Sun request)
-  dispatch: vec4u, // actual dispatched count word
-
+  sunDirCos: vec4f,
+  sunIrradiance: vec4f, // unused for physical Sun; actual atmosphere parameters own the radiometry
+  reserved0: vec4f,
+  reserved1: vec4f,
 }
 struct IncidentEndpointState {
   base: vec4f, // actual emission/escape; w = 0 unknown, 1 resolves now, 2 requires visibility, 3 known partial now
@@ -44,7 +48,7 @@ fn endpoint_finite(v:vec3f)->bool {
 }
 `;
 
-export function incidentEndpointWgsl(hasExtended=false, physicalSun=false, dielectric=false): string {
+export function incidentEndpointWgsl(hasExtended=false, physicalSun=false, ordinarySunVisibility=false, dielectric=false): string {
   if(dielectric&&!hasExtended)throw new Error("Actual dielectric endpoint needs its Native tail");
   return /* wgsl */ `
 ${GI_SCENE_RAY_WGSL}
@@ -57,6 +61,7 @@ ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${physicalSun ? atmosphereUniformSunWgsl() : ""}
+${ordinarySunVisibility?VSM_SAMPLING_TYPES_WGSL+SHARED_WORLD_SUN_VISIBILITY_WGSL:""}
 @group(0) @binding(0) var<uniform> p:IncidentEndpointParams;
 @group(0) @binding(1) var<storage,read> rays:array<GiSceneRay>;
 @group(0) @binding(2) var<storage,read> hits:array<GiSceneHit>;
@@ -69,6 +74,7 @@ ${physicalSun ? atmosphereUniformSunWgsl() : ""}
 @group(0) @binding(9) var sky_sampler:sampler;
 @group(0) @binding(11) var<storage,read> actual_dispatch:array<u32>;
 ${physicalSun ? "@group(0) @binding(10) var<uniform> physical_environment:PhysicalEnvironmentParameters;" : ""}
+${ordinarySunVisibility?"@group(0) @binding(12) var<uniform> vsm_constants:VsmSamplingConstants; @group(0) @binding(13) var shadow_atlas:texture_depth_2d; @group(0) @binding(14) var shadow_compare_sampler:sampler_comparison;":""}
 
 fn ep_unit(v:vec3f)->bool {
   let d=dot(v,v);
@@ -93,7 +99,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   states[lane]=IncidentEndpointState(vec4f(0.0),vec4f(0.0));
   visibility_rays[lane]=ep_no_ray();
   // Rounded indirect workgroups clear, but never evaluate, unadmitted lanes.
-  if lane>=actual_dispatch[p.dispatch.x]{return;}
+  if lane>=actual_dispatch[bitcast<u32>(p.reserved0.x)]{return;}
   let ray=rays[lane];
   let hit=hits[lane];
   if !ep_unit(ray.directionFar.xyz) {return;}
@@ -199,9 +205,11 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   var incident:GpuPrimitiveTypeTable;
   var infinite=false;
   var shadow=false;
+  ${ordinarySunVisibility?"var selected_sun=false;":""}
   ${physicalSun ? `
   if pick<celestial {
     let is_sun=has_sun&&pick==0u;
+    ${ordinarySunVisibility?"selected_sun=is_sun;":""}
     // The reusable atmosphere helper computes both celestial irradiances;
     // isolate exactly the selected source before sampling its own direction.
     var e=physical_environment;
@@ -268,9 +276,14 @@ fn main(@builtin(global_invocation_id) id:vec3u){
      (hit.identity.w&${GPU_INSTANCE_FLAGS.ReceivesShadow}u)==0u {
     states[lane]=ep_done(s.emission.xyz+weighted);return;
   }
-  // A PCSS raster estimate cannot publish direction-specific source
-  // visibility. Actual secondary NEE retains the same sampled finite
-  // source direction through the common physical visibility service.
+  ${ordinarySunVisibility?`if selected_sun${dielectric?"&&kind!=6u":""} {
+    // Same current raster CSM/PCSS physical Sun visibility product as the
+    // ordinary source lighting. Only a genuinely supported atlas footprint
+    // may avoid a repeated exact shadow query; other sources and the true
+    // high-frequency/Glass endpoint variant keep their physical query.
+    let visible=world_sun_visibility(pos,geom,normalize(p.sunDirCos.xyz),p.reserved0.y,vec2f(f32(lane&65535u),f32(lane>>16u)),f32(p.control.z));
+    if visible.y==1.0 {states[lane]=ep_done(s.emission.xyz+weighted*visible.x);return;}
+  }`:""}
   // Only a numerical open interval at the sampled source; no broad geometric
   // offset that can remove real thin near-field blockers.
   let near_t=0.0001;

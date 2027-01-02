@@ -1,5 +1,4 @@
 import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
-import { WORLD_INCIDENT_FIELD_WGSL,worldProbeBindingsWgsl } from "./incident_directional_field.js";
 
 export const PRIMARY_PROBE_BYTES=48;
 export const PRIMARY_PROBE_TILE_SIZE=8;
@@ -34,7 +33,6 @@ fn primary_probe_map_index(packed:vec4u,slot:u32)->u32{
 export const PRIMARY_INCIDENT_GATHER_WGSL=/* wgsl */`
 ${DEFERRED_OCT_CODEC_WGSL}
 ${PRIMARY_PROBE_RECORD_WGSL}
-${WORLD_INCIDENT_FIELD_WGSL}${worldProbeBindingsWgsl(0,12)}
 struct ViewParams{inverse:mat4x4f,dimensions:vec4u}
 @group(0) @binding(0) var<uniform> p:ViewParams;
 @group(0) @binding(1) var depth:texture_depth_2d;
@@ -67,11 +65,6 @@ fn pg_pixel(pixel:vec2u)->PrimaryProbeRecord{
  let w=h.xyz/h.w;let dx=hx.xyz/hx.w-w;let dy=hy.xyz/hy.w-w;
  let footprint=max(length(dx),length(dy));let ng=deferred_unpack_oct8((flags>>8u)&0xffffu);
  if !pg_finite(w)||!pg_finite(ng)||!(footprint>0.0&&footprint<3.402823466e38){return r;}
- // The direct opaque consumer uses precisely this existing level/corner
- // geometry and actual field availability. Only truly uncovered receivers
- // create a view-owned independent angular estimate; world data is never
- // expanded into an additional screen representative history/display bank.
- let support=worldProbeInfluence(w,ng);for(var i=0u;i<8u;i++){if support.weight[i]>0.0&&worldProbeValid(support.index[i]){return r;}}
  r.positionRadius=vec4f(w,footprint);
  r.geometric=vec4f(ng,footprint);
  r.identity=vec4u(ordinal,key.y,pixel.y*p.dimensions.x+pixel.x,key.x+1u);

@@ -1555,13 +1555,15 @@ export function compileSceneFrameGraph(
           hasMovingInstances:!!f.hasMovingInstances,movingBounds:f.movingCasterBounds??null},
         textureMappingGeneration:f.virtualTextures?.mappingGeneration(context.encoder as GPUCommandContext)??0,
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
-        depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,closurePool:mrt?.closurePoolBuffer,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,primaryGather:owners.surface.primaryIncidentGather??undefined,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15)),cameraCut:f.temporalReset,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
+        depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,closurePool:mrt?.closurePoolBuffer,sunMask:sunShadowMask!==undefined?resolveTextureView(resources.get(sunShadowMask)):undefined,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,primaryGather:owners.surface.primaryIncidentGather??undefined,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15)),cameraCut:f.temporalReset,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
+        hzb:builtHzb!==undefined?resolveTextureView(resources.get(builtHzb)):undefined,
+        sunShadow:f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
         glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
         glassWinner:glassWinner!==undefined?resolveTextureView(resources.get(glassWinner)):undefined,
         residentClusters:request.glassPrimaryRaster?nativeWinnerGeometry(f.job.prepared.execution,f.runtime).residentClusters:undefined,
         glassBounds:glassMask!==undefined?{slots:f.runtime.activeSlots,instances:f.job.prepared.execution.instances,bounds:f.job.prepared.execution.worldBounds,optics:f.runtime.nativeMaterials!.publication.shadowOpticsBuffer!,count:f.runtime.instanceCount,projection:f.view.gpu_camera_state.viewProjectionMatrix,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15))}:undefined});
     });
-    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun])
+    for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth,sunShadowMask])
       if(id!==undefined&&id!==null)incident.read(id);
     if(request.incidentTransport)incidentMap=incident.create("Transport/current geometry-adaptive primary incident gather",{
       kind:"transient_texture",width:Math.ceil(request.internalWidth/8),height:Math.ceil(request.internalHeight/8),format:"rgba32uint",domain:"tile",
