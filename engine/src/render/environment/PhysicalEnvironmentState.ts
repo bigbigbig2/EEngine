@@ -107,6 +107,8 @@ export interface PhysicalEnvironmentSnapshot {
   /** Unit vector from a world point toward the sun, not light travel direction. */
   readonly sunDirectionWorld: readonly [number, number, number];
   readonly sunIrradiance: readonly [number, number, number];
+  /** Actual finite emitter angular radius, independent of the visibility route. */
+  readonly sunAngularRadius?: number;
   readonly skyLuminanceScale: number;
   /** Extra scale on surface sky light only, on top of skyLuminanceScale: the
    * baked sky IBL (diffuse + specular atlas) and GI sky-ray misses, so GI and
@@ -221,7 +223,7 @@ function computeGroundOpticalTransmittance(
 
 export function packPhysicalAtmosphereUniform(
   snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
-  generation: number
+  _generation: number
 ): ArrayBuffer {
   const optical = resolveAtmosphereOpticalProfile(snapshot);
   const celestial = resolveAtmosphereCelestialState(snapshot);
@@ -239,7 +241,9 @@ export function packPhysicalAtmosphereUniform(
   f32[4] = snapshot.sunIrradiance[0];
   f32[5] = snapshot.sunIrradiance[1];
   f32[6] = snapshot.sunIrradiance[2];
-  f32[7] = generation;
+  // The old GPU generation float had no consumer; publish the actual source
+  // angular extent in that same word. CPU publication generation is unchanged.
+  f32[7] = snapshot.sunAngularRadius ?? ATMOSPHERE_SUN_ANGULAR_RADIUS;
 
   // 32..47
   f32[8] = snapshot.skyLuminanceScale;
@@ -763,6 +767,8 @@ function validateSnapshot(snapshot: Omit<PhysicalEnvironmentSnapshot, "generatio
   if (snapshot.shadowLength[0] !== 0 || snapshot.shadowLength[1] !== 0) {
     throw new RangeError("Nonzero atmosphere shadow length requires the Phase 4 VSM producer");
   }
+  if(snapshot.sunAngularRadius!==undefined&&!(Number.isFinite(snapshot.sunAngularRadius)&&snapshot.sunAngularRadius>0&&snapshot.sunAngularRadius<Math.PI/2))
+    throw new RangeError("Invalid actual solar angular radius");
   if (snapshot.optical !== undefined) {
     validateOpticalProfile(snapshot.optical);
   }
@@ -776,7 +782,7 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-const ATMOSPHERE_SUN_ANGULAR_RADIUS = 0.004675;
+export const ATMOSPHERE_SUN_ANGULAR_RADIUS = 0.004675;
 const ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE = [98242.786222, 69954.398112, 66475.012354] as const;
 /** Scale mapping photometric cd/m² / lux into EEngine's default EV100-normalized physical atmosphere units. */
 export const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
@@ -789,10 +795,11 @@ export const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
 export function physicalGroundSunIrradiance(
   sunIrradiance: readonly [number, number, number],
   sunCosine: number,
-  optical: AtmosphereOpticalProfile = DEFAULT_ATMOSPHERE_OPTICAL_PROFILE
+  optical: AtmosphereOpticalProfile = DEFAULT_ATMOSPHERE_OPTICAL_PROFILE,
+  radius=ATMOSPHERE_SUN_ANGULAR_RADIUS
 ): [number, number, number] {
   const mu = Math.max(-1, Math.min(1, sunCosine));
-  const t = Math.max(0, Math.min(1, (mu + ATMOSPHERE_SUN_ANGULAR_RADIUS) / (2 * ATMOSPHERE_SUN_ANGULAR_RADIUS)));
+  const t = Math.max(0, Math.min(1, (mu + radius) / (2 * radius)));
   const horizon = t * t * (3 - 2 * t);
   if (horizon <= 0) {
     return [0, 0, 0];

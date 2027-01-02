@@ -40,7 +40,7 @@ struct IncidentEndpointParams {
   reserved1: vec4f,
 }
 struct IncidentEndpointState {
-  base: vec4f, // actual emission/escape; w = 0 unknown, 1 resolves now, 2 requires visibility
+  base: vec4f, // actual emission/escape; w = 0 unknown, 1 resolves now, 2 requires visibility, 3 known partial now
   direct: vec4f, // unoccluded, discrete source-PDF compensated reflected radiance
 }
 fn endpoint_finite(v:vec3f)->bool {
@@ -107,7 +107,34 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     // Only the whole physical closest route has an authoritative escape. A
     // finite segment miss, missing subtree, or query-unknown is not sky.
     if (ray.rules.y&15u)==11u {
-      states[lane]=ep_done(sample_native_environment_atlas_mip(sky,sky_sampler,ray.directionFar.xyz,0u));
+      var rgb=sample_native_environment_atlas_mip(sky,sky_sampler,ray.directionFar.xyz,0u);
+      var partial=false;
+      // The authored HDR is explicitly residual, and physical sky IBL also
+      // excludes the independent analytic disk. Ordinary angular estimates
+      // and finite-lobe BSDF paths already account for direct emitters by NEE;
+      // only a genuine delta escape owns the analytic emitter intersection.
+      if bitcast<f32>(ray.rules.z)==GI_RAY_DELTA_SKY{
+        ${physicalSun?`
+        if (p.control.w&1u)!=0u&&physical_environment.solar_disabled==0u{
+          let radius=physical_environment.sun_angular_radius;
+          let sun=normalize(physical_environment.sun_direction_world);
+          let chord=ray.directionFar.xyz-sun;let sh=sin(radius*0.5);
+          if dot(chord,chord)<=4.0*sh*sh&&radius>0.0&&ep_unit(sun){
+            var only=physical_environment;only.moon_intensity=0.0;
+            let sr=sin(radius);
+            rgb+=atmosphere_sun_irradiance_uniform(ray.originNear.xyz,only)/(3.141592653589793*sr*sr);
+          }
+        }
+        // The detailed physical lunar disc and local nongeometric emitters are
+        // not an arbitrary source RGB. Keep represented radiance, mark debt.
+        if physical_environment.ground_sun_transmittance.w<=0.5&&physical_environment.moon_intensity>0.0{
+          let chord=ray.directionFar.xyz-normalize(physical_environment.moon_direction_world);
+          if dot(chord,chord)<=${4*Math.sin(0.00455/2)**2}{partial=true;}
+        }
+        `:""}
+        partial=partial||p.control.y!=0u||directional_lights_iteration_mask(&node)!=0u;
+      }
+      if endpoint_finite(rgb){states[lane]=IncidentEndpointState(vec4f(rgb,select(1.0,3.0,partial)),vec4f(0.0));}
     }
     return;
   }
@@ -165,8 +192,8 @@ fn main(@builtin(global_invocation_id) id:vec3u){
   let n_local=p.control.y;
   if n_local>arrayLength(&active_local) {return;}
   ${physicalSun ? `
-  let has_sun=(p.control.w&1u)!=0u&&physical_environment.solar_disabled==0u;
-  let has_moon=physical_environment.moon_intensity>0.0;
+  let has_sun=(p.control.w&1u)!=0u&&physical_environment.solar_disabled==0u&&any(physical_environment.sun_irradiance>vec3f(0.0));
+  let has_moon=physical_environment.ground_sun_transmittance.w<=0.5&&physical_environment.moon_intensity>0.0;
   ` : "let has_sun=false; let has_moon=false;"}
   let celestial=select(0u,1u,has_sun)+select(0u,1u,has_moon);
   let n_sources=n_dir+n_local+celestial;
@@ -187,7 +214,7 @@ fn main(@builtin(global_invocation_id) id:vec3u){
     // isolate exactly the selected source before sampling its own direction.
     var e=physical_environment;
     var axis=normalize(e.sun_direction_world);
-    var cr=clamp(p.sunDirCos.w,0.0,1.0);
+    var cr=cos(physical_environment.sun_angular_radius);
     if is_sun {e.moon_intensity=0.0;}
     else {
       e.solar_disabled=1u;

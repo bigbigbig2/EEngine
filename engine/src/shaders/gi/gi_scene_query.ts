@@ -677,6 +677,11 @@ export const GI_SCENE_RAY_WGSL = /* wgsl */ `
 // only; lower3 remain the actual SDF prefix-step count. MASK clears it.
 const GI_RAY_SURFACE_SPAWN_BIT:u32=16u;
 const GI_RAY_OWNED_INTERIOR_BIT:u32=8u;
+// Negative slopes are point-integral events, never a camera texture footprint.
+// Distinguish exact delta chains (analytic escape sources, no finite-lobe NEE)
+// from the genuinely continuous thin transmission search-order hint.
+const GI_RAY_DELTA_SKY:f32=-2.0;
+const GI_RAY_THIN_TRANSMISSION:f32=-3.0;
 struct GiSceneRay {
   originNear: vec4f,
   directionFar: vec4f,

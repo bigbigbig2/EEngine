@@ -328,7 +328,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let sun_chord = direction - sun;
       let moon_chord = direction - moon;
       let need_quad =
-        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(sun_chord, sun_chord) < atmosphere_sun_chord_threshold(environment.sun_angular_radius) && environment.solar_disabled == 0u) ||
         (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
       if (need_quad) {
         let quad = id.xy & vec2u(0xfffffffeu);
@@ -339,11 +339,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let nx = select(select(q10, q00, (id.x & 1u) != 0u), select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
         let ny = select(select(q01, q11, (id.x & 1u) != 0u), select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
         if (environment.solar_disabled == 0u) {
-          disk = atmosphere_sun_coverage(direction, sun, nx, ny);
+          disk = atmosphere_sun_coverage(direction, sun, environment.sun_angular_radius, nx, ny);
         }
         moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
-      let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
+      let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance,environment.sun_angular_radius) * disk + moon_disk) * sky.transmittance;
       let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, size, jitter_px), need_quad);
       var solar_aureole = vec3f(0.0);
       if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
@@ -380,7 +380,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let sun_chord = direction - sun;
       let moon_chord = direction - moon;
       let need_quad =
-        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(sun_chord, sun_chord) < atmosphere_sun_chord_threshold(environment.sun_angular_radius) && environment.solar_disabled == 0u) ||
         (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
       if (need_quad) {
         let quad = id.xy & vec2u(0xfffffffeu);
@@ -393,7 +393,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
           select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
         if (environment.solar_disabled == 0u) {
-          disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+          disk = atmosphere_sun_coverage(direction, sun, environment.sun_angular_radius, neighbor_x, neighbor_y);
         }
         moon_disk = atmosphere_moon_disk_radiance(
           direction,
@@ -417,7 +417,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
       let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.control.w);
       sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
-        (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
+        (atmosphere_solar_luminance(environment.sun_irradiance,environment.sun_angular_radius) * disk + moon_disk) * sky.transmittance +
         stars;
           `
       }
@@ -865,13 +865,13 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
     let sun_chord = direction - sun;
     let moon_chord = direction - moon;
     let need_quad =
-      (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+      (dot(sun_chord, sun_chord) < atmosphere_sun_chord_threshold(environment.sun_angular_radius) && environment.solar_disabled == 0u) ||
       (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
     if (need_quad) {
       let neighbor_x = normalize(direction + dir_dx);
       let neighbor_y = normalize(direction + dir_dy);
       if (environment.solar_disabled == 0u) {
-        disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+        disk = atmosphere_sun_coverage(direction, sun, environment.sun_angular_radius, neighbor_x, neighbor_y);
       }
       moon_disk = atmosphere_moon_disk_radiance(
         direction,
@@ -895,7 +895,7 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
     }
     let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.control.w);
     var sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
-      (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
+      (atmosphere_solar_luminance(environment.sun_irradiance,environment.sun_angular_radius) * disk + moon_disk) * sky.transmittance +
       stars;
     ${
       useFog

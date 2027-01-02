@@ -198,6 +198,7 @@ export class PhysicalEnvironmentRuntime {
     const skyViewChanged =
       opticalChanged ||
       active.solarEnabled !== snapshot.solarEnabled ||
+      active.sunAngularRadius !== snapshot.sunAngularRadius ||
       (active.celestialRevision ?? 0) !== (snapshot.celestialRevision ?? 0) ||
       !sameVec3(active.sunDirectionWorld, snapshot.sunDirectionWorld) ||
       !sameVec3(active.sunIrradiance, snapshot.sunIrradiance) ||
@@ -475,6 +476,7 @@ function sameEnvironment(
     active.source === next.source &&
     active.weather?.revision === next.weather?.revision &&
     active.solarEnabled === next.solarEnabled &&
+    active.sunAngularRadius === next.sunAngularRadius &&
     active.lutGeneration === next.lutGeneration &&
     (active.opticalRevision ?? 0) === (next.opticalRevision ?? 0) &&
     (active.celestialRevision ?? 0) === (next.celestialRevision ?? 0) &&

@@ -158,8 +158,8 @@ fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@buil
   received[index]=vec4f(0.0);
   if(index>=arrayLength(&states)||index>=arrayLength(&rays)){return;}
   let s=states[index];
-  if(s.base.w==1.0){
-    if(endpoint_visibility_finite(s.base.rgb)){received[index]=s.base;}
+  if(s.base.w==1.0||s.base.w==3.0){
+    if(endpoint_visibility_finite(s.base.rgb)){received[index]=vec4f(s.base.rgb,select(1.0,2.0,s.base.w==3.0));}
     return;
   }
   if(s.base.w!=2.0||!endpoint_visibility_finite(s.base.rgb)||!endpoint_visibility_finite(s.direct.rgb)){return;}

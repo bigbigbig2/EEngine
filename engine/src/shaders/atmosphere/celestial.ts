@@ -18,36 +18,36 @@ export function atmosphereCelestialWgsl(compute = false): string {
       : `max(fwidth(${varName}), 1e-12)`;
 
   return /* wgsl */ `
-const ATMOSPHERE_SUN_ANGULAR_RADIUS: f32 = 0.004675;
-// Offline double-precision 2 * (1 - cos(radius)) to avoid f32 catastrophic cancellation.
-const ATMOSPHERE_SUN_CHORD_THRESHOLD: f32 = ${2 * (1 - Math.cos(0.004675))};
 const ATMOSPHERE_MOON_ANGULAR_RADIUS: f32 = 0.00455;
 const ATMOSPHERE_MOON_CHORD_THRESHOLD: f32 = ${2 * (1 - Math.cos(0.00455))};
 const ATMOSPHERE_INV_HALF_PI: f32 = 0.6366197723675814;
 
+fn atmosphere_sun_chord_threshold(radius:f32)->f32{let sh=sin(radius*0.5);return 4.0*sh*sh;}
+
 fn atmosphere_sun_coverage(
   ray: vec3f,
-  sun: vec3f${compute ? ",\n  ray_x: vec3f,\n  ray_y: vec3f" : ""}
+  sun: vec3f,
+  radius: f32${compute ? ",\n  ray_x: vec3f,\n  ray_y: vec3f" : ""}
 ) -> f32 {
   let chord = ray - sun;
   let chord_squared = dot(chord, chord);
   let filter_width = ${filterExpr("chord_squared", "sun")};
-  if (chord_squared < ATMOSPHERE_SUN_CHORD_THRESHOLD) {
+  let threshold=atmosphere_sun_chord_threshold(radius);
+  if (chord_squared < threshold) {
     return 1.0 - smoothstep(
-      ATMOSPHERE_SUN_CHORD_THRESHOLD - filter_width,
-      ATMOSPHERE_SUN_CHORD_THRESHOLD,
+      threshold - filter_width,
+      threshold,
       chord_squared
     );
   }
   return 0.0;
 }
 
-fn atmosphere_solar_luminance(irradiance: vec3f) -> vec3f {
+fn atmosphere_solar_luminance(irradiance: vec3f,radius:f32) -> vec3f {
   // Cap to rgba16float finite max (65504) so SI-unit physical skies never inject +Inf on direct sun-disc pixels;
   // default EV100-normalized irradiance (~27,850) stays bit-identical.
   return min(
-    irradiance / (3.141592653589793 *
-      ATMOSPHERE_SUN_ANGULAR_RADIUS * ATMOSPHERE_SUN_ANGULAR_RADIUS) *
+    irradiance / (3.141592653589793 * sin(radius) * sin(radius)) *
       vec3f(98242.786222, 69954.398112, 66475.012354) * ATMOSPHERE_LUMINANCE_SCALE,
     vec3f(65504.0)
   );

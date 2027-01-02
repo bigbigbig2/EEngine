@@ -1091,8 +1091,8 @@ export class PrecipitationPass {
       windSnap.direction[1] * windSnap.speedMetersPerSecond,
     ];
 
-    if (env.solarEnabled && sunEl > -0.02) {
-      const groundSun = physicalGroundSunIrradiance(env.sunIrradiance, sunEl, profile);
+    if (env.solarEnabled && (env.source==="authored"||sunEl > -0.02)) {
+      const groundSun = env.source==="authored"?env.sunIrradiance:physicalGroundSunIrradiance(env.sunIrradiance, sunEl, profile,env.sunAngularRadius);
       // Rain physically falls beneath overcast decks even when volumetric sky clouds are disabled for performance.
       const cloudAtten = env.weather?.enabled
         ? 1.0 - clamp(env.weather.coverage, 0, 1) * 0.55

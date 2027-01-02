@@ -1046,8 +1046,41 @@ export class GiSceneQuery extends GiGpuOwner {
     }catch{ /* Unsupported optional PSO leaves canonical full-envelope route intact. */ }
   }
   private screenCandidateTrace: TracePipelinePair | null = null;
-  private get screenCandidateTraceReady(): boolean {
-    return this.screenCandidateTrace !== null && !captureAmortizationOff("revert.transport-screen-candidate");
+  private opticalScreenSeedPreparation: Promise<boolean> | null = null;
+  /** Optional actual closest-ray seed. This never replaces canonical world
+   * competition, and a failed immutable query profile is not retried per frame. */
+  get opticalScreenSeedReady(): boolean {
+    return this.valid && this.leasesValid && this.screenCandidateTrace !== null &&
+      !captureAmortizationOff("revert.transport-screen-candidate") &&
+      !captureAmortizationOff("revert.transport-certified-query-wave");
+  }
+  prepareOpticalScreenSeed(): Promise<boolean> {
+    if (this.opticalScreenSeedReady) return Promise.resolve(true);
+    if (this.opticalScreenSeedPreparation) return this.opticalScreenSeedPreparation;
+    if (!this.valid || !this.leasesValid || !this.clusterHeadersEnabled || this.stackOptions !== undefined ||
+        !this.standaloneTraceSupported || captureAmortizationOff("revert.transport-screen-candidate") ||
+        captureAmortizationOff("revert.transport-certified-query-wave")) return Promise.resolve(false);
+    const depth = giCertifiedIndirectStackDepth(this.retainedStackCertificate?.maxEntries ?? null,
+      this.stackDepth, this.maxWaves, this.leafCount);
+    // Bind only the actual Distance/domain products, while preserving the same
+    // generic closest semantics, true Alpha continuation and counter contract.
+    const specialization: GiExactTraceSpecialization = {
+      distance: this.distance !== undefined, domain: this.domain !== undefined,
+      opticalClosest: false, accountWork: true
+    };
+    const needed = giCwbvh8TraceStorageBindings(this.residentBankCount, false, depth === null) +
+      2 - 2 * Number(!specialization.distance);
+    if (this.device.limits.maxStorageBuffersPerShaderStage < needed || !this.rasterSpawnRows)
+      return this.opticalScreenSeedPreparation = Promise.resolve(false);
+    const task = compileCachedTracePipeline(this.device, this.residentBankCount, PipelineCompilationPriority.Normal,
+      depth ?? this.stackDepth, this.hasMissingSubtrees, this.hasWindGeometry, false,
+      depth !== null, false, true, false, specialization).then(pair => {
+        if (!this.valid || !this.leasesValid || !pair || pair.accountsHeaders || (depth === null && !pair.multiWave)) return false;
+        if (pair.multiWave) this.ensureMinimumMultiWave();
+        this.screenCandidateTrace = pair;
+        return this.opticalScreenSeedReady;
+      }).catch(() => false);
+    return this.opticalScreenSeedPreparation = task;
   }
   private readonly compactFactPairs=new Map<number,TracePipelinePair>();
   private readonly compactFactPending=new Map<number,Promise<boolean>>();
@@ -1079,7 +1112,7 @@ export class GiSceneQuery extends GiGpuOwner {
     return (allowPrefilledFacts?(screen?this.compactFactPairs.get(this.compactFactKey(solidSpawn,true,true)):null)??this.compactFactPairs.get(this.compactFactKey(solidSpawn,false,true)):null)??(screen?this.compactFactPairs.get(this.compactFactKey(solidSpawn,true)):null)??this.compactFactPairs.get(this.compactFactKey(solidSpawn,false))??null;
   }
   private selectProductionIndirectTrace(solidSpawn: boolean, screenCandidates?: GPUBuffer, count = 0): TracePipelinePair | null {
-    if (solidSpawn && screenCandidates && screenCandidates.size >= count * 16 && this.screenCandidateTraceReady && this.rasterSpawnRows) {
+    if (!solidSpawn && screenCandidates && screenCandidates.size >= count * 16 && this.opticalScreenSeedReady && this.rasterSpawnRows) {
       return this.screenCandidateTrace;
     }
     return captureAmortizationOff("revert.transport-certified-query-wave") ? null : solidSpawn ? this.productionIndirectSolidSpawnTrace : this.productionIndirectTrace;

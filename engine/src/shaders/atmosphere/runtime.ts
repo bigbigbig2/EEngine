@@ -23,7 +23,7 @@ struct PhysicalEnvironmentParameters {
   sun_direction_world: vec3f,
   world_to_unit: f32,
   sun_irradiance: vec3f,
-  generation: f32,
+  sun_angular_radius: f32,
   sky_luminance_scale: f32,
   diagnostic_mode: u32,
   aerial_disabled: u32,
@@ -70,7 +70,7 @@ fn atmosphere_sun_irradiance_uniform(
   if (environment.solar_disabled == 0u) {
     let sun_dir = normalize(environment.sun_direction_world);
     let cosine = clamp(dot(up, sun_dir), -1.0, 1.0);
-    let horizon = smoothstep(-sin_horizon * 0.004675, sin_horizon * 0.004675, cosine - cos_horizon);
+    let horizon = smoothstep(-sin_horizon * environment.sun_angular_radius, sin_horizon * environment.sun_angular_radius, cosine - cos_horizon);
     if (horizon > 0.0) {
       total += environment.sun_irradiance * (environment.ground_sun_transmittance.rgb * horizon) *
         ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
@@ -306,7 +306,7 @@ struct PhysicalEnvironmentParameters {
   sun_direction_world: vec3f,
   world_to_unit: f32,
   sun_irradiance: vec3f,
-  generation: f32,
+  sun_angular_radius: f32,
   sky_luminance_scale: f32,
   diagnostic_mode: u32,
   aerial_disabled: u32,
@@ -588,7 +588,7 @@ fn atmosphere_sun_direct_irradiance(
   let cosine = clamp(dot(up, sun_dir), -1.0, 1.0);
   let sin_horizon = environment.bottom_radius / radius;
   let cos_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
-  let horizon = smoothstep(-sin_horizon * 0.004675, sin_horizon * 0.004675, cosine - cos_horizon);
+  let horizon = smoothstep(-sin_horizon * environment.sun_angular_radius, sin_horizon * environment.sun_angular_radius, cosine - cos_horizon);
   if (horizon <= 0.0) {
     return vec3f(0.0);
   }
@@ -679,7 +679,7 @@ fn atmosphere_sun_irradiance_uniform(
   if (environment.solar_disabled == 0u) {
     let sun_dir = normalize(environment.sun_direction_world);
     let cosine = clamp(dot(up, sun_dir), -1.0, 1.0);
-    let horizon = smoothstep(-sin_horizon * 0.004675, sin_horizon * 0.004675, cosine - cos_horizon);
+    let horizon = smoothstep(-sin_horizon * environment.sun_angular_radius, sin_horizon * environment.sun_angular_radius, cosine - cos_horizon);
     if (horizon > 0.0) {
       total += environment.sun_irradiance * (environment.ground_sun_transmittance.rgb * horizon) *
         ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;

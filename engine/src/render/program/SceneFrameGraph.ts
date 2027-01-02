@@ -20,7 +20,7 @@ import type { MotionBlurPass } from "../post/MotionBlurPass.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
-import { PHYSICAL_LIGHTING_DIAGNOSTICS, physicalGroundSunIrradiance } from "../environment/PhysicalEnvironmentState.js";
+import { ATMOSPHERE_SUN_ANGULAR_RADIUS, PHYSICAL_LIGHTING_DIAGNOSTICS, physicalGroundSunIrradiance } from "../environment/PhysicalEnvironmentState.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { AO_PROFILES } from "../ao/AmbientOcclusionSettings.js";
 import { beginNativeRenderPass } from "../../devtools/NativeScopes.js";
@@ -57,7 +57,7 @@ import { counterByteOffset } from "../../debug/GpuFrameCounters.js";
 // The actual sky-disc source size is shared by primary visibility and the
 // current world incident product. Do not infer a second angular radius.
 function sceneSunTanAngularRadius(frame: SceneFrameBindings): number {
-  return frame.unifiedShadowSun?.tanSunAngularRadius ?? 0.00465;
+  return Math.tan(frame.environmentSnapshot?.sunAngularRadius??ATMOSPHERE_SUN_ANGULAR_RADIUS);
 }
 export type SceneFrameGraphOwners = Readonly<{
   diagnosticLayoutKey?: string;
@@ -1557,9 +1557,10 @@ export function compileSceneFrameGraph(
         frameIndex:f.frameIndex,width:request.internalWidth,height:request.internalHeight,
         depth,rt0:mrt?.rt0View,rt1:mrt?.rt1View,rt2:mrt?.rt2View,closurePool:mrt?.closurePoolBuffer,sunMask:sunShadowMask!==undefined?resolveTextureView(resources.get(sunShadowMask)):undefined,reflectionLobes:mrt?.reflectionLobesView,visibility:visible,representativeMap:output,primaryGather:owners.surface.primaryIncidentGather??undefined,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15)),cameraCut:f.temporalReset,opticalMap:opticalMap!==undefined?resolveTextureView(resources.get(opticalMap)):undefined,
         hzb:builtHzb!==undefined?resolveTextureView(resources.get(builtHzb)):undefined,
-        sunShadow:request.environmentSource==="physical"&&f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
+        sunShadow:f.unifiedShadowSun?.active&&vsmSamplingConstants!==null&&vsmAtlasDepth!==null?{constants:resources.get(vsmSamplingConstants) as GPUBuffer,atlas:resolveTextureView(resources.get(vsmAtlasDepth))}:undefined,
         glassMask:glassMask!==undefined?resolveTextureView(resources.get(glassMask)):undefined,
         glassWinner:glassWinner!==undefined?resolveTextureView(resources.get(glassWinner)):undefined,
+        residentClusters:request.glassPrimaryRaster?nativeWinnerGeometry(f.job.prepared.execution,f.runtime).residentClusters:undefined,
         glassBounds:glassMask!==undefined?{slots:f.runtime.activeSlots,instances:f.job.prepared.execution.instances,bounds:f.job.prepared.execution.worldBounds,optics:f.runtime.nativeMaterials!.publication.shadowOpticsBuffer!,count:f.runtime.instanceCount,projection:f.view.gpu_camera_state.viewProjectionMatrix,cameraPosition:Array.from(f.view.gpu_camera_state.view_matrix_inverse.slice(12,15))}:undefined});
     });
     for(const id of [deferredSurfaceProduct,cameraBuffer,result.frame.depth,result.frame.visibilityKey,frameInstancesAfterShadow,result.frame.frameGeometry,lightRecords,surfaceEnvironment?.specular,surfaceEnvironment?.dfg,physicalEnvironmentSun,builtHzb,vsmSamplingConstants,vsmAtlasDepth,sunShadowMask])

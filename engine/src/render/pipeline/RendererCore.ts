@@ -2,7 +2,7 @@ import { PrimaryVisibilityPass } from "../transport/PrimaryVisibilityPass.js";
 import { IncidentTransportPass } from "../transport/IncidentTransportPass.js";
 import { authoredSolarDisc } from "../environment/InternalAuthoredSolarDisc.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
-import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
+import { ATMOSPHERE_SUN_ANGULAR_RADIUS, resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
@@ -375,7 +375,7 @@ export class Renderer {
     const ao = this._ambientOcclusionSettings;
     const aoEnabled =
       native.hasOpaqueLit && ao.enabled && ao.strength > 0 && publication.bins.length > 0;
-    const sunAboveHorizon = scene.physical_environment.sunDirectionWorld[1]! > -0.01;
+    const sunAboveHorizon = scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]! > -0.01;
     const shadow =
       lit &&
       world.physical !== null &&
@@ -432,7 +432,7 @@ export class Renderer {
       const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
       if (!wanted) return false;
       const pe = scene.physical_environment;
-      return pe.solarEnabled && pe.sunDirectionWorld[1]! > -0.15;
+      return pe.solarEnabled && (pe.source==="authored"||pe.sunDirectionWorld[1]! > -0.15);
     })();
     const hasOit = publication.hasOitRoutes && runtime.oitInstanceCount > 0;
     const hasSeparateTranslucency =
@@ -3701,7 +3701,7 @@ export class Renderer {
       const hasLit=!!native?.hasLit||rawLit||scene.volumetrics.enabled;
       const transparentCasters=(runtime?.transparentShadowCasterCount??0)>0||
         rawCaster;
-      const solarShadow=scene.physical_environment.solarEnabled&&scene.physical_environment.sunDirectionWorld[1]!>-.15;
+      const solarShadow=scene.physical_environment.solarEnabled&&(scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]!>-.15);
       if(this._shadowVisibilityEnabled&&hasLit){
         if(hasLitForward&&(facts.localSourceShadowCasters||solarShadow))missing.push("transparent receiver geometric light visibility");
         if(transparentCasters&&(solarShadow||facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources)){
@@ -4623,7 +4623,7 @@ export class Renderer {
       const windSnapshot=scene.wind.snapshot();
       if(group.windOwner!==null)group.windOwner.encode(command,windSnapshot);
       const sunRaster=this._shadowVisibilityEnabled&&world.physical!==null&&scene.physical_environment.solarEnabled&&
-        scene.physical_environment.sunDirectionWorld[1]>-0.01&&(material.hasLit||fogActive&&scene.volumetrics.heightFog.shadows);
+        (scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]>-0.01)&&(material.hasLit||fogActive&&scene.volumetrics.heightFog.shadows);
       if(world.unifiedShadows!==null&&(sunRaster||prepared.plan.active)){
         const windActive=material.hasWindAnimated&&(group.windOwner?.publicationFor(command)?.plan.activeMaxDisplacement??0)>0;
         const pending=world.unifiedShadows.prepareMaskedRaster(command,material.publication,windActive);
@@ -4651,7 +4651,7 @@ export class Renderer {
       const exactOpticalWanted=glassWanted||ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand;
       const incidentWanted=ordinaryIncidentWanted||exactOpticalWanted;
       const endpointVisibilityWanted=facts.localSourceShadowCasters||facts.hasShadowedDirectionalSources||
-        (scene.physical_environment.source==="physical"&&(scene.physical_environment.solarEnabled||(scene.physical_environment.celestial?.moonIntensity??0)>0));
+        (world.physical!==null&&(scene.physical_environment.solarEnabled||(scene.physical_environment.source==="physical"&&(scene.physical_environment.celestial?.moonIntensity??0)>0)));
       // Standalone sparse closest-surface transport does not ask for an inline
       // shadow layout merely because its own finite connections use geometry.
       const demand:WorldSceneQueryDemand={visibility:mediumGeometry||primaryVisibilityWanted||(incidentWanted&&endpointVisibilityWanted),surface:false,standalone:incidentWanted,surfaceVoxelization:ordinaryIncidentWanted,materials:incidentWanted?"full":mediumGeometry||primaryVisibilityWanted?"coverage":"none",sourceOptics:incidentWanted};
@@ -4686,7 +4686,7 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,scene.physical_environment.source==="physical",ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null,primaryPhaseCapacity);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null,primaryPhaseCapacity);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({
@@ -4994,7 +4994,7 @@ export class Renderer {
       const identityHistory = state.temporal.histories.state("identity");
       const colorHistory = state.temporal.histories.state("color");
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
-      const sunAboveHorizon = sunDirection[1]! > -0.01;
+      const sunAboveHorizon = environmentSource==="authored"||sunDirection[1]! > -0.01;
       const vsmEnabled =
         (hasLit || (fogEnabled && scene.volumetrics.heightFog.shadows)) &&
         world.physical !== null &&
@@ -5100,7 +5100,7 @@ export class Renderer {
           failed: () => undefined
         });
       }
-      const tanSunAngularRadius = Math.max(0.0005, (this._vsmSettings.lightSize ?? 1.0) * 0.00465);
+      const tanSunAngularRadius = Math.tan(group.environment.sunAngularRadius??ATMOSPHERE_SUN_ANGULAR_RADIUS);
       const unifiedShadowSun = vsmEnabled
         ? {
             active: true,
@@ -5633,7 +5633,7 @@ export class Renderer {
             const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
             if (!wanted) return false;
             const pe = scene.physical_environment;
-            return pe.solarEnabled && pe.sunDirectionWorld[1] > -0.15;
+            return pe.solarEnabled && (pe.source==="authored"||pe.sunDirectionWorld[1] > -0.15);
           })();
           return active;
         })(),
@@ -6049,7 +6049,9 @@ export class Renderer {
       const grouped=new Map<Scene,ViewObservation[]>();
       for(const observation of observations){const list=grouped.get(observation.scene);if(list)list.push(observation);else grouped.set(observation.scene,[observation]);}
       for (const [scene,family] of grouped) {
-        const baseEnvSnapshot = scene.physical_environment.snapshot();
+        const sourceSnapshot = scene.physical_environment.snapshot();
+        const authoredDisc=sourceSnapshot.source==="authored"?authoredSolarDisc(scene.lights.environment,sourceSnapshot):undefined;
+        const baseEnvSnapshot={...sourceSnapshot,sunAngularRadius:authoredDisc?authoredDisc.angularDiameter*0.5:sourceSnapshot.source==="physical"?ATMOSPHERE_SUN_ANGULAR_RADIUS:Math.atan(Math.max(0.0005,(this._vsmSettings.lightSize??1.0)*0.00465))};
         const fogFroxelActive =
           scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled;
         const fogAnalyticActive =

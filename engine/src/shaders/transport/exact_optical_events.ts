@@ -63,7 +63,7 @@ fn eo_delta_event(position:vec3f,geom:vec3f,glossy:vec3f,wo:vec3f,color:vec3f,fa
   let bias=max(1e-5,mag*4.76837158203125e-7);
   let origin=position+gn*bias;
   if !eo_finite_position(origin){return e;}
-  e.ray=GiSceneRay(vec4f(origin,0.0),vec4f(wi,far),vec4u(0u,11u,bitcast<u32>(-1.0),0u));
+  e.ray=GiSceneRay(vec4f(origin,0.0),vec4f(wi,far),vec4u(0u,11u,bitcast<u32>(GI_RAY_DELTA_SKY),0u));
   // Authored independent glossy uses a constant spectral weight, not a
   // dielectric Fresnel law or a continuous PDF at an arbitrary roughness.
   e.weight=vec4f(color,2.0);
@@ -311,7 +311,7 @@ fn eo_glass_zero()->ExactOpticalEvent{
 fn eo_glass_unknown()->ExactOpticalEvent{
   return ExactOpticalEvent(eo_no_ray(),vec4f(0.0));
 }
-fn eo_glass_spawn(point:vec3f,gn:vec3f,direction:vec3f,far:f32,color:vec3f,transmitted:bool)->ExactOpticalEvent{
+fn eo_glass_spawn(point:vec3f,gn:vec3f,direction:vec3f,far:f32,color:vec3f,transmitted:bool,delta:bool)->ExactOpticalEvent{
   if !eo_rgb(color){return eo_glass_unknown();}
   if !any(color>vec3f(0.0)){return eo_glass_zero();}
   if !eo_finite_position(point)||!eo_unit(gn)||!eo_unit(direction)||
@@ -321,7 +321,8 @@ fn eo_glass_spawn(point:vec3f,gn:vec3f,direction:vec3f,far:f32,color:vec3f,trans
   let bias=max(1e-5,max(max(abs(point.x),abs(point.y)),abs(point.z))*4.76837158203125e-7);
   let origin=point+gn*(side*bias);
   if !eo_finite_position(origin){return eo_glass_unknown();}
-  return ExactOpticalEvent(GiSceneRay(vec4f(origin,0.0),vec4f(direction,far),vec4u(0u,11u,bitcast<u32>(-1.0),0u)),vec4f(color,2.0));
+  let cone=select(select(-1.0,GI_RAY_THIN_TRANSMISSION,transmitted),GI_RAY_DELTA_SKY,delta);
+  return ExactOpticalEvent(GiSceneRay(vec4f(origin,0.0),vec4f(direction,far),vec4u(0u,11u,bitcast<u32>(cone),0u)),vec4f(color,2.0));
 }
 `;
 
@@ -359,7 +360,7 @@ fn eo_glass_delta_pair(ray:GiSceneRay,hit:GiSceneHit,base:GiSecondaryMaterial,ta
   let f=select(dielectric_fresnel_exact(dot(wo,n),i.etaI,i.etaT),0.0,i.etaI==i.etaT);
   var pair=ExactGlassPair(eo_glass_zero(),eo_glass_zero());
   if f>0.0{
-    pair.reflected=eo_glass_spawn(point,gn,reflect(-wo,n),far,tr.rgb*f,false);
+    pair.reflected=eo_glass_spawn(point,gn,reflect(-wo,n),far,tr.rgb*f,false,true);
   }
   if f<1.0{
     let eta=i.etaI/i.etaT;
@@ -367,7 +368,7 @@ fn eo_glass_delta_pair(ray:GiSceneRay,hit:GiSceneHit,base:GiSecondaryMaterial,ta
     // Radiance transmission convention includes (eta_i/eta_t)^2;
     // Beer integrates true incoming segment, tint applies on entry once.
     let weight=tr.rgb*dielectric_tint(tail,i.entering,false)*((1.0-f)*eta*eta);
-    pair.transmitted=eo_glass_spawn(point,gn,d,far,weight,true);
+    pair.transmitted=eo_glass_spawn(point,gn,d,far,weight,true,true);
   }
   return pair;
 }

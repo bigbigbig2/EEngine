@@ -4416,8 +4416,8 @@ fn main(
         ? /* wgsl */ `let direct_enabled = (lighting_mode == 0u) || (lighting_mode == 4u);
     let sun_active = (native_physical_sun.solar_disabled == 0u) &&
       any(native_physical_sun.sun_irradiance > vec3f(0.0)) &&
-      (native_physical_sun.sun_direction_world.y > -0.15);
-    let moon_active = (native_physical_sun.moon_intensity > 0.0) &&
+      (native_physical_sun.ground_sun_transmittance.w>0.5||native_physical_sun.sun_direction_world.y > -0.15);
+    let moon_active = native_physical_sun.ground_sun_transmittance.w<=0.5 && (native_physical_sun.moon_intensity > 0.0) &&
       (native_physical_sun.moon_direction_world.y > -0.15);
     var sun_shadow_rgb = vec3f(1.0);
     var run_sun = direct_enabled && (sun_active || moon_active);
@@ -4457,13 +4457,13 @@ fn main(
           let q = authored_independent_directional_disk(
             independent_kind,
             d_ind * d_ind,
-            g_ind * g_ind,
+            select(g_ind * g_ind,vec3f(0.0),independent_delta),
             mat_roughness,
             normal,
             independent_glossy_n,
             direction,
             sun_dir,
-            0.00465
+            native_physical_sun.sun_angular_radius
           );
           var incident = wg_sun_base_irr;
           if (view_depth >= 500.0) {
@@ -4553,7 +4553,7 @@ fn main(
             let coat_no_h = saturate(dot(cn, h));
             coat_no_l = saturate(dot(cn, sun_dir));
             let coat_a_raw = cr * cr;
-            let coat_a = sqrt(coat_a_raw * coat_a_raw + 1.35140625e-6);
+            let coat_a = sqrt(coat_a_raw * coat_a_raw + (0.0625*native_physical_sun.sun_angular_radius*native_physical_sun.sun_angular_radius));
             let coat_a2 = coat_a * coat_a;
             let om = 1.0 - vo_h;
             let om2 = om * om;
@@ -4610,7 +4610,7 @@ fn main(
         let coat_no_h = saturate(dot(normal, h));
         coat_no_l = no_l;
         let coat_a_raw = cr * cr;
-        let coat_a = sqrt(coat_a_raw * coat_a_raw + 1.35140625e-6);
+        let coat_a = sqrt(coat_a_raw * coat_a_raw + (0.0625*native_physical_sun.sun_angular_radius*native_physical_sun.sun_angular_radius));
         let coat_a2 = coat_a * coat_a;
         let c_fres = F_Dielectric_Exact(1.333, vo_h) * cf;
         let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
@@ -4645,7 +4645,7 @@ fn main(
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
           incident *= select(vec3f(1.0), vis_rgb / max(vis, 1.0e-4), vis > 1.0e-4);
           let base_a_raw = mat_roughness * mat_roughness;
-          let alpha2_s_base = base_a_raw * base_a_raw + 1.35140625e-6;
+          let alpha2_s_base = base_a_raw * base_a_raw + (0.0625*native_physical_sun.sun_angular_radius*native_physical_sun.sun_angular_radius);
           let sun_dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, mat_roughness);
           cached_dfg_u = pack2x16float(sun_dfg);
           has_cached_dfg = true;
@@ -4901,11 +4901,11 @@ fn main(
               let result=exact_optical_radiance[lane];
               if (result.a==1.0||result.a==4.0)&&deferred_finite_vec3(result.rgb)&&all(result.rgb>=vec3f(0.0)) {incident_specular+=result.rgb;if result.a==4.0{incident_complete=false;incident_reactivity=1.0;}}else{incident_complete=false;incident_reactivity=1.0;}
             }
-            // Virtual analytic emitters are not actual world intersection
-            // geometry. Until their delta response is solved this domain
-            // cannot be called complete; the finite old lobe is not a substitute.
+            // The actual solar disk is now owned by a true delta escape.
+            // Other virtual analytic emitters still need their precise delta
+            // geometry and visibility, not a finite-lobe approximation.
             if all(textureDimensions(local_direct_in)==dims){incident_complete=false;}
-            ${profile.physicalSun?`if (native_physical_sun.solar_disabled==0u&&any(native_physical_sun.sun_irradiance>vec3f(0.0)))||native_physical_sun.moon_intensity>0.0{incident_complete=false;}`:""}`:"incident_complete=false;"}
+            ${profile.physicalSun?`if native_physical_sun.ground_sun_transmittance.w<=0.5&&native_physical_sun.moon_intensity>0.0{incident_complete=false;}`:""}`:"incident_complete=false;"}
           }`:""}
     ${T("diffuse_env=diffuse;")}
     `:`let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);

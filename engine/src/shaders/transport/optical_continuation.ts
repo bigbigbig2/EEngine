@@ -27,7 +27,7 @@ fn eo_thin_event(ray:GiSceneRay,hit:GiSceneHit,base:GiSecondaryMaterial,tail:GiS
  if !sample.valid||sample.changesMedium{return eo_glass_unknown();}
  if sample.pdf==0.0{return eo_glass_zero();}
  if !eo_rgb(sample.weight)||!eo_unit(sample.direction){return eo_glass_unknown();}
- return eo_glass_spawn(point,gn,sample.direction,far,sample.weight,sample.transmitted);
+ return eo_glass_spawn(point,gn,sample.direction,far,sample.weight,sample.transmitted,false);
 }
 `;
 
