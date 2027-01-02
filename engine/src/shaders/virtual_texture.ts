@@ -1325,6 +1325,9 @@ fn fold_hw_feedback(@builtin(global_invocation_id) gid: vec3u) {
       entry.y != ${VT_SLOT_MISSING}u ||
       entry.z != ${VT_SLOT_MISSING}u;
     let is_hit = any_slot && gen != 0u && !straddle && (is_tail || res_level == target_level);
+    // S2 fix: Any resident page currently serving a pixel (exact hit OR active coarse fallback)
+    // must be marked used so LRU eviction never drops an active fallback page under pressure.
+    let is_resident_serving = any_slot && gen != 0u;
 
     let word = page >> 5u;
     let mask = 1u << (page & 31u);
@@ -1339,7 +1342,7 @@ fn fold_hw_feedback(@builtin(global_invocation_id) gid: vec3u) {
     if ((atomicLoad(&data[wb]) & mask) == 0u) {
       added = (atomicOr(&data[wb], mask) & mask) == 0u;
     }
-    if (is_hit) {
+    if (is_hit || is_resident_serving) {
       let ub = used_off + word;
       if ((atomicLoad(&data[ub]) & mask) == 0u) {
         added = ((atomicOr(&data[ub], mask) & mask) == 0u) || added;

@@ -2246,9 +2246,9 @@ export class VirtualTextureResidency {
         }
       }
     }
-    // Hold across 24 frames (12 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
-    // TAA jitter boundary oscillations avoid unnecessary steady-state tile drop/re-request churn.
-    const holdWindow = query ? 1 : (this.limited || this.externalMemoryPressure) ? 12 : 24;
+    // Hold across 24 frames (16 under pressure) aligned with the 16-frame Halton 1/8 HW VT Feedback
+    // cycle so steady-state visible tiles never suffer premature drop/re-request thrashing.
+    const holdWindow = query ? 1 : (this.limited || this.externalMemoryPressure) ? 16 : 24;
     for (const page of wanted) {
       if (value.frame - page[stamp] < holdWindow) continue;
       wanted.delete(page);

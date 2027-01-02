@@ -232,8 +232,7 @@ export const STANDARD_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.fre
  * Canonical physically neutral full-stack EEngine configuration (`preset: "standard"`).
  * - `0.67× Native TSR v2` (`balanced`, `sse=1.0`, restrained dual-gated RCAS `0.22`)
  * - VSM `soft-pcss` (`lightSize=1.0` physical solar disk) + M2 hybrid CWBVH-8/HZB contact-hardening sun shadows
- * - 32-bit directional VBAO (`finalValuePower=1.2`, actual direct surface AO)
- * - GI and directional reflection requested; unavailable until real production algorithms exist.
+ * - Unified transport default: standalone legacy XeGTAO & SSR default off; GI enabled for transport consumer
  * - Hillaire physical sky + `STANDARD_EXPOSURE_SETTINGS` + physically neutral `STANDARD_POST_PROCESS_SETTINGS`.
  */
 export const STANDARD_RENDERER_CONFIG: RendererConfig = Object.freeze({

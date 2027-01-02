@@ -758,14 +758,14 @@ fn hw_cull_test_tri(
   vp_w: f32,
   vp_h: f32
 ) -> bool {
-  if (wind_animated) {
-    return true;
-  }
   let o0 = wg_outcode[tri.x];
   let o1 = wg_outcode[tri.y];
   let o2 = wg_outcode[tri.z];
   if (((o0 & o1 & o2) & 63u) != 0u) {
     return false;
+  }
+  if (wind_animated) {
+    return true;
   }
   if (((o0 | o1 | o2) & 64u) != 0u) {
     return true;
@@ -839,14 +839,19 @@ fn cull_hw_mrt_triangles(
   let vp_w = f32(settings.viewport.x);
   let vp_h = f32(settings.viewport.y);
 
+  let double_sided = (inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
+  let wind_animated = (inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
+  let mirrored = hot_instance_mirrored(inst_flags);
+
   for (var v = lane; v < vert_count; v += 64u) {
     let world_pos = hot_instance_world_position(inst, resident_position(cluster, v));
     let c = settings.view_projection * vec4f(world_pos, 1.0);
+    let w_guard = select(c.w, c.w * 1.15, wind_animated);
     var oc = 0u;
-    if (c.x < -c.w) { oc |= 1u; }
-    if (c.x >  c.w) { oc |= 2u; }
-    if (c.y < -c.w) { oc |= 4u; }
-    if (c.y >  c.w) { oc |= 8u; }
+    if (c.x < -w_guard) { oc |= 1u; }
+    if (c.x >  w_guard) { oc |= 2u; }
+    if (c.y < -w_guard) { oc |= 4u; }
+    if (c.y >  w_guard) { oc |= 8u; }
     if (c.z <  0.0) { oc |= 16u; }
     if (c.z >  c.w) { oc |= 32u; }
     if (c.w <= 1.0e-5) {
@@ -863,9 +868,6 @@ fn cull_hw_mrt_triangles(
   }
   workgroupBarrier();
 
-  let double_sided = (inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
-  let wind_animated = (inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
-  let mirrored = hot_instance_mirrored(inst_flags);
   var survive0 = false;
   var survive1 = false;
   var tri0 = vec3u(0u);

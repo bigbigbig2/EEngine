@@ -176,7 +176,10 @@ export class DeformationComputePass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
   private readonly paramsBuffer: GPUBuffer;
+  private readonly boundsInitBuffer: GPUBuffer;
   private readonly paramsStaging = new ArrayBuffer(DEFORMATION_PARAMS_BYTES);
+  private readonly maxDispatchesPerSubmit = 32;
+  private nextDispatchSlot = 0;
   private readonly boundsInit = new Uint32Array([
     0xffffffff, 0xffffffff, 0xffffffff, 0,
     0x00000000, 0x00000000, 0x00000000, 0
@@ -197,7 +200,11 @@ export class DeformationComputePass {
     this.layout = device.createBindGroupLayout({
       label: "DeformationComputePass/bgl",
       entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: DEFORMATION_PARAMS_BYTES }
+        },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
@@ -218,11 +225,18 @@ export class DeformationComputePass {
       }
     });
     this.paramsBuffer = device.createBuffer({
-      label: "DeformationComputePass/params",
-      size: DEFORMATION_PARAMS_BYTES,
+      label: "DeformationComputePass/params-ring",
+      size: this.maxDispatchesPerSubmit * 256,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
+    this.boundsInitBuffer = device.createBuffer({
+      label: "DeformationComputePass/bounds-init",
+      size: DEFORM_BOUNDS_STRIDE_BYTES,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(this.boundsInitBuffer, 0, this.boundsInit);
     this.accounting?.trackBuffer(this.paramsBuffer, "DeformationComputePass", "resident");
+    this.accounting?.trackBuffer(this.boundsInitBuffer, "DeformationComputePass", "resident");
   }
 
   async prepare(): Promise<void> {
@@ -293,8 +307,11 @@ export class DeformationComputePass {
     for (let i = 0; i < 8; i++) {
       view.setFloat32(32 + i * 4, input.morphWeights[i] ?? 0, true);
     }
-    this.device.queue.writeBuffer(this.paramsBuffer, 0, this.paramsStaging);
-    this.device.queue.writeBuffer(this.dirtyBoundsBuffer!, 0, this.boundsInit);
+    const slot = this.nextDispatchSlot % this.maxDispatchesPerSubmit;
+    this.nextDispatchSlot = (this.nextDispatchSlot + 1) % this.maxDispatchesPerSubmit;
+    const dynamicOffset = slot * 256;
+    this.device.queue.writeBuffer(this.paramsBuffer, dynamicOffset, this.paramsStaging);
+    encoder.copyBufferToBuffer(this.boundsInitBuffer, 0, this.dirtyBoundsBuffer!, 0, DEFORM_BOUNDS_STRIDE_BYTES);
 
     const writeBuf = this.vertexBuffers![this.writeIndex]!;
     const prevBuf = this.vertexBuffers![1 - this.writeIndex]!;
@@ -302,7 +319,7 @@ export class DeformationComputePass {
       label: "DeformationComputePass/bg",
       layout: this.layout,
       entries: [
-        { binding: 0, resource: { buffer: this.paramsBuffer } },
+        { binding: 0, resource: { buffer: this.paramsBuffer, offset: 0, size: DEFORMATION_PARAMS_BYTES } },
         { binding: 1, resource: { buffer: input.baseVertices } },
         { binding: 2, resource: { buffer: input.skinData } },
         { binding: 3, resource: { buffer: input.boneMatrices } },
@@ -314,7 +331,7 @@ export class DeformationComputePass {
 
     const pass = encoder.beginComputePass({ label: "Deformation/SkinMorphWind" });
     pass.setPipeline(this.pipeline.requirePrepared());
-    pass.setBindGroup(0, group);
+    pass.setBindGroup(0, group, [dynamicOffset]);
     pass.dispatchWorkgroups(Math.ceil(input.vertexCount / 64));
     pass.end();
 
@@ -338,7 +355,9 @@ export class DeformationComputePass {
     }
     this.destroyed = true;
     this.accounting?.destroyedPhysical(this.paramsBuffer);
+    this.accounting?.destroyedPhysical(this.boundsInitBuffer);
     this.paramsBuffer.destroy();
+    this.boundsInitBuffer.destroy();
     if (this.vertexBuffers !== null) {
       for (const buf of this.vertexBuffers) {
         this.accounting?.destroyedPhysical(buf);

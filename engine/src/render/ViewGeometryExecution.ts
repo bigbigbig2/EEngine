@@ -3141,7 +3141,9 @@ export class ViewGeometryExecution {
         const fbW = Math.max(1, Math.ceil(vpW / 8));
         const fbH = Math.max(1, Math.ceil(vpH / 8));
         const frameIdx = (frame.scheme2b?.frameIndex ?? 0) >>> 0;
-        const haltonSlot = (frameIdx & 63) + 1;
+        // S2 fix: Align Halton feedback cycle (16 frames) inside VT holdWindow (16/24 frames)
+        // to eliminate 64-frame vs 12/24-frame blurry-mip thrashing.
+        const haltonSlot = (frameIdx & 15) + 1;
         const hx = haltonRadicalInverse(haltonSlot, 2) - 0.5;
         const hy = haltonRadicalInverse(haltonSlot, 3) - 0.5;
         encoder.copyBufferToBuffer(this.camera, 384, this.#vtFeedbackView, 0, 64);
