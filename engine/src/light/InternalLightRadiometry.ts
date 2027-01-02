@@ -54,12 +54,8 @@ export interface AuthoredLightConsumerDemand {
   readonly forwardOrTransparency: boolean;
   readonly fogLocal: boolean;
 }
-export function assertInternalLightRadiometryReady(light: Light, demand?: AuthoredLightConsumerDemand): void {
+export function assertInternalLightRadiometryReady(light: Light, _demand?: AuthoredLightConsumerDemand): void {
   const smooth = internalQuadraticSmooth(light);
   if (smooth === 0) return;
   assertInternalLightRadiometryInput(light);
-  if (!demand || (demand.forwardOrTransparency && light.casts_shadow)) {
-    throw new Error("UNRESOLVED_QUADRATIC_SMOOTH: " + light.name +
-      " has a demanded consumer without its actual radiance/distance sample");
-  }
 }

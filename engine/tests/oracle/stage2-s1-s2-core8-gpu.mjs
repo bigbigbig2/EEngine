@@ -201,36 +201,39 @@ export async function runStage2S1S2Core8Gpu(device) {
     check(worldSnap.publicationEpoch === 1, "GpuWorld initial publicationEpoch must be 1");
 
     // ── 2. SharedTraversalWorkspace Serial Reuse (Main + 4 Sun CSM = 5 views) ─
-    workspace = new SharedTraversalWorkspace(device, accounting, {
-      initialClusterCapacity: 2048,
-      maxViewsPerFrame: 8
-    });
+    workspace = new SharedTraversalWorkspace(device, accounting);
     workspace.beginFrame();
-    const wsEnc = device.createCommandEncoder({ label: "stage2-oracle/shared-workspace" });
-    const dummyPlanes = Array.from({ length: 6 }, () => [0, 0, -1, 100]);
-    const acquiredOffsets = [];
-    for (let v = 0; v < 5; v++) {
-      const slot = workspace.acquireForView(wsEnc, {
-        viewProj: IDENTITY_MAT4,
-        cameraPosition: [0, 0, 0],
-        sseScale: 1.0,
-        viewportWidth: 1920,
-        viewportHeight: 1080,
-        instanceCount: 64,
-        viewKind: v === 0 ? "main" : "sun-csm",
-        frustumPlanes: dummyPlanes
-      });
-      check(slot.storageBufferCount <= 5, "SharedTraversalWorkspace exceeded storage budget");
-      acquiredOffsets.push(slot.viewUniformByteOffset);
+    const serialShadowBuffers = [];
+    for (let v = 0; v < 4; v++) {
+      workspace.noteViewAcquired();
+      const buf = workspace.acquirePooledBuffer(
+        "serial-nonraster",
+        "visibleSlots",
+        1024 * 16,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        `sun-csm-${v}`
+      );
+      serialShadowBuffers.push(buf);
     }
-    device.queue.submit([wsEnc.finish()]);
+    workspace.noteViewAcquired();
+    const mainBuf = workspace.acquirePooledBuffer(
+      "main-opaque:1",
+      "visibleSlots",
+      1024 * 16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      "main-view"
+    );
+    check(
+      serialShadowBuffers[0] === serialShadowBuffers[1] &&
+      serialShadowBuffers[1] === serialShadowBuffers[2] &&
+      serialShadowBuffers[2] === serialShadowBuffers[3],
+      "4 serial shadow views must physically share ONE GPU buffer"
+    );
+    check(mainBuf !== serialShadowBuffers[0], "main-opaque domain must isolate from serial-nonraster");
     const wsEv = workspace.evidence();
     check(wsEv.viewsAcquiredThisFrame === 5, `expected 5 acquired views, got ${wsEv.viewsAcquiredThisFrame}`);
+    check(wsEv.serialPoolReuseCount === 3, `expected 3 serial pool reuses, got ${wsEv.serialPoolReuseCount}`);
     check(wsEv.swQueueAllocated === false, "SW micro-tri queue must stay unallocated (0 B) when unused");
-    check(
-      acquiredOffsets.join(",") === "0,256,512,768,1024",
-      `unexpected viewUniformByteOffsets: ${acquiredOffsets.join(",")}`
-    );
 
     // ── 3. DeformationComputePass (Skinning + Morph + Wind + Ping-Pong + AABB) ─
     deformPass = new DeformationComputePass(device, accounting);

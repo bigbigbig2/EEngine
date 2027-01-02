@@ -513,8 +513,7 @@ async function start(): Promise<void> {
         metadataBytes: SPONZA_RESOURCE_BUDGET.metadataBytes,
         residency: {
           requestedProfile: "HighEnd",
-          configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes,
-          configuredBankBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes / 4
+          configuredCapacityBytes: SPONZA_RESOURCE_BUDGET.geometryCapacityBytes
         }
       },
       imageTextureKernels: kernels,

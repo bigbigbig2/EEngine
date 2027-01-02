@@ -473,6 +473,14 @@ export class OpaqueDeferredLightingPass {
       hasAuthoredSourceRadiometry: demand?.hasAuthoredSourceRadiometry ?? profile.hasAuthoredSourceRadiometry
     };
     const jobs: Promise<void>[] = [this.prepareEnv(primaryEnvProfile, PipelineCompilationPriority.Material)];
+    if (primaryEnvProfile.incidentTransport === true) {
+      jobs.push(
+        this.prepareEnv(
+          { ...primaryEnvProfile, incidentTransport: false },
+          PipelineCompilationPriority.Material
+        )
+      );
+    }
     if (profile.localLights) {
       const hasLocalShadows = profile.primaryVisibility===true||profile.localShadows && (demand?.localShadowCasters ?? true);
       const hasShadowedRect =

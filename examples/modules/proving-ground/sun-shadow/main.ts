@@ -5,12 +5,10 @@
 import { ExampleLoadingScreen } from "../../../shared/loading-screen.ts";
 import { mountRangeHud, RANGE_CALIBRATION_VSM_SETTINGS } from "../../../shared/range-hud.ts";
 import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   BoxGeometry,
   Mesh,
   PerspectiveCamera,
   Renderer,
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   Scene,
   StandardMaterial
 } from "../../../../engine/src/index.ts";
@@ -150,11 +148,9 @@ async function start(): Promise<void> {
   const context = canvas.getContext("webgpu");
   if (!navigator.gpu || !context) throw new Error("当前浏览器不支持 WebGPU");
   renderer = new Renderer({
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
     enableVsm: true,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: false },
-    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: false },
     globalIllumination: globalIlluminationSettings({ enabled: false }),
     autoExposure: false,
     fixedExposure: 3.2,

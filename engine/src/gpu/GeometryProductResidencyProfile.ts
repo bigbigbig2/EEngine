@@ -151,22 +151,23 @@ export function selectGeometryProductResidencyProfileV1(
       : PROFILE_BANK_BYTES[requested] * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1,
     capacityLimit
   );
+  const maxBanksByLimit =
+    normalizedLimits.maxStorageBuffersPerShaderStage <= 8 ? 1 : GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
   const useSingleBank =
-    options.configuredBankBytes === undefined &&
+    (normalizedLimits.maxStorageBuffersPerShaderStage <= 8 || options.configuredBankBytes === undefined) &&
     targetCapacity <= maximumBankBytes &&
     targetCapacity >= OEGPACK_V4_PAGE_BYTES;
-  const maxBanksByLimit =
-    normalizedLimits.maxStorageBuffersPerShaderStage <= 8 ? 2 : GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
   const bankCount = useSingleBank ? 1 : maxBanksByLimit;
-  const bankBytes = useSingleBank
-    ? Math.floor(targetCapacity / OEGPACK_V4_PAGE_BYTES) * OEGPACK_V4_PAGE_BYTES
-    : Math.floor(
-        Math.min(
-          options.configuredBankBytes ?? PROFILE_BANK_BYTES[requested],
-          maximumBankBytes,
-          configuredCapacityBytes / GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1
-        ) / OEGPACK_V4_PAGE_BYTES
-      ) * OEGPACK_V4_PAGE_BYTES;
+  const bankBytes =
+    bankCount === 1
+      ? Math.floor(Math.min(targetCapacity, maximumBankBytes) / OEGPACK_V4_PAGE_BYTES) * OEGPACK_V4_PAGE_BYTES
+      : Math.floor(
+          Math.min(
+            options.configuredBankBytes ?? PROFILE_BANK_BYTES[requested],
+            maximumBankBytes,
+            configuredCapacityBytes / GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1
+          ) / OEGPACK_V4_PAGE_BYTES
+        ) * OEGPACK_V4_PAGE_BYTES;
   if (bankBytes < OEGPACK_V4_PAGE_BYTES) {
     return disabledPlan(normalizedLimits, requestedProfile, evidence, "configured-budget");
   }

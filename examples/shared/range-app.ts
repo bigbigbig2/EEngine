@@ -137,7 +137,7 @@ export function runRangeApp<
     gi: queryFlag(query, "gi", df.gi ?? true),
     vsm: queryFlag(query, "vsm", df.vsm ?? true),
     ao: queryFlag(query, "ao", df.ao ?? true),
-    aoMode: (query.get("aoMode") ?? AMBIENT_OCCLUSION_DEFAULT_SETTINGS.mode) as AmbientOcclusionMode,
+    aoMode: query.get("aoMode") ?? "off",
     ssr: queryFlag(query, "ssr", df.ssr ?? true),
     sky: queryFlag(query, "sky", df.sky ?? true),
     fog: queryFlag(query, "fog", df.fog ?? false),

@@ -5,11 +5,9 @@ import { mountLibraryPanel, framingFromBounds } from "../../shared/panel-runtime
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { RANGE_CALIBRATION_VSM_SETTINGS } from "../../shared/range-hud.ts";
 import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   FirstPersonControls,
   PerspectiveCamera,
   Renderer,
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   Texture,
   TextureImage,
   type PhysicalLightingDiagnostic,
@@ -494,15 +492,11 @@ async function start(): Promise<void> {
 
   const giEnabled = boolParam("gi", true);
   const vsmEnabled = boolParam("vsm", true);
-  const aoEnabled = boolParam("ao", true);
-  const ssrEnabled = boolParam("ssr", true);
 
   renderer = new Renderer({
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
     enableVsm: vsmEnabled,
     enablePhysicalEnvironment: true,
-    ambientOcclusion: { ...AMBIENT_OCCLUSION_DEFAULT_SETTINGS, enabled: aoEnabled },
-    screenSpaceReflections: { ...SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, enabled: ssrEnabled },
     globalIllumination: globalIlluminationSettings({ enabled: giEnabled }),
     autoExposure: initialAutoExposure,
     fixedExposure: initialFixedExposure,

@@ -64,8 +64,8 @@ interface TransportPipelineEntry {
 
 const COMPUTE = GPUShaderStage.COMPUTE;
 const PARAMS_BYTES = 112;
-const DEFAULT_MAX_DISTANCE = 256.0;
-const DEFAULT_DIFFUSE_SAMPLES = 4;
+const DEFAULT_MAX_DISTANCE = 12.0;
+const DEFAULT_DIFFUSE_SAMPLES = 1;
 const WORKGROUP_SIZE = 64;
 
 const pipelineRegistry = new WeakMap<GPUDevice, Map<string, TransportPipelineEntry>>();
@@ -201,7 +201,7 @@ fn main(
     return;
   }
 
-  let px = min(hp * 2u, full_dims - vec2u(1u));
+  let px = min(hp * 4u + vec2u(1u, 1u), full_dims - vec2u(1u));
   let reverse_z = textureLoad(scene_depth, vec2i(px), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(transport_vis_out, vec2i(hp), vec4f(1.0, 1.0, 0.0, 1.0));
@@ -240,6 +240,7 @@ fn main(
 
   let basis = build_orthonormal_basis(hemi_n);
   let ign = interleaved_gradient_noise(hp);
+  let temporal_phase = f32(frame_index & 31u);
   let sample_count = clamp(params.frame_flags.z, 1u, 8u);
   let ray_mask = params.frame_flags.y;
 
@@ -250,8 +251,9 @@ fn main(
   var occluded_sum = 0.0;
 
   for (var s = 0u; s < sample_count; s = s + 1u) {
-    let u1 = clamp((f32(s) + fract(ign + 0.61803399 * f32(s))) / f32(sample_count), 0.002, 0.998);
-    let u2 = fract(ign * 2.3173 + 0.75487767 * f32(s));
+    let seq = temporal_phase * f32(sample_count) + f32(s);
+    let u1 = clamp((f32(s) + fract(ign + 0.61803399 * seq)) / f32(sample_count), 0.002, 0.998);
+    let u2 = fract(ign * 2.3173 + 0.75487767 * seq);
     let r = sqrt(u1);
     let phi = TWO_PI * u2;
     let d_local = vec3f(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
@@ -273,10 +275,10 @@ fn main(
 
   let roughness = clamp(textureLoad(deferred_rt1, vec2i(px), 0).a, 0.0, 1.0);
   var v_spec = v_sky;
-  if (params.frame_flags.w != 0u && roughness < 0.72) {
+  if (params.frame_flags.w != 0u && roughness < 0.45) {
     let refl_dir = reflect(-view_dir, hemi_n);
     if (dot(refl_dir, geom_n) > 0.02) {
-      let spec_outcome = classify_cwbvh_ray(ray_origin, normalize(refl_dir), ray_bias, max_dist, ray_mask, lid);
+      let spec_outcome = classify_cwbvh_ray(ray_origin, normalize(refl_dir), ray_bias, max_dist * 2.0, ray_mask, lid);
       v_spec = clamp(spec_outcome.transmittance, 0.0, 1.0);
       resolved_sum += spec_outcome.resolved;
       transparent_sum += spec_outcome.transparent;
@@ -426,8 +428,8 @@ export class UnifiedTransportPass {
   }
 
   private ensureTargets(width: number, height: number): void {
-    const hw = Math.max(1, (width + 1) >> 1);
-    const hh = Math.max(1, (height + 1) >> 1);
+    const hw = Math.max(1, (width + 3) >> 2);
+    const hh = Math.max(1, (height + 3) >> 2);
     if (this.paramsBuffer === null) {
       const buffer = this.device.createBuffer({
         label: "Transport/UnifiedCwbvh8 params",

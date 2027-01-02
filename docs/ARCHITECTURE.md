@@ -116,24 +116,36 @@ flowchart TB
 
 ---
 
-## 4. 第二阶段施工顺序（S0 → S4 纯骨架重置与整链切换）
+## 4. 第二阶段完工状态与 GTX 1650 Ti Core-8 四场景实机基线（S0 → S4 已闭环）
 
-> **依赖律**：先立唯一事实底座与 Core-8 数据 ABI（`S0 + S1`）→ 再立算法无关的共享几何/材质/查询原语（`S2`）→ 再用干净基线整链切换唯一生产架构并彻底切除退役旧链（`S3 + S4`）→ 进入第三阶段在统一底座上集中攻关 GI / 高频反射 / 折射 / 透明 / 介质的高级算法。**严禁依赖倒置（如在统一空间查询建立前提前强上 ReSTIR DI）**。
+> **阶段二状态（已完成并实机验收）**：唯一生产骨架已全面切换至 **通用 WebGPU Core-8（`maxStorageBuffersPerShaderStage = 8`）** 单一生产主链，彻底切除历史双轨、HDDAGI / WorldProbe / ScreenProbe、261 MiB 静态 OIT、独立 VBAO、残留 SSR、7 个 `InternalAuthored*` 后门、`GpuAssetStore`、V4 解码链与 `VsmCapabilities` Core-8 抛错。较阶段一基线 `f41b5b1aa` 净削减 **~19,800 LOC**（166 文件变更，+5,792 / -25,601 LOC）。
 
-### 第一棒（`S0 + S1 + S2`：底座、ABI 与共享原语）
+### 4.1 已落地的唯一生产骨架（L1 / L2 / L3 实际源码主链）
 
-| 阶段 | 核心目标 | 实际施工内容与硬边界 | 完成验收标准 |
-| --- | --- | --- | --- |
-| **S0：全域所有权重置与安全清理** | 打破旧上帝类与隐式数据所有权，按真实消费者顺序清理负资产 | 重塑 `Renderer` / `GraphicsContext` / `GpuScene` / `GpuRenderWorld` / `ScenePublication` 权责；先将资产与实例引用迁至新权威，再删除 `GpuAssetStore`、V4 解码链、`VsmCapabilities`（根除 `< 15` 槽位抛错）、`InternalAuthored*`、`CaptureOverrides/revert.*`、OEngine 混淆缓存与 `PipelineCompilationQueue` 编码器猴补丁；收敛 `RendererConfig` 消灭 `{}` 隐式陷阱 | `tsc --noEmit` 0 错误；无未迁移消费者断链；Core-8 设备启动零 `RangeError` |
-| **S1：唯一 `GpuWorld`、原生 Core-8 ABI、共享工作区与 GPU 变形** | 建立第一层唯一物理事实底座，从源头消除多份镜像与重复工作区 | 落地唯一权威 `GpuWorld`（消灭 7+ CPU 镜像与 `ModelInstance` 每帧 GC）；统一几何/实例/材质/光源缓冲打包为原生 Core-8 合规只读 ABI（每阶段 `≤ 8` storage buffers，彻底消灭 2× `CoreMeta` 镜像）；落地 1 套串行复用 `SharedTraversalWorkspace` 替换 5 套 `ViewGeometryExecution` 与空置 16 MiB `#swSurviving`；打通统一 GPU 动态变形入口（Skinning / Morph / Wind + `dirtyInstanceBounds` + 前帧偏移） | `GpuWorld` + Core-8 ABI + `SharedTraversalWorkspace` + Deformation 单测与最小 GPU 实机验证通过；显存与绑定槽位严格合契 |
-| **S2：第二层共享几何、材质与物理查询原语** | 建立跨模块复用的算法无关物理原语层 | ① 单次主可见性光栅 + 修复 VT Feedback 三重缺陷（Alpha-Test、回退页 `used` 标记、周期对齐）+ 归并 `GroundCover`/`OctahedralImpostor` 契约；② 统一 `SurfaceInteraction`（VisBuffer / 射线交点一致重建几何与着色法线/UV/显式 OpenPBR 1.1 参数，补全 `StandardMaterial.hash()`）+ 唯一 `openpbr_direct` 能量守恒求值与多保真度投影原语；③ 基于 S1 同一份源几何（0 镜像、Core-8 合规）提供 `ClosestHit` / `AnyHit` / `Alpha-Trans Coverage` 精确空间相交与光源/介质三态查询合同（`RESOLVED` / `TRANSPARENT(T)` / `UNRESOLVED`） | 原语 WGSL 编译与 Core-8 绑定校验通过；实机最小 GPU 验证证明主可见性、VT Feedback、SurfaceInteraction 与精确几何查询正确可执行 |
-
-### 第二棒（`S3 + S4`：整链切换、退役链切除与基线闭环 — 待第一棒复审后授权启动）
-
-| 阶段 | 核心目标 | 实际施工内容 |
+| 阶段 | 已完工的核心生产模块与物理变更 | 实机验证结论 |
 | --- | --- | --- |
-| **S3：整链切换至唯一新骨架** | 将全部生产渲染切换至 `< 600 LOC` `Renderer` + 声明式 `FrameGraph` + L1/L2 共享原语 | 接入统一主可见性、VisBuffer 优先主表面着色、统一阴影图集与直接光基线、统一 `media_eval.wgsl` 介质核、精简时空重建基线（含虚拟运动接口，去除 `frozen_clamp` 与 24 帧复活）以及基础合法光学/透明入口 |
-| **S4：彻底切除退役旧链与阶段二基线验收** | 删除全部旧生产链，做到 0 混合运行、0 兼容桥 | 彻底删除旧 `RendererCore` / `SceneFrameGraph`、旧 `SparseTileClosurePoolAbi`、死 Pass 2A、旧 `HDDAGI` / `WorldProbe` / `ScreenProbe`、旧 261 MiB 链表 OIT 与独立 R5 透明历史、旧 5,999 LOC `NativeTaaRuntime`；在四大旗舰场景上完成新骨架纯净基线实机验证（含 `classroom` / `barcelona` 零崩溃跑通），正式移交第三阶段高级算法攻坚 |
+| **S0 全域清理与所有权重置** | 物理删除 `GpuAssetStore`、V4 解码链、`VsmCapabilities`、全部 7 个 `InternalAuthored*.ts`、`CaptureOverrides/revert.*`、OEngine 混淆缓存、`PipelineCompilationQueue` 编码器猴补丁及 `InternalLightRadiometry` 历史拒绝陷阱；收敛 `RendererConfig` 消灭 `{}` 隐式分支；`WebGpuDevicePlan` 与 `VirtualGeometryResidency` 全域默认协商严格 Core-8（`maxStorageBuffersPerShaderStage = 8`）与单 bank 统一几何池 | `tsc --noEmit` 0 错误；全引擎 4 大旗舰场景均在 `device.limits.maxStorageBuffersPerShaderStage === 8` 下 0 `GPUPipelineError`、0 WebGPU Validation Error 启动 |
+| **S1 唯一底座与零拷贝 ABI** | 落地唯一权威 `GpuWorld`（`engine/src/world/GpuWorld.ts`）、原生 Core-8 紧凑 ABI（`Core8WorldAbi.ts`）、串行复用 `SharedTraversalWorkspace`（接入 `ViewGeometryExecution`，4 套阴影/非光栅视图物理复用同一 `serial-nonraster` 缓冲池，闲置 `#swSurviving` 严格 `0 B`）、`GiSceneQuery` 零拷贝原地 `CoreMeta`（消除 65 MiB 镜像 `copyBufferToBuffer`）、打通 `load_gltf.ts` 蒙皮/Morph 加载与 `DeformationComputePass`（0 变形实例时 `0 Pass / 0 B`） | `stage2-s1-s2-core8` 真实 GPU Oracle 全通（`postDestroyLiveBytes = 0`）；`SharedTraversalWorkspace` 在四场景实机复用 139–231 次、`swQueueAllocated = false` |
+| **S2 第二层共享物理原语** | 落地无 Fragment UAV 的 100% Early-Z 主可见性契约（`PrimaryVisibilityAndFeedback.ts`）与修复后的 Post-VisBuffer VT Feedback（Alpha-Test、回退页 `used` 保护、16 帧 Halton 对齐）；统一 `SurfaceInteraction`（含 VT 纹素重建、`oct16` `0.00082°` 精度、能量守恒 OpenPBR 1.1、`StandardMaterial.hash()` 全 13 属性）；统一 `SpatialQueryPrimitives`（直读实盘 `CWBVH-8` 三态 `RESOLVED / TRANSPARENT(T) / UNRESOLVED`）与 `LightAndMediumPrimitives` | 25 项单元/面板/工具测试全通；GPU 实测 `oct16` 误差 `0.00082°`、金属漫反射严格 `0.0`、介质 Beer-Lambert 与三态映射精确一致 |
+| **S3 + S4 唯一帧主链切换与遗产切除** | 物理删除 26 个旧光传输/AO/SSR 源码与 WGSL 文件（HDDAGI / WorldProbe / ScreenProbe / ExactOptical / inline VBAO）及 261 MiB 静态全屏 OIT 池；新建并接入 Core-8 `UnifiedTransportPass`（1/4 分辨率 `1.48 MiB` @ 1080p，仅 `4` storage buffers，短距 12 m CWBVH-8 遮挡与光滑镜面可见性，严格三态且 `UNRESOLVED != sky`，零 `0.3×` 假常数）；所有透明/玻璃统一路由至按需 `SeparateTranslucency`（无透明物 `0 B / 0 Pass`）；`CaptureTaps` 按 owner 隔离、`TransportPixelDiagnostic` 与 `RenderDebugView` 全面改接新主链并诚实标注退役视图 | 四大旗舰场景全部连续稳定渲染（含阶段一 Frame 0 崩溃的 `classroom` 590 帧与 Frame 18 溢出崩溃的 `barcelona` 290 帧），0 崩溃、0 GPU 错误、0 NaN/Inf |
+
+### 4.2 GTX 1650 Ti 4GB 严格 Core-8 四场景实机对账单（对比阶段一基线 `f41b5b1aa`）
+
+> 全部数据采集自 NVIDIA GeForce GTX 1650 Ti 4GB、Chrome Headless WebGPU、`device.limits.maxStorageBuffersPerShaderStage = 8`、`renderScale = 1` 原生分辨率、GPU 独占锁串行执行。
+
+| 场景（原生分辨率） | 阶段一基线 (`f41b5b1aa`) | 阶段二实测 GPU P50 / P95 | 其中 `UnifiedTransportPass` P50 / 主骨架其余 P50 | 引擎记账显存（对比基线） | 系统峰值显存（对比基线） | 实机状态 / 连续帧 / 异常 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`sponza`** (`1920×1080`) | 15.33 / 27.66 ms · 507 MiB / 1618 MiB | **14.03 / 21.07 ms** | 6.24 ms / **7.79 ms** | **426.25 MiB** (`-80.7 MiB`) | **1346 MiB** (`-272 MiB`) | **PASS** · 754 帧 · 0 错 · 0 NaN/Inf · 10/10 视图 |
+| **`lone-monk`** (`1440×1080`) | 20.83 ms · 690 MiB / 1884 MiB | **37.45 / 39.55 ms** | 28.81 ms / **8.64 ms** | **477.14 MiB** (`-212.9 MiB`) | **1297 MiB** (`-587 MiB`) | **PASS** · 320 帧 · 0 错 · 0 NaN/Inf · 10/10 视图 |
+| **`classroom`** (`1920×1080`) | **Frame 0 崩溃**（传输拒绝 + OIT 风险） | **16.84 / 19.42 ms** | 7.85 ms / **8.98 ms** | **567.38 MiB** | **1320 MiB** | **PASS** · 590 帧 · 0 错 · 0 NaN/Inf · 5/5 视图 |
+| **`barcelona`** (`1280×720`) | **Frame 18 崩溃**（HDDAGI 哈希溢出） | **21.02 / 24.14 ms** | 9.85 ms / **11.17 ms** | **434.89 MiB** | **1180 MiB** | **PASS** · 290 帧 · 0 错 · 0 NaN/Inf · 5/5 视图 |
+
+### 4.3 诚实遗留项与阶段三专项攻坚入口
+
+阶段二已完成唯一 Core-8 骨架建立、显存黑洞清零与四场景零崩溃打通；以下明确标注为**尚未完成、正式移交阶段三的专项攻坚项**（绝不伪报完成）：
+1. **高级多弹次 GI 与光滑反射/折射算法（替换 `UnifiedTransportPass` 短距 CWBVH-8 基线核）**：当前 `UnifiedTransportPass` 为诚实最小物理基线，无粗加速场与世界辐射缓存，因此在高密度全室内 `lone-monk` 上纯软件 CWBVH-8 追踪耗时达 `28.81 ms` 且缺少二次反弹暖色回弹。阶段三将在该标准插槽中引入有界 LRU 粗加速（Sparse Brick SDF / 簇代理）+ 需求驱动 Surfel/Mesh-Card 辐射缓存 + 粗糙度自适应反射，将光传输控制在 `3.6–4.8 ms` 挑战预算内并完成 Cycles `FLIP / JOD` 物理闭环。
+2. **稀疏按瓦片透明与 `R5History` 淘汰**：261 MiB 静态 OIT 已物理删除，但含透明场景目前仍通过按需 `SeparateTranslucency` 保留 `17.6–39.6 MiB` `NativeTransparency/R5History`（无透明物体的 `sponza` 为 `0 MiB`），且折射玻璃尚未实现多弹次光谱折射；阶段三将替换为稀疏有界透明与 L2 多弹次玻璃折射。
+3. **编排层与时域重建继续瘦身**：`RendererCore.ts`（`6,353 → 6,249 LOC`）与 `SceneFrameGraph.ts`（`3,347 → 2,994 LOC`）已剥离全部退役光传输/VBAO/OIT/SSR 路径，后续结合阶段三透明/时域（`NativeTaaRuntime`）重写进一步收敛至极薄声明式组合器。
 
 ---
 

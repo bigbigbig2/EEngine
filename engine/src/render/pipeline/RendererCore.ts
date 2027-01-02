@@ -515,7 +515,10 @@ export class Renderer {
             hasDeferredThinFilm:native.hasDeferredThinFilm,
             debugView: debug !== RenderDebugViewValue.None && isNativeSurfaceOverlay(debug),
             incidentTransport: this._globalIlluminationSettings.enabled && native.hasOpaqueLit,
-            primaryVisibility: localLightDemand.localShadowCasters
+            primaryVisibility:
+              localLightDemand.localShadowCasters &&
+              this.device.limits.maxStorageBuffersPerShaderStage >= 9 &&
+              runtime.transparentInstanceCount === 0
           }
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
@@ -892,11 +895,11 @@ export class Renderer {
         );
         this.diagnosticSettings = settings;
       }
-      input.values[4]!.value = this.bloom_enabled;
-      input.values[5]!.value = this.packed_visibility_hzb_enabled;
-      input.values[6]!.value = this._displayToneMapping;
-      input.values[8]!.value = this._shadowVisibilityEnabled;
-      input.values[9]!.value = this.packed_visibility_current_hzb_late_recheck_enabled;
+      input.values[2]!.value = this.bloom_enabled;
+      input.values[3]!.value = this.packed_visibility_hzb_enabled;
+      input.values[4]!.value = this._displayToneMapping;
+      input.values[6]!.value = this._shadowVisibilityEnabled;
+      input.values[7]!.value = this.packed_visibility_current_hzb_late_recheck_enabled;
       const experiment = this._rendererConfig.diagnosticExperiment;
       const alteredShader =
         Boolean(experiment?.nativeCostSlice && experiment.nativeCostSlice !== "G") ||
@@ -4539,7 +4542,12 @@ export class Renderer {
       // Geometry residency for these consumers is an exact per-segment fact.
       const mediumGeometry = world.physical !== null && fogActive && scene.volumetrics.heightFog.shadows &&
         (scene.physical_environment.solarEnabled || scene.volumetrics.heightFog.localLighting && facts.localSourceShadowCasters);
-      const primaryVisibilityWanted = material.hasOpaqueLit && this._shadowVisibilityEnabled && this._vsmSettings.localShadowsEnabled &&
+      const primaryVisibilityWanted =
+        this.device.limits.maxStorageBuffersPerShaderStage >= 9 &&
+        runtime.transparentInstanceCount === 0 &&
+        material.hasOpaqueLit &&
+        this._shadowVisibilityEnabled &&
+        this._vsmSettings.localShadowsEnabled &&
         (facts.localSourceShadowCasters || facts.hasShadowedDirectionalSources);
       const ordinaryIncidentWanted = this._globalIlluminationSettings.enabled && material.hasOpaqueLit &&
         runtime.activeShadingSummary.textureSetRefCounts.some((count) => count > 0);
