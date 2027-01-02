@@ -84,6 +84,10 @@ const FACTS = [
   ["transport.worldProbeRayCapacity","WorldProbeTransport","count","Bounded actual angular ray update capacity, not the number of measured active rays"],
   ["transport.worldProbeSpatialBytes","WorldProbeSpatial","bytes","Current accounted geometry occupancy and occlusion resources"],
   ["transport.worldProbeLightingBytes","WorldProbeTransport","bytes","Current accounted directional world field and compact angular work"],
+  ["transport.hddaSourceBytes","HddaSourceField","bytes","Actual accounted HDR source records, demand queues and bounded source/tail scratch"],
+  ["transport.hddaSourceFaceCapacity","HddaSourceField","count","Allocated geometry face addresses, not measured active source faces"],
+  ["transport.hddaSourceRayCapacity","HddaSourceField","count","Bounded actual source update event capacity, not measured submitted events"],
+  ["transport.hddaSourceDemandCapacity","HddaSourceField","count","Allocated unique face demand queue capacity, not consumed or pending work"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

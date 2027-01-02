@@ -3,6 +3,8 @@ import { WORLD_INCIDENT_FIELD_WGSL,worldProbeBindingsWgsl } from "./incident_dir
 import { DEFERRED_OCT_CODEC_WGSL } from "../deferred_surface_read.js";
 import { PROBE_INCIDENT_PROPOSAL_WGSL } from "./probe_incident_proposal.js";
 import { PRIMARY_PROBE_RECORD_WGSL, PRIMARY_PROBE_MAP_WGSL } from "./primary_incident_gather.js";
+import { HDDA_SPARSE_GEOMETRY_WGSL,hddaSparseGeometryBindingsWgsl } from "./hdda_sparse_geometry.js";
+import { hddaSourceReadBindingsWgsl } from "./hdda_source_field.js";
 
 /** The current View's actual placed receiver probes own the independent
  * angular integral only where actual world directional support is absent.
@@ -30,6 +32,11 @@ struct ViewProbeParams { previousVP:mat4x4f, control:vec4u, history:vec4u, camer
 @group(0) @binding(12) var rt2:texture_2d<u32>;
 @group(0) @binding(13) var<storage,read_write> priority:array<u32>;
 ${worldProbeBindingsWgsl(0,14)}
+${HDDA_SPARSE_GEOMETRY_WGSL}
+${hddaSparseGeometryBindingsWgsl(0,18)}
+${hddaSourceReadBindingsWgsl(0,21,true)}
+@group(0) @binding(17) var<uniform> nearDomain:HddaDomain;
+@group(0) @binding(26) var<uniform> nearEpoch:vec4u;
 fn pg_hash(x:u32)->u32{var h=x;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;h*=0x846ca68bu;return h^(h>>16u);}
 fn pg_rand(x:u32)->f32{return(f32(pg_hash(x)>>8u)+0.5)*(1.0/16777216.0);}
 fn pg_octa(n:vec3f)->vec2f{let q=n/(abs(n.x)+abs(n.y)+abs(n.z));return select((vec2f(1.0)-abs(q.yx))*sign(q.xy+vec2f(1e-20)),q.xy,q.z>=0.0);}
@@ -103,12 +110,54 @@ fn pg_previous(cur:Probe)->u32{
  }}
  return best.index;
 }
+// A real local directional source replaces the far field on the SAME
+// sampled direction. This is a finite near-field correction at the physical
+// representative, not a second GI solver or a screen RGB/AO substitute.
+// Only actual outward directions and known free-side anchors are admitted.
+fn pg_near_source(r:Probe,far:ViewIncidentField)->ViewIncidentField{
+ var f=far;
+ if !world_field_available(f.field)||!(nearDomain.originCell.w>0.0){return f;}
+ let ng=r.geometric.xyz;let point=r.positionRadius.xyz;
+ // The sparse probe's 8-cell spacing supplies far transport; a quarter
+ // of that span is the local material/visibility replacement neighbourhood.
+ let support=nearDomain.originCell.w*2.0;
+ for(var j=0u;j<4u;j++){
+  let a=f.samples[j];let d=a.directionState.xyz;let mass=a.weightedLi.w;
+  if !(mass>0.0)||dot(ng,d)<=0.0||abs(dot(d,d)-1.0)>0.002||!pg_finite(d){continue;}
+  let anchor=hdda_free_origin(nearDomain,point,ng,d);
+  var local=vec4f(0.0);var replace=true;
+  if anchor.w==1.0{
+   let travel=length(anchor.xyz-point);
+   if travel<support{
+    let hit=hdda_trace(nearDomain,anchor.xyz,d,1e-5,support-travel);
+    if hit.cell.x==HDDA_OCCUPIED{local=hdda_source_value(hit,-d,nearEpoch.x);}
+    else if hit.cell.x!=HDDA_UNKNOWN{replace=false;}
+   }else{replace=false;}
+  }
+  if !replace{continue;}
+  // A real local source replaces the distant directional estimate; unknown
+  // first-segment or unproduced real source removes the previously assumed
+  // distant contribution from KNOWN energy and leaves probability debt.
+  // It is never interpreted as a completed black direction or visible sky.
+  let wi=world_sh(d);let v=select(vec3f(0.0),local.rgb*12.566370614359172,local.w>0.0);
+  let delta=(v-a.weightedLi.xyz)*mass;
+  for(var q=0u;q<9u;q++){f.field.coeff[q]=vec4f(f.field.coeff[q].rgb+delta*wi[q],f.field.coeff[q].w);}
+  f.samples[j]=IncidentAngularSample(vec4f(d,select(0.0,2.0,local.w>0.0)),vec4f(v,mass));
+  f.field.coeff[1].w=2.0;
+  f.field.coeff[7].w=clamp(f.field.coeff[7].w+mass,0.0,1.0);
+  if local.w==0.0{
+   f.field.coeff[6].w=clamp(f.field.coeff[6].w+mass,0.0,1.0);
+   f.field.coeff[0].w=max(0.0,f.field.coeff[0].w*(1.0-mass));
+  }
+ }
+ return f;
+}
 @compute @workgroup_size(64)
 fn gather_world(@builtin(global_invocation_id) id:vec3u){
  let i=id.x;if i>=header[7]||i>=p.control.z{return;}
  let r=probes[i];var current:ViewIncidentField;
  if r.identity.w!=0u&&r.identity.x!=0u&&abs(dot(r.geometric.xyz,r.geometric.xyz)-1.0)<=0.002{
-  current=worldProbeSample(r.positionRadius.xyz,r.geometric.xyz);
+  current=pg_near_source(r,worldProbeSample(r.positionRadius.xyz,r.geometric.xyz));
   if world_field_available(current.field){current.field.coeff[8].w=-1.0;}
  }
  field[i]=current;

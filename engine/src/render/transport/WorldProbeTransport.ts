@@ -8,6 +8,7 @@ import { PipelineCompilationQueue, PipelineCompilationPriority } from "../../gpu
 import { GiGpuOwner } from "../gi/GiGpuOwner.js";
 import { acquireIncidentTransfer } from "./IncidentTransferResource.js";
 import { WorldProbeSpatial } from "./WorldProbeSpatial.js";
+import { HddaSourceField, type HddaSourceWork } from "./HddaSourceField.js";
 import { WORLD_PROBE_LIMIT } from "../../shaders/transport/world_probe_spatial.js";
 import { GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { WORLD_PROBE_RAY_CAPACITY,WORLD_PROBE_RECORD_BYTES,WORLD_PROBE_SELECT_WGSL,WORLD_PROBE_REQUEST_WGSL,WORLD_PROBE_DISPATCH_WGSL,WORLD_PROBE_PUBLISH_WGSL,WORLD_PROBE_VIEW_PUBLISH_WGSL } from "../../shaders/transport/incident_directional_field.js";
@@ -28,6 +29,7 @@ export interface WorldProbeLightingInput{
 export interface WorldProbeWork{
  readonly rays:GPUBuffer;readonly work:GPUBuffer;readonly args:GPUBuffer;readonly count:number;
  readonly field:GPUBuffer;readonly params:GPUBuffer;readonly viewField?:boolean;readonly proposalInverse?:GPUBuffer;
+ readonly source?:HddaSourceWork;readonly sourceWork?:boolean;readonly viewResidual?:boolean;
 }
 type Programs=Readonly<{select:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;publish:GPUComputePipeline;publishView:GPUComputePipeline}>;
 const programsByDevice=new WeakMap<GPUDevice,Promise<Programs>>();
@@ -84,6 +86,7 @@ function lightingIdentity(input:WorldProbeLightingInput):string{
  * local queries solely where the current geometry product has no support. */
 export class WorldProbeTransport{
  private readonly geometry:WorldProbeSpatial;
+ private readonly sources:HddaSourceField;
  private allocation:WorldProbeAllocation|null=null;
  private psos:Programs|null=null;private compile:Promise<void>|null=null;
  private pending:Promise<void>|null=null;private retiring:Promise<void>=Promise.resolve();
@@ -93,13 +96,18 @@ export class WorldProbeTransport{
  private published:Publication|null=null;private encoding:PendingPublication|null=null;
  private stopped=false;private failure:unknown=null;
  constructor(private readonly device:GPUDevice,private readonly accounting?:ResourceAccounting,private readonly governor?:GpuVramGovernor,private readonly wakeup?:()=>void){
-  this.geometry=new WorldProbeSpatial(device,accounting,governor,wakeup);void device.lost.then(()=>this.destroy());
+  this.geometry=new WorldProbeSpatial(device,accounting,governor,wakeup);this.sources=new HddaSourceField(device,accounting,governor,wakeup);void device.lost.then(()=>this.destroy());
  }
  private require():WorldProbeAllocation{if(!this.allocation?.valid)throw new Error("World directional probe product unavailable");return this.allocation;}
  get capacity():number{return CAP;}
  get rayCapacity():number{return RAYS;}
  get spatial():GPUBuffer{return this.geometry.spatial;}
  get states():GPUBuffer{return this.geometry.states;}
+ get hddaGeometry(){return this.geometry.hdda;}
+ get hddaSourceRecords():GPUBuffer{return this.sources.sourceRecords;}
+ get hddaSourceEpoch():number{return this.sources.sourceEpoch;}
+ get hddaDemandMarks():GPUBuffer{return this.sources.demandMarks;}
+ get hddaDemandQueue():GPUBuffer{return this.sources.demandQueue;}
  get field():GPUBuffer{return this.require().field;}
  get slotToOrdinal():GPUBuffer{return this.require().slotToOrdinal;}
  get transferView():GPUTextureView{if(!this.transfer?.valid)throw new Error("Native angular transfer unavailable");return this.transfer.view;}
@@ -108,12 +116,13 @@ export class WorldProbeTransport{
  get geometryRevision():number{return(this.encoding??this.published)?.geometryRevision??-1;}
  get mappingGeneration():number{return(this.encoding??this.published)?.mappingGeneration??0;}
  get usageEpoch():number{return((this.encoding??this.published)?.sequence??0)+1;}
- get byteLength():number{return(this.allocation?.byteLength??0)+this.geometry.byteLength;}
- get pendingWork():Promise<void>|null{return this.pending??this.compile??this.transferPending??this.geometry.pendingWork;}
+ get byteLength():number{return(this.allocation?.byteLength??0)+this.geometry.byteLength+this.sources.byteLength;}
+ get pendingWork():Promise<void>|null{return this.pending??this.compile??this.transferPending??this.geometry.pendingWork??this.sources.pendingWork;}
  private release(a:WorldProbeAllocation):void{this.retiring=Promise.all([this.retiring,a.retire()]).then(()=>undefined);void this.retiring.then(()=>this.wakeup?.());}
  prepare(snapshot:WorldSceneQuerySnapshot):boolean{
   if(this.stopped||!snapshot.generation||!snapshot.query||!snapshot.epochsConsistent)return false;
   if(this.geometry.error)throw this.geometry.error;
+  if(this.sources.error)throw this.sources.error;
   if(this.failure)throw this.failure;
   if(!this.psos&&!this.compile){
    this.compile=programs(this.device).then(p=>{if(!this.stopped)this.psos=p;}).finally(()=>{this.compile=null;});
@@ -124,6 +133,7 @@ export class WorldProbeTransport{
    this.transferPending=lease.promise.then(owner=>{if(!this.stopped)this.transfer=owner;},e=>{this.failure=e;}).finally(()=>{this.transferPending=null;this.wakeup?.();});
   }
   const geometryReady=this.geometry.prepare(snapshot);
+  const sourceReady=geometryReady&&this.sources.prepare(this.geometry.hdda);
   let maxSlot=1;for(const slot of snapshot.generation.source.physicalSlots)maxSlot=Math.max(maxSlot,slot+1);
   const old=this.allocation;
   if(!old?.valid||old.slotCapacity<maxSlot){
@@ -140,9 +150,9 @@ export class WorldProbeTransport{
    void this.pending.then(()=>{this.pending=null;this.wakeup?.();},e=>{this.pending=null;this.failure=e;this.wakeup?.();});
    return false;
   }
-  return geometryReady&&!!this.psos&&!!this.transfer?.valid;
+  return geometryReady&&sourceReady&&!!this.psos&&!!this.transfer?.valid;
  }
- observe(command:GPUCommandContext):void{this.require().observe(command);this.geometry.observe(command);this.transfer?.observe(command);}
+ observe(command:GPUCommandContext):void{this.require().observe(command);this.geometry.observe(command);this.sources.observe(command);this.transfer?.observe(command);}
  encode(input:WorldProbeLightingInput,resolve:(work:WorldProbeWork)=>void):{field:GPUBuffer}|undefined{
   const {command,snapshot}=input;
   if(command.closed||snapshot.command!==command||!this.prepare(snapshot)||!snapshot.generation||!this.psos)return undefined;
@@ -178,9 +188,13 @@ export class WorldProbeTransport{
   dispatch("actual fresh and variance classification",p.select,[b(0,params),b(1,this.states),b(2,a.field),b(3,a.work),b(4,a.priority),b(5,a.ranges)],Math.ceil(CAP/64));
   dispatch("actual bounded angular work",p.request,[b(0,params),b(1,this.states),b(2,a.field),b(3,a.work),b(4,a.priority),b(5,a.ranges),b(6,a.rays)],Math.ceil(CAP/64));
   dispatch("actual compact dispatch",p.dispatch,[b(0,a.work),b(1,a.args)],1);
-  // All actual endpoints consume the previous field. Publish only after the
-  // exact geometry, Native, selected visibility and terminal work is done.
-  resolve({rays:a.rays,work:a.work,args:a.args,count:RAYS,field:a.field,params});
+  // Native material and sampled direct-light/previous-world terminal are
+  // evaluated on actual source faces once per admitted source update, not
+  // on every ordinary directional hit. Then the same sparse geometry and
+  // face product supplies the bounded angular estimate. Only true uncertain
+  // geometry submits to the shared exact endpoint owner.
+  if(!this.sources.encode(input,this.geometry.hdda,a.field,params,resolve))return undefined;
+  this.resolveAngular(input,{rays:a.rays,work:a.work,args:a.args,count:RAYS,field:a.field,params},resolve);
   dispatch("actual directional radiance publication",p.publish,[b(0,params),b(1,a.ranges),b(2,a.field),b(3,a.work),b(4,a.rays)],Math.ceil(CAP/64));
   const receipt:PendingPublication={allocation:a,frame,physical,lighting,geometryRevision,casterRevision:input.physicalEpoch.casterRevision,mappingGeneration:input.textureMappingGeneration,sequence,slots:slots.slice(),command};
   this.encoding=receipt;command.observeSubmission({
@@ -192,6 +206,9 @@ export class WorldProbeTransport{
   command.diagnostics?.hostFact("transport.worldProbeSpatialBytes",this.geometry.byteLength);command.diagnostics?.hostFact("transport.worldProbeLightingBytes",a.byteLength);
   return{field:a.field};
  }
+ resolveAngular(input:WorldProbeLightingInput,work:WorldProbeWork,resolve:(work:WorldProbeWork)=>void):void{
+  this.sources.resolve(input,this.geometry.hdda,work,resolve);
+ }
  publishLocal(command:GPUCommandContext,work:WorldProbeWork):void{
   if(!work.viewField||!work.proposalInverse||!this.psos)throw new Error("Actual local angular result unavailable");
   const p=this.psos.publishView,b=(binding:number,buffer:GPUBuffer):GPUBindGroupEntry=>({binding,resource:{buffer}});
@@ -202,7 +219,7 @@ export class WorldProbeTransport{
  }
  destroy():void{
   if(this.stopped)return;this.stopped=true;this.transferLease?.release();this.transferLease=null;this.transfer=null;
-  this.geometry.destroy();const a=this.allocation;this.allocation=null;this.encoding=null;this.published=null;if(a)this.release(a);
+  this.geometry.destroy();this.sources.destroy();const a=this.allocation;this.allocation=null;this.encoding=null;this.published=null;if(a)this.release(a);
  }
- async retire():Promise<void>{const pending=this.pending;this.destroy();await pending?.catch(()=>undefined);await Promise.all([this.retiring,this.geometry.retire()]);}
+ async retire():Promise<void>{const pending=this.pending;this.destroy();await pending?.catch(()=>undefined);await Promise.all([this.retiring,this.geometry.retire(),this.sources.retire()]);}
 }

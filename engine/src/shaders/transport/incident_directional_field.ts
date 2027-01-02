@@ -44,10 +44,10 @@ fn world_irradiance_kernel_projected(n:vec3f,wi:vec3f)->f32{
 `;
 
 
-// Wicked Engine's MIT DDGI ray allocation and field update are adapted here
-// to the existing software triangle/Native endpoint service. No surface-card
-// address lookup or receiver-born source records. Godot's MIT fine occupancy
-// product owns geometry support separately from directional radiance.
+// Wicked Engine MIT DDGI bounded directional update and Godot HDDAGI
+// sparse geometry/source-field ownership. Native source capture is separate
+// from ordinary directional queries; only true geometric uncertainty enters
+// the existing original-triangle physical continuation.
 export const WORLD_PROBE_RAY_CAPACITY=8192;
 export const WORLD_PROBE_RECORD_BYTES=416;
 export const WORLD_PROBE_RECORD_WGSL=`
@@ -67,26 +67,6 @@ fn worldProbeValid(i:u32)->bool{
  let s=probeStates[i];let r=worldProbeRecords[i];
  return s.position.w>0.0&&s.status.y!=0u&&r.epochs.x==s.status.y&&r.epochs.y==s.status.x&&
  world_field_available(r.field);
-}
-fn worldProbeMoments(point:vec3f,normal:vec3f)->WorldIncidentField{
- var f:WorldIncidentField;let near=worldProbeInfluence(point,normal);
- var total=0.0;var unsupported=0.0;var known=true;
- for(var j=0u;j<8u;j++){
-  let w=near.weight[j];let i=near.index[j];
-  if !(w>0.0){continue;}
-  if !worldProbeValid(i){unsupported+=w;continue;}
-  let v=worldProbeRecords[i].field;total+=w;
-  for(var k=0u;k<9u;k++){f.coeff[k]+=w*v.coeff[k];}
-  known=known&&world_field_known(v);
- }
- if total<=0.0{return f;}
- for(var k=0u;k<9u;k++){f.coeff[k]/=total;}
- f.coeff[1].w=select(2.0,1.0,known&&unsupported==0.0);
- f.coeff[7].w=max(clamp(f.coeff[7].w,0.0,1.0),unsupported/(total+unsupported));
- // Full-sphere SH. Native transfer uses the spherical kernel projection;
- // never use a hemisphere-fitted coefficient basis for these moments.
- f.coeff[8].w=-1.0;
- return f;
 }
 fn worldProbeSample(point:vec3f,normal:vec3f)->ViewIncidentField{
  var f:ViewIncidentField;let near=worldProbeInfluence(point,normal);
@@ -110,10 +90,20 @@ fn worldProbeSample(point:vec3f,normal:vec3f)->ViewIncidentField{
   }
  }
  if total<=0.0{return f;}
- for(var k=0u;k<9u;k++){f.field.coeff[k]/=total;}
- for(var k=0u;k<4u;k++){f.samples[k].weightedLi.w=mass[k]/total;}
+ let support=total+unsupported;
+ for(var k=0u;k<9u;k++){f.field.coeff[k]/=support;}
+ for(var k=0u;k<4u;k++){
+  // Uniform sphere has equal antipodal octant-pair mass. Unavailable
+  // interpolation support owns its own probability but no observed direction.
+  let missing=unsupported*0.25;let m=mass[k]+missing;
+  if missing>0.0&&incident_sample_rand(seed^incident_sample_hash(k+0x8af21c27u))*m<missing{
+   f.samples[k]=IncidentAngularSample(vec4f(0.0),vec4f(0.0));
+  }
+  f.samples[k].weightedLi.w=m/support;
+ }
  f.field.coeff[1].w=select(2.0,1.0,known&&unsupported==0.0);
- f.field.coeff[7].w=max(clamp(f.field.coeff[7].w,0.0,1.0),unsupported/(total+unsupported));
+ f.field.coeff[6].w=clamp(f.field.coeff[6].w+unsupported/support,0.0,1.0);
+ f.field.coeff[7].w=clamp(f.field.coeff[7].w+unsupported/support,0.0,1.0);
  f.field.coeff[8].w=-1.0;return f;
 }
 `;}
@@ -259,13 +249,14 @@ ${GI_SCENE_RAY_WGSL}${WORLD_INCIDENT_FIELD_WGSL}${WORLD_PROBE_RECORD_WGSL}
   let sampleValue=bitcast<vec4f>(vec4u(work[at],work[at+1u],work[at+2u],work[at+3u]));
   let valid=sampleValue.w==1.0||sampleValue.w==2.0;let unresolved=sampleValue.w!=1.0;
   let age=min(r.field.coeff[2].w+1.0,16777214.0);
-  let alpha=1.0/min(age,select(256.0,32.0,(p.y&6u)!=0u));
+  let historyCap=select(256.0,32.0,(p.y&6u)!=0u||r.field.coeff[6].w>0.0);
+  let alpha=1.0/min(age,historyCap);
   let basis=world_sh(wi);let weighted=select(vec3f(0.0),sampleValue.rgb*12.566370614359172,valid);
   let luma=select(0.0,dot(sampleValue.rgb,vec3f(0.2126,0.7152,0.0722)),valid);
   let prior=r.field.coeff[3].w;let mean=mix(prior,luma,alpha);
   let variance=max(0.0,mix(r.field.coeff[4].w,(luma-prior)*(luma-mean),alpha));
   for(var q=0u;q<9u;q++){r.field.coeff[q]=vec4f(mix(r.field.coeff[q].rgb,weighted*basis[q],alpha),r.field.coeff[q].w);}
-  let effectiveAge=min(age,select(256.0,32.0,(p.y&6u)!=0u));
+  let effectiveAge=min(age,historyCap);
   // Physical unknown probability, not the old count, determines retained
   // known mass when a genuine lighting/geometry event changes the age cap.
   let unknown=mix(r.field.coeff[6].w,select(1.0,0.0,valid),alpha);
