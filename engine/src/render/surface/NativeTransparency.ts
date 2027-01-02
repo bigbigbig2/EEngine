@@ -1,5 +1,6 @@
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
+import { noteProductionPipelineExecuted } from "../../gpu/RuntimePipelineAudit.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -409,6 +410,7 @@ export class NativeTransparency {
         const sortPass = beginNativeComputePass(command, 369, {
           label: "Transparency/separate sort"
         });
+        noteProductionPipelineExecuted(device, this.separateSortPipeline);
         sortPass.setPipeline(this.separateSortPipeline);
         sortPass.setBindGroup(
           0,
@@ -522,14 +524,17 @@ export class NativeTransparency {
             4;
           if (partition === 0) {
             // Single-sided bin: draw once with cullMode: "back".
+            noteProductionPipelineExecuted(device, compiled.pipelines[0]!);
             pass.setPipeline(compiled.pipelines[0]!);
             pass.drawIndirect(frame.execution.binControl, indirectOffset);
             indirectDraws++;
           } else {
             // Double-sided hollow-shell self-sorting in 1 RenderPass:
             // inner backfaces (cullMode: "front") first, then outer frontfaces (cullMode: "back").
+            noteProductionPipelineExecuted(device, compiled.pipelines[1]!);
             pass.setPipeline(compiled.pipelines[1]!);
             pass.drawIndirect(frame.execution.binControl, indirectOffset);
+            noteProductionPipelineExecuted(device, compiled.pipelines[0]!);
             pass.setPipeline(compiled.pipelines[0]!);
             pass.drawIndirect(frame.execution.binControl, indirectOffset);
             indirectDraws += 2;

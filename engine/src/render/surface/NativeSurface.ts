@@ -1,6 +1,7 @@
 import type { UnifiedTransportProduct } from "../transport/UnifiedTransportPass.js";
 import { SSSR_LOBE_BYTES, SSSR_LOBE_COMPUTE_BINDING, SSSR_LOBE_FORMAT } from "../../shaders/reflections/refl_surface_lobes.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { noteProductionPipelineExecuted } from "../../gpu/RuntimePipelineAudit.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { captureAmortizationOff } from "../../devtools/CaptureOverrides.js";
 import { NATIVE_SURFACE_DEBUG_WORDS } from "../../debug/NativeSurfaceDebug.js";
@@ -3545,6 +3546,7 @@ export class NativeSurface {
               label: `NativeSurface/MicroVisAttrInterpolate${micro.chunkCount > 1 ? ` chunk ${c}` : ""}`
             });
           }
+          noteProductionPipelineExecuted(this.device, micro.pipeline);
           pass!.setPipeline(micro.pipeline);
           pass!.setBindGroup(0, micro.chunkGroups[c]!);
           pass!.dispatchWorkgroupsIndirect(state.bins.queue, state.bins.microChunkIndirectOffset(c));
@@ -3561,6 +3563,7 @@ export class NativeSurface {
                 label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}`
               });
             }
+            noteProductionPipelineExecuted(this.device, route.pipeline);
             pass.setPipeline(route.pipeline);
             pass.setBindGroup(0, route.groups[0]!);
             pass.setBindGroup(1, route.groups[1]!);
@@ -3576,6 +3579,7 @@ export class NativeSurface {
           pass?.end();
           pass = beginNativeComputePass(encoder, 193, { label: `NativeSurface/native winner shading${perBin ? ` bin ${bin}` : ""}` });
         }
+        noteProductionPipelineExecuted(this.device, route.pipeline);
         pass.setPipeline(route.pipeline);
         route.groups.forEach((group, index) => pass!.setBindGroup(index, group));
         if (state.bins.queue !== null) {

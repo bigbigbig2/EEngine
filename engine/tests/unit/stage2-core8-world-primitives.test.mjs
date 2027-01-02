@@ -17,15 +17,29 @@ import {
   packWorldLightRecord,
   packWorldMaterialRecord
 } from "../../.test-dist/world/Core8WorldAbi.js";
-import { orderedU32ToFloat } from "../../.test-dist/world/DeformationComputePass.js";
+import {
+  DEFORM_BASE_VERTEX_STRIDE_BYTES,
+  DEFORM_OUT_VERTEX_STRIDE_BYTES,
+  normalizeDeformBaseVertices64B,
+  orderedU32ToFloat
+} from "../../.test-dist/world/DeformationComputePass.js";
 import {
   assertFragmentShaderEarlyZCompliant,
   auditPrimaryVisibilityExecution,
   packVisibilityKey,
   VISIBILITY_PROXY_KIND
 } from "../../.test-dist/primitives/PrimaryVisibilityAndFeedback.js";
-import { mapCwbvhShadowStatusToTransport } from "../../.test-dist/primitives/SpatialQueryPrimitives.js";
 import {
+  CWBVH8_MAX_TRANSPARENT_LAYERS,
+  CWBVH8_INLINE_CLASSIFY_WGSL,
+  mapCwbvhShadowStatusToTransport
+} from "../../.test-dist/primitives/SpatialQueryPrimitives.js";
+import {
+  EARLY_Z_STATIC_AUDIT_NOTE,
+  beginProductionPipelineAuditFrame,
+  bindProductionPipelineObject,
+  endProductionPipelineAuditFrame,
+  noteProductionPipelineExecuted,
   recordProductionPipelineAudit,
   resetRuntimePipelineAudit,
   snapshotRuntimePipelineAudit
@@ -44,6 +58,7 @@ import { ModelDefinition } from "../../.test-dist/assets/ModelDefinition.js";
 import { readGlbAnimationClips } from "../../.test-dist/loaders/gltf/gltfAnimations.js";
 import { readGlbModelDefinition } from "../../.test-dist/loaders/gltf/GlbModelDefinition.js";
 import { ModelInstance } from "../../.test-dist/scene/ModelInstance.js";
+import { Scene } from "../../.test-dist/scene/Scene.js";
 
 test("S0: ShadowCapabilities succeeds on strict WebGPU Core-8 device (maxStorageBuffersPerShaderStage = 8)", () => {
   const core8Device = {
@@ -182,16 +197,20 @@ test("S2/S4: RuntimePipelineAudit derives Core-8 and Early-Z dynamically (never 
   // Zero pipelines audited -> MUST report false/0 (never hardcoded true/4!).
   const emptySnap = snapshotRuntimePipelineAudit(fakeDevice);
   assert.equal(emptySnap.pipelineCount, 0);
+  assert.equal(emptySnap.preparedPipelineCount, 0);
+  assert.equal(emptySnap.executedInLastFrameCount, 0);
   assert.equal(emptySnap.maxObservedStorageBuffersPerStage, 0);
   assert.equal(emptySnap.core8Compliant, false);
   assert.equal(emptySnap.hardwareEarlyZPreserved, false);
+  assert.equal(emptySnap.earlyZVerificationMethod, "static_layout_and_wgsl_uav_audit");
+  assert.equal(emptySnap.earlyZNote, EARLY_Z_STATIC_AUDIT_NOTE);
 
   const emptyVisAudit = auditPrimaryVisibilityExecution(1, false, fakeDevice);
   assert.equal(emptyVisAudit.fragmentUavFree, false);
   assert.equal(emptyVisAudit.hardwareEarlyZPreserved, false);
 
-  // Record a compliant primary visibility pipeline (6 vertex storage, 0 fragment UAVs).
-  recordProductionPipelineAudit(fakeDevice, {
+  // Record two compliant pipelines, execute only ONE in frame 7 -> prepared=2, executed=1!
+  const recVis = recordProductionPipelineAudit(fakeDevice, {
     label: "NativePacket/PrimaryVis",
     kind: "render",
     layoutDescriptors: [
@@ -206,9 +225,32 @@ test("S2/S4: RuntimePipelineAudit derives Core-8 and Early-Z dynamically (never 
     fragmentWgsl: "@fragment fn fs_main() -> @location(0) vec2u { return vec2u(1u, 2u); }",
     isPrimaryVisibility: true
   });
+  recordProductionPipelineAudit(fakeDevice, {
+    label: "NativePacket/IdleVariant",
+    kind: "compute",
+    layoutDescriptors: [
+      {
+        entries: Array.from({ length: 8 }, (_, i) => ({
+          binding: i,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "read-only-storage" }
+        }))
+      }
+    ]
+  });
+  const fakePipeObj = {};
+  bindProductionPipelineObject(fakeDevice, recVis, fakePipeObj);
+  beginProductionPipelineAuditFrame(fakeDevice, 7);
+  noteProductionPipelineExecuted(fakeDevice, fakePipeObj);
+  endProductionPipelineAuditFrame(fakeDevice, true);
+
   const okSnap = snapshotRuntimePipelineAudit(fakeDevice);
-  assert.equal(okSnap.pipelineCount, 1);
-  assert.equal(okSnap.maxObservedStorageBuffersPerStage, 6);
+  assert.equal(okSnap.preparedPipelineCount, 2);
+  assert.equal(okSnap.executedInLastFrameCount, 1);
+  assert.equal(okSnap.executedPrimaryVisibilityInLastFrameCount, 1);
+  assert.equal(okSnap.maxObservedStorageBuffersPerStage, 8);
+  assert.equal(okSnap.maxExecutedStorageBuffersPerStage, 6);
+  assert.equal(okSnap.lastAuditedFrameIndex, 7);
   assert.equal(okSnap.core8Compliant, true);
   assert.equal(okSnap.fragmentUavFree, true);
   assert.equal(okSnap.hardwareEarlyZPreserved, true);
@@ -270,7 +312,19 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
   assert.equal((r >>> 4) & 3, VISIBILITY_PROXY_KIND.GroundCover);
   assert.equal(g, 345);
 
-  // Real CWBVH-8 Three-State Transport Contract (UNKNOWN/ALPHA_FALLBACK must NEVER become sky/clear!)
+  // Multi-layer transparent traversal contract & 64B/48B deformed vertex ABI checks
+  assert.equal(CWBVH8_MAX_TRANSPARENT_LAYERS, 3);
+  assert.ok(CWBVH8_INLINE_CLASSIFY_WGSL.includes("cwbvh8_resolve_hit_world_normal"));
+  assert.ok(CWBVH8_INLINE_CLASSIFY_WGSL.includes("abs(dot(hit_n4.xyz, direction))"));
+  assert.equal(DEFORM_BASE_VERTEX_STRIDE_BYTES, 64);
+  assert.equal(DEFORM_OUT_VERTEX_STRIDE_BYTES, 48);
+  const norm64 = normalizeDeformBaseVertices64B(
+    new Float32Array([1, 2, 3, 0, 0, 1, 0, 0.75]),
+    1
+  );
+  assert.equal(norm64.length, 16);
+  assert.equal(norm64[3], 0.75);
+  assert.equal(norm64[5], 1);
   assert.equal(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_CLEAR), TRANSPORT_STATUS.Resolved);
   assert.equal(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_OCCLUDED), TRANSPORT_STATUS.Resolved);
   assert.equal(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_TRANSMISSIVE), TRANSPORT_STATUS.Transparent);
@@ -405,7 +459,9 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
   assert.deepEqual(glbDef.node(0).defaultWeights, [0.5]);
   assert.equal(glbDef.animations.length, 1);
 
-  // Verify ModelInstance animates morph "weights" without throwing!
+  // Verify ModelInstance animates morph "weights" AND automatically drives Scene deformations!
+  const resolvedMat = new StandardMaterial();
+  resolvedMat.diffuse_color.set(0.25, 0.75, 0.5, 1.0);
   const stubContent = {
     identity: {},
     disposed: false,
@@ -413,12 +469,29 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
     retain: () => () => {},
     acquireGeometry: () => { throw new Error("unused"); },
     mapProduct: async () => { throw new Error("unused"); },
+    resolveMaterials: async () => [resolvedMat],
     readImage: async () => { throw new Error("unused"); },
     renderVariant: () => stubContent
   };
   const mi = new ModelInstance(stubContent);
   assert.deepEqual(mi.getNodeWeights(0), [0.5]);
+
+  const scene = new Scene();
+  scene.add(mi);
+  await scene.whenDeformationMaterialsReady();
+  scene.syncModelDeformations();
+  assert.equal(scene.deformations.length, 1, "Scene.add(ModelInstance) must auto-register dynamic deformation");
+  assert.equal(scene.deformations[0].material, resolvedMat, "Auto-registered deformation must bind authored StandardMaterial");
+  assert.ok(Math.abs(scene.deformations[0].boneMatrices[12] - 2.0) < 1e-5);
+  assert.ok(Math.abs(scene.deformations[0].morphWeights[0] - 0.5) < 1e-5);
+
   mi.animations.play("MorphAnim");
   mi.animations.seek(0.75);
+  scene.syncModelDeformations();
   assert.ok(Math.abs(mi.getNodeWeights(0)[0] - 0.75) < 1e-5);
+  assert.ok(Math.abs(scene.deformations[0].morphWeights[0] - 0.75) < 1e-5);
+
+  scene.remove(mi);
+  assert.equal(scene.deformations.length, 0, "Scene.remove(ModelInstance) must release deformation cleanly");
+  mi.dispose();
 });

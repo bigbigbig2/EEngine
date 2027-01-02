@@ -1,5 +1,10 @@
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
-import { recordProductionPipelineAudit } from "./RuntimePipelineAudit.js";
+import {
+  bindProductionPipelineObject,
+  noteProductionPipelineExecuted,
+  recordProductionPipelineAudit,
+  type AuditedPipelineRecord
+} from "./RuntimePipelineAudit.js";
 
 export interface PreparedPipelineAuditMetadata {
   readonly layoutDescriptors?: readonly GPUBindGroupLayoutDescriptor[];
@@ -13,6 +18,7 @@ export class PreparedComputePipeline {
   private pipeline: GPUComputePipeline | null = null;
   private pending: Promise<void> | null = null;
   private readonly queue: PipelineCompilationQueue;
+  private readonly auditRecord: AuditedPipelineRecord | null = null;
 
   constructor(
     private readonly device: GPUDevice,
@@ -21,7 +27,7 @@ export class PreparedComputePipeline {
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
     if (audit?.layoutDescriptors !== undefined) {
-      recordProductionPipelineAudit(device, {
+      this.auditRecord = recordProductionPipelineAudit(device, {
         label: descriptor.label ?? descriptor.compute.entryPoint ?? "compute",
         kind: "compute",
         layoutDescriptors: audit.layoutDescriptors
@@ -45,6 +51,9 @@ export class PreparedComputePipeline {
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
+        if (this.auditRecord !== null) {
+          bindProductionPipelineObject(this.device, this.auditRecord, pipeline);
+        }
       })
       .catch(async (cause: unknown) => {
         const mod = this.descriptor.compute.module;
@@ -71,6 +80,9 @@ export class PreparedComputePipeline {
         `Compute pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.compute.entryPoint ?? ""}`
       );
     }
+    if (this.auditRecord !== null) {
+      noteProductionPipelineExecuted(this.device, this.auditRecord);
+    }
     return this.pipeline;
   }
 
@@ -87,6 +99,7 @@ export class PreparedRenderPipeline {
   private pipeline: GPURenderPipeline | null = null;
   private pending: Promise<void> | null = null;
   private readonly queue: PipelineCompilationQueue;
+  private readonly auditRecord: AuditedPipelineRecord | null = null;
 
   constructor(
     private readonly device: GPUDevice,
@@ -95,7 +108,7 @@ export class PreparedRenderPipeline {
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
     if (audit?.layoutDescriptors !== undefined) {
-      recordProductionPipelineAudit(device, {
+      this.auditRecord = recordProductionPipelineAudit(device, {
         label: descriptor.label ?? descriptor.fragment?.entryPoint ?? descriptor.vertex.entryPoint ?? "render",
         kind: "render",
         layoutDescriptors: audit.layoutDescriptors,
@@ -121,6 +134,9 @@ export class PreparedRenderPipeline {
       .then((pipeline) => {
         this.queue.assertAlive();
         this.pipeline = pipeline;
+        if (this.auditRecord !== null) {
+          bindProductionPipelineObject(this.device, this.auditRecord, pipeline);
+        }
       })
       .catch(async (cause: unknown) => {
         const modules = new Set<GPUShaderModule>([this.descriptor.vertex.module]);
@@ -156,6 +172,9 @@ export class PreparedRenderPipeline {
       throw new Error(
         `Render pipeline requires completed owner preparation: ${this.descriptor.label ?? this.descriptor.vertex.entryPoint ?? ""}`
       );
+    }
+    if (this.auditRecord !== null) {
+      noteProductionPipelineExecuted(this.device, this.auditRecord);
     }
     return this.pipeline;
   }

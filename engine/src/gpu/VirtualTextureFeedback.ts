@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
+import { noteProductionPipelineExecuted } from "./RuntimePipelineAudit.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import {
@@ -351,15 +352,18 @@ export class VirtualTextureFeedback<T> {
           { binding: 2, resource: hwFeedback.tableView },
         ],
       });
+      noteProductionPipelineExecuted(this.device, this.foldHwFeedback);
       argumentsPass.setPipeline(this.foldHwFeedback);
       argumentsPass.setBindGroup(0, hwGroup);
       argumentsPass.dispatchWorkgroups(Math.ceil(hwFeedback.width / 8), Math.ceil(hwFeedback.height / 8), 1);
     }
     if (this.tileSlab && this.foldTiles && this.layout.tileWords > 0) {
+      noteProductionPipelineExecuted(this.device, this.foldTiles);
       argumentsPass.setPipeline(this.foldTiles);
       argumentsPass.setBindGroup(0, slot.group);
       argumentsPass.dispatchWorkgroups(Math.ceil(this.layout.tileWords / 256));
     }
+    noteProductionPipelineExecuted(this.device, this.prepare);
     argumentsPass.setPipeline(this.prepare);
     argumentsPass.setBindGroup(0, slot.group);
     argumentsPass.dispatchWorkgroups(1);
@@ -370,6 +374,7 @@ export class VirtualTextureFeedback<T> {
     const flagPass = beginNativeComputePass(command.gpu_encoder, 113, {
       label: "VT/feedback wanted and used",
     });
+    noteProductionPipelineExecuted(this.device, this.finalize);
     flagPass.setPipeline(this.finalize);
     flagPass.setBindGroup(0, slot.group);
     flagPass.dispatchWorkgroupsIndirect(slot.indirect, 0);

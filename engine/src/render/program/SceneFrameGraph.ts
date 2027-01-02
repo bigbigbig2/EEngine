@@ -1770,6 +1770,23 @@ export function compileSceneFrameGraph(
         };
         const command = context.encoder as GPUCommandContext;
         owners.surface.encodeDeferredResolve(command.gpu_encoder,deferredResolveInput(frame,resources,command));
+        const deformed = frame.transport.world.deformedFrame;
+        const defPass = frame.transport.world.deformedGeometryPass;
+        if (deformed && deformed.hasEmissiveDraws && defPass) {
+          defPass.encodeEmissiveAdditive(command.gpu_encoder, {
+            deformed,
+            viewProjection: frame.view.gpu_camera_state.viewProjectionMatrix,
+            preExposureBuffer:
+              frame.autoExposureEnabled === true
+                ? (resources.get(gpuPreviousExposure) as GPUBuffer)
+                : undefined,
+            preExposureMultiplier: frame.preExposure.multiplier,
+            width: request.internalWidth,
+            height: request.internalHeight,
+            depthView: resolveTextureView(resources.get(result.frame.depth)),
+            hdrTargetView: resolveTextureView(resources.get(nativeHdr))
+          });
+        }
         if (
           frameTemporalPolicy(request) === "bypass" &&
           !(request.hasGroundCover && owners.groundCover !== undefined) &&

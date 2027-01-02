@@ -44,6 +44,8 @@ export interface ModelContentSource {
   readonly geometryMetadataBytes?: number;
   /** Device-independent material/image mapping, shared by every instance. */
   readonly mapProduct?: (source: GeometryProductRevisionSourceV1) => Promise<ModelProductAppearance>;
+  /** Device-independent authored StandardMaterial dictionary (also available on pure deformed GLBs). */
+  readonly resolveMaterials?: () => Promise<readonly StandardMaterial[]>;
 }
 
 /** Explicit handle to shared device-independent model content, not a CookSession. */
@@ -146,8 +148,17 @@ class ModelContent {
     if (!this.source.mapProduct) throw new Error("Model content has no material/profile mapping");
     return this.source.mapProduct(source);
   }
+  async resolveMaterials(): Promise<readonly StandardMaterial[]> {
+    if (!this.source.resolveMaterials) return [];
+    return this.source.resolveMaterials();
+  }
   async whenContentReady(): Promise<void> {
-    await Promise.all([...this.#variants.values()].map((products) => products.settled));
+    await Promise.all([
+      ...[...this.#variants.values()].map((products) => products.settled),
+      ...(this.definition.deformationPrimitives.length > 0 && this.source.resolveMaterials
+        ? [this.source.resolveMaterials()]
+        : [])
+    ]);
   }
   renderVariant(materials: readonly GlbCookMaterialDomain[]): ModelInstanceContent {
     const key = this.key(materials);
@@ -168,6 +179,7 @@ class ModelContent {
         acquireGeometry: () => this.acquireGeometry(owned),
         readImage: (index: number, signal?: AbortSignal) => this.readImage(index, signal),
         mapProduct: (source: GeometryProductRevisionSourceV1) => this.mapProduct(source),
+        resolveMaterials: () => this.resolveMaterials(),
         renderVariant: (next: readonly GlbCookMaterialDomain[]) => this.renderVariant(next)
       });
       this.#renderVariants.set(key, variant);

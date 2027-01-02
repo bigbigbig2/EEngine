@@ -16,6 +16,7 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { VirtualGeometryResidency } from "./VirtualGeometryResidency.js";
 import { ModelInstance, modelGeometryContent } from "../scene/ModelInstance.js";
 import { Mesh } from "../scene/Mesh.js";
+import { Geometry } from "../geometry/Geometry.js";
 import {
   captureRenderSource,
   validatePlacementFlags,
@@ -130,6 +131,35 @@ interface PreparedPublication {
   commit(command: GPUCommandContext, retirement?: Promise<void>): void;
 }
 const DEFAULT_FLAGS = 7;
+
+let deformationAnchorGeometry: Geometry | null = null;
+let deformationAnchorMaterial: StandardMaterial | null = null;
+
+function obtainDeformationAnchor(): { readonly geometry: Geometry; readonly material: StandardMaterial } {
+  if (deformationAnchorGeometry === null || deformationAnchorMaterial === null) {
+    deformationAnchorGeometry = new Geometry({
+      sourceId: "ScenePublication/deformation-world-anchor",
+      indices: new Uint32Array([0, 1, 2]),
+      attributes: [
+        {
+          semantic: "position",
+          componentCount: 3,
+          normalized: false,
+          data: new Float32Array([0, 0, 0, 1e-5, 0, 0, 0, 0, 1e-5])
+        },
+        {
+          semantic: "normal",
+          componentCount: 3,
+          normalized: false,
+          data: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0])
+        }
+      ],
+      materialRanges: [{ firstTriangle: 0, triangleCount: 1, materialId: 0, alphaMode: "opaque", doubleSided: false }]
+    });
+    deformationAnchorMaterial = new StandardMaterial();
+  }
+  return { geometry: deformationAnchorGeometry, material: deformationAnchorMaterial };
+}
 
 /**
  * Validates and stamps a candidate `SparseOpacityMicromapN3` for one published scene instance (R1.07).
@@ -1036,7 +1066,37 @@ export class ScenePublication {
               ...(defPrim.opacityMicromap !== undefined ? { opacityMicromap: defPrim.opacityMicromap } : {}),
             });
           });
-          nodes.set(node, { key, content, primitives });
+          if (primitives.length === 0 && node.definition.deformationPrimitives.length > 0) {
+            const anchor = obtainDeformationAnchor();
+            candidate.materials.set(anchor.material, captureMaterial(anchor.material));
+            const contentKey = proceduralModelKey(anchor.geometry, anchor.material);
+            let anchorAsset = this.procedural.get(contentKey) ?? procedural.get(contentKey);
+            if (!anchorAsset) {
+              anchorAsset = createProceduralModel(anchor.geometry, anchor.material);
+              retained.push(() => anchorAsset!.release());
+            }
+            procedural.set(contentKey, anchorAsset);
+            const anchorContent = anchorAsset._renderContent;
+            retain(anchorContent);
+            nodes.set(node, {
+              key,
+              content: anchorContent,
+              material: anchor.material,
+              primitives: [
+                {
+                  id: 0,
+                  geometry: 0,
+                  material: 0,
+                  transform: Float32Array.from(node.worldMatrix),
+                  flags: 1,
+                  content: anchorContent,
+                  boundsSphere: [...anchor.geometry.bounds.sphere] as [number, number, number, number]
+                }
+              ]
+            });
+          } else {
+            nodes.set(node, { key, content, primitives });
+          }
         } else {
           const material = node.material;
           if (!(material instanceof StandardMaterial)) {

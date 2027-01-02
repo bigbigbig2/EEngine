@@ -66,10 +66,36 @@ export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "loc
   readonly localMatrix: ReadonlyNumericView;
 }
 
+export interface ModelDeformationPrimitiveInput {
+  readonly nodeId: number;
+  readonly materialSlot: number;
+  readonly localMatrix?: ArrayLike<number>;
+  readonly flags?: number;
+  readonly vertexCount: number;
+  /** 64 B/vtx (16 floats): [pos.xyz, windWeight, normal.xyz, 0, tangent.xyz, sign, uv0.xy, 0, 0]. */
+  readonly baseVertices: Float32Array;
+  /** 32 B/vtx: [joints u32x4, weights f32x4]. */
+  readonly skinData: ArrayBuffer;
+  readonly indices: Uint32Array;
+  readonly morphCount: number;
+  readonly morphDeltas: Float32Array;
+  readonly defaultMorphWeights: Float32Array;
+  readonly enableSkinning: boolean;
+  readonly enableMorph: boolean;
+  readonly jointNodeIds: Uint32Array;
+  readonly inverseBindMatrices: Float32Array;
+}
+
+export interface ModelDeformationPrimitiveDefinition
+  extends Omit<ModelDeformationPrimitiveInput, "localMatrix"> {
+  readonly localMatrix: ReadonlyNumericView;
+}
+
 /** One shared, owned definition. Nodes must be supplied in parent-first order. */
 export class ModelDefinition {
   readonly nodes: readonly ModelNodeDefinition[];
   readonly primitives: readonly ModelPrimitiveDefinition[];
+  readonly deformationPrimitives: readonly ModelDeformationPrimitiveDefinition[];
   readonly materials: readonly GlbCookMaterialDomain[];
   readonly textures: readonly GlbCookTextureInfo[];
   readonly animations: readonly AnimationClip[];
@@ -78,6 +104,7 @@ export class ModelDefinition {
   constructor(input: {
     nodes: readonly ModelNodeInput[];
     primitives: readonly ModelPrimitiveInput[];
+    deformationPrimitives?: readonly ModelDeformationPrimitiveInput[];
     materials: readonly GlbCookMaterialDomain[];
     textures?: readonly GlbCookTextureInfo[];
     animations?: readonly AnimationClip[];
@@ -189,6 +216,28 @@ export class ModelDefinition {
                 ]
               }
             : {}),
+          localMatrix: new ReadonlyNumericView(
+            Float32Array.from(new Transform3D().setMatrix(primitive.localMatrix ?? mat4Identity()).matrix)
+          )
+        });
+      })
+    );
+    this.deformationPrimitives = Object.freeze(
+      (input.deformationPrimitives ?? []).map((primitive) => {
+        this.node(primitive.nodeId);
+        if (
+          !Number.isSafeInteger(primitive.materialSlot) ||
+          !this.materials[primitive.materialSlot] ||
+          !Number.isSafeInteger(primitive.vertexCount) ||
+          primitive.vertexCount <= 0
+        ) {
+          throw new RangeError("Model deformation primitive binding is invalid");
+        }
+        for (let j = 0; j < primitive.jointNodeIds.length; j++) {
+          this.node(primitive.jointNodeIds[j]!);
+        }
+        return Object.freeze({
+          ...primitive,
           localMatrix: new ReadonlyNumericView(
             Float32Array.from(new Transform3D().setMatrix(primitive.localMatrix ?? mat4Identity()).matrix)
           )

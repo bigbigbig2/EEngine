@@ -10,7 +10,11 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
+import {
+  bindProductionPipelineObject,
+  noteProductionPipelineExecuted,
+  recordProductionPipelineAudit
+} from "../../gpu/RuntimePipelineAudit.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
   acquireCore8SpatialQueryGroup,
@@ -33,7 +37,7 @@ import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
  *
  * `boundsMetaBuffer` stride: 12 x `u32` (48 bytes) per active deformed instance:
  *   [0..2] = ordered-u32 world AABB min.xyz (written atomically by `DeformationComputePass`)
- *   [3]    = vertexOffset (in `currentVerticesBuffer`, stride 2 x `vec4f` = 32 B/vtx)
+ *   [3]    = vertexOffset (in `currentVerticesBuffer`, stride 3 x `vec4f` = 48 B/vtx)
  *   [4..6] = ordered-u32 world AABB max.xyz (written atomically by `DeformationComputePass`)
  *   [7]    = indexOffset (in `indicesBuffer`, `u32`)
  *   [8]    = indexCount (`3 * triangleCount`)
@@ -57,9 +61,9 @@ export interface DeformedTransportOverlay {
  *
  * Stage 3 indirect GI & specular solvers replace the internal kernel while preserving this exact
  * downstream contract so Pass 2B and transparent/media consumers need zero structural rewrites:
- *   - `diffuseIncidentTexture`  (`rgba16float`): `.rgb` = diffuse indirect irradiance, `.a` = verified sky visibility `V_diff`
- *   - `specularIncidentTexture` (`rgba16float`): `.rgb` = specular directional radiance, `.a` = hit distance m (`65000` sky, `0` unresolved)
- *   - `statusTexture`           (`rgba8unorm`):  `.r` = resolvedFrac, `.g` = transparentFrac, `.b` = unresolvedFrac, `.a` = specRoughnessValid
+ *   - `diffuseIncidentTexture`  (`rgba16float`): `.rgb` = diffuse indirect irradiance, `.a` = verified sky visibility `V_diff` (`[0, 1]`)
+ *   - `specularIncidentTexture` (`rgba16float`): `.rgb` = specular directional radiance, `.a` = finite hit distance in meters (`>= 0` on real hit, `-1` when no finite hit)
+ *   - `statusTexture`           (`rgba8unorm`):  `.r` = resolvedFrac, `.g` = transparentFrac, `.b` = unresolvedFrac, `.a` = directional specular visibility `V_spec` (`[0, 1]`)
  */
 export interface UnifiedTransportProduct {
   readonly diffuseIncidentTexture: GPUTexture;
@@ -186,9 +190,9 @@ fn deformed_trace_closest_hit(
       let i0 = deformed_indices[i_offset + tri * 3u + 0u] + v_offset;
       let i1 = deformed_indices[i_offset + tri * 3u + 1u] + v_offset;
       let i2 = deformed_indices[i_offset + tri * 3u + 2u] + v_offset;
-      let p0 = deformed_vertices[i0 * 2u].xyz;
-      let p1 = deformed_vertices[i1 * 2u].xyz;
-      let p2 = deformed_vertices[i2 * 2u].xyz;
+      let p0 = deformed_vertices[i0 * 3u].xyz;
+      let p1 = deformed_vertices[i1 * 3u].xyz;
+      let p2 = deformed_vertices[i2 * 3u].xyz;
       let e1 = p1 - p0;
       let e2 = p2 - p0;
       let pvec = cross(dir, e2);
@@ -345,7 +349,7 @@ fn main(
   let reverse_z = textureLoad(scene_depth, vec2i(px), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     textureStore(transport_diffuse_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 1.0));
-    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 65000.0));
+    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, -1.0));
     textureStore(transport_status_out, vec2i(tp), vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
@@ -354,7 +358,7 @@ fn main(
   let rt2 = textureLoad(deferred_rt2, vec2i(px), 0).xy;
   if (!deferred_is_valid_pixel(rt2.y, frame_index)) {
     textureStore(transport_diffuse_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 1.0));
-    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 65000.0));
+    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, -1.0));
     textureStore(transport_status_out, vec2i(tp), vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
@@ -390,7 +394,7 @@ fn main(
   var resolved_sum = 0.0;
   var transparent_sum = 0.0;
   var unresolved_sum = 0.0;
-  var min_diff_hit_t = 65000.0;
+  var min_diff_hit_t = -1.0;
 
   for (var s = 0u; s < sample_count; s = s + 1u) {
     let seq = temporal_phase * f32(sample_count) + f32(s);
@@ -414,8 +418,14 @@ fn main(
     } else {
       unresolved_sum += 1.0;
     }
-    if (outcome.status != TRANSPORT_STATUS_UNRESOLVED) {
-      min_diff_hit_t = min(min_diff_hit_t, outcome.hit_distance);
+    let has_finite_diff_hit =
+      (outcome.occluded != 0u) || (outcome.status == TRANSPORT_STATUS_TRANSPARENT);
+    if (has_finite_diff_hit) {
+      min_diff_hit_t = select(
+        min(min_diff_hit_t, outcome.hit_distance),
+        outcome.hit_distance,
+        min_diff_hit_t < 0.0
+      );
     }
   }
 
@@ -429,36 +439,39 @@ fn main(
   let diffuse_irradiance = sky_irradiance * vis_rgb_avg;
   var total_rays = f32(sample_count);
 
-  let roughness = clamp(textureLoad(deferred_rt1, vec2i(px), 0).a, 0.0, 1.0);
+  let rt1_sample = textureLoad(deferred_rt1, vec2i(px), 0);
+  let specular_f0 = deferred_decode_specular_f0(rt1_sample.rgb);
+  let base_f90 = deferred_base_f90(rt1_sample.a);
+  let roughness = deferred_decode_base_roughness(rt1_sample.a);
+  let has_specular_lobe = base_f90 > 0.0 && any(specular_f0 > vec3f(0.0));
   let refl_dir = safe_normalize(reflect(-view_dir, hemi_n), geom_n);
   let sky_spec = max(
     sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness),
     vec3f(0.0)
   );
 
-  var spec_radiance = sky_spec * vis_rgb_avg;
-  var spec_hit_dist = select(min_diff_hit_t, 65000.0, v_diff > 0.5);
-  var spec_roughness_valid = select(0.0, 1.0, roughness >= 0.65);
+  var spec_radiance = select(vec3f(0.0), sky_spec * vis_rgb_avg, has_specular_lobe);
+  var spec_vis = select(0.0, v_diff, has_specular_lobe);
+  var spec_hit_dist = min_diff_hit_t;
 
-  if (params.frame_flags.w != 0u && roughness < 0.65 && dot(refl_dir, geom_n) > 0.02) {
+  if (params.frame_flags.w != 0u && has_specular_lobe && roughness < 0.65 && dot(refl_dir, geom_n) > 0.02) {
     let spec_outcome = trace_unified_world_ray(ray_origin, refl_dir, ray_bias, max_dist, ray_mask, lid);
     if (spec_outcome.escaped_sky != 0u) {
       spec_radiance = sky_spec * spec_outcome.transmittance;
+      spec_vis = clamp(dot(spec_outcome.transmittance, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     } else {
       spec_radiance = vec3f(0.0);
+      spec_vis = 0.0;
     }
+    let has_finite_spec_hit =
+      (spec_outcome.occluded != 0u) || (spec_outcome.status == TRANSPORT_STATUS_TRANSPARENT);
+    spec_hit_dist = select(-1.0, clamp(spec_outcome.hit_distance, 0.0, 65000.0), has_finite_spec_hit);
     if (spec_outcome.status == TRANSPORT_STATUS_RESOLVED) {
       resolved_sum += 1.0;
-      spec_hit_dist = spec_outcome.hit_distance;
-      spec_roughness_valid = 1.0;
     } else if (spec_outcome.status == TRANSPORT_STATUS_TRANSPARENT) {
       transparent_sum += 1.0;
-      spec_hit_dist = spec_outcome.hit_distance;
-      spec_roughness_valid = 1.0;
     } else {
       unresolved_sum += 1.0;
-      spec_hit_dist = 0.0;
-      spec_roughness_valid = 0.0;
     }
     total_rays += 1.0;
   }
@@ -472,12 +485,12 @@ fn main(
   textureStore(
     transport_specular_out,
     vec2i(tp),
-    vec4f(min(spec_radiance, vec3f(65000.0)), clamp(spec_hit_dist, 0.0, 65000.0))
+    vec4f(min(spec_radiance, vec3f(65000.0)), spec_hit_dist)
   );
   textureStore(
     transport_status_out,
     vec2i(tp),
-    vec4f(resolved_frac, transparent_frac, unresolved_frac, clamp(spec_roughness_valid, 0.0, 1.0))
+    vec4f(resolved_frac, transparent_frac, unresolved_frac, clamp(spec_vis, 0.0, 1.0))
   );
 }
 `;
@@ -552,7 +565,7 @@ function getOrCompilePipeline(
     entries: group1Entries
   });
 
-  recordProductionPipelineAudit(device, {
+  const auditRecord = recordProductionPipelineAudit(device, {
     label,
     kind: "compute",
     layoutDescriptors: [{ entries: group0Entries }, { entries: group1Entries }],
@@ -582,6 +595,7 @@ function getOrCompilePipeline(
     )
     .then(
       (pipeline) => {
+        bindProductionPipelineObject(device, auditRecord, pipeline);
         entry.pipeline = pipeline;
       },
       (error) => {
@@ -865,6 +879,7 @@ export class UnifiedTransportPass {
     const pass = beginNativeComputePass(input.command, 412, {
       label: "Transport/UnifiedCwbvh8 incident"
     });
+    noteProductionPipelineExecuted(this.device, entry.pipeline);
     pass.setPipeline(entry.pipeline);
     pass.setBindGroup(0, group0);
     pass.setBindGroup(1, queryBinding.bindGroup);

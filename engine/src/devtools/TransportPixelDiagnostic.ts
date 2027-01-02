@@ -312,11 +312,12 @@ export async function readPixelTransportAndClosure(
         diffuseIncidentIrradiance: [roundNum(vals[0]!, 5), roundNum(vals[1]!, 5), roundNum(vals[2]!, 5)],
         skyVisibility: roundNum(vals[3]!, 5),
         specularIncidentRadiance: [roundNum(vals[4]!, 5), roundNum(vals[5]!, 5), roundNum(vals[6]!, 5)],
-        specularHitDistanceMeters: roundNum(vals[7]!, 4),
+        specularHitDistanceMeters: vals[7]! >= 0 ? roundNum(vals[7]!, 4) : null,
+        hasFiniteSpecularHit: vals[7]! >= 0,
         statusResolved: roundNum(vals[8]!, 5),
         statusTransparent: roundNum(vals[9]!, 5),
         statusUnresolved: roundNum(vals[10]!, 5),
-        specRoughnessValid: roundNum(vals[11]!, 5)
+        specularVisibility: roundNum(vals[11]!, 5)
       };
     } finally {
       paramBuf.destroy();
@@ -392,7 +393,7 @@ export async function captureBoundedSpatialSnapshot(
           provenance: "actual_captured" as EcpDataProvenance,
           traceExtent: [td.diffuseIncidentTexture.width, td.diffuseIncidentTexture.height],
           traceScale: td.traceScale ?? 4,
-          contract: "Stage-3 UnifiedTransportProduct (diffuseIrradiance+V_diff, specularRadiance+hitDist, 3-state status)"
+          contract: "Stage-3 UnifiedTransportProduct (diffuseIrradiance+V_diff, specularRadiance+finiteHitDistM, 3-state status+V_spec)"
         }
       : { provenance: "unavailable" as EcpDataProvenance, reason: "UnifiedTransportPass inactive" },
     worldProbes: {

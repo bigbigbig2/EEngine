@@ -40,6 +40,7 @@ import {
   DEFORM_BASE_VERTEX_STRIDE_BYTES,
   DEFORM_SKIN_STRIDE_BYTES,
   DeformationComputePass,
+  normalizeDeformBaseVertices64B,
   type DeformationBatchItem,
   type DeformedFrameProduct
 } from "./DeformationComputePass.js";
@@ -316,6 +317,25 @@ export class GpuWorld {
     return query?.releaseWorld(fence);
   }
 
+  /** Pre-prepares GPU dynamic deformation compute pipeline and authored `StandardMaterial` textures for `scene`. */
+  async prepareSceneDeformations(scene: Scene): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+    await scene.whenDeformationMaterialsReady();
+    scene.syncModelDeformations();
+    const defs = scene.deformations;
+    if (defs.length === 0) {
+      return;
+    }
+    this.deformationPass ??= new DeformationComputePass(this.device, this.graphics.resource_accounting);
+    this.deformedGeometryPass ??= new DeformedGeometryPass(this.device, this.graphics.resource_accounting);
+    await Promise.all([
+      this.deformationPass.prepare(),
+      this.deformedGeometryPass.prepareMaterials(defs.map((d) => d.material))
+    ]);
+  }
+
   private encodeSceneDeformations(
     scene: Scene,
     state: SceneWorldState,
@@ -323,6 +343,7 @@ export class GpuWorld {
     timeSeconds: number,
     windSnapshot: FoliageWindSnapshot
   ): DeformedFrameProduct | null {
+    scene.syncModelDeformations();
     const defs = scene.deformations;
     if (defs.length === 0) {
       if (state.deformations !== null) {
@@ -334,9 +355,14 @@ export class GpuWorld {
     this.deformationPass ??= new DeformationComputePass(this.device, this.graphics.resource_accounting);
     this.deformedGeometryPass ??= new DeformedGeometryPass(this.device, this.graphics.resource_accounting);
     if (!this.deformationPass.isReady) {
-      state.preparePromise ??= this.deformationPass.prepare().finally(() => {
-        state.preparePromise = null;
-      });
+      state.preparePromise ??= Promise.all([
+        this.deformationPass.prepare(),
+        this.deformedGeometryPass.prepareMaterials(defs.map((d) => d.material))
+      ])
+        .then(() => undefined)
+        .finally(() => {
+          state.preparePromise = null;
+        });
       return null;
     }
 
@@ -385,13 +411,18 @@ export class GpuWorld {
         enableMorph: rec.source.enableMorph,
         enableWind: rec.source.enableWind === true && windDirStrength[3] > 1e-5,
         indexOffset: rec.indexOffset,
-        indexCount: rec.indexCount,
+        indexCount: rec.source.visible === false ? 0 : rec.indexCount,
+        material: rec.source.material,
         baseColor: rec.source.baseColor,
+        alpha: rec.source.alpha,
         metallic: rec.source.metallic,
         roughness: rec.source.roughness,
         ior: rec.source.ior,
         ao: rec.source.ao ?? 1.0,
-        castsShadow: rec.source.castsShadow !== false,
+        emissive: rec.source.emissive,
+        alphaTested: rec.source.alphaTested,
+        alphaCutoff: rec.source.alphaCutoff,
+        castsShadow: rec.source.castsShadow !== false && rec.source.visible !== false,
         doubleSided: rec.source.doubleSided === true
       });
     }
@@ -414,7 +445,8 @@ export class GpuWorld {
     let indexOffset = 0;
 
     for (const d of defs) {
-      const baseBytes = Math.max(DEFORM_BASE_VERTEX_STRIDE_BYTES, d.baseVertices.byteLength);
+      const normalizedBase = normalizeDeformBaseVertices64B(d.baseVertices, d.vertexCount);
+      const baseBytes = Math.max(DEFORM_BASE_VERTEX_STRIDE_BYTES, normalizedBase.byteLength);
       const skinBytes = Math.max(DEFORM_SKIN_STRIDE_BYTES, d.skinData.byteLength);
       const boneBytes = Math.max(64, d.boneMatrices.byteLength);
       const morphBytes = Math.max(16, d.morphDeltas.byteLength);
@@ -442,9 +474,9 @@ export class GpuWorld {
       this.device.queue.writeBuffer(
         baseVertices,
         0,
-        d.baseVertices.buffer,
-        d.baseVertices.byteOffset,
-        d.baseVertices.byteLength
+        normalizedBase.buffer,
+        normalizedBase.byteOffset,
+        normalizedBase.byteLength
       );
       this.device.queue.writeBuffer(skinData, 0, d.skinData);
       this.device.queue.writeBuffer(
@@ -513,6 +545,10 @@ export class GpuWorld {
       rt.indicesBuffer.destroy();
     }
     state.deformations = null;
+    const anyRemainingDeformations = Array.from(this.scenes.values()).some((s) => s.deformations !== null);
+    if (!anyRemainingDeformations) {
+      this.deformedGeometryPass?.releaseCachedMaterialTextures();
+    }
   }
 
   /** Authoritative runtime snapshot using live `RuntimePipelineAudit` introspection (zero hardcoded booleans). */

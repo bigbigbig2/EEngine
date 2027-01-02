@@ -1,9 +1,14 @@
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
 import {
+  beginProductionPipelineAuditFrame,
+  endProductionPipelineAuditFrame,
   resetRuntimePipelineAudit,
   snapshotRuntimePipelineAudit
 } from "../../.test-dist/gpu/RuntimePipelineAudit.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Texture, TextureImage } from "../../.test-dist/texture/Texture.js";
+import { DEFERRED_OCT_CODEC_WGSL } from "../../.test-dist/shaders/deferred_surface_read.js";
 import { negotiateShadowCapabilities } from "../../.test-dist/render/shadows/ShadowCapabilities.js";
 import {
   CORE8_MAX_STORAGE_BUFFERS_PER_STAGE,
@@ -152,12 +157,26 @@ export async function runStage2S1S2Core8Gpu(device) {
     await deformPass.prepare();
 
     const vertCount = 4;
+    // Canonical 64 B/vtx (16 floats): [pos.xyz, windWeight, normal.xyz, 0, tangent.xyz, sign, uv0.xy, 0, 0]
     const baseVertData = new Float32Array([
-      -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-       1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5,
-       0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
-       0.0, -1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.25
+      -1.0, 0.0, 0.0, 0.00,  0.0, 1.0, 0.0, 0.0,  1.0, 0.0, 0.0, 1.0,  0.0, 0.0, 0.0, 0.0,
+       1.0, 0.0, 0.0, 0.50,  0.0, 1.0, 0.0, 0.0,  1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 0.0,
+       0.0, 2.0, 0.0, 1.00,  0.0, 1.0, 0.0, 0.0,  1.0, 0.0, 0.0, 1.0,  0.5, 1.0, 0.0, 0.0,
+       0.0,-1.0, 0.5, 0.25,  0.0, 1.0, 0.0, 0.0,  1.0, 0.0, 0.0, 1.0,  0.5, 0.0, 0.0, 0.0
     ]);
+    const texMat = new StandardMaterial();
+    texMat.texture_albedo = Texture.from(
+      TextureImage.fromSampler2D({
+        width: 2,
+        height: 2,
+        itemSize: 4,
+        data: new Uint8Array([
+          255, 40, 40, 255,   40, 255, 40, 255,
+          40, 40, 255, 255,  255, 255, 40, 255
+        ])
+      })
+    );
+    await deformGeoPass.prepareMaterials([texMat]);
     const skinBufData = new ArrayBuffer(vertCount * DEFORM_SKIN_STRIDE_BYTES);
     const skinView = new DataView(skinBufData);
     for (let i = 0; i < vertCount; i++) {
@@ -253,6 +272,7 @@ export async function runStage2S1S2Core8Gpu(device) {
     device.queue.submit([encDef1.finish()]);
     check(prod1 !== null && prod1.previousValid === false && prod1.frameRevision === 1, "Deformation Frame 1 mismatch");
 
+    beginProductionPipelineAuditFrame(device, 2);
     const encDef2 = device.createCommandEncoder({ label: "stage2-oracle/deform-f2" });
     const prod2 = deformPass.encodeBatch(
       encDef2,
@@ -272,7 +292,8 @@ export async function runStage2S1S2Core8Gpu(device) {
           enableWind: true,
           indexOffset: 0,
           indexCount: 3,
-          baseColor: [0.8, 0.2, 0.2],
+          material: texMat,
+          baseColor: [1.0, 1.0, 1.0],
           metallic: 0.0,
           roughness: 0.4,
           ior: 1.5,
@@ -311,6 +332,7 @@ export async function runStage2S1S2Core8Gpu(device) {
     deformGeoPass.encodeShadowDepth(encDef2, prod2, shadowTex.createView(), [
       { rect: { ox: 0, oy: 0, size: 64 }, viewProj: idMat, viewProjOffset: 0 }
     ]);
+    endProductionPipelineAuditFrame(device, true);
     device.queue.submit([encDef2.finish()]);
     check(prod2.previousValid === true && prod2.frameRevision === 2, "Deformation Frame 2 revision mismatch");
     check(prod2.currentVerticesBuffer !== prod2.previousVerticesBuffer, "Deformation ping-pong must swap vertex buffers");
@@ -330,10 +352,10 @@ export async function runStage2S1S2Core8Gpu(device) {
     const boundsWords = await readBufferTyped(device, prod2.boundsMetaBuffer, DEFORM_BOUNDS_STRIDE_BYTES, Uint32Array);
 
     const cpuDeform = (idx, timeSec) => {
-      const bx = baseVertData[idx * 8 + 0];
-      const by = baseVertData[idx * 8 + 1] + 0.8 * 0.5;
-      const bz = baseVertData[idx * 8 + 2];
-      const windW = baseVertData[idx * 8 + 7];
+      const bx = baseVertData[idx * 16 + 0];
+      const by = baseVertData[idx * 16 + 1] + 0.8 * 0.5;
+      const bz = baseVertData[idx * 16 + 2];
+      const windW = baseVertData[idx * 16 + 3];
       const sx = bx + 1.5;
       const sy = by;
       const phase = timeSec * 2.3 + (sx * 0.7 + sy * 0.3 + bz * 0.5);
@@ -346,12 +368,14 @@ export async function runStage2S1S2Core8Gpu(device) {
     for (let i = 0; i < vertCount; i++) {
       const c2 = cpuDeform(i, 0.5);
       const c1 = cpuDeform(i, 0.0);
-      approx(curVerts[i * 8 + 0], c2[0], 1e-4, `deform f2 v${i}.x`);
-      approx(curVerts[i * 8 + 1], c2[1], 1e-4, `deform f2 v${i}.y`);
-      approx(curVerts[i * 8 + 2], c2[2], 1e-4, `deform f2 v${i}.z`);
-      approx(prevVerts[i * 8 + 0], c1[0], 1e-4, `deform f1 v${i}.x`);
-      approx(prevVerts[i * 8 + 1], c1[1], 1e-4, `deform f1 v${i}.y`);
-      approx(prevVerts[i * 8 + 2], c1[2], 1e-4, `deform f1 v${i}.z`);
+      approx(curVerts[i * 12 + 0], c2[0], 1e-4, `deform f2 v${i}.x`);
+      approx(curVerts[i * 12 + 1], c2[1], 1e-4, `deform f2 v${i}.y`);
+      approx(curVerts[i * 12 + 2], c2[2], 1e-4, `deform f2 v${i}.z`);
+      approx(curVerts[i * 12 + 3], baseVertData[i * 16 + 12], 1e-5, `deform f2 v${i}.u`);
+      approx(curVerts[i * 12 + 7], baseVertData[i * 16 + 13], 1e-5, `deform f2 v${i}.v`);
+      approx(prevVerts[i * 12 + 0], c1[0], 1e-4, `deform f1 v${i}.x`);
+      approx(prevVerts[i * 12 + 1], c1[1], 1e-4, `deform f1 v${i}.y`);
+      approx(prevVerts[i * 12 + 2], c1[2], 1e-4, `deform f1 v${i}.z`);
       expMinX = Math.min(expMinX, c2[0]);
       expMinY = Math.min(expMinY, c2[1]);
       expMinZ = Math.min(expMinZ, c2[2]);
@@ -374,9 +398,17 @@ export async function runStage2S1S2Core8Gpu(device) {
     approx(gpuBounds[4], expMaxY, 1e-4, "dirtyBounds.maxY");
     approx(gpuBounds[5], expMaxZ, 1e-4, "dirtyBounds.maxZ");
 
-    // Verify dynamic RuntimePipelineAudit reflects compiled DeformationComputePass & DeformedGeometryPass!
+    // Verify dynamic RuntimePipelineAudit distinguishes preparedPipelineCount vs executedInLastFrameCount!
     const liveAudit = snapshotRuntimePipelineAudit(device);
-    check(liveAudit.pipelineCount >= 5, `expected >= 5 audited pipelines, got ${liveAudit.pipelineCount}`);
+    check(liveAudit.preparedPipelineCount >= 9, `expected >= 9 prepared pipelines, got ${liveAudit.preparedPipelineCount}`);
+    check(
+      liveAudit.executedInLastFrameCount === 4,
+      `expected exactly 4 executed pipelines in frame 2 (DeformCompute + PrimaryMRT none + MotionVectors none + ShadowDepth none), got ${liveAudit.executedInLastFrameCount}`
+    );
+    check(
+      liveAudit.executedInLastFrameCount < liveAudit.preparedPipelineCount,
+      "executedInLastFrameCount must strictly separate executed variants from idle prepared variants"
+    );
     check(liveAudit.core8Compliant === true, "live RuntimePipelineAudit must be Core-8 compliant");
     check(liveAudit.fragmentUavFree === true, "live RuntimePipelineAudit must be fragment UAV free");
     check(liveAudit.hardwareEarlyZPreserved === true, "live RuntimePipelineAudit must preserve Hardware Early-Z");
@@ -394,7 +426,7 @@ export async function runStage2S1S2Core8Gpu(device) {
     const evalWgsl = /* wgsl */ `
 const PI: f32 = 3.1415926535897932384626433832795;
 const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
-${SURFACE_OCT16_CODEC_WGSL}
+${DEFERRED_OCT_CODEC_WGSL}
 ${CWBVH8_THREE_STATE_WGSL}
 ${OPENPBR_GGX_PRIMITIVES_WGSL}
 ${LIGHT_ATTENUATION_PRIMITIVES_WGSL}
@@ -412,16 +444,20 @@ fn main() {
 
   let f0_ior2 = openpbr_dielectric_f0(2.0, 1.0, vec3f(1.0)).r;
   let slab_t = cwbvh8_transparent_slab_transmittance(vec3f(0.5, 0.25, 0.0), 1.5, 0.2, 1.0, 1.0);
+  let slab_grazing = cwbvh8_transparent_slab_transmittance(vec3f(0.5, 0.25, 0.0), 1.5, 0.2, 1.0, 0.25);
   let t_exit = cwbvh8_ray_aabb_exit_distance(vec3f(0.0), vec3f(1.0, 0.0, 0.0), vec3f(-10.0), vec3f(25.0));
   out_vec4[1] = vec4f(f0_ior2, slab_t.r, slab_t.b, t_exit);
 
   let seg = compose_medium_segments(vec3f(0.1, 0.2, 0.3), vec3f(0.5), vec3f(0.4, 0.6, 0.8), vec3f(0.8));
   let path_len = medium_exponential_layer_integral(0.0, 0.0, 0.0, 10.0, 0.0, 0.1);
   out_vec4[2] = vec4f(seg.inscattering, seg.transmittance.x);
+
+  let r_enc = deferred_encode_base_roughness(0.16, 1.0);
+  let r_dec = deferred_decode_base_roughness(r_enc);
   out_vec4[3] = vec4f(
     f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_CLEAR}u)),
-    f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_TRANSMISSIVE}u)),
-    f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_UNKNOWN}u)),
+    r_dec,
+    slab_grazing.b,
     path_len
   );
 }
@@ -467,8 +503,11 @@ fn main() {
     approx(evalVals[8], 0.1 + 0.5 * 0.4, 1e-4, "compose_medium_segments inscattering.r");
     approx(evalVals[11], 0.4, 1e-4, "compose_medium_segments transmittance");
     approx(evalVals[12], TRANSPORT_STATUS.Resolved, 1e-5, "WGSL CWBVH8 CLEAR -> Resolved");
-    approx(evalVals[13], TRANSPORT_STATUS.Transparent, 1e-5, "WGSL CWBVH8 TRANSMISSIVE -> Transparent");
-    approx(evalVals[14], TRANSPORT_STATUS.Unresolved, 1e-5, "WGSL CWBVH8 UNKNOWN -> Unresolved");
+    approx(evalVals[13], 0.16, 1e-4, "deferred_decode_base_roughness(deferred_encode_base_roughness(0.16))");
+    check(
+      evalVals[14] < evalVals[6] - 0.1,
+      `grazing cos_theta=0.25 Fresnel slab transmittance (${evalVals[14]}) must be strictly lower than normal incidence (${evalVals[6]})`
+    );
     approx(evalVals[15], 10.0, 1e-4, "medium_exponential_layer_integral horizontal ray");
 
     const validationErr = await device.popErrorScope();

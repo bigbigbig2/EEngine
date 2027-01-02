@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "stage": "Stage 2 Final Sealed Baseline (S0 -> S4 + Micro-Closure)",
+  "recordedAtUtc": "2027-01-02T14:11:11Z",
+  "hardware": {
+    "gpu": "NVIDIA GeForce GTX 1650 Ti",
+    "vramTotalMiB": 4096,
+    "os": "Windows",
+    "webgpuLimits": {
+      "maxStorageBuffersPerShaderStage": 8,
+      "maxColorAttachmentBytesPerSample": 32
+    }
+  },
+  "reproductionCommands": {
+    "typecheck": "npm --prefix engine run typecheck",
+    "unitTests": "npm --prefix engine run build:test && node --test engine/tests/unit/stage2-core8-world-primitives.test.mjs",
+    "gpuOracle": "npm run gpu-oracle -- stage2-s1-s2-core8 --json",
+    "dynamicLoadModel": "node tools/diagnostics/verify-stage2-dynamic-loadmodel.mjs",
+    "flagshipScenes": "node tools/diagnostics/verify-stage2-flagship-scenes.mjs --scene all"
+  },
+  "earlyZCompliance": {
+    "method": "static_layout_and_wgsl_uav_audit",
+    "note": "Static structural guarantee (0 fragment writable storage bindings and 0 WGSL var<storage, read_write> UAVs on depth-writing primary visibility shaders); hardware Early-Z counter verification requires an external GPU profiler (e.g. NVIDIA Nsight Graphics)."
+  },
+  "flagshipScenes": {
+    "sponza": {
+      "status": "passed",
+      "viewport": [1920, 1080],
+      "strictCore8": true,
+      "preparedPipelines": 31,
+      "executedInLastFramePipelines": 14,
+      "maxObservedStorageBuffersPerStage": 6,
+      "maxExecutedStorageBuffersPerStage": 5,
+      "earlyZPreserved": true,
+      "renderedFrames": 222,
+      "accountedTotalMiB": 439.563,
+      "vramUsedPeakMiB": 1406,
+      "gpuP50Ms": 119.573,
+      "gpuP95Ms": 127.2188,
+      "transportBaselineP50Ms": 110.2168,
+      "nonTransportSkeletonP50Ms": 9.3562,
+      "hdrAnomalies": { "nan": 0, "inf": 0 },
+      "gpuUncapturedErrors": 0,
+      "keyProbes": {
+        "center": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 0.6426 },
+        "arch-shadow-left": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 5.4102 },
+        "atrium-floor": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 0.5059 }
+      }
+    },
+    "lone-monk": {
+      "status": "passed",
+      "viewport": [1440, 1080],
+      "strictCore8": true,
+      "preparedPipelines": 27,
+      "executedInLastFramePipelines": 10,
+      "maxObservedStorageBuffersPerStage": 6,
+      "maxExecutedStorageBuffersPerStage": 5,
+      "earlyZPreserved": true,
+      "renderedFrames": 180,
+      "accountedTotalMiB": 610.945,
+      "vramUsedPeakMiB": 1457,
+      "gpuP50Ms": 165.5706,
+      "gpuP95Ms": 172.1838,
+      "transportBaselineP50Ms": 157.1729,
+      "nonTransportSkeletonP50Ms": 8.3977,
+      "hdrAnomalies": { "nan": 0, "inf": 0 },
+      "gpuUncapturedErrors": 0,
+      "keyProbes": {
+        "center": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 3.8926 },
+        "vault-ceiling-left": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 2.877 },
+        "interior-wall-right": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 0.0992 },
+        "open-arch-sky": { "skyVisibility": 1, "specularVisibility": 1, "hasFiniteSpecularHit": false, "specularHitDistanceMeters": null }
+      }
+    },
+    "classroom": {
+      "status": "passed",
+      "viewport": [1920, 1080],
+      "strictCore8": true,
+      "preparedPipelines": 57,
+      "executedInLastFramePipelines": 20,
+      "maxObservedStorageBuffersPerStage": 8,
+      "maxExecutedStorageBuffersPerStage": 8,
+      "earlyZPreserved": true,
+      "renderedFrames": 238,
+      "accountedTotalMiB": 581.651,
+      "vramUsedPeakMiB": 1328,
+      "gpuP50Ms": 58.4712,
+      "gpuP95Ms": 72.5884,
+      "transportBaselineP50Ms": 49.4553,
+      "nonTransportSkeletonP50Ms": 9.0159,
+      "hdrAnomalies": { "nan": 0, "inf": 0 },
+      "gpuUncapturedErrors": 0,
+      "keyProbes": {
+        "center": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 1.3965 },
+        "sunlit-wall-right": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 2.0508 }
+      }
+    },
+    "barcelona": {
+      "status": "passed",
+      "viewport": [1280, 720],
+      "strictCore8": true,
+      "preparedPipelines": 46,
+      "executedInLastFramePipelines": 14,
+      "maxObservedStorageBuffersPerStage": 6,
+      "maxExecutedStorageBuffersPerStage": 5,
+      "earlyZPreserved": true,
+      "renderedFrames": 181,
+      "accountedTotalMiB": 440.898,
+      "vramUsedPeakMiB": 1139,
+      "gpuP50Ms": 135.5691,
+      "gpuP95Ms": 140.5604,
+      "transportBaselineP50Ms": 124.9206,
+      "nonTransportSkeletonP50Ms": 10.6485,
+      "hdrAnomalies": { "nan": 0, "inf": 0 },
+      "gpuUncapturedErrors": 0,
+      "keyProbes": {
+        "center": { "skyVisibility": 0, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 1.6348 },
+        "roof-underside": { "skyVisibility": 0.5, "specularVisibility": 0.49804, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 3.8691 },
+        "sunlit-travertine-left": { "skyVisibility": 0.5, "specularVisibility": 0, "hasFiniteSpecularHit": true, "specularHitDistanceMeters": 13.0234 }
+      }
+    }
+  },
+  "dynamicLoadModelGlb": {
+    "status": "passed",
+    "entryPoint": "await loadModel(glbBlob) -> new ModelInstance(asset) -> scene.add(instance) -> instance.updateAnimation(dt)",
+    "viewport": [640, 480],
+    "strictCore8": true,
+    "preparedPipelines": 30,
+    "executedInLastFramePipelines": 13,
+    "maxObservedStorageBuffersPerStage": 7,
+    "maxExecutedStorageBuffersPerStage": 7,
+    "earlyZPreserved": true,
+    "centroidDeltaPx": [254.1, -66.29],
+    "materialSampling": {
+      "leftHalfRedDiffuseLinearRgb": [0.8711, 0.0148, 0.0148],
+      "rightHalfBlueDiffuseLinearRgb": [0.0148, 0.0797, 0.9156],
+      "decodedRoughnessFromOrmTex": 0.3014,
+      "normalMapShadingNormal": [0.8036, 0.0043, 0.5952]
+    },
+    "teardownAfterRemove": {
+      "sceneDeformationsRemaining": 0,
+      "worldDeformedCountRemaining": 0,
+      "deformWorldLiveBytes": 0,
+      "deformTexBeforeRemoveBytes": 24584,
+      "deformTexAfterRemoveBytes": 8
+    },
+    "checksPassed": "13/13"
+  },
+  "core8GpuOracle": {
+    "oracle": "stage2-s1-s2-core8",
+    "status": "passed",
+    "preparedPipelines": 13,
+    "executedInLastFramePipelines": 4,
+    "maxObservedStorageBuffersPerStage": 6,
+    "postDestroyLiveBytes": 0
+  }
+}

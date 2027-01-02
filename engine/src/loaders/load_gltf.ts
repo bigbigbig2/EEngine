@@ -96,7 +96,7 @@ export interface PackedGltfDeformation {
   readonly nodeIndex: number;
   readonly skinIndex: number;
   readonly vertexCount: number;
-  /** Packed BaseVertex[vertexCount] (32 B/vtx: pos.xyz, 0, normal.xyz, windWeight=0) matching DeformationComputePass ABI. */
+  /** Packed BaseVertex[vertexCount] (64 B/vtx: pos+wind, normal+0, tangent+sign, uv0+0) matching DeformationComputePass ABI. */
   readonly baseVertices: Float32Array;
   /** Packed SkinInfluence[vertexCount] (32 B/vtx: joints u32x4, weights f32x4) matching DeformationComputePass ABI. */
   readonly skinData: ArrayBuffer;
@@ -111,10 +111,15 @@ export interface PackedGltfDeformation {
   /** Packed morph POSITION deltas (up to 8 targets x vertexCount x vec4f). */
   readonly morphDeltas: Float32Array;
   readonly morphWeights: Float32Array;
+  readonly material?: StandardMaterial;
   readonly baseColor: readonly [number, number, number];
+  readonly alpha?: number;
   readonly metallic: number;
   readonly roughness: number;
   readonly ior: number;
+  readonly emissive?: readonly [number, number, number];
+  readonly alphaTested?: boolean;
+  readonly alphaCutoff?: number;
   readonly doubleSided: boolean;
   readonly enableSkinning: boolean;
   readonly enableMorph: boolean;
@@ -133,11 +138,20 @@ export function createSceneDeformationsFromPacked(packed: PackedGltfSource): Sce
     morphWeights: Float32Array.from(d.morphWeights),
     boneMatrices: Float32Array.from(d.boneMatrices),
     worldMatrix: Float32Array.from(d.worldMatrix),
+    material: d.material,
     baseColor: d.baseColor,
+    alpha: d.alpha ?? d.material?.diffuse_color.a ?? 1.0,
     metallic: d.metallic,
     roughness: d.roughness,
     ior: d.ior,
-    ao: 1.0,
+    ao: d.material?.ambient_factors.a ?? 1.0,
+    emissive: d.emissive ?? [
+      d.material?.emissive_factor.r ?? 0,
+      d.material?.emissive_factor.g ?? 0,
+      d.material?.emissive_factor.b ?? 0
+    ],
+    alphaTested: d.alphaTested ?? (d.material?.transparency_mode === TransparencyMode.AlphaTested),
+    alphaCutoff: d.alphaCutoff ?? d.material?.alpha_cutoff ?? 0.5,
     enableSkinning: d.enableSkinning,
     enableMorph: d.enableMorph,
     enableWind: false,
@@ -320,20 +334,57 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     const vertexCount = source.vertexCount;
     const posAttr = source.attributes.get("position");
     const nrmAttr = source.attributes.get("normal");
-    const baseVertices = new Float32Array(vertexCount * 8);
+    const tanAttr = source.attributes.get("tangent");
+    const uvAttr = source.attributes.get("uv0") ?? source.attributes.get("uv");
+    const baseVertices = new Float32Array(vertexCount * 16);
     for (let v = 0; v < vertexCount; v++) {
-      const dst = v * 8;
+      const dst = v * 16;
       if (posAttr) {
         baseVertices[dst + 0] = Number(posAttr.data[v * 3 + 0] ?? 0);
         baseVertices[dst + 1] = Number(posAttr.data[v * 3 + 1] ?? 0);
         baseVertices[dst + 2] = Number(posAttr.data[v * 3 + 2] ?? 0);
       }
+      let nx = 0;
+      let ny = 1;
+      let nz = 0;
       if (nrmAttr) {
-        baseVertices[dst + 4] = Number(nrmAttr.data[v * 3 + 0] ?? 0);
-        baseVertices[dst + 5] = Number(nrmAttr.data[v * 3 + 1] ?? 1);
-        baseVertices[dst + 6] = Number(nrmAttr.data[v * 3 + 2] ?? 0);
+        nx = Number(nrmAttr.data[v * 3 + 0] ?? 0);
+        ny = Number(nrmAttr.data[v * 3 + 1] ?? 1);
+        nz = Number(nrmAttr.data[v * 3 + 2] ?? 0);
+      }
+      baseVertices[dst + 4] = nx;
+      baseVertices[dst + 5] = ny;
+      baseVertices[dst + 6] = nz;
+      if (tanAttr && tanAttr.componentCount >= 3) {
+        const stride = tanAttr.componentCount;
+        baseVertices[dst + 8] = Number(tanAttr.data[v * stride + 0] ?? 1);
+        baseVertices[dst + 9] = Number(tanAttr.data[v * stride + 1] ?? 0);
+        baseVertices[dst + 10] = Number(tanAttr.data[v * stride + 2] ?? 0);
+        baseVertices[dst + 11] = stride >= 4 && Number(tanAttr.data[v * stride + 3] ?? 1) < 0 ? -1 : 1;
       } else {
-        baseVertices[dst + 5] = 1;
+        const upX = Math.abs(ny) < 0.999 ? 0 : 1;
+        const upY = Math.abs(ny) < 0.999 ? 1 : 0;
+        let tx = upY * nz;
+        let ty = -upX * nz;
+        let tz = upX * ny - upY * nx;
+        const tLen = Math.hypot(tx, ty, tz);
+        if (tLen > 1e-6) {
+          tx /= tLen;
+          ty /= tLen;
+          tz /= tLen;
+        } else {
+          tx = 1;
+          ty = 0;
+          tz = 0;
+        }
+        baseVertices[dst + 8] = tx;
+        baseVertices[dst + 9] = ty;
+        baseVertices[dst + 10] = tz;
+        baseVertices[dst + 11] = 1;
+      }
+      if (uvAttr && uvAttr.componentCount >= 2) {
+        baseVertices[dst + 12] = Number(uvAttr.data[v * uvAttr.componentCount + 0] ?? 0);
+        baseVertices[dst + 13] = Number(uvAttr.data[v * uvAttr.componentCount + 1] ?? 0);
       }
     }
 
@@ -456,15 +507,24 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       worldMatrix,
       morphDeltas,
       morphWeights,
+      material,
       baseColor: [
         material.diffuse_color.r,
         material.diffuse_color.g,
         material.diffuse_color.b
       ] as readonly [number, number, number],
+      alpha: material.diffuse_color.a,
       metallic: material.metallic_factor ?? 0,
       roughness: material.roughness_factor ?? 0.5,
       ior: material.ior_factor ?? 1.5,
-      doubleSided: source.materialRanges[0]?.doubleSided === true,
+      emissive: [
+        material.emissive_factor.r,
+        material.emissive_factor.g,
+        material.emissive_factor.b
+      ] as readonly [number, number, number],
+      alphaTested: material.transparency_mode === TransparencyMode.AlphaTested,
+      alphaCutoff: material.alpha_cutoff ?? 0.5,
+      doubleSided: source.materialRanges[0]?.doubleSided === true || material.draw_side === 2,
       enableSkinning,
       enableMorph: morphCount > 0
     });

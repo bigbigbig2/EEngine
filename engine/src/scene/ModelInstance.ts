@@ -17,6 +17,7 @@ export interface ModelInstanceContent {
   /** Device admission scope; the authored definition and source stay complete. */
   readonly geometrySelection?: readonly number[];
   mapProduct(source: GeometryProductRevisionSourceV1): Promise<ModelProductAppearance>;
+  resolveMaterials?(): Promise<readonly import("../material/StandardMaterial.js").StandardMaterial[]>;
   renderVariant(materials: readonly GlbCookMaterialDomain[]): ModelInstanceContent;
   retain(): () => void;
   acquireGeometry(
@@ -49,6 +50,7 @@ export function modelGeometryContent(content: ModelInstanceContent, geometry: nu
       retain: () => content.retain(),
       acquireGeometry: (materials: readonly GlbCookMaterialDomain[]) => content.acquireGeometry(materials),
       mapProduct: (source: GeometryProductRevisionSourceV1) => content.mapProduct(source),
+      ...(content.resolveMaterials ? { resolveMaterials: () => content.resolveMaterials!() } : {}),
       readImage: (index: number, signal?: AbortSignal) => content.readImage(index, signal),
       renderVariant: (materials: readonly GlbCookMaterialDomain[]) =>
         modelGeometryContent(content.renderVariant(materials), geometry)
@@ -78,13 +80,21 @@ export class ModelInstance extends Node3D {
   #revision = 0;
   readonly animations: AnimationPlayer;
 
-  constructor(content: ModelInstanceContent) {
+  constructor(contentOrAsset: ModelInstanceContent | { readonly _renderContent: ModelInstanceContent }) {
     super();
+    const content =
+      "_renderContent" in contentOrAsset ? contentOrAsset._renderContent : contentOrAsset;
     this.#content = content;
     this.#release = content.retain();
     this.animations = new AnimationPlayer(content.definition.animations, (clip, time, scratch) =>
       this.applyAnimation(clip, time, scratch)
     );
+  }
+
+  /** Convenience forwarder advancing `this.animations` by `deltaSeconds`. */
+  updateAnimation(deltaSeconds: number): void {
+    this.assertAlive();
+    this.animations.update(deltaSeconds);
   }
   protected override get canHaveParent(): boolean {
     this.assertAlive();
@@ -167,6 +177,12 @@ export class ModelInstance extends Node3D {
   _readImageSource(index: number, signal?: AbortSignal) {
     this.assertAlive();
     return this.#content!.readImage(index, signal);
+  }
+
+  /** @internal Resolve shared authored StandardMaterials for dynamic deformed primitives. */
+  async _resolveMaterials(): Promise<readonly import("../material/StandardMaterial.js").StandardMaterial[]> {
+    this.assertAlive();
+    return (await this.#content!.resolveMaterials?.()) ?? [];
   }
 
   getNode(id: number): ModelNodeHandle {
@@ -297,6 +313,24 @@ export class ModelInstance extends Node3D {
     if (state?.weights) return Array.from(state.weights);
     if (pose?.weights) return Array.from(pose.weights);
     return node.defaultWeights ?? [];
+  }
+
+  /** Zero-allocation morph target weight copy into `out` (returns active weight count). */
+  copyNodeWeights(id: number, out: Float32Array): number {
+    const node = this.definition.node(id);
+    const src = this.#overrides.get(id)?.weights ?? this.#pose.get(id)?.weights ?? node.defaultWeights;
+    if (!src) {
+      out.fill(0);
+      return 0;
+    }
+    const n = Math.min(out.length, src.length);
+    for (let i = 0; i < n; i++) {
+      out[i] = src[i]!;
+    }
+    for (let i = n; i < out.length; i++) {
+      out[i] = 0;
+    }
+    return n;
   }
 
   /** Overrides morph target weights for `id` (triggers poseRevision bump for GPU deformation sync). */

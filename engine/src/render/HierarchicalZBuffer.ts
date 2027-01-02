@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../devtools/NativeScopes.js";
+import { noteProductionPipelineExecuted } from "../gpu/RuntimePipelineAudit.js";
 /**
  * Unified 2-Pass SPD Reverse-Z Depth Pyramid owner (`rg32float`).
  *
@@ -458,7 +459,9 @@ export class HierarchicalZBuffer {
       const out3 = mipsInPass > 3 ? this.obtainMipView(writeIndex, baseMip + 3) : this.dummyStorageViews[2];
       const inputView = fromDepth ? sourceView : this.obtainMipView(writeIndex, baseMip - 1);
 
-      pass.setPipeline(fromDepth ? this.pipelineFromDepth : this.pipelineReduce);
+      const activeSpdPipeline = fromDepth ? this.pipelineFromDepth : this.pipelineReduce;
+      noteProductionPipelineExecuted(this.device, activeSpdPipeline);
+      pass.setPipeline(activeSpdPipeline);
       pass.setBindGroup(
         0,
         this.graphics.bind_groups.obtain({

@@ -170,25 +170,31 @@ export async function buildGlbSceneCatalog(
     if (!worldMatrix.every(Number.isFinite))
       throw new RangeError("GLB node world transform exceeds finite float32 range");
     if (node.mesh !== undefined) {
-      if (!meshes[node.mesh]) throw new Error(`GLB node ${nodeIndex} references missing mesh ${node.mesh}`);
-      const instances = meshInstances.get(node.mesh) ?? new Set<number>();
-      instances.add(nodeIndex);
-      meshInstances.set(node.mesh, instances);
-      const previous = instanceByNode.get(nodeIndex);
-      if (previous !== undefined && !sameMatrix(previous.worldMatrix, worldMatrix)) {
-        throw new Error(
-          `GLB node ${nodeIndex} is reachable with multiple world transforms; static instance publication is ambiguous`
+      const mesh = meshes[node.mesh];
+      if (!mesh) throw new Error(`GLB node ${nodeIndex} references missing mesh ${node.mesh}`);
+      const hasStaticPrimitives =
+        node.skin === undefined &&
+        mesh.primitives.some((p) => !Array.isArray(p.targets) || p.targets.length === 0);
+      if (hasStaticPrimitives) {
+        const instances = meshInstances.get(node.mesh) ?? new Set<number>();
+        instances.add(nodeIndex);
+        meshInstances.set(node.mesh, instances);
+        const previous = instanceByNode.get(nodeIndex);
+        if (previous !== undefined && !sameMatrix(previous.worldMatrix, worldMatrix)) {
+          throw new Error(
+            `GLB node ${nodeIndex} is reachable with multiple world transforms; static instance publication is ambiguous`
+          );
+        }
+        instanceByNode.set(
+          nodeIndex,
+          Object.freeze({
+            nodeIndex,
+            meshIndex: node.mesh,
+            worldMatrix,
+            flags: instanceShadowFlagsFromExtras(node.extras)
+          })
         );
       }
-      instanceByNode.set(
-        nodeIndex,
-        Object.freeze({
-          nodeIndex,
-          meshIndex: node.mesh,
-          worldMatrix,
-          flags: instanceShadowFlagsFromExtras(node.extras)
-        })
-      );
     }
     for (const child of node.children ?? []) visit(child, visited, worldMatrix);
     visited.delete(nodeIndex);
@@ -204,6 +210,9 @@ export async function buildGlbSceneCatalog(
     const mesh = meshes[meshIndex]!;
     const instanceNodeIndices = Object.freeze([...instanceSet].sort((a, b) => a - b));
     mesh.primitives.forEach((primitive, primitiveIndex) => {
+      if (Array.isArray(primitive.targets) && primitive.targets.length > 0) {
+        return;
+      }
       const mode = primitive.mode ?? 4;
       if (mode !== 4)
         throw new Error(
@@ -226,7 +235,9 @@ export async function buildGlbSceneCatalog(
         "TANGENT",
         "TEXCOORD_0",
         "TEXCOORD_1",
-        "COLOR_0"
+        "COLOR_0",
+        "JOINTS_0",
+        "WEIGHTS_0"
       ]);
       for (const semantic of Object.keys(primitive.attributes))
         if (!supportedSemantics.has(semantic))
@@ -806,6 +817,15 @@ function requireAttributeEncoding(
         : encodingIs([5126], false) || encodingIs([5121, 5123], true);
   if (!valid) throw new Error(`GLB primitive ${mesh}:${primitive} ${semantic} component encoding is invalid`);
 }
+export function glbMaterialInfo(
+  materials: readonly GltfMaterial[],
+  index: number | undefined,
+  textures: readonly GltfTexture[],
+  samplers: readonly GltfSampler[]
+): GlbCookMaterialDomain {
+  return materialInfo(materials, index, textures, samplers);
+}
+
 function materialInfo(
   materials: readonly GltfMaterial[],
   index: number | undefined,

@@ -137,6 +137,10 @@ fn deferred_base_f90(enc:f32)->f32 {return select(1.0,0.0,enc==0.0);}
 fn deferred_decode_base_roughness(enc:f32)->f32 {
   return select(deferred_decode_roughness(enc),1.0,enc==0.0);
 }
+fn deferred_decode_specular_f0(rt1_rgb: vec3f) -> vec3f {
+  let c = clamp(rt1_rgb, vec3f(0.0), vec3f(1.0));
+  return c * c;
+}
 
 // M5 Zero-Slab Physical Water-Film Clearcoat Codec (IOR = 1.333 -> F0 = 0.02037, 0 B SparseTileClosurePool):
 // Only the producer can declare a zero-slab water film: COAT=1 and VALID=0.
@@ -562,7 +566,7 @@ fn deferred_surface_unpack_local_with_s1(pixel: vec2u, rt2: vec2u, s1: ClosureSl
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
   mat.roughness = deferred_decode_base_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
-  mat.specularF0 = f0_r.rgb * f0_r.rgb;
+  mat.specularF0 = deferred_decode_specular_f0(f0_r.rgb);
   mat.specularF90 = deferred_base_f90(f0_r.a);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
@@ -741,7 +745,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
   mat.diffuse = diff_occ.rgb * diff_occ.rgb;
   mat.roughness = deferred_decode_base_roughness(f0_r.a);
   mat.occlusion = diff_occ.a;
-  mat.specularF0 = f0_r.rgb * f0_r.rgb;
+  mat.specularF0 = deferred_decode_specular_f0(f0_r.rgb);
   mat.specularF90 = deferred_base_f90(f0_r.a);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);

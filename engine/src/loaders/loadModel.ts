@@ -113,36 +113,105 @@ export async function loadModel(input: string | Blob, options: LoadModelOptions 
     };
     const immutableSource = source,
       ownedUrl = objectUrl;
+    const readModelImage = async (
+      imageIndex: number,
+      signal?: AbortSignal
+    ): Promise<{ readonly bytes: ArrayBuffer; readonly mimeType?: string }> => {
+      if (first) {
+        return first.session.readImageSource(imageIndex, signal);
+      }
+      const image = catalog.images.find((entry) => entry.imageIndex === imageIndex);
+      if (!image) {
+        throw new RangeError(`Model image ${imageIndex} is not declared by the GLB catalog`);
+      }
+      if (image.bufferView !== undefined) {
+        const bytes = await immutableSource.readBufferRange(
+          image.bufferView.bufferIndex,
+          image.bufferView.byteOffset,
+          image.bufferView.byteLength,
+          signal
+        );
+        return Object.freeze({
+          bytes,
+          ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType })
+        });
+      }
+      if (!image.uri) {
+        throw new Error(`Model image ${imageIndex} has neither bufferView nor URI`);
+      }
+      const fetchImpl = sourceOptions.fetch ?? globalThis.fetch.bind(globalThis);
+      const response = await fetchImpl(image.uri, { ...(sourceOptions.init ?? {}), signal });
+      if (!response.ok) {
+        throw new Error(`Model image ${imageIndex} fetch failed with HTTP ${response.status}`);
+      }
+      const bytes = await response.arrayBuffer();
+      return Object.freeze({
+        bytes,
+        ...(image.mimeType === undefined ? {} : { mimeType: image.mimeType })
+      });
+    };
     const textureCache = new Map<string, Promise<Texture>>();
     let materials: Promise<readonly StandardMaterial[]> | undefined;
     let materialsConfigured = false;
+    const ensureAuthoredMaterials = async (): Promise<readonly StandardMaterial[]> => {
+      if (!materials) {
+        const materialCatalog = {
+          ...(first?.session.catalog ?? catalog),
+          primitives: definition.materials.map((material, idx) => ({
+            nodeIndex: 0,
+            instanceNodeIndices: [0],
+            meshIndex: 0,
+            primitiveIndex: idx,
+            materialIndex: material.materialIndex,
+            mode: 4,
+            vertexCount: 3,
+            triangleCount: 1,
+            attributeSemantics: ["POSITION"],
+            material,
+            boundsMin: [0, 0, 0] as const,
+            boundsMax: [0, 0, 0] as const,
+            boundsSphere: [0, 0, 0, 0] as const
+          })),
+          textures: catalog.textures,
+          images: catalog.images
+        } as unknown as import("../assets/web-cook/WebCookClient.js").WebCookSceneCatalogSnapshot;
+        materials = readWebCookMaterials(
+          materialCatalog,
+          (index, signal) => readModelImage(index, signal),
+          undefined,
+          { textureCache }
+        );
+      }
+      const mapped = await materials;
+      if (!materialsConfigured) {
+        materialsConfigured = true;
+        onMaterials?.(mapped);
+      }
+      return mapped;
+    };
+    const resolveSlotMaterials = async (): Promise<readonly StandardMaterial[]> => {
+      if (definition.materials.length === 0) return [];
+      const mapped = await ensureAuthoredMaterials();
+      return definition.materials.map((material) => {
+        const authoredIndex = material.materialIndex === 0xffffffff ? 0 : material.materialIndex;
+        const materialValue = mapped[authoredIndex];
+        if (!materialValue) throw new Error("Model material dictionary is incomplete");
+        return materialValue;
+      });
+    };
     const asset = ModelAsset.from(definition, {
       store,
       task: first?.productTask ?? empty,
       createVariant: (materials) => open(materials).productTask,
-      readImageSource: first ? (index, signal) => first.session.readImageSource(index, signal) : undefined,
+      readImageSource: readModelImage,
+      resolveMaterials: resolveSlotMaterials,
       mapProduct: async (product) => {
-        materials ??= readWebCookMaterials(
-          first!.session.catalog!,
-          (index, signal) => first!.session.readImageSource(index, signal),
-          undefined,
-          { textureCache }
-        );
-        const mapped = await materials;
-        if (!materialsConfigured) {
-          materialsConfigured = true;
-          onMaterials?.(mapped);
-        }
+        const slotMaterials = await resolveSlotMaterials();
         const indices =
           product.sceneAssetIndices ??
           Array.from({ length: product.descriptor.assetRecords.byteLength / 128 }, (_, index) => index);
         return {
-          materials: definition.materials.map((material) => {
-            const authoredIndex = material.materialIndex === 0xffffffff ? 0 : material.materialIndex;
-            const materialValue = mapped[authoredIndex];
-            if (!materialValue) throw new Error("Model material dictionary is incomplete");
-            return materialValue;
-          }),
+          materials: slotMaterials,
           profiles: indices.map((index) => {
             const primitive = catalog.primitives[index];
             if (!primitive) throw new Error("Model Product geometry dictionary is incomplete");
@@ -181,6 +250,8 @@ export async function loadModel(input: string | Blob, options: LoadModelOptions 
       } finally {
         lease.release();
       }
+    } else if (definition.deformationPrimitives.length > 0) {
+      await resolveSlotMaterials();
     }
     return asset;
   } catch (error) {

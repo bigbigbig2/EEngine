@@ -22,7 +22,11 @@ import {
   SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL,
   sharedShadowVolumeWgsl
 } from "../../shaders/lighting/shared_shadow_volume.js";
-import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
+import {
+  bindProductionPipelineObject,
+  noteProductionPipelineExecuted,
+  recordProductionPipelineAudit
+} from "../../gpu/RuntimePipelineAudit.js";
 import { acquireCore8SpatialQueryGroup } from "../../primitives/SpatialQueryPrimitives.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 
@@ -250,7 +254,7 @@ export class SharedShadowVolumePass {
   private ensureStatusReset():PipelineEntry {
     if(this.statusReset!==null)return this.statusReset;
     const resetEntries: GPUBindGroupLayoutEntry[] = [{ binding: 0, visibility: COMPUTE, buffer: { type: "storage" } }];
-    recordProductionPipelineAudit(this.device, {
+    const resetAudit = recordProductionPipelineAudit(this.device, {
       label: "SharedShadowVolume/qualification reset",
       kind: "compute",
       layoutDescriptors: [{ entries: resetEntries }]
@@ -260,7 +264,10 @@ export class SharedShadowVolumePass {
     const entry:PipelineEntry={layouts,ready:Promise.resolve()};
     const ready=PipelineCompilationQueue.forDevice(this.device).run(
       ()=>this.device.createComputePipelineAsync({label:"SharedShadowVolume/qualification reset",layout:this.device.createPipelineLayout({bindGroupLayouts:layouts}),compute:{module,entryPoint:"main"}}),
-      "SharedShadowVolume/qualification reset").then(p=>{entry.pipeline=p;});
+      "SharedShadowVolume/qualification reset").then(p=>{
+        entry.pipeline=p;
+        bindProductionPipelineObject(this.device, resetAudit, p);
+      });
     Object.assign(entry,{ready});this.statusReset=entry;
     void ready.catch(()=>{if(this.statusReset===entry)this.statusReset=null;});
     return entry;
@@ -337,7 +344,7 @@ export class SharedShadowVolumePass {
       layoutDescriptors.push({ label: `SharedShadowVolume/g1-core8/${key}`, entries: g1Entries });
       layouts.push(this.device.createBindGroupLayout(layoutDescriptors[1]!));
     }
-    recordProductionPipelineAudit(this.device, {
+    const froxelAudit = recordProductionPipelineAudit(this.device, {
       label: `SharedShadowVolume/froxel/${key}`,
       kind: "compute",
       layoutDescriptors
@@ -372,6 +379,7 @@ export class SharedShadowVolumePass {
       )
       .then((pipeline) => {
         entry.pipeline = pipeline;
+        bindProductionPipelineObject(this.device, froxelAudit, pipeline);
       })
       .catch((error) => {
         if (this.pipelines.get(key) === entry) {
@@ -488,10 +496,12 @@ export class SharedShadowVolumePass {
         layout: reset.layouts[0]!,
         entries: [{ binding: 0, resource: { buffer: res.paramsBuf } }]
       });
+      noteProductionPipelineExecuted(this.device, reset.pipeline!);
       pass.setPipeline(reset.pipeline!);
       pass.setBindGroup(0, resetGroup);
       pass.dispatchWorkgroups(1);
     }
+    noteProductionPipelineExecuted(this.device, entry.pipeline!);
     pass.setPipeline(entry.pipeline!);
     pass.setBindGroup(0, g0);
     if (g1 !== null) pass.setBindGroup(1, g1);

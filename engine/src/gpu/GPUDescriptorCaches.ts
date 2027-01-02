@@ -6,7 +6,11 @@ import { HashMap } from "../core/HashMap.js";
 import { WeightedCache } from "../core/WeightedCache.js";
 import { hashString } from "../core/memoryUtils.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
-import { recordProductionPipelineAudit } from "./RuntimePipelineAudit.js";
+import {
+  bindProductionPipelineObject,
+  noteProductionPipelineExecuted,
+  recordProductionPipelineAudit
+} from "./RuntimePipelineAudit.js";
 
 export type CachedShaderModuleDescriptor = GPUShaderModuleDescriptor;
 
@@ -502,6 +506,7 @@ export class RenderPipelineCache {
     if (cached !== undefined) {
       this.observer?.onPipelineCacheHit?.("render");
       this.observeFirstUse(cached);
+      noteProductionPipelineExecuted(this.device, cached);
       return cached;
     }
     this.syncMisses++;
@@ -514,6 +519,7 @@ export class RenderPipelineCache {
     );
     this.cache.set(key, pipeline);
     this.observeFirstUse(pipeline);
+    noteProductionPipelineExecuted(this.device, pipeline);
     return pipeline;
   }
 
@@ -536,11 +542,14 @@ export class RenderPipelineCache {
           if (this.preparationEpoch !== epoch) {
             throw new Error("Render pipeline preparation was revoked");
           }
-          const descriptor = this.nativeDescriptor(resolved);
+          const { native, auditRecord } = this.nativeDescriptor(resolved);
           const started = performance.now();
-          const result = this.device.createRenderPipelineAsync(descriptor);
+          const result = this.device.createRenderPipelineAsync(native);
           hostCallMs = performance.now() - started;
-          return result;
+          return result.then((pipeline) => {
+            bindProductionPipelineObject(this.device, auditRecord, pipeline);
+            return pipeline;
+          });
         },
         { label: descriptor.label ?? "render pipeline", caller: "RenderPipelineCache" }
       )
@@ -569,6 +578,7 @@ export class RenderPipelineCache {
     }
     this.observer?.onPipelineCacheHit?.("render");
     this.observeFirstUse(pipeline);
+    noteProductionPipelineExecuted(this.device, pipeline);
     return pipeline;
   }
 
@@ -585,12 +595,12 @@ export class RenderPipelineCache {
     this.observer?.onPipelineFirstUse?.("render");
   }
 
-  private nativeDescriptor(descriptor: CachedRenderPipelineDescriptor): GPURenderPipelineDescriptor {
+  private nativeDescriptor(descriptor: CachedRenderPipelineDescriptor) {
     const isPrimaryVisibility =
       descriptor.depthStencil?.depthWriteEnabled === true &&
       descriptor.fragment !== undefined &&
       Array.from(descriptor.fragment.targets).some((t) => t != null);
-    recordProductionPipelineAudit(this.device, {
+    const auditRecord = recordProductionPipelineAudit(this.device, {
       label: descriptor.label ?? descriptor.fragment?.entryPoint ?? descriptor.vertex.entryPoint ?? "render",
       kind: "render",
       layoutDescriptors: descriptor.layout.bindGroupLayouts,
@@ -617,14 +627,15 @@ export class RenderPipelineCache {
         ),
       };
     }
-    return native;
+    return { native, auditRecord };
   }
 
   private create(descriptor: CachedRenderPipelineDescriptor): GPURenderPipeline {
-    const native = this.nativeDescriptor(descriptor);
+    const { native, auditRecord } = this.nativeDescriptor(descriptor);
     this.device.pushErrorScope("validation");
     this.device.pushErrorScope("internal");
     const pipeline = this.device.createRenderPipeline(native);
+    bindProductionPipelineObject(this.device, auditRecord, pipeline);
     const report = (error: GPUError | null): void => {
       if (error !== null) {
         console.error(`Failed to create "${descriptor.label ?? ""}" pipeline: `, error.message, native);
@@ -673,18 +684,22 @@ export class ComputePipelineCache {
     if (cached !== undefined) {
       this.observer?.onPipelineCacheHit?.("compute");
       this.observeFirstUse(cached);
+      noteProductionPipelineExecuted(this.device, cached);
       return cached;
     }
     this.syncMisses++;
     this.observer?.onPipelineCacheMiss?.("compute");
     const started = typeof performance === "undefined" ? 0 : performance.now();
-    const pipeline = this.device.createComputePipeline(this.nativeDescriptor(normalized));
+    const { native, auditRecord } = this.nativeDescriptor(normalized);
+    const pipeline = this.device.createComputePipeline(native);
+    bindProductionPipelineObject(this.device, auditRecord, pipeline);
     this.observer?.onPipelineCreated?.(
       "compute",
       Math.max(0, (typeof performance === "undefined" ? 0 : performance.now()) - started),
     );
     this.cache.set(key, pipeline);
     this.observeFirstUse(pipeline);
+    noteProductionPipelineExecuted(this.device, pipeline);
     return pipeline;
   }
 
@@ -709,11 +724,14 @@ export class ComputePipelineCache {
           if (this.preparationEpoch !== epoch) {
             throw new Error("Compute pipeline preparation was revoked");
           }
-          const descriptor = this.nativeDescriptor(normalized);
+          const { native, auditRecord } = this.nativeDescriptor(normalized);
           const started = performance.now();
-          const result = this.device.createComputePipelineAsync(descriptor);
+          const result = this.device.createComputePipelineAsync(native);
           hostCallMs = performance.now() - started;
-          return result;
+          return result.then((pipeline) => {
+            bindProductionPipelineObject(this.device, auditRecord, pipeline);
+            return pipeline;
+          });
         },
         { label: descriptor.label ?? "compute pipeline", caller: "ComputePipelineCache" }
       )
@@ -748,6 +766,7 @@ export class ComputePipelineCache {
     }
     this.observer?.onPipelineCacheHit?.("compute");
     this.observeFirstUse(pipeline);
+    noteProductionPipelineExecuted(this.device, pipeline);
     return pipeline;
   }
 
@@ -766,17 +785,18 @@ export class ComputePipelineCache {
     this.observer?.onPipelineFirstUse?.("compute");
   }
 
-  private nativeDescriptor(descriptor: CachedComputePipelineDescriptor): GPUComputePipelineDescriptor {
-    recordProductionPipelineAudit(this.device, {
+  private nativeDescriptor(descriptor: CachedComputePipelineDescriptor) {
+    const auditRecord = recordProductionPipelineAudit(this.device, {
       label: descriptor.label ?? descriptor.compute.entryPoint ?? "compute",
       kind: "compute",
       layoutDescriptors: descriptor.layout.bindGroupLayouts
     });
-    return {
+    const native: GPUComputePipelineDescriptor = {
       label: descriptor.label,
       layout: this.layouts.obtainPipelineLayout(descriptor.layout),
       compute: { ...descriptor.compute, module: this.shaders.obtain(descriptor.compute.module) },
     };
+    return { native, auditRecord };
   }
 }
 

@@ -1,4 +1,8 @@
-import { snapshotRuntimePipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
+import {
+  beginProductionPipelineAuditFrame,
+  endProductionPipelineAuditFrame,
+  snapshotRuntimePipelineAudit
+} from "../../gpu/RuntimePipelineAudit.js";
 import { UnifiedTransportPass } from "../transport/UnifiedTransportPass.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { ATMOSPHERE_SUN_ANGULAR_RADIUS, resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
@@ -996,7 +1000,10 @@ export class Renderer {
     }
     source?.attachment?.finishStartup?.();
     source?.lifetime.signal.throwIfAborted();
-    await this.prepareScene(scene, true);
+    await Promise.all([
+      this.prepareScene(scene, true),
+      this._graphics.world.prepareSceneDeformations(scene)
+    ]);
     const runtime = this._graphics.render_world.runtime(scene);
     if (runtime) await this.waitForScenePipelines(runtime, scene, this._defaultViewState);
   }
@@ -5938,6 +5945,8 @@ export class Renderer {
       observations
     };
     let failed = false;
+    let auditFrameCommitted = false;
+    beginProductionPipelineAuditFrame(this.device, frameIndex);
     command.observeSubmission({
       submitted: (fence) => {
         this._frame_count++;
@@ -6062,16 +6071,25 @@ export class Renderer {
       if (!this.observationsCurrent(observations)) {
         throw new Error("Observation changed during frame preparation; retry the frame");
       }
+      endProductionPipelineAuditFrame(this.device, renderedViews.length > 0);
+      auditFrameCommitted = true;
       this._frameCoordinator.submitFrame(frame);
       if(renderedViews.length>0)this.onFrameFinished.send1(this._frame_count);
       return true;
     } catch (error) {
       failed = true;
+      if (!auditFrameCommitted) {
+        endProductionPipelineAuditFrame(this.device, false);
+        auditFrameCommitted = true;
+      }
       if (!command.closed) {
         this._frameCoordinator.abortFrame(frame, error);
       }
       throw error;
     } finally {
+      if (!auditFrameCommitted) {
+        endProductionPipelineAuditFrame(this.device, false);
+      }
       command.diagnostics?.end(
         command.wasSubmitted ? (failed ? "submitted-with-error" : "submitted") : "aborted"
       );

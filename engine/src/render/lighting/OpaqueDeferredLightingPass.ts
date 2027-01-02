@@ -6,7 +6,11 @@ import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
-import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
+import {
+  bindProductionPipelineObject,
+  noteProductionPipelineExecuted,
+  recordProductionPipelineAudit
+} from "../../gpu/RuntimePipelineAudit.js";
 import {
   estimateTextureBytes,
   type AccountedResourceCategory,
@@ -450,7 +454,7 @@ export class OpaqueDeferredLightingPass {
     const auditLayouts: GPUBindGroupLayoutDescriptor[] = layouts.map((layout) => ({
       entries: this.layoutAuditEntries.get(layout) ?? []
     }));
-    recordProductionPipelineAudit(this.device, {
+    const auditRecord = recordProductionPipelineAudit(this.device, {
       label,
       kind: "compute",
       layoutDescriptors: auditLayouts,
@@ -460,11 +464,13 @@ export class OpaqueDeferredLightingPass {
       async () => {
         const module = this.obtainShaderModule(label, source);
         const layout = this.device.createPipelineLayout({ bindGroupLayouts: [...layouts] });
-        return await this.device.createComputePipelineAsync({
+        const pipeline = await this.device.createComputePipelineAsync({
           label,
           layout,
           compute: constants ? { module, entryPoint: "main", constants } : { module, entryPoint: "main" }
         });
+        bindProductionPipelineObject(this.device, auditRecord, pipeline);
+        return pipeline;
       },
       label,
       priority
@@ -2148,6 +2154,7 @@ export class OpaqueDeferredLightingPass {
             const resolvePass = beginNativeComputePass(encoder, 341, {
               label: "LocalShadow/Atlas-PCF-Resolve"
             });
+            noteProductionPipelineExecuted(this.device, resolveEntry.pipeline);
             resolvePass.setPipeline(resolveEntry.pipeline);
             resolvePass.setBindGroup(0, resolveG0);
             resolvePass.dispatchWorkgroups(Math.ceil(halfShW / 8), Math.ceil(halfShH / 8));
@@ -2213,6 +2220,7 @@ export class OpaqueDeferredLightingPass {
           const cullPass = beginNativeComputePass(encoder, 407, {
             label: "Opaque deferred/LocalLightTileCull"
           });
+          noteProductionPipelineExecuted(this.device, compiledTileCull.pipeline!);
           cullPass.setPipeline(compiledTileCull.pipeline!);
           cullPass.setBindGroup(0, cullG0);
           cullPass.setBindGroup(1, cullG1);
@@ -2224,6 +2232,7 @@ export class OpaqueDeferredLightingPass {
               { binding: 1, resource: { buffer: extRes.extIndirectBuffer } }
             ]
           });
+          noteProductionPipelineExecuted(this.device, compiledFinalize!.pipeline!);
           cullPass.setPipeline(compiledFinalize!.pipeline!);
           cullPass.setBindGroup(0, finG0);
           cullPass.dispatchWorkgroups(1, 1, 1);
@@ -2262,6 +2271,7 @@ export class OpaqueDeferredLightingPass {
             const rectPass = beginNativeComputePass(encoder, 344, {
               label: "Opaque deferred/LocalRectOnlyFast"
             });
+            noteProductionPipelineExecuted(this.device, compiledRectFast.diff.pipeline!);
             rectPass.setPipeline(compiledRectFast.diff.pipeline!);
             rectPass.setBindGroup(0, rectG0);
             rectPass.setBindGroup(1, rectG1);
@@ -2289,6 +2299,7 @@ export class OpaqueDeferredLightingPass {
             const rectSpecPass = beginNativeComputePass(encoder, 344, {
               label: "Opaque deferred/LocalRectSpecFast"
             });
+            noteProductionPipelineExecuted(this.device, compiledRectFast.spec.pipeline!);
             rectSpecPass.setPipeline(compiledRectFast.spec.pipeline!);
             rectSpecPass.setBindGroup(0, rectSpecG0);
             rectSpecPass.setBindGroup(1, rectSpecG1);
@@ -2327,6 +2338,7 @@ export class OpaqueDeferredLightingPass {
             const puncPass = beginNativeComputePass(encoder, 406, {
               label: "Opaque deferred/LocalPunctualFast"
             });
+            noteProductionPipelineExecuted(this.device, compiledPuncFast.pipeline!);
             puncPass.setPipeline(compiledPuncFast.pipeline!);
             puncPass.setBindGroup(0, puncG0);
             puncPass.setBindGroup(1, puncG1);
@@ -2360,6 +2372,7 @@ export class OpaqueDeferredLightingPass {
               const indPass = beginNativeComputePass(encoder, 406, {
                 label: "Opaque deferred/LocalPunctualIndFast"
               });
+              noteProductionPipelineExecuted(this.device, compiledPuncIndFast.pipeline!);
               indPass.setPipeline(compiledPuncIndFast.pipeline!);
               indPass.setBindGroup(0, indG0);
               indPass.setBindGroup(1, indG1);
@@ -2396,6 +2409,7 @@ export class OpaqueDeferredLightingPass {
           const extPass = beginNativeComputePass(encoder, 403, {
             label: "Opaque deferred/ClusteredLocalExt"
           });
+          noteProductionPipelineExecuted(this.device, compiledLocalExt!.pipeline!);
           extPass.setPipeline(compiledLocalExt!.pipeline!);
           extPass.setBindGroup(0, extG0);
           extPass.setBindGroup(1, extG1);
@@ -2426,6 +2440,7 @@ export class OpaqueDeferredLightingPass {
           if (compiledLocal!.wavePipeline !== undefined) {
             waveLocal = { pipeline: compiledLocal!.wavePipeline, g0, g1 };
           }
+          noteProductionPipelineExecuted(this.device, compiledLocal!.pipeline!);
           pass.setPipeline(compiledLocal!.pipeline!);
           pass.setBindGroup(0, g0);
           pass.setBindGroup(1, g1);
@@ -2786,6 +2801,7 @@ export class OpaqueDeferredLightingPass {
       const pass = beginNativeComputePass(encoder, 345, {
         label: "Opaque deferred/environment"
       });
+      noteProductionPipelineExecuted(this.device, compiledEnv.fastPipeline!);
       pass.setPipeline(compiledEnv.fastPipeline!);
       pass.setBindGroup(0, envFastG0);
       pass.setBindGroup(1, envFastG1);
@@ -2794,6 +2810,7 @@ export class OpaqueDeferredLightingPass {
       const extPass = beginNativeComputePass(encoder, 405, {
         label: "Opaque deferred/environment (Ext)"
       });
+      noteProductionPipelineExecuted(this.device, compiledEnv.extPipeline!);
       extPass.setPipeline(compiledEnv.extPipeline!);
       extPass.setBindGroup(0, envExtG0);
       extPass.setBindGroup(1, envG1);
@@ -2803,6 +2820,7 @@ export class OpaqueDeferredLightingPass {
       const pass = beginNativeComputePass(encoder, 345, {
         label: "Opaque deferred/environment"
       });
+      noteProductionPipelineExecuted(this.device, compiledEnv.pipeline!);
       pass.setPipeline(compiledEnv.pipeline!);
       pass.setBindGroup(0, envG0);
       pass.setBindGroup(1, envG1);
@@ -2852,6 +2870,7 @@ export class OpaqueDeferredLightingPass {
     indirect: GPUBuffer,
     offset: number
   ): void {
+    noteProductionPipelineExecuted(this.device, dispatch.pipeline);
     pass.setPipeline(dispatch.pipeline);
     pass.setBindGroup(0, dispatch.g0);
     pass.setBindGroup(1, dispatch.g1);

@@ -4,9 +4,9 @@
  * Unifies Linear Blend Skinning (4 bone influences), Morph Target blending (up to 8
  * active morph targets), and Wind displacement into ONE Core-8 compliant compute
  * pass (`6 <= 8` storage buffers), outputting WORLD-SPACE ping-pong current/previous
- * deformed vertex positions & normals plus per-instance atomic world dirty AABBs into
- * ONE consolidated overlay consumed directly by:
- *   1. `DeformedGeometryPass.encodePrimaryMrt` (Primary Visibility MRT + Identity + Motion Vectors)
+ * deformed vertex positions, normals, tangents & UVs plus per-instance atomic world
+ * dirty AABBs into ONE consolidated overlay consumed directly by:
+ *   1. `DeformedGeometryPass.encodePrimaryMrt` (Textured OpenPBR Primary MRT + Identity + Motion Vectors)
  *   2. `DeformedGeometryPass.encodeShadowDepth` (Unified Sun CSM & Local Shadow Atlas)
  *   3. `UnifiedTransportPass` (`DeformedTransportOverlay` live ray-triangle & AABB intersection)
  *
@@ -15,6 +15,7 @@
 
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
 import {
   DEFORMED_OVERLAY_META_STRIDE_BYTES,
   DEFORMED_OVERLAY_META_STRIDE_U32,
@@ -22,9 +23,22 @@ import {
 } from "../render/transport/UnifiedTransportPass.js";
 import { assertCore8StorageBudget } from "./Core8WorldAbi.js";
 
-export const DEFORM_BASE_VERTEX_STRIDE_BYTES = 32; // pos.xyz + pad, normal.xyz + windWeight
+/**
+ * 64 B/vtx (`4 x vec4f` = 16 `f32`):
+ *   [0..3]  = `pos.xyz`, `windWeight`
+ *   [4..7]  = `normal.xyz`, `0.0`
+ *   [8..11] = `tangent.xyz`, `tangentSign` (`+1` or `-1`)
+ *   [12..15]= `uv0.x`, `uv0.y`, `0.0`, `0.0`
+ */
+export const DEFORM_BASE_VERTEX_STRIDE_BYTES = 64;
 export const DEFORM_SKIN_STRIDE_BYTES = 32; // joints u32x4 + weights f32x4
-export const DEFORM_OUT_VERTEX_STRIDE_BYTES = 32; // world pos.xyz + 1.0, world normal.xyz + 0.0
+/**
+ * 48 B/vtx (`3 x vec4f` = 12 `f32`):
+ *   [0..3]  = `world_pos.xyz`, `uv0.x`
+ *   [4..7]  = `world_normal.xyz`, `uv0.y`
+ *   [8..11] = `world_tangent.xyz`, `tangentSign`
+ */
+export const DEFORM_OUT_VERTEX_STRIDE_BYTES = 48;
 export const DEFORM_BOUNDS_STRIDE_BYTES = DEFORMED_OVERLAY_META_STRIDE_BYTES; // 48 B = 12 u32
 
 export const DEFORMATION_PARAMS_BYTES = 144;
@@ -35,6 +49,65 @@ const IDENTITY_MAT4 = new Float32Array([
   0, 0, 1, 0,
   0, 0, 0, 1
 ]);
+
+/**
+ * Normalizes a caller-provided `baseVertices` float buffer to the canonical 64 B/vtx (16-float) ABI.
+ * Passes through `vertexCount * 16` arrays zero-copy; upgrades legacy 32 B/vtx (`vertexCount * 8`:
+ * `[pos.xyz, pad, normal.xyz, windWeight]`) with an orthogonal tangent and `(0, 0)` UV0.
+ */
+export function normalizeDeformBaseVertices64B(
+  baseVertices: Float32Array,
+  vertexCount: number
+): Float32Array {
+  const expected16 = vertexCount * 16;
+  if (baseVertices.length >= expected16) {
+    return baseVertices;
+  }
+  const out = new Float32Array(Math.max(16, expected16));
+  const legacy8 = baseVertices.length >= vertexCount * 8;
+  for (let v = 0; v < vertexCount; v++) {
+    const dst = v * 16;
+    if (legacy8) {
+      const src = v * 8;
+      const nx = baseVertices[src + 4] ?? 0;
+      const ny = baseVertices[src + 5] ?? 1;
+      const nz = baseVertices[src + 6] ?? 0;
+      out[dst + 0] = baseVertices[src + 0] ?? 0;
+      out[dst + 1] = baseVertices[src + 1] ?? 0;
+      out[dst + 2] = baseVertices[src + 2] ?? 0;
+      out[dst + 3] = baseVertices[src + 7] ?? 0;
+      out[dst + 4] = nx;
+      out[dst + 5] = ny;
+      out[dst + 6] = nz;
+      out[dst + 7] = 0;
+      // Orthogonal fallback tangent
+      const upX = Math.abs(ny) < 0.999 ? 0 : 1;
+      const upY = Math.abs(ny) < 0.999 ? 1 : 0;
+      let tx = upY * nz;
+      let ty = -upX * nz;
+      let tz = upX * ny - upY * nx;
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-6) {
+        tx /= tLen;
+        ty /= tLen;
+        tz /= tLen;
+      } else {
+        tx = 1;
+        ty = 0;
+        tz = 0;
+      }
+      out[dst + 8] = tx;
+      out[dst + 9] = ty;
+      out[dst + 10] = tz;
+      out[dst + 11] = 1;
+    } else {
+      out[dst + 5] = 1;
+      out[dst + 8] = 1;
+      out[dst + 11] = 1;
+    }
+  }
+  return out;
+}
 
 export interface DeformationDispatchInput {
   readonly vertexCount: number;
@@ -55,11 +128,16 @@ export interface DeformationBatchItem extends DeformationDispatchInput {
   readonly id: number;
   readonly indexOffset: number;
   readonly indexCount: number;
+  readonly material?: StandardMaterial;
   readonly baseColor: readonly [number, number, number];
+  readonly alpha?: number;
   readonly metallic: number;
   readonly roughness: number;
   readonly ior: number;
   readonly ao: number;
+  readonly emissive?: readonly [number, number, number];
+  readonly alphaTested?: boolean;
+  readonly alphaCutoff?: number;
   readonly castsShadow: boolean;
   readonly doubleSided: boolean;
 }
@@ -70,11 +148,16 @@ export interface DeformedInstanceDraw {
   readonly vertexCount: number;
   readonly indexOffset: number;
   readonly indexCount: number;
+  readonly material?: StandardMaterial;
   readonly baseColor: readonly [number, number, number];
+  readonly alpha: number;
   readonly metallic: number;
   readonly roughness: number;
   readonly ior: number;
   readonly ao: number;
+  readonly emissive: readonly [number, number, number];
+  readonly alphaTested: boolean;
+  readonly alphaCutoff: number;
   readonly castsShadow: boolean;
   readonly doubleSided: boolean;
 }
@@ -97,6 +180,7 @@ export interface DeformedFrameProduct {
   readonly boundsMetaBuffer: GPUBuffer;
   readonly previousValid: boolean;
   readonly frameRevision: number;
+  readonly hasEmissiveDraws: boolean;
   readonly draws: readonly DeformedInstanceDraw[];
   readonly overlay: DeformedTransportOverlay;
 }
@@ -111,12 +195,7 @@ struct DeformParams {
   wind_dir_strength: vec4f,
   morph_weights_0: vec4f,
   morph_weights_1: vec4f,
-  offsets_meta: vec4u, // x=outVertexOffset, y=boundsInstIndex, z=0, w=0
-}
-
-struct BaseVertex {
-  pos_pad: vec4f,
-  normal_wind: vec4f,
+  offsets_meta: vec4u, // x=outVertexOffset, y=boundsInstIndex, z=legacy32BBaseStride, w=0
 }
 
 struct SkinInfluence {
@@ -124,18 +203,13 @@ struct SkinInfluence {
   weights: vec4f,
 }
 
-struct DeformedVertex {
-  pos_pad: vec4f,
-  normal_pad: vec4f,
-}
-
 // Core-8 compliant: 1 uniform + 6 storage buffers (<= 8 storage buffer hard limit).
 @group(0) @binding(0) var<uniform> params: DeformParams;
-@group(0) @binding(1) var<storage, read> base_vertices: array<BaseVertex>;
+@group(0) @binding(1) var<storage, read> base_vertices_vec4: array<vec4f>;
 @group(0) @binding(2) var<storage, read> skin_influences: array<SkinInfluence>;
 @group(0) @binding(3) var<storage, read> bone_matrices: array<mat4x4f>;
 @group(0) @binding(4) var<storage, read> morph_deltas: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> out_vertices: array<DeformedVertex>;
+@group(0) @binding(5) var<storage, read_write> out_vertices_vec4: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> out_bounds_meta: array<atomic<u32>>;
 
 fn float_to_ordered_u32(v: f32) -> u32 {
@@ -151,9 +225,40 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  let bv = base_vertices[vid];
-  var pos = bv.pos_pad.xyz;
-  var nrm = bv.normal_wind.xyz;
+  var pos: vec3f;
+  var wind_weight: f32;
+  var nrm: vec3f;
+  var tan_xyz: vec3f;
+  var tan_sign: f32;
+  var uv0: vec2f;
+
+  if (params.offsets_meta.z != 0u) {
+    // Legacy 32 B/vtx (2 x vec4f): [pos.xyz, pad], [normal.xyz, windWeight]
+    let b0 = base_vertices_vec4[vid * 2u + 0u];
+    let b1 = base_vertices_vec4[vid * 2u + 1u];
+    pos = b0.xyz;
+    nrm = b1.xyz;
+    wind_weight = b1.w;
+    let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(nrm.y) < 0.999);
+    let t_raw = cross(up, nrm);
+    let t_len = length(t_raw);
+    tan_xyz = select(vec3f(1.0, 0.0, 0.0), t_raw / t_len, t_len > 1.0e-6);
+    tan_sign = 1.0;
+    uv0 = vec2f(0.0, 0.0);
+  } else {
+    // Canonical 64 B/vtx (4 x vec4f): [pos.xyz, wind], [normal.xyz, 0], [tangent.xyz, sign], [uv0.xy, 0, 0]
+    let base_idx = vid * 4u;
+    let b0 = base_vertices_vec4[base_idx + 0u];
+    let b1 = base_vertices_vec4[base_idx + 1u];
+    let b2 = base_vertices_vec4[base_idx + 2u];
+    let b3 = base_vertices_vec4[base_idx + 3u];
+    pos = b0.xyz;
+    wind_weight = b0.w;
+    nrm = b1.xyz;
+    tan_xyz = b2.xyz;
+    tan_sign = select(-1.0, 1.0, b2.w >= 0.0);
+    uv0 = b3.xy;
+  }
 
   // 1. Morph targets (up to 8 active targets packed per target block).
   if ((params.flags & 2u) != 0u && params.morph_count > 0u) {
@@ -165,7 +270,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       } else {
         w = params.morph_weights_1[m - 4u];
       }
-      if (abs(w) > 1e-6) {
+      if (abs(w) > 1.0e-6) {
         let delta = morph_deltas[m * params.vertex_count + vid];
         pos = pos + delta.xyz * w;
       }
@@ -187,14 +292,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     pos = (skin_mat * vec4f(pos, 1.0)).xyz;
     let sn = (skin_mat * vec4f(nrm, 0.0)).xyz;
     let sn_len = length(sn);
-    if (sn_len > 1e-6) {
+    if (sn_len > 1.0e-6) {
       nrm = sn / sn_len;
+    }
+    let st = (skin_mat * vec4f(tan_xyz, 0.0)).xyz;
+    let st_len = length(st);
+    if (st_len > 1.0e-6) {
+      tan_xyz = st / st_len;
     }
   }
 
   // 3. Deterministic Wind displacement.
   if ((params.flags & 4u) != 0u) {
-    let wind_weight = bv.normal_wind.w;
     let phase = params.time_sec * 2.3 + dot(pos, vec3f(0.7, 0.3, 0.5));
     let sway = sin(phase) * params.wind_dir_strength.w * wind_weight;
     pos = pos + params.wind_dir_strength.xyz * sway;
@@ -204,10 +313,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let world_pos = (params.world_matrix * vec4f(pos, 1.0)).xyz;
   let world_nrm_raw = (params.world_matrix * vec4f(nrm, 0.0)).xyz;
   let wn_len = length(world_nrm_raw);
-  let world_nrm = select(vec3f(0.0, 1.0, 0.0), world_nrm_raw / wn_len, wn_len > 1e-6);
+  let world_nrm = select(vec3f(0.0, 1.0, 0.0), world_nrm_raw / wn_len, wn_len > 1.0e-6);
 
-  let out_idx = params.offsets_meta.x + vid;
-  out_vertices[out_idx] = DeformedVertex(vec4f(world_pos, 1.0), vec4f(world_nrm, 0.0));
+  let world_tan_raw = (params.world_matrix * vec4f(tan_xyz, 0.0)).xyz;
+  let wt_len = length(world_tan_raw);
+  let world_tan = select(vec3f(1.0, 0.0, 0.0), world_tan_raw / wt_len, wt_len > 1.0e-6);
+
+  let out_base = (params.offsets_meta.x + vid) * 3u;
+  out_vertices_vec4[out_base + 0u] = vec4f(world_pos, uv0.x);
+  out_vertices_vec4[out_base + 1u] = vec4f(world_nrm, uv0.y);
+  out_vertices_vec4[out_base + 2u] = vec4f(world_tan, tan_sign);
 
   let base = params.offsets_meta.y * ${DEFORMED_OVERLAY_META_STRIDE_U32}u;
   atomicMin(&out_bounds_meta[base + 0u], float_to_ordered_u32(world_pos.x));
@@ -232,9 +347,9 @@ export class DeformationComputePass {
   private readonly accounting?: ResourceAccounting;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
-  private readonly paramsBuffer: GPUBuffer;
+  private paramsBuffer: GPUBuffer;
   private readonly paramsStaging = new ArrayBuffer(DEFORMATION_PARAMS_BYTES);
-  private readonly maxDispatchesPerSubmit = 64;
+  private maxDispatchesPerSubmit = 128;
   private nextDispatchSlot = 0;
 
   private vertexBuffers: [GPUBuffer, GPUBuffer] | null = null;
@@ -300,6 +415,26 @@ export class DeformationComputePass {
     await this.pipeline.prepare();
   }
 
+  private ensureParamsSlots(neededSlots: number): void {
+    if (neededSlots <= this.maxDispatchesPerSubmit) {
+      return;
+    }
+    let nextCap = this.maxDispatchesPerSubmit;
+    while (nextCap < neededSlots) {
+      nextCap *= 2;
+    }
+    this.accounting?.destroyedPhysical(this.paramsBuffer);
+    this.paramsBuffer.destroy();
+    this.maxDispatchesPerSubmit = nextCap;
+    this.nextDispatchSlot = 0;
+    this.paramsBuffer = this.device.createBuffer({
+      label: "DeformationComputePass/params-ring",
+      size: this.maxDispatchesPerSubmit * 256,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    this.accounting?.trackBuffer(this.paramsBuffer, "DeformationComputePass", "resident");
+  }
+
   private ensureCapacity(totalVertices: number, instanceCount: number): void {
     const needVerts = Math.max(256, totalVertices);
     const needInsts = Math.max(1, instanceCount);
@@ -353,6 +488,7 @@ export class DeformationComputePass {
       (input.enableSkinning ? 1 : 0) |
       (input.enableMorph ? 2 : 0) |
       (input.enableWind ? 4 : 0);
+    const isLegacy32B = input.baseVertices.size < input.vertexCount * DEFORM_BASE_VERTEX_STRIDE_BYTES;
     const view = new DataView(this.paramsStaging);
     const m = input.worldMatrix ?? IDENTITY_MAT4;
     for (let i = 0; i < 16; i++) {
@@ -371,7 +507,7 @@ export class DeformationComputePass {
     }
     view.setUint32(128, outVertexOffset >>> 0, true);
     view.setUint32(132, boundsInstIndex >>> 0, true);
-    view.setUint32(136, 0, true);
+    view.setUint32(136, isLegacy32B ? 1 : 0, true);
     view.setUint32(140, 0, true);
 
     const slot = this.nextDispatchSlot % this.maxDispatchesPerSubmit;
@@ -456,6 +592,7 @@ export class DeformationComputePass {
     if (totalVertices <= 0) {
       return null;
     }
+    this.ensureParamsSlots(items.length * 2);
     this.ensureCapacity(totalVertices, items.length);
 
     const metaInit = new Uint32Array(items.length * DEFORMED_OVERLAY_META_STRIDE_U32);
@@ -465,6 +602,8 @@ export class DeformationComputePass {
     const writeBuf = this.vertexBuffers![this.writeIndex]!;
     const prevBuf = this.vertexBuffers![1 - this.writeIndex]!;
     let vertexOffset = 0;
+    let hasEmissiveDraws = false;
+
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const base = i * DEFORMED_OVERLAY_META_STRIDE_U32;
@@ -500,6 +639,20 @@ export class DeformationComputePass {
         group,
         groupsX: Math.ceil(item.vertexCount / 64)
       });
+
+      const mat = item.material;
+      const emissive: readonly [number, number, number] = item.emissive ?? (
+        mat !== undefined
+          ? [mat.emissive_factor.r, mat.emissive_factor.g, mat.emissive_factor.b]
+          : [0, 0, 0]
+      );
+      if (
+        item.indexCount > 0 &&
+        (emissive[0] > 1e-6 || emissive[1] > 1e-6 || emissive[2] > 1e-6 || mat?.texture_emissive !== undefined)
+      ) {
+        hasEmissiveDraws = true;
+      }
+
       draws.push(
         Object.freeze({
           id: item.id,
@@ -507,11 +660,16 @@ export class DeformationComputePass {
           vertexCount: item.vertexCount,
           indexOffset: item.indexOffset,
           indexCount: item.indexCount,
+          material: mat,
           baseColor: item.baseColor,
+          alpha: item.alpha ?? mat?.diffuse_color.a ?? 1.0,
           metallic: item.metallic,
           roughness: item.roughness,
           ior: item.ior,
           ao: item.ao,
+          emissive,
+          alphaTested: item.alphaTested ?? false,
+          alphaCutoff: item.alphaCutoff ?? mat?.alpha_cutoff ?? 0.5,
           castsShadow: item.castsShadow,
           doubleSided: item.doubleSided
         })
@@ -548,6 +706,7 @@ export class DeformationComputePass {
       boundsMetaBuffer: this.dirtyBoundsBuffer!,
       previousValid: prevValid,
       frameRevision: this.frameRevision,
+      hasEmissiveDraws,
       draws: Object.freeze(draws),
       overlay
     });

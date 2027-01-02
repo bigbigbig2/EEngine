@@ -11,6 +11,10 @@ import { Vec3 } from "../core/math/Vec3.js";
 import type { Mesh } from "./Mesh.js";
 import type { Light } from "../light/Light.js";
 import type { Material } from "../material/Material.js";
+import type { StandardMaterial } from "../material/StandardMaterial.js";
+import { DrawSide, TransparencyMode } from "../material/enums.js";
+import type { ModelInstance } from "./ModelInstance.js";
+import type { ModelDeformationPrimitiveDefinition } from "../assets/ModelDefinition.js";
 import type { Texture } from "../texture/Texture.js";
 import { SceneChangeSet, type SceneChangeSnapshot } from "./SceneChangeSet.js";
 import type { RenderSource } from "./RenderSource.js";
@@ -1282,7 +1286,7 @@ let nextSceneId = 0;
 export interface SceneDeformation {
   readonly id: number;
   readonly vertexCount: number;
-  /** Packed BaseVertex[vertexCount] (32 B/vtx: pos.xyz, 0, normal.xyz, windWeight). */
+  /** Packed BaseVertex[vertexCount] (64 B/vtx with UV0+tangent, or legacy 32 B/vtx). */
   readonly baseVertices: Float32Array;
   /** Packed SkinInfluence[vertexCount] (32 B/vtx: joints u32x4, weights f32x4). */
   readonly skinData: ArrayBuffer;
@@ -1296,18 +1300,65 @@ export interface SceneDeformation {
   readonly boneMatrices: Float32Array;
   /** Mutable column-major mat4x4f model-to-world transform applied after skin/morph. */
   readonly worldMatrix: Float32Array;
-  readonly baseColor: readonly [number, number, number];
-  readonly metallic: number;
-  readonly roughness: number;
-  readonly ior: number;
-  readonly ao?: number;
+  baseColor: readonly [number, number, number];
+  alpha?: number;
+  metallic: number;
+  roughness: number;
+  ior: number;
+  ao?: number;
+  emissive?: readonly [number, number, number];
+  /** Optional live StandardMaterial supplying BaseColor/Normal/ORM/Occlusion/Emissive textures & UV transforms. */
+  material?: StandardMaterial;
+  alphaTested?: boolean;
+  alphaCutoff?: number;
   readonly enableSkinning: boolean;
   readonly enableMorph: boolean;
   readonly enableWind?: boolean;
-  readonly castsShadow?: boolean;
-  readonly doubleSided?: boolean;
-  /** Increment whenever `boneMatrices`, `morphWeights`, or `worldMatrix` change. */
+  castsShadow?: boolean;
+  doubleSided?: boolean;
+  visible?: boolean;
+  /** Increment whenever `boneMatrices`, `morphWeights`, `worldMatrix`, or material state changes. */
   revision: number;
+}
+
+interface BoundModelDeformationRecord {
+  readonly primitive: ModelDeformationPrimitiveDefinition;
+  readonly deformation: SceneDeformation;
+  readonly jointWorldScratch: Float32Array;
+  lastWorldRevision: number;
+  lastPoseRevision: number;
+  lastInstanceVisible: boolean;
+  lastAppliedMaterial: StandardMaterial | undefined;
+}
+
+interface BoundModelInstanceState {
+  readonly records: readonly BoundModelDeformationRecord[];
+  materials: readonly StandardMaterial[];
+  materialsReady: Promise<void>;
+  disposed: boolean;
+}
+
+let nextAutoModelDeformationId = 0x40000000;
+
+function multiplyColMajorMat4(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+  bOffset: number,
+  out: Float32Array,
+  outOffset: number
+): void {
+  for (let col = 0; col < 4; col++) {
+    const bc = bOffset + col * 4;
+    const b0 = b[bc]!;
+    const b1 = b[bc + 1]!;
+    const b2 = b[bc + 2]!;
+    const b3 = b[bc + 3]!;
+    const oc = outOffset + col * 4;
+    out[oc] = a[0]! * b0 + a[4]! * b1 + a[8]! * b2 + a[12]! * b3;
+    out[oc + 1] = a[1]! * b0 + a[5]! * b1 + a[9]! * b2 + a[13]! * b3;
+    out[oc + 2] = a[2]! * b0 + a[6]! * b1 + a[10]! * b2 + a[14]! * b3;
+    out[oc + 3] = a[3]! * b0 + a[7]! * b1 + a[11]! * b2 + a[15]! * b3;
+  }
 }
 
 export class Scene {
@@ -1378,6 +1429,7 @@ export class Scene {
   private readonly _groundCoverLayers: GroundCoverLayer[] = [];
   private _groundCoverMaxInstances = DEFAULT_GROUND_COVER_MAX_INSTANCES;
   private readonly _deformations: SceneDeformation[] = [];
+  private readonly _modelDeformations = new Map<ModelInstance, BoundModelInstanceState>();
   private _deformationTopologyRevision = 0;
   /** Active dynamic skinned/morph deformed meshes (0 B / 0 Pass when empty). */
   get deformations(): readonly SceneDeformation[] {
@@ -1399,9 +1451,188 @@ export class Scene {
     return true;
   }
   clearDeformations(): void {
+    this._modelDeformations.clear();
     if (this._deformations.length === 0) return;
     this._deformations.length = 0;
     this._deformationTopologyRevision++;
+  }
+
+  /** Wait until any registered ModelInstance dynamic deformation materials/textures have resolved. */
+  async whenDeformationMaterialsReady(): Promise<void> {
+    if (this._modelDeformations.size === 0) return;
+    await Promise.all([...this._modelDeformations.values()].map((s) => s.materialsReady));
+    this.syncModelDeformations();
+  }
+
+  /**
+   * Synchronize live bone matrices, morph `"weights"`, visibility, and resolved `StandardMaterial`s
+   * for all registered `ModelInstance`s with skinning or morph targets (0 allocations when pose is unchanged).
+   */
+  syncModelDeformations(): void {
+    if (this._modelDeformations.size === 0) return;
+    this.updateMatrices();
+    for (const [instance, state] of this._modelDeformations) {
+      if (state.disposed) continue;
+      let worldRev = 0;
+      let poseRev = 0;
+      try {
+        worldRev = instance._worldRevision;
+        poseRev = instance.poseRevision;
+      } catch {
+        continue;
+      }
+      const instVis = (instance as unknown as { visible?: boolean }).visible !== false;
+      for (const rec of state.records) {
+        const mat = state.materials[rec.primitive.materialSlot];
+        if (
+          rec.lastWorldRevision === worldRev &&
+          rec.lastPoseRevision === poseRev &&
+          rec.lastInstanceVisible === instVis &&
+          rec.lastAppliedMaterial === mat
+        ) {
+          continue;
+        }
+        rec.lastWorldRevision = worldRev;
+        rec.lastPoseRevision = poseRev;
+        rec.lastInstanceVisible = instVis;
+        rec.lastAppliedMaterial = mat;
+
+        const prim = rec.primitive;
+        const def = rec.deformation;
+        let nodeVisible = instVis;
+        if (nodeVisible) {
+          for (let n = instance.definition.node(prim.nodeId); ; n = instance.definition.node(n.parentId!)) {
+            if (!instance.getNodeVisible(n.id)) {
+              nodeVisible = false;
+              break;
+            }
+            if (n.parentId === null) break;
+          }
+        }
+        def.visible = nodeVisible;
+
+        if (prim.enableMorph) {
+          instance.copyNodeWeights(prim.nodeId, def.morphWeights);
+        }
+        if (prim.enableSkinning) {
+          const jointIds = prim.jointNodeIds;
+          const ibms = prim.inverseBindMatrices;
+          for (let j = 0; j < jointIds.length; j++) {
+            instance.nodeWorldMatrix(jointIds[j]!, rec.jointWorldScratch);
+            multiplyColMajorMat4(rec.jointWorldScratch, ibms, j * 16, def.boneMatrices, j * 16);
+          }
+        } else {
+          instance.nodeWorldMatrix(prim.nodeId, rec.jointWorldScratch);
+          multiplyColMajorMat4(rec.jointWorldScratch, prim.localMatrix, 0, def.worldMatrix, 0);
+        }
+
+        if (mat) {
+          def.material = mat;
+          def.baseColor = [mat.diffuse_color.r, mat.diffuse_color.g, mat.diffuse_color.b];
+          def.alpha = mat.diffuse_color.a;
+          def.metallic = mat.metallic_factor;
+          def.roughness = mat.roughness_factor;
+          def.ior = mat.ior_factor;
+          def.ao = mat.ambient_factors.a;
+          def.emissive = [mat.emissive_factor.r, mat.emissive_factor.g, mat.emissive_factor.b];
+          def.doubleSided = mat.draw_side === DrawSide.Double;
+          def.alphaTested = mat.transparency_mode === TransparencyMode.AlphaTested;
+          def.alphaCutoff = mat.alpha_cutoff;
+        }
+        def.revision++;
+      }
+    }
+  }
+
+  private attachModelInstanceDeformations(instance: ModelInstance): void {
+    if (this._modelDeformations.has(instance)) return;
+    const defPrims = instance.definition.deformationPrimitives;
+    if (!defPrims || defPrims.length === 0) return;
+    const records: BoundModelDeformationRecord[] = [];
+    for (const prim of defPrims) {
+      const matDomain = instance.definition.materials[prim.materialSlot]!;
+      const jointCount = Math.max(1, prim.jointNodeIds.length);
+      const boneMatrices = new Float32Array(jointCount * 16);
+      for (let j = 0; j < jointCount; j++) {
+        boneMatrices[j * 16 + 0] = 1;
+        boneMatrices[j * 16 + 5] = 1;
+        boneMatrices[j * 16 + 10] = 1;
+        boneMatrices[j * 16 + 15] = 1;
+      }
+      const worldMatrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const morphWeights = new Float32Array(Math.max(prim.morphCount, prim.defaultMorphWeights.length));
+      morphWeights.set(prim.defaultMorphWeights.subarray(0, morphWeights.length));
+      const flags = prim.flags ?? 7;
+      const deformation: SceneDeformation = {
+        id: nextAutoModelDeformationId++,
+        vertexCount: prim.vertexCount,
+        baseVertices: prim.baseVertices,
+        skinData: prim.skinData,
+        indices: prim.indices,
+        morphDeltas: prim.morphDeltas,
+        morphWeights,
+        boneMatrices,
+        worldMatrix,
+        baseColor: [
+          matDomain.baseColorFactor[0],
+          matDomain.baseColorFactor[1],
+          matDomain.baseColorFactor[2]
+        ],
+        alpha: matDomain.baseColorFactor[3],
+        metallic: matDomain.metallicFactor,
+        roughness: matDomain.roughnessFactor,
+        ior: 1.5,
+        ao: matDomain.occlusionTexture?.occlusionStrength ?? 1.0,
+        emissive: [
+          matDomain.emissiveFactor[0],
+          matDomain.emissiveFactor[1],
+          matDomain.emissiveFactor[2]
+        ],
+        alphaTested: matDomain.alphaMode === "MASK",
+        alphaCutoff: matDomain.alphaCutoff,
+        enableSkinning: prim.enableSkinning,
+        enableMorph: prim.enableMorph,
+        castsShadow: (flags & 2) !== 0,
+        doubleSided: matDomain.doubleSided,
+        visible: true,
+        revision: 1
+      };
+      this.addDeformation(deformation);
+      records.push({
+        primitive: prim,
+        deformation,
+        jointWorldScratch: new Float32Array(16),
+        lastWorldRevision: -1,
+        lastPoseRevision: -1,
+        lastInstanceVisible: true,
+        lastAppliedMaterial: undefined
+      });
+    }
+    const state: BoundModelInstanceState = {
+      records,
+      materials: [],
+      materialsReady: Promise.resolve(),
+      disposed: false
+    };
+    state.materialsReady = instance
+      ._resolveMaterials()
+      .then((mats) => {
+        if (state.disposed) return;
+        state.materials = mats;
+      })
+      .catch(() => {});
+    this._modelDeformations.set(instance, state);
+    this.syncModelDeformations();
+  }
+
+  private detachModelInstanceDeformations(instance: ModelInstance): void {
+    const state = this._modelDeformations.get(instance);
+    if (!state) return;
+    state.disposed = true;
+    this._modelDeformations.delete(instance);
+    for (const rec of state.records) {
+      this.removeDeformation(rec.deformation);
+    }
   }
   /** Generic terrain/floor surface provider for Channel B procedural ground cover. */
   get groundCoverSurface(): GroundCoverSurface | null {
@@ -1624,8 +1855,10 @@ export class Scene {
     const changedInstances: Node3D[] = [];
     root.traverse((node) => {
       if (this.isRegistered(node)) return;
-      if ((node as Node3D & { isModelInstance?: boolean }).isModelInstance === true)
+      if ((node as Node3D & { isModelInstance?: boolean }).isModelInstance === true) {
         this.modelInstanceCount++;
+        this.attachModelInstanceDeformations(node as unknown as ModelInstance);
+      }
       instanceStructureChanged ||= (node as Node3D & { isModelInstance?: boolean }).isModelInstance === true;
       if (
         (node as Mesh).isMesh === true ||
@@ -1667,6 +1900,7 @@ export class Scene {
       if (modelRemoved) {
         this.modelInstanceCount--;
         instanceStructureChanged = true;
+        this.detachModelInstanceDeformations(node as unknown as ModelInstance);
       }
       this.pendingTransforms.delete(node);
       this.pendingRoots.delete(node);

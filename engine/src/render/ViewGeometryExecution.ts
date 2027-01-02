@@ -42,6 +42,7 @@ import {
   GPU_INSTANCE_RECORD_STRIDE
 } from "../gpu/GpuInstanceAbi.js";
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
+import { noteProductionPipelineExecuted } from "../gpu/RuntimePipelineAudit.js";
 import { GeometryDemandSnapshot, prepareGeometryDemandSnapshot } from "../gpu/GeometryDemandSnapshot.js";
 import type { GeometryTraversalAsset } from "../assets/geometry-product/GeometryControlIndex.js";
 import {
@@ -3506,12 +3507,16 @@ export class ViewGeometryExecution {
       indexed = false
     ): void => {
       if (bundles) {
+        for (const route of list) {
+          noteProductionPipelineExecuted(this.graphics.device, route.pipeline);
+        }
         pass.executeBundles(bundles);
       } else {
         if (indexed && this.#hwIndices) {
           pass.setIndexBuffer(this.#hwIndices, "uint32");
         }
         for (const route of list) {
+          noteProductionPipelineExecuted(this.graphics.device, route.pipeline);
           pass.setPipeline(route.pipeline);
           route.groups.forEach((group, index) => pass.setBindGroup(index, group));
           if (indexed) {
@@ -3643,6 +3648,9 @@ export class ViewGeometryExecution {
             bundles
           };
         }
+        for (const route of list) {
+          noteProductionPipelineExecuted(this.graphics.device, route.pipeline);
+        }
         pass.executeBundles(bundles);
         return;
       }
@@ -3652,6 +3660,7 @@ export class ViewGeometryExecution {
       for (const route of list) {
         const group0 = resolveMrtGroup0(route, vis);
         const group1 = resolveMrtGroup1(route, opts);
+        noteProductionPipelineExecuted(this.graphics.device, route.pipeline);
         pass.setPipeline(route.pipeline);
         pass.setBindGroup(0, group0);
         pass.setBindGroup(1, group1);

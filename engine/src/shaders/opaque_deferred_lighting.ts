@@ -3734,9 +3734,12 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING}) var transport_specular_in: texture_2d<f32>;
 
 struct TransportBilateralSample {
-  diffuse_irr_vis: vec4f,
-  specular_rad_dist: vec4f,
-  status: vec4f,
+  diffuse_irr: vec3f,
+  diffuse_sky_vis: f32,
+  specular_rad: vec3f,
+  specular_vis: f32,
+  specular_hit_dist_m: f32,
+  status_rgb: vec3f,
 }
 
 fn transport_sample_bilateral(
@@ -3769,7 +3772,9 @@ fn transport_sample_bilateral(
   );
 
   var diff_acc = vec4f(0.0);
-  var spec_acc = vec4f(0.0);
+  var spec_rad_acc = vec3f(0.0);
+  var spec_dist_acc = 0.0;
+  var spec_dist_w = 0.0;
   var stat_acc = vec4f(0.0);
   var w_sum = 0.0;
   for (var k = 0u; k < 4u; k = k + 1u) {
@@ -3782,22 +3787,46 @@ fn transport_sample_bilateral(
       let nw = max(dot(normal, n_k), 0.05);
       let zw = 1.0 / (1.0 + abs(rz - zk) / thr);
       let w = max(bweights[k], 1.0e-4) * zw * (nw * nw);
-      diff_acc += textureLoad(transport_diffuse_in, tc, 0) * w;
-      spec_acc += textureLoad(transport_specular_in, tc, 0) * w;
-      stat_acc += textureLoad(transport_status_in, tc, 0) * w;
+      let diff_k = textureLoad(transport_diffuse_in, tc, 0);
+      let spec_k = textureLoad(transport_specular_in, tc, 0);
+      let stat_k = textureLoad(transport_status_in, tc, 0);
+      diff_acc += diff_k * w;
+      spec_rad_acc += spec_k.rgb * w;
+      // Only blend finite geometric hit distances (meters >= 0); NEVER blend non-hit (-1) sentinels!
+      if (spec_k.a >= 0.0) {
+        spec_dist_acc += spec_k.a * w;
+        spec_dist_w += w;
+      }
+      stat_acc += stat_k * w;
       w_sum += w;
     }
   }
   if (w_sum <= 1.0e-5) {
     let nc = clamp(vec2i(pixel / t_scale), vec2i(0), tmax);
+    let diff_n = textureLoad(transport_diffuse_in, nc, 0);
+    let spec_n = textureLoad(transport_specular_in, nc, 0);
+    let stat_n = textureLoad(transport_status_in, nc, 0);
     return TransportBilateralSample(
-      textureLoad(transport_diffuse_in, nc, 0),
-      textureLoad(transport_specular_in, nc, 0),
-      textureLoad(transport_status_in, nc, 0)
+      diff_n.rgb,
+      diff_n.a,
+      spec_n.rgb,
+      stat_n.a,
+      select(-1.0, spec_n.a, spec_n.a >= 0.0),
+      stat_n.rgb
     );
   }
   let inv_w = 1.0 / w_sum;
-  return TransportBilateralSample(diff_acc * inv_w, spec_acc * inv_w, stat_acc * inv_w);
+  let diff_avg = diff_acc * inv_w;
+  let stat_avg = stat_acc * inv_w;
+  let finite_hit_dist = select(-1.0, spec_dist_acc / spec_dist_w, spec_dist_w > 1.0e-5);
+  return TransportBilateralSample(
+    diff_avg.rgb,
+    diff_avg.a,
+    spec_rad_acc * inv_w,
+    stat_avg.a,
+    finite_hit_dist,
+    stat_avg.rgb
+  );
 }`
     : ""
 }
@@ -4704,15 +4733,16 @@ fn main(
     ${
       profile.incidentTransport
         ? `let t_sample = transport_sample_bilateral(pixel, dims, reverse_z, normal);
-    irradiance = max(t_sample.diffuse_irr_vis.rgb, vec3f(0.0));
-    transport_sky_vis = clamp(t_sample.diffuse_irr_vis.a, 0.0, 1.0);
-    let transport_spec_rad = max(t_sample.specular_rad_dist.rgb, vec3f(0.0));
-    transport_spec_vis = saturate(t_sample.specular_rad_dist.a * (1.0 / 65000.0));
-    incident_complete = t_sample.status.b < 0.01;
-    incident_reactivity = clamp(t_sample.status.b, 0.0, 1.0);${
+    irradiance = max(t_sample.diffuse_irr, vec3f(0.0));
+    transport_sky_vis = clamp(t_sample.diffuse_sky_vis, 0.0, 1.0);
+    let transport_spec_rad = max(t_sample.specular_rad, vec3f(0.0));
+    transport_spec_vis = clamp(t_sample.specular_vis, 0.0, 1.0);
+    let _transport_spec_hit_dist_m = t_sample.specular_hit_dist_m;
+    incident_complete = t_sample.status_rgb.b < 0.01;
+    incident_reactivity = clamp(t_sample.status_rgb.b, 0.0, 1.0);${
       hasDebugView
-        ? `\n    dbg_transport_status = t_sample.status;
-    dbg_sp_valid = t_sample.status.r;
+        ? `\n    dbg_transport_status = vec4f(t_sample.status_rgb, transport_spec_vis);
+    dbg_sp_valid = t_sample.status_rgb.r;
     dbg_sp_temp = transport_sky_vis;`
         : ""
     }`
