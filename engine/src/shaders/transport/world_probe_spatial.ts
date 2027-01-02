@@ -31,63 +31,90 @@ export const WORLD_PROBE_LIMIT=4096;
 export const WORLD_PROBE_FINE_CELLS=WORLD_PROBE_LIMIT*512;
 export const WORLD_PROBE_GRID_HEADER=32;
 export const WORLD_PROBE_STATE_BYTES=32;
+// Brixelizer-style integer voxel -> physical brick indirection. Only actual
+// geometry cells and their shared corners own fine occupancy/radiance storage.
+// The bounded dense directory is addresses only, not a dense world light field.
+export const WORLD_PROBE_DIRECTORY_CELLS=262144;
+export const WORLD_PROBE_CELL_MAP=WORLD_PROBE_GRID_HEADER;
+export const WORLD_PROBE_CORNER_MAP=WORLD_PROBE_CELL_MAP+WORLD_PROBE_DIRECTORY_CELLS;
+export const WORLD_PROBE_CELL_FLAGS=WORLD_PROBE_CORNER_MAP+WORLD_PROBE_DIRECTORY_CELLS;
+export const WORLD_PROBE_CORNER_FLAGS=WORLD_PROBE_CELL_FLAGS+WORLD_PROBE_DIRECTORY_CELLS;
+export const WORLD_PROBE_CELL_REVERSE=WORLD_PROBE_CORNER_FLAGS+WORLD_PROBE_DIRECTORY_CELLS;
+export const WORLD_PROBE_CORNER_REVERSE=WORLD_PROBE_CELL_REVERSE+WORLD_PROBE_LIMIT;
+export const WORLD_PROBE_FREE_CELLS=WORLD_PROBE_CORNER_REVERSE+WORLD_PROBE_LIMIT;
+export const WORLD_PROBE_FREE_CORNERS=WORLD_PROBE_FREE_CELLS+WORLD_PROBE_LIMIT;
+export const WORLD_PROBE_NEW_BRICKS=WORLD_PROBE_FREE_CORNERS+WORLD_PROBE_LIMIT;
+export const WORLD_PROBE_PACKED_VISIBILITY=WORLD_PROBE_NEW_BRICKS+WORLD_PROBE_LIMIT;
+export const WORLD_PROBE_SPATIAL_WORDS=WORLD_PROBE_PACKED_VISIBILITY+WORLD_PROBE_FINE_CELLS;
+export const WORLD_PROBE_RECORD_BYTES=416;
+// One real scene GPU allocation. Typed producer subranges use WebGPU
+// binding offsets; the opaque consumer reads the identical packed allocation
+// through a single binding, not another radiance or geometry copy.
+export const WORLD_PROBE_STATE_OFFSET_WORDS=Math.ceil(WORLD_PROBE_SPATIAL_WORDS/64)*64;
+export const WORLD_PROBE_RECORD_OFFSET_WORDS=Math.ceil((WORLD_PROBE_STATE_OFFSET_WORDS+WORLD_PROBE_LIMIT*WORLD_PROBE_STATE_BYTES/4)/64)*64;
+export const WORLD_PROBE_DATA_BYTES=WORLD_PROBE_RECORD_OFFSET_WORDS*4+WORLD_PROBE_LIMIT*WORLD_PROBE_RECORD_BYTES;
 export const WORLD_PROBE_SPATIAL_WGSL=/* wgsl */`
 struct WorldProbeState {position:vec4f,status:vec4u}
 struct WorldProbeInfluence {index:array<u32,8>,weight:array<f32,8>}
+const WP_DIRECTORY:u32=${WORLD_PROBE_DIRECTORY_CELLS}u;
+const WP_CELL_MAP:u32=${WORLD_PROBE_CELL_MAP}u;
+const WP_CORNER_MAP:u32=${WORLD_PROBE_CORNER_MAP}u;
+const WP_CELL_FLAGS:u32=${WORLD_PROBE_CELL_FLAGS}u;
+const WP_CORNER_FLAGS:u32=${WORLD_PROBE_CORNER_FLAGS}u;
+const WP_CELL_REVERSE:u32=${WORLD_PROBE_CELL_REVERSE}u;
+const WP_CORNER_REVERSE:u32=${WORLD_PROBE_CORNER_REVERSE}u;
+const WP_FREE_CELLS:u32=${WORLD_PROBE_FREE_CELLS}u;
+const WP_FREE_CORNERS:u32=${WORLD_PROBE_FREE_CORNERS}u;
+const WP_NEW_BRICKS:u32=${WORLD_PROBE_NEW_BRICKS}u;
+const WP_PACKED:u32=${WORLD_PROBE_PACKED_VISIBILITY}u;
 fn wp_index(c:vec3u,d:vec3u)->u32{return c.x+d.x*(c.y+d.y*c.z);}
 fn wp_coord(i:u32,d:vec3u)->vec3u{return vec3u(i%d.x,(i/d.x)%d.y,i/(d.x*d.y));}
+fn wp_corner(k:u32)->vec3u{return vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);}
 `;
-export function worldProbeSpatialBindingsWgsl(group:number,firstBinding:number):string{return /* wgsl */`
+export function worldProbeSpatialBindingsWgsl(group:number,firstBinding:number,combined=false):string{return /* wgsl */`
 @group(${group}) @binding(${firstBinding}) var<storage,read> spatial:array<u32>;
-@group(${group}) @binding(${firstBinding+1}) var<storage,read> probeStates:array<WorldProbeState>;
-fn wp_probe_count()->u32{return select(0u,min(spatial[3],arrayLength(&probeStates)),spatial[8]==1u);}
-fn wp_grid_coord(i:u32)->vec3u{return wp_coord(i,vec3u(spatial[0],spatial[1],spatial[2]));}
-fn wp_state(i:u32)->WorldProbeState{return probeStates[i];}
-struct WorldProbeVisibilityBlock{base:vec3u,upper:vec3u,fraction:vec3f,packed:array<u32,8>}
-fn wp_visibility_block(q:vec3f)->WorldProbeVisibilityBlock{
- let dims=vec3u(spatial[9],spatial[10],spatial[11]);
- let pos=clamp(q*8.0-0.5,vec3f(0.0),vec3f(dims-1u));
- let base=vec3u(floor(pos));let hi=min(dims-1u,base+1u);
- var out:WorldProbeVisibilityBlock;out.base=base;out.upper=hi;out.fraction=fract(pos);
+${combined?`fn wp_state_count()->u32{return ${WORLD_PROBE_LIMIT}u;}
+fn wp_state(i:u32)->WorldProbeState{let at=${WORLD_PROBE_STATE_OFFSET_WORDS}u+i*8u;return WorldProbeState(bitcast<vec4f>(vec4u(spatial[at],spatial[at+1u],spatial[at+2u],spatial[at+3u])),vec4u(spatial[at+4u],spatial[at+5u],spatial[at+6u],spatial[at+7u]));}`:`@group(${group}) @binding(${firstBinding+1}) var<storage,read> probeStates:array<WorldProbeState>;
+fn wp_state_count()->u32{return arrayLength(&probeStates);}
+fn wp_state(i:u32)->WorldProbeState{return probeStates[i];}`}
+fn wp_probe_count()->u32{return select(0u,wp_state_count(),spatial[8]==1u);}
+fn wp_grid_coord(i:u32)->vec3u{return wp_coord(spatial[WP_CORNER_REVERSE+i]-1u,vec3u(spatial[0],spatial[1],spatial[2]));}
+fn wp_cell(point:vec3f)->u32{
+ if spatial[8]!=1u{return 0u;}
+ let origin=bitcast<vec3f>(vec3u(spatial[4],spatial[5],spatial[6]));let spacing=bitcast<f32>(spatial[7]);let d=vec3u(spatial[0],spatial[1],spatial[2])-1u;
+ let q=(point-origin)/spacing;
+ if !all(abs(q)<vec3f(3.402823466e38))||any(q<vec3f(0.0))||any(q>=vec3f(d)){return 0u;}
+ let i=wp_index(vec3u(floor(q)),d);return select(0u,i+1u,spatial[WP_CELL_MAP+i]>0u);
+}
+struct WorldProbeVisibilityBlock{fraction:vec3f,packed:array<u32,8>}
+fn wp_visibility_block(q:vec3f,brick:u32)->WorldProbeVisibilityBlock{
+ // A brick's eight channels belong to its own actual shared corner probes.
+ // Do not fabricate visibility from an unallocated neighbouring brick at
+ // the boundary; use the nearest cell-centre support in this same brick.
+ let pos=clamp(fract(q)*8.0-0.5,vec3f(0.0),vec3f(7.0));
+ let base=vec3u(floor(pos));let hi=min(vec3u(7u),base+1u);
+ var out:WorldProbeVisibilityBlock;out.fraction=fract(pos);
  for(var k=0u;k<8u;k++){
-  let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
-  let cell=select(base,hi,corner!=vec3u(0u));
-  out.packed[k]=spatial[32u+wp_index(cell,dims)];
+  let cell=select(base,hi,wp_corner(k)!=vec3u(0u));
+  out.packed[k]=spatial[WP_PACKED+brick*512u+wp_index(cell,vec3u(8u))];
  }
  return out;
 }
-// Actual global parity and cell-centre trilinear lookup. The same eight
-// packed words carry all eight physical corner probe channels; load them
-// ONCE at the receiver. Clamping to each probe's own one-cell support is
-// exactly a redistribution of its edge interpolation weights.
 fn wp_occlusion_sample(block:WorldProbeVisibilityBlock,probe:vec3u)->f32{
- let low=max(vec3i(0),vec3i(probe*8u)-vec3i(8));
- let dims=vec3u(spatial[9],spatial[10],spatial[11]);
- let high=min(vec3i(dims)-1,vec3i(probe*8u)+vec3i(7));
- let below=vec3i(block.base)<low;let above=vec3i(block.upper)>high;
- let f=select(select(block.fraction,vec3f(1.0),below),vec3f(0.0),above);
- let parity=(probe.x&1u)+2u*(probe.y&1u)+4u*(probe.z&1u);
- var value=0.0;
+ let parity=(probe.x&1u)+2u*(probe.y&1u)+4u*(probe.z&1u);var value=0.0;
  for(var k=0u;k<8u;k++){
-  let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
-  let a=select(vec3f(1.0)-f,f,corner!=vec3u(0u));
+  let a=select(vec3f(1.0)-block.fraction,block.fraction,wp_corner(k)!=vec3u(0u));
   value+=a.x*a.y*a.z*f32((block.packed[k]>>(4u*parity))&15u)/15.0;
- }
- return value;
+ }return value;
 }
 fn worldProbeInfluence(point:vec3f,normal:vec3f)->WorldProbeInfluence{
- var out:WorldProbeInfluence;
- if wp_probe_count()==0u{return out;}
- let origin=bitcast<vec3f>(vec3u(spatial[4],spatial[5],spatial[6]));
- let spacing=bitcast<f32>(spatial[7]);let d=vec3u(spatial[0],spatial[1],spatial[2]);
- let q=(point-origin)/spacing;
- if !all(abs(q)<vec3f(3.402823466e38))||any(q<vec3f(0.0))||any(q>=vec3f(d-1u)){return out;}
- let b=vec3u(floor(q));let a=fract(q);let block=wp_visibility_block(q);
+ var out:WorldProbeInfluence;let cell=wp_cell(point);if cell==0u{return out;}
+ let origin=bitcast<vec3f>(vec3u(spatial[4],spatial[5],spatial[6]));let spacing=bitcast<f32>(spatial[7]);let d=vec3u(spatial[0],spatial[1],spatial[2]);
+ let q=(point-origin)/spacing;let b=wp_coord(cell-1u,d-1u);let a=fract(q);let block=wp_visibility_block(q,spatial[WP_CELL_MAP+cell-1u]-1u);
  for(var k=0u;k<8u;k++){
-  let corner=vec3u(k&1u,(k>>1u)&1u,(k>>2u)&1u);
-  let i=wp_index(b+corner,d);out.index[k]=i;
-  if i>=wp_probe_count()||probeStates[i].position.w<=0.0||probeStates[i].status.y!=spatial[13]{continue;}
-  let delta=probeStates[i].position.xyz-point;let ds=dot(delta,delta);
+  let corner=wp_corner(k);let key=spatial[WP_CORNER_MAP+wp_index(b+corner,d)];if key==0u{continue;}let i=key-1u;out.index[k]=i;
+  if i>=wp_probe_count(){continue;}let state=wp_state(i);if state.position.w<=0.0||state.status.y!=spatial[13]{continue;}
+  let delta=state.position.xyz-point;let ds=dot(delta,delta);
   let n=select(1.0,max(0.0,dot(normal,delta*inverseSqrt(max(ds,1e-20)))),ds>1e-10);
   let tri=select(vec3f(1.0)-a,a,corner!=vec3u(0u));
   out.weight[k]=tri.x*tri.y*tri.z*n*wp_occlusion_sample(block,b+corner);
@@ -177,8 +204,9 @@ fn wp_unproject(v:vec3u,a:u32)->vec3u{if a==0u{return v.zxy;}if a==1u{return v.y
  let signN=select(1.0,-1.0,(inst.flags&${GPU_INSTANCE_FLAGS.MirrorHandedness}u)!=0u);
  let flags=wp_flags(normal*inverseSqrt(d2)*signN,inst.flags);
  let origin=bitcast<vec3f>(vec3u(atomicLoad(&grid[4]),atomicLoad(&grid[5]),atomicLoad(&grid[6])));
- let h=bitcast<f32>(atomicLoad(&grid[7]))/8.0;
- let dim=vec3u(atomicLoad(&grid[9]),atomicLoad(&grid[10]),atomicLoad(&grid[11]));
+ let coarse=atomicLoad(&grid[24])!=0u;
+ let h=bitcast<f32>(atomicLoad(&grid[7]))/select(8.0,1.0,coarse);
+ let dim=vec3u(atomicLoad(&grid[9]),atomicLoad(&grid[10]),atomicLoad(&grid[11]))/select(1u,8u,coarse);
  let eps=max(vec3f(1e-5*h),max(abs(a),max(abs(b),abs(c)))*2e-6);
  let lo=vec3i(floor((min(a,min(b,c))-origin-eps)/h));let hi=vec3i(floor((max(a,max(b,c))-origin+eps)/h));
  if any(lo>=vec3i(dim))||any(hi<vec3i(0)){return;}
@@ -198,7 +226,11 @@ fn wp_unproject(v:vec3u,a:u32)->vec3u{if a==0u{return v.zxy;}if a==1u{return v.y
   for(var z=zl;z<=zh;z++){
    let cell=wp_unproject(vec3u(u32(x),u32(y),u32(z)),axis);
    let center=origin+(vec3f(cell)+0.5)*h;
-   if wp_triangle_box(a,b,c,center,vec3f(h*0.5)+eps){atomicOr(&voxels[wp_index(cell,dim)],flags);}
+   if wp_triangle_box(a,b,c,center,vec3f(h*0.5)+eps){if coarse{atomicOr(&grid[WP_CELL_FLAGS+wp_index(cell,dim)],atomicLoad(&grid[25]));}
+    else{
+     let id=atomicLoad(&grid[WP_CELL_MAP+wp_index(cell/8u,dim/8u)]);
+     if id==0u{atomicStore(&grid[8],0u);}else{atomicOr(&voxels[(id-1u)*512u+wp_index(cell%8u,vec3u(8u))],flags);}
+    }}
   }
  }}
 }
@@ -215,8 +247,8 @@ ${GPU_INSTANCE_RECORD_WGSL}
 @group(0) @binding(2) var<storage,read> bounds:array<vec4f>;
 @group(0) @binding(3) var<storage,read> coverage:array<u32>;
 @group(0) @binding(4) var<storage,read_write> occ:array<atomic<u32>>;
-@group(0) @binding(5) var<storage,read> staticOcc:array<u32>;
-@group(0) @binding(6) var<storage,read> dynamicOcc:array<u32>;
+@group(0) @binding(5) var<storage,read_write> staticOcc:array<u32>;
+@group(0) @binding(6) var<storage,read_write> dynamicOcc:array<u32>;
 @group(0) @binding(7) var<storage,read_write> states:array<WorldProbeState>;
 struct BuildConfig {words:vec4u,dirtyMin:vec4f,dirtyMax:vec4f}
 @group(0) @binding(8) var<uniform> cfg:BuildConfig;
@@ -242,31 +274,89 @@ fn wp_bounds(i:u32)->mat2x3f{
  let lo=vec3f(wp_unorder(atomicLoad(&grid[14])),wp_unorder(atomicLoad(&grid[15])),wp_unorder(atomicLoad(&grid[16])));
  let hi=vec3f(wp_unorder(atomicLoad(&grid[17])),wp_unorder(atomicLoad(&grid[18])),wp_unorder(atomicLoad(&grid[19])));
  var spacing=2.0;var d=vec3u(0);var origin=vec3f(0);
+ // Directory extent, not the number of physical radiance probes, controls
+ // addressability. Integer-aligned coordinates survive actual local motion.
  for(var k=0u;k<32u;k++){
   let margin=max(vec3f(1e-4),max(abs(lo),abs(hi))*4e-6);
-  let extent=ceil((hi-lo+margin)/spacing)+vec3f(1.0);
-  if all(extent<=vec3f(4096.0)){d=max(vec3u(2),vec3u(extent));if d.x*d.y<=WP_LIMIT&&d.x*d.y*d.z<=WP_LIMIT{origin=(lo+hi-vec3f(d-1u)*spacing)*0.5;break;}}
-  spacing*=2.0;d=vec3u(0);
+  let a=floor((lo-margin)/spacing);let b=ceil((hi+margin)/spacing);let extent=b-a+vec3f(1.0);
+  if all(extent<=vec3f(f32(WP_DIRECTORY))){
+   let n=max(vec3u(2),vec3u(extent));
+   if n.x<=WP_DIRECTORY/n.y&&n.x*n.y<=WP_DIRECTORY/n.z{d=n;origin=a*spacing;break;}
+  }
+  spacing*=2.0;
  }
- if any(d<vec3u(2))||d.x*d.y*d.z>WP_LIMIT{atomicStore(&grid[8],0u);return;}
+ if any(d<vec3u(2)){atomicStore(&grid[8],0u);return;}
  let fine=(d-1u)*8u;let bits=bitcast<vec3u>(origin);
  for(var k=0u;k<3u;k++){atomicStore(&grid[k],d[k]);atomicStore(&grid[4u+k],bits[k]);atomicStore(&grid[9u+k],fine[k]);}
- atomicStore(&grid[3],d.x*d.y*d.z);atomicStore(&grid[7],bitcast<u32>(spacing));atomicStore(&grid[13],cfg.words.z);atomicStore(&grid[8],1u);
+ atomicStore(&grid[3],d.x*d.y*d.z);atomicStore(&grid[7],bitcast<u32>(spacing));atomicStore(&grid[13],cfg.words.z);
+ let cells=d-1u;atomicStore(&grid[22],cells.x*cells.y*cells.z);atomicStore(&grid[23],d.x*d.y*d.z);atomicStore(&grid[8],1u);
+}
+// Actual occupied cells allocate one fine brick; occupied-cell corners own
+// one shared physical probe. Brixelizer's stable indirection/free-pool model
+// avoids moving unaffected directional histories when geometry moves.
+@compute @workgroup_size(64)fn clear_dynamic(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i<atomicLoad(&grid[22]){atomicAnd(&grid[WP_CELL_FLAGS+i],1u);}
+}
+@compute @workgroup_size(64)fn mark_corners(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=atomicLoad(&grid[22])||atomicLoad(&grid[WP_CELL_FLAGS+i])==0u{return;}
+ let d=wp_dims();let c=wp_coord(i,d-1u);atomicAdd(&grid[30],1u);
+ for(var j=0u;j<8u;j++){atomicStore(&grid[WP_CORNER_FLAGS+wp_index(c+wp_corner(j),d)],1u);}
+}
+@compute @workgroup_size(64)fn recycle(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;
+ if i<atomicLoad(&grid[22])&&atomicLoad(&grid[WP_CELL_FLAGS+i])==0u{
+  let slot=atomicExchange(&grid[WP_CELL_MAP+i],0u);if slot!=0u{atomicStore(&grid[WP_CELL_REVERSE+slot-1u],0u);}
+ }
+ if i<atomicLoad(&grid[23]){
+  if atomicLoad(&grid[WP_CORNER_FLAGS+i])==0u{
+   let slot=atomicExchange(&grid[WP_CORNER_MAP+i],0u);if slot!=0u{atomicStore(&grid[WP_CORNER_REVERSE+slot-1u],0u);states[slot-1u]=WorldProbeState(vec4f(0),vec4u(0));}
+  }else{atomicAdd(&grid[31],1u);}
+ }
+}
+@compute @workgroup_size(64)fn enumerate_free(@builtin(global_invocation_id) id:vec3u){
+ let i=id.x;if i>=WP_LIMIT{return;}
+ if atomicLoad(&grid[WP_CELL_REVERSE+i])==0u{let j=atomicAdd(&grid[26],1u);atomicStore(&grid[WP_FREE_CELLS+j],i);}
+ if atomicLoad(&grid[WP_CORNER_REVERSE+i])==0u{let j=atomicAdd(&grid[28],1u);atomicStore(&grid[WP_FREE_CORNERS+j],i);}
+ atomicStore(&grid[WP_NEW_BRICKS+i],0u);
+}
+@compute @workgroup_size(64)fn assign_sparse(@builtin(global_invocation_id) id:vec3u){
+ // No race/order-dependent prefix can become a valid partial world layout.
+ // The exact local solver remains responsible until the capacity can serve
+ // an entire geometry-derived layout.
+ if atomicLoad(&grid[30])>WP_LIMIT||atomicLoad(&grid[31])>WP_LIMIT{atomicStore(&grid[8],0u);return;}
+ let i=id.x;
+ if i<atomicLoad(&grid[22])&&atomicLoad(&grid[WP_CELL_FLAGS+i])!=0u&&atomicLoad(&grid[WP_CELL_MAP+i])==0u{
+  let take=atomicAdd(&grid[27],1u);if take>=atomicLoad(&grid[26]){atomicStore(&grid[8],0u);return;}
+  let slot=atomicLoad(&grid[WP_FREE_CELLS+take]);atomicStore(&grid[WP_CELL_MAP+i],slot+1u);atomicStore(&grid[WP_CELL_REVERSE+slot],i+1u);atomicStore(&grid[WP_NEW_BRICKS+slot],1u);
+ }
+ if i<atomicLoad(&grid[23])&&atomicLoad(&grid[WP_CORNER_FLAGS+i])!=0u&&atomicLoad(&grid[WP_CORNER_MAP+i])==0u{
+  let take=atomicAdd(&grid[29],1u);if take>=atomicLoad(&grid[28]){atomicStore(&grid[8],0u);return;}
+  let slot=atomicLoad(&grid[WP_FREE_CORNERS+take]);atomicStore(&grid[WP_CORNER_MAP+i],slot+1u);atomicStore(&grid[WP_CORNER_REVERSE+slot],i+1u);states[slot]=WorldProbeState(vec4f(0),vec4u(0));
+ }
+}
+@compute @workgroup_size(128)fn clear_new_bricks(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+ let slot=group.x;if slot>=WP_LIMIT||atomicLoad(&grid[WP_NEW_BRICKS+slot])==0u{return;}
+ for(var j=lane;j<512u;j+=128u){let at=slot*512u+j;staticOcc[at]=0u;dynamicOcc[at]=0u;atomicStore(&grid[WP_PACKED+at],0u);}
 }
 @compute @workgroup_size(64)fn unknown_bounds(@builtin(workgroup_id) group:vec3u,@builtin(num_workgroups) groups:vec3u,@builtin(local_invocation_index) lane:u32){
  let i=group.x+group.y*groups.x;if i>=cfg.words.x||i>=arrayLength(&coverage)||atomicLoad(&grid[8])!=1u||coverage[i]!=cfg.words.y{return;}
  let box=wp_bounds(i);if !wp_finite(box[0])||!wp_finite(box[1])||any(box[1]<box[0]){atomicStore(&grid[8],0u);return;}
- let h=wp_spacing()/8.0;let origin=wp_origin();let dim=wp_fine_dims();
+ let coarse=atomicLoad(&grid[24])!=0u;let h=wp_spacing()/select(8.0,1.0,coarse);let origin=wp_origin();let dim=wp_fine_dims()/select(1u,8u,coarse);
  let l=max(vec3i(0),vec3i(floor((box[0]-origin-vec3f(h*1e-5))/h)));let u=min(vec3i(dim)-1,vec3i(floor((box[1]-origin+vec3f(h*1e-5))/h)));
  if any(l>u){return;}let n=vec3u(u-l+1);let total=n.x*n.y*n.z;
- for(var at=lane;at<total;at+=64u){let cell=vec3u(l)+wp_coord(at,n);atomicOr(&occ[wp_index(cell,dim)],WP_UNKNOWN);}
+ for(var at=lane;at<total;at+=64u){let cell=vec3u(l)+wp_coord(at,n);
+  if coarse{atomicOr(&grid[WP_CELL_FLAGS+wp_index(cell,dim)],atomicLoad(&grid[25]));}
+  else{let slot=atomicLoad(&grid[WP_CELL_MAP+wp_index(cell/8u,dim/8u)]);if slot==0u{atomicStore(&grid[8],0u);}else{atomicOr(&occ[(slot-1u)*512u+wp_index(cell%8u,vec3u(8u))],WP_UNKNOWN);}}
+ }
 }
 fn wp_read_occ(c:vec3i,d:vec3u)->u32{
  // Actual active scene AABBs, including unknown geometry, are enclosed.
  // Exterior neighbour cells do not block a boundary anchor; this is
  // not a physical sky-escape result.
  if any(c<vec3i(0))||any(c>=vec3i(d)){return 0u;}
- let i=wp_index(vec3u(c),d);return staticOcc[i]|dynamicOcc[i];
+ let v=vec3u(c);let key=wp_index(v/8u,d/8u);let slot=atomicLoad(&grid[WP_CELL_MAP+key]);
+ if slot==0u{return select(0u,WP_UNKNOWN,atomicLoad(&grid[WP_CELL_FLAGS+key])!=0u);}
+ let i=(slot-1u)*512u+wp_index(v%8u,vec3u(8u));return staticOcc[i]|dynamicOcc[i];
 }
 var<workgroup> wave:array<f32,4096>;
 fn wp_wave_index(rel:vec3i)->u32{
@@ -278,9 +368,10 @@ fn wp_wave_index(rel:vec3i)->u32{
 fn wp_wave_read(rel:vec3i)->f32{let at=wp_wave_index(rel);if at==0xffffffffu{return 0.0;}return wave[at];}
 @compute @workgroup_size(64)fn sweep(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
  let i=group.x;let d=max(wp_dims(),vec3u(1));let fine=wp_fine_dims();let spacing=wp_spacing();
- let valid=atomicLoad(&grid[8])==1u&&i<atomicLoad(&grid[3])&&i<arrayLength(&states);
- let pc=wp_coord(i,d);let pos=wp_origin()+vec3f(pc)*spacing;
- let dirty=(cfg.words.w&1u)!=0u||(!any(pos+vec3f(spacing)<cfg.dirtyMin.xyz)&&!any(pos-vec3f(spacing)>cfg.dirtyMax.xyz));
+ let reverse=atomicLoad(&grid[WP_CORNER_REVERSE+i]);
+ let valid=atomicLoad(&grid[8])==1u&&reverse!=0u&&i<arrayLength(&states);
+ let pc=wp_coord(max(reverse,1u)-1u,d);let pos=wp_origin()+vec3f(pc)*spacing;
+ let dirty=states[i].status.y!=atomicLoad(&grid[13])||(cfg.words.w&1u)!=0u||(!any(pos+vec3f(spacing)<cfg.dirtyMin.xyz)&&!any(pos-vec3f(spacing)>cfg.dirtyMax.xyz));
  if lane==0u{wave[0]=select(0.0,1.0,valid&&dirty);if !valid&&i<arrayLength(&states){states[i]=WorldProbeState(vec4f(0),vec4u(0));}}
  if workgroupUniformLoad(&wave[0])==0.0{return;}
  let center=vec3i(pc*8u);
@@ -382,7 +473,8 @@ fn wp_wave_read(rel:vec3i)->f32{let at=wp_wave_index(rel);if at==0xffffffffu{ret
     }
     if faces>0.0{visible*=good/faces;}
    }
-   let at=32u+wp_index(vec3u(coord),fine);
+   let cell=vec3u(coord);let slot=atomicLoad(&grid[WP_CELL_MAP+wp_index(cell/8u,fine/8u)]);if slot==0u{continue;}
+   let at=WP_PACKED+(slot-1u)*512u+wp_index(cell%8u,vec3u(8u));
    let value=u32(floor(clamp(visible,0.0,1.0)*15.0+0.5));
    atomicAnd(&grid[at],~(15u<<shift));atomicOr(&grid[at],value<<shift);
   }

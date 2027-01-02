@@ -4686,7 +4686,7 @@ export class Renderer {
         const height=Math.max(...group.observations.map(o=>o.state.height));
         const failure=query.fullMaterials?.materials.secondaryUnavailableReason;
         if(failure)throw new Error("Native incident material publication unavailable: "+failure);
-        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,sunRaster&&world.unifiedShadows!==null,primaryPhaseCapacity);
+        incidentReady=world.incident.prepare(query,width,height,environment.lights.activeLocalLightIds.length,world.physical!==null,ordinaryIncidentWanted&&runtime.nativeMaterials!.hasDeferredDeltaDemand,glassWanted?runtime.refractiveInstanceCount:0,ordinaryIncidentWanted,endpointVisibilityWanted,primaryPhaseCapacity);
         if(!incidentReady)this.observePendingWakeup(world.incident.pendingWork);
       }else if(world.incident&&!incidentWanted){world.incident.retire();world.incident=null;}
       group.transport=Object.freeze({

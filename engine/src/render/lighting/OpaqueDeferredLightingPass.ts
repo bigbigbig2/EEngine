@@ -28,6 +28,7 @@ import {
   OPAQUE_DEFERRED_INCIDENT_BINDING,
   OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,
   OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,
+  OPAQUE_DEFERRED_WORLD_INCIDENT_BINDING,
   OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,
   OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,
   OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
@@ -1683,7 +1684,7 @@ export class OpaqueDeferredLightingPass {
         : []),
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
       ...(profile.incidentTransport?[texture(OPAQUE_DEFERRED_INCIDENT_BINDING,"uint"),texture(OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,"uint"),
-        read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING)]:[]),
+        read(OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING),read(OPAQUE_DEFERRED_WORLD_INCIDENT_BINDING)]:[]),
       ...(profile.incidentTransport&&profile.exactOptical?[texture(OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,"uint"),
         read(OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING)]:[]),
       ...(profile.primaryVisibility?[read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)]:[])
@@ -1706,7 +1707,7 @@ export class OpaqueDeferredLightingPass {
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
       ...(!profile.incidentTransport||profile.debugView===true?[texture(5,"float")]:[]),
-      ...(!profile.incidentTransport?[texture(6,"float")]:[]),
+      ...(profile.incidentTransport?[{binding:6,visibility:COMPUTE,texture:{sampleType:"float" as const,viewDimension:"2d-array" as const}}]:[texture(6,"float")]),
       texture(7, "float"),
       ...(profile.physicalSun
         ? [
@@ -2677,6 +2678,7 @@ export class OpaqueDeferredLightingPass {
       ...(frame.incidentSamples?[
         {binding:OPAQUE_DEFERRED_INCIDENT_BINDING,resource:createNativeTextureView(frame.incidentSamples.representativeMap)},
         {binding:OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING,resource:{buffer:frame.incidentSamples.field,size:frame.incidentSamples.fieldBytes}},
+        {binding:OPAQUE_DEFERRED_WORLD_INCIDENT_BINDING,resource:{buffer:frame.incidentSamples.worldData}},
         {binding:OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING,resource:createNativeTextureView(frame.incidentSamples.visibility)},
         ...(frame.incidentSamples.opticalMap?[{binding:OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING,resource:createNativeTextureView(frame.incidentSamples.opticalMap)},
           {binding:OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING,resource:{buffer:frame.incidentSamples.received!}}]:[])
@@ -2825,6 +2827,7 @@ export class OpaqueDeferredLightingPass {
     const filteredEnvG1 = frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding));
     const envG1Entries: GPUBindGroupEntry[] = [
       ...filteredEnvG1,
+      ...(frame.incidentSamples?[{binding:6,resource:frame.incidentSamples.worldTransfer}]:[]),
       ...(sunShadowMaskView !== null
         ? [{ binding: DEFERRED_SUN_SHADOW_MASK_BINDING, resource: sunShadowMaskView }]
         : []),

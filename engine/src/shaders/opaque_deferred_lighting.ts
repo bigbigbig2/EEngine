@@ -80,8 +80,8 @@ import {
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
-import { WORLD_INCIDENT_FIELD_WGSL } from "./transport/incident_directional_field.js";
-import { INCIDENT_BASE_PROJECTED_KERNEL_WGSL } from "./transport/incident_hemisphere_transfer.js";
+import { WORLD_INCIDENT_FIELD_WGSL,worldProbeBindingsWgsl } from "./transport/incident_directional_field.js";
+import { INCIDENT_BASE_PROJECTED_KERNEL_WGSL,INCIDENT_HEMISPHERE_TRANSFER_WGSL } from "./transport/incident_hemisphere_transfer.js";
 import { PRIMARY_INCIDENT_DISPLAY_WGSL } from "./transport/primary_incident_display.js";
 import { primaryProbeReconstructWgsl } from "./transport/primary_probe_reconstruct.js";
 import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
@@ -150,6 +150,7 @@ export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
 export const OPAQUE_DEFERRED_INCIDENT_BINDING=19;
 export const OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING=17;
 export const OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING=23;
+export const OPAQUE_DEFERRED_WORLD_INCIDENT_BINDING=26;
 export const OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING=24;
 export const OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING=25;
 export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING=8;
@@ -3680,7 +3681,7 @@ fn deferred_finite_vec3(v: vec3f) -> bool {
 }
 ${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${OPENPBR_CLOSURE_MATH_WGSL}
-${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+PRIMARY_INCIDENT_DISPLAY_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL:""}
+${profile.incidentTransport?WORLD_INCIDENT_FIELD_WGSL+PRIMARY_INCIDENT_DISPLAY_WGSL+LIGHTING_BRDF_TYPES_WGSL+LIGHTING_GGX_WGSL+INCIDENT_BASE_PROJECTED_KERNEL_WGSL+INCIDENT_HEMISPHERE_TRANSFER_WGSL:""}
 ${independentSource||profile.incidentTransport?AUTHORED_INDEPENDENT_CLOSURE_WGSL:""}
 ${independentSource?AUTHORED_INDEPENDENT_DIRECTIONAL_ENERGY_WGSL:""}
 ${ENVIRONMENT_BRDF_WGSL}
@@ -3785,7 +3786,40 @@ ${profile.incidentTransport?`
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_BINDING}) var current_incident_representative:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_FIELD_BINDING}) var<storage,read> current_incident_field:array<PrimaryIncidentDisplay>;
 @group(0) @binding(${OPAQUE_DEFERRED_INCIDENT_VISIBILITY_BINDING}) var current_incident_visibility:texture_2d<u32>;
-${primaryProbeReconstructWgsl(!extSplit)}
+${primaryProbeReconstructWgsl(false)}
+${worldProbeBindingsWgsl(0,OPAQUE_DEFERRED_WORLD_INCIDENT_BINDING,true,!extSplit)}
+${!extSplit?`// Share a real representative base kernel, not representative RGB. Every
+// receiver still uses its own exact geometry weights, and the selected
+// actual angular observation supplies the compensated material difference.
+var<workgroup> world_ref_material:array<StandardMaterial,2>;
+var<workgroup> world_ref_geometry:array<SurfaceGeometry,2>;
+var<workgroup> world_ref_projection:array<IncidentHemisphereTransferResult,2>;
+var<workgroup> world_ref_kernel:array<vec3f,8>;
+fn world_reference_prefetch(pixel:vec2u,point:vec3f,ng:vec3f,lane:u32){
+ let first=atomicLoad(&wp_tile_first);let second=atomicLoad(&wp_tile_second);
+ let representative=lane==first||lane==second;
+ if representative{
+  let tile=select(0u,1u,lane==second);let rt2=textureLoad(deferred_rt2,vec2i(pixel),0).xy;let f0r=textureLoad(deferred_rt1,vec2i(pixel),0);
+  let diff=textureLoad(deferred_rt0,vec2i(pixel),0);let normal=deferred_oct_decode(unpack2x16snorm(rt2.x));
+  var m:StandardMaterial;m.diffuse=diff.rgb*diff.rgb;m.specularF0=f0r.rgb*f0r.rgb;m.specularF90=deferred_base_f90(f0r.a);m.roughness=deferred_decode_base_roughness(f0r.a);
+  m.energyCompensation=vec3f(1.0);m.opacity=1.0;m.f82Tint=vec3f(1.0);m.independentGlossyNormal=normal;
+  if closure_pool_active(){let s1=closure_pool_load_slab1(pixel);m.specularF90=closure_slab1_f90(s1,m.specularF90);${independentSource?`m.independentKind=closure_slab1_independent_kind(s1);m.independentGlossyNormal=closure_slab1_independent_normal(s1,normal);`:""}}
+  // The shared control may omit complicated sublobes, because the actual
+  // per-pixel kernel correction below restores their contribution. It is
+  // never substituted for the actual Native material response.
+  let g=SurfaceGeometry(normal,ng,point,normalize(settings.camera_position_exposure.xyz-point));
+  world_ref_material[tile]=m;world_ref_geometry[tile]=g;
+  var dummy:WorldIncidentField;dummy.coeff[0].w=1.0;dummy.coeff[8].w=-1.0;
+  world_ref_projection[tile]=incident_hemisphere_transfer(dummy,m,g,world_incident_transfer,environment_sampler);
+ }
+ workgroupBarrier();
+ if lane<8u{let tile=lane/4u;let draw=wp_tile_draws[lane];var value=vec3f(0.0);
+  if draw.factor>0.0&&iht_unit(draw.sample.directionState.xyz){value=incident_base_projected_kernel(world_ref_material[tile],world_ref_geometry[tile],draw.sample.directionState.xyz);}
+  world_ref_kernel[lane]=value;
+ }
+ workgroupBarrier();
+}`:""}
+
 ${profile.exactOptical?`@group(0) @binding(${OPAQUE_DEFERRED_EXACT_OPTICAL_BINDING}) var exact_optical_map:texture_2d<u32>;
 @group(0) @binding(${OPAQUE_DEFERRED_OPTICAL_RADIANCE_BINDING}) var<storage,read> exact_optical_radiance:array<vec4f>;`:""}
 `:""}
@@ -3833,7 +3867,7 @@ fn env_eval_aniso_ibl(
 // Group 1: Environment IBL and 1-tap Hybrid Sun Shadow Mask (zero standalone AO texture)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
 ${!profile.incidentTransport||hasDebugView?"@group(1) @binding(5) var environment_diffuse: texture_2d<f32>;":""}
-${!profile.incidentTransport?"@group(1) @binding(6) var environment_specular: texture_2d<f32>;":""}
+${!profile.incidentTransport?"@group(1) @binding(6) var environment_specular: texture_2d<f32>;":"@group(1) @binding(6) var world_incident_transfer: texture_2d_array<f32>;"}
 @group(1) @binding(7) var environment_dfg: texture_2d<f32>;
 ${deferredEnvOcclusionFunctionWgsl(profile.ambientOcclusion, extSplit)}
 ${
@@ -4213,7 +4247,11 @@ fn main(
   let pixel = select(id.xy, tile_xy * 8u + local_id.xy, CLOSURE_WAVE_SPILL);
   let tbit_env = (local_id.y << 3u) | local_id.x;`
   }
-  ${profile.incidentTransport&&!extSplit?"primary_probe_prefetch(tile_xy,lid);":""}
+  ${profile.incidentTransport&&!extSplit?`var worldCachePoint=vec3f(1.0e35);var worldCacheNg=vec3f(0.0,1.0,0.0);
+  if all(pixel<dims){let z=textureLoad(scene_depth,vec2i(pixel),0);let flags=textureLoad(deferred_rt2,vec2i(pixel),0).y;
+   if z>0.0&&z<=1.0&&deferred_is_valid_pixel(flags,shading_view.frame_index){worldCachePoint=deferred_reconstruct_position(pixel,dims,z,settings.inverse_view_projection);worldCacheNg=deferred_unpack_oct8((flags>>8u)&0xffffu);}}
+  wp_tile_prefetch(worldCachePoint,worldCacheNg,lid,incident_sample_hash(tile_xy.x^incident_sample_hash(tile_xy.y)^incident_sample_hash(shading_view.frame_index)));
+  world_reference_prefetch(pixel,worldCachePoint,worldCacheNg,lid);`:""}
   ${
     !extSplit && !fastSplit && (hasAo || inlineAerial || inlineAnalyticFog)
       ? `{
@@ -4806,16 +4844,75 @@ fn main(
     let dx=(mx.xyz-position*mx.w)/(hw+mx.w);let dy=(my.xyz-position*my.w)/(hw+my.w);
     let currentNg=deferred_unpack_oct8((flags>>8u)&0xffffu);
     let rawSlot=textureLoad(current_incident_visibility,vec2i(pixel),0).x;
-    let gather=primary_probe_reconstruct(pixel,dims,position,currentNg,max(length(dx),length(dy)),rawSlot+1u);
     let wants_diffuse=any(mat_diffuse>vec3f(0.0))${independentSource?"&&(independent_kind==0u||n_dot_v>0.0)":""};
     let wants_specular=${independentSource?"select(base_f90>0.0,any(mat_f0>vec3f(0.0))&&dot(independent_glossy_n,direction)>0.0,independent_kind!=0u)":"base_f90>0.0"};
     let wants_continuous_specular=wants_specular${independentSource?"&&!independent_delta":""};
 
     if wants_diffuse||wants_continuous_specular {
+      // Direct consumption of the one scene-owned physical field. The same
+      // measured world-to-receiver weights and true four stratum estimators
+      // used by secondary transport are shared in the tile; no world-derived
+      // screen representative, radiance history or duplicated transfer pass.
+      var m:StandardMaterial;
+          m.diffuse=mat_diffuse;m.roughness=mat_roughness;m.specularF0=mat_f0;m.specularF90=base_f90;
+          m.energyCompensation=vec3f(1.0);m.opacity=1.0;m.f82Tint=vec3f(1.0);
+          m.independentKind=${independentSource?"independent_kind":"0u"};m.independentGlossyNormal=${independentSource?"independent_glossy_n":"normal"};
+          ${fastSplit?"":`m.coatFactor=select(0.0,1.0,has_coat);
+          if HAS_SLAB2&&env_s2.valid{
+           m.f82Tint=closure_slab2_f82_tint(env_s2);m.anisotropyStrength=aniso_s_p3;m.anisoTangent=aniso_t_p3;
+           m.thinFilmWeight=closure_slab2_thin_film_weight(env_s1,env_s2);
+           m.thinFilmThicknessNm=closure_slab1_thin_film_nm(env_s1);m.thinFilmIor=closure_slab2_thin_film_ior(env_s1,env_s2);
+           m.fuzzWeight=closure_slab2_fuzz_weight(env_s2);m.translucencyWeight=select(0.0,closure_slab2_translucency_weight(env_s2),has_translucent);
+          }`}
+          let g=SurfaceGeometry(normal,currentNg,position,direction);
+      var world:ViewIncidentField;var sharedTile=2u;
+      ${!extSplit?`sharedTile=wp_tile_index(wp_cell(position));if sharedTile<2u{world=wp_tile_sample(sharedTile,lid);if !world_field_available(world.field){sharedTile=2u;}}`:""}
+      if sharedTile>=2u{world=worldProbeSample(position,currentNg);}
+      if world_field_available(world.field){
+        incident_complete=world_field_known(world.field);
+        let n=clamp(world.field.coeff[0].w,0.0,32.0);
+        incident_reactivity=1.0-n/(1.0+n);
+        var irradiance=world_field_irradiance_signed(world.field,normal);
+        var projection:IncidentHemisphereTransferResult;
+        if wants_continuous_specular{
+          ${!extSplit?`if sharedTile<2u{projection=world_ref_projection[sharedTile];incident_specular=iht_apply_projection(world.field,projection);}else{projection=incident_hemisphere_transfer(world.field,m,g,world_incident_transfer,environment_sampler);incident_specular=projection.radiance;}`:`projection=incident_hemisphere_transfer(world.field,m,g,world_incident_transfer,environment_sampler);incident_specular=projection.radiance;`}
+        }
+        var massSum=0.0;
+        let actualGroup=incident_sample_hash((pixel.y*dims.x+pixel.x)^incident_sample_hash(shading_view.frame_index+0x71239u))&3u;
+        for(var angle=0u;angle<4u;angle++){
+          let sample=world.samples[angle];let mass=sample.weightedLi.w;let wi=sample.directionState.xyz;
+          if !(mass>=0.0&&mass<3.402823466e38){incident_complete=false;continue;}massSum+=mass;
+          if mass<=0.0{continue;}
+          if !iht_unit(wi)||!iht_finite(sample.weightedLi.xyz){incident_complete=false;continue;}
+          if sample.directionState.w!=1.0{incident_complete=false;}
+          // For a shared tile the compensated sample mass need not sum to
+          // one on a particular draw. Never renormalize away its probability.
+          if wants_diffuse{let cosine=select(0.0,max(dot(normal,wi),0.0),dot(currentNg,wi)>0.0);
+            irradiance+=sample.weightedLi.xyz*(cosine-world_irradiance_kernel_projected(normal,wi))*mass;}
+          if wants_continuous_specular{
+            ${!extSplit?`if sharedTile<2u{
+              let referenceKernel=world_ref_kernel[sharedTile*4u+angle];
+              incident_specular+=sample.weightedLi.xyz*(referenceKernel-iht_kernel_projected(projection,wi))*mass;
+              // One exactly uniform group supplies the genuine difference
+              // between this pixel and the shared reference kernel. All four
+              // physical strata have positive probability; pay its exact 4x PDF.
+              if angle==actualGroup{let k=incident_base_projected_kernel(m,g,wi);incident_specular+=sample.weightedLi.xyz*(k-referenceKernel)*(4.0*mass);}
+            }else{let k=incident_base_projected_kernel(m,g,wi);incident_specular+=sample.weightedLi.xyz*(k-iht_kernel_projected(projection,wi))*mass;}`:`let k=incident_base_projected_kernel(m,g,wi);incident_specular+=sample.weightedLi.xyz*(k-iht_kernel_projected(projection,wi))*mass;`}
+          }
+        }
+        if sharedTile>=2u{incident_complete=incident_complete&&abs(massSum-1.0)<=0.002;}
+        if wants_diffuse{
+          diffuse=irradiance*mat_diffuse*RECIPROCAL_PI*environment_eon_diffuse_ratio(mat_diffuse,n_dot_v,cached_eon_rough)*native_diffuse_multi_bounce(mat_occ,mat_diffuse);
+          if !deferred_finite_vec3(diffuse){diffuse=vec3f(0.0);incident_complete=false;}
+        }
+        if !deferred_finite_vec3(incident_specular){incident_specular=vec3f(0.0);incident_complete=false;}
+      }else{
+      // The independent view product contains ONLY genuinely uncovered
+      // current receivers. A known world result cannot consume it again.
+      let gather=primary_probe_reconstruct(pixel,dims,position,currentNg,max(length(dx),length(dy)),rawSlot+1u);
       incident_complete=false;
       var diffuseBaseline=vec3f(0.0);var specularBaseline=vec3f(0.0);var sampledProbe=0u;
       var represented=0.0;var completeWeight=0.0;var geometricWeight=0.0;var temporalSupport=0.0;
-
       // Actual geometry-adaptive screen probe support, not previous camera color.
       // Each packed tap owns an actual surface incident probe and quantized
       // physical spatial weight. Missing or unresolved taps are distinct from
@@ -4864,18 +4961,6 @@ fn main(
           if !deferred_finite_vec3(diffuse){diffuse=vec3f(0.0);incident_complete=false;}
         }
         if wants_continuous_specular{
-          var m:StandardMaterial;
-          m.diffuse=mat_diffuse;m.roughness=mat_roughness;m.specularF0=mat_f0;m.specularF90=base_f90;
-          m.energyCompensation=vec3f(1.0);m.opacity=1.0;m.f82Tint=vec3f(1.0);
-          m.independentKind=${independentSource?"independent_kind":"0u"};m.independentGlossyNormal=${independentSource?"independent_glossy_n":"normal"};
-          ${fastSplit?"":`m.coatFactor=select(0.0,1.0,has_coat);
-          if HAS_SLAB2&&env_s2.valid{
-           m.f82Tint=closure_slab2_f82_tint(env_s2);m.anisotropyStrength=aniso_s_p3;m.anisoTangent=aniso_t_p3;
-           m.thinFilmWeight=closure_slab2_thin_film_weight(env_s1,env_s2);
-           m.thinFilmThicknessNm=closure_slab1_thin_film_nm(env_s1);m.thinFilmIor=closure_slab2_thin_film_ior(env_s1,env_s2);
-           m.fuzzWeight=closure_slab2_fuzz_weight(env_s2);m.translucencyWeight=select(0.0,closure_slab2_translucency_weight(env_s2),has_translucent);
-          }`}
-          let g=SurfaceGeometry(normal,currentNg,position,direction);
           incident_specular=specularBaseline/represented;
           if angular.weightedLi.w==1.0{
             let wi=angular.directionState.xyz;
@@ -4891,6 +4976,7 @@ fn main(
           if !deferred_finite_vec3(incident_specular){incident_specular=vec3f(0.0);incident_complete=false;}
 
         }
+      }
       }
     }
 

@@ -19,7 +19,7 @@ const MACRO=16;
 const PHASE_FINE_PARTITION=8;
 const PROBE_MAX_ADAPTIVE=4;
 
-type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;world:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
+type Programs={place:GPUComputePipeline;extent:GPUComputePipeline;initialize:GPUComputePipeline;request:GPUComputePipeline;dispatch:GPUComputePipeline;spatial:GPUComputePipeline};
 const programCache=new WeakMap<GPUDevice,Promise<Programs>>();
 function obtainPrograms(device:GPUDevice):Promise<Programs>{
  const existing=programCache.get(device);if(existing)return existing;
@@ -29,7 +29,7 @@ function obtainPrograms(device:GPUDevice):Promise<Programs>{
  const args=device.createShaderModule({label:"PrimaryIncident/actual angular dispatch",code:WORLD_PROBE_DISPATCH_WGSL});
  const spatial=device.createShaderModule({label:"PrimaryIncident/physical compatible angular reconstruction",code:PRIMARY_PROBE_SPATIAL_WGSL});
  const compile=(module:GPUShaderModule,entryPoint:string)=>q.run(()=>device.createComputePipelineAsync({label:"PrimaryIncident/"+entryPoint,layout:"auto",compute:{module,entryPoint}}),"PrimaryIncident/"+entryPoint,PipelineCompilationPriority.Normal);
- const p=Promise.all([compile(placement,"place"),compile(placement,"dispatch_args"),compile(field,"gather_world"),compile(field,"initialize"),compile(field,"request"),compile(args,"main"),compile(spatial,"main")]).then(([place,extent,world,initialize,request,dispatch,spatial])=>({place:place!,extent:extent!,world:world!,initialize:initialize!,request:request!,dispatch:dispatch!,spatial:spatial!}));
+ const p=Promise.all([compile(placement,"place"),compile(placement,"dispatch_args"),compile(field,"initialize"),compile(field,"request"),compile(args,"main"),compile(spatial,"main")]).then(([place,extent,initialize,request,dispatch,spatial])=>({place:place!,extent:extent!,initialize:initialize!,request:request!,dispatch:dispatch!,spatial:spatial!}));
  programCache.set(device,p);void p.catch(()=>programCache.delete(device));return p;
 }
 
@@ -136,14 +136,14 @@ export class PrimaryIncidentGather{
   const possible=base*(1+PROBE_MAX_ADAPTIVE)+Math.ceil(width/MACRO)*Math.ceil(height/MACRO);
   // All actual representatives are compact. Start at the fine tile count;
   // grow on observed real demand (including coarse), not an implicit base prefix.
-  const desired=Math.max(compatible?old.capacity:0,base,Math.min(possible,Math.ceil(this.demand*1.15)));
+  const desired=Math.max(compatible?old.capacity:0,Math.ceil(base/4),Math.min(possible,Math.ceil(this.demand*1.15)));
   let capacity=Math.min(0x3ffff,possible,desired,Math.floor(limit/VIEW_INCIDENT_FIELD_BYTES),Math.floor(limit/PROBE_BYTES),this.device.limits.maxComputeWorkgroupsPerDimension*64);
-  if(capacity<base||bufferSizes(base,capacity).some(x=>Math.max(16,x)>limit))return false;
+  if(capacity<Math.ceil(base/4)||bufferSizes(base,capacity).some(x=>Math.max(16,x)>limit))return false;
   const bytes=(n:number)=>bufferSizes(base,n).reduce((sum,x)=>sum+Math.max(16,x),0);
   if(this.governor){
    const free=this.governor.transportAvailableBytes;
-   while(capacity>base&&bytes(capacity)>free)capacity=Math.max(base,Math.floor(capacity*0.8));
-   if(bytes(capacity)>free&&(!compatible||old.capacity<base)){
+   while(capacity>Math.ceil(base/4)&&bytes(capacity)>free)capacity=Math.max(Math.ceil(base/4),Math.floor(capacity*0.8));
+   if(bytes(capacity)>free&&(!compatible||old.capacity<Math.ceil(base/4))){
     // Release old incompatible dimensions behind their actual users before
     // retrying; never allocate both at once under a tight governor.
     if(old?.valid){this.allocation=null;this.published=null;this.release(old);}
@@ -198,7 +198,7 @@ export class PrimaryIncidentGather{
   const vp=command.allocateTransientBufferAndLoad(view,GPUBufferUsage.UNIFORM);
   command.clearBuffer(cur.header);command.clearBuffer(a.work,0,32);
   const tileX=Math.ceil(width/MACRO),tileY=Math.ceil(height/MACRO);
-  dispatch("actual hierarchical physical probes and local support",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header),t(8,input.representativeMap)],tileX,tileY);
+  dispatch("actual hierarchical physical probes and local support",p.place,[b(0,vp),t(1,input.depth),t(2,input.visibility),t(3,input.rt2),b(4,source.slotToOrdinal),b(5,cur.probes),b(6,cur.subcells),b(7,cur.header),t(8,input.representativeMap),{binding:12,resource:source.spatialBinding},{binding:13,resource:source.stateBinding},{binding:14,resource:source.fieldBinding}],tileX,tileY);
   dispatch("actual compact placement extent",p.extent,[b(0,vp),b(5,cur.probes),b(7,cur.header),b(11,a.extent)],1);
   const extent={buffer:a.extent,offset:0};
   const h=new ArrayBuffer(112),hf=new Float32Array(h),hu=new Uint32Array(h);
@@ -206,7 +206,6 @@ export class PrimaryIncidentGather{
   hu.set([width,height,a.capacity,sequence],16);hu.set([Number(history),Number(provisional),a.phaseCapacity,Number(history&&previous!.mappingGeneration!==mappingGeneration)],20);
   hf.set(input.cameraPosition.slice(0,3),24);
   const hp=command.allocateTransientBufferAndLoad(h,GPUBufferUsage.UNIFORM);
-  dispatch("world directional support at actual receiver probes",p.world,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(14,source.spatial),b(15,source.states),b(16,source.field)],0,1,extent);
   dispatch("only unsupported probes own independent local history",p.initialize,[b(0,hp),b(1,cur.probes),b(2,old.probes),b(3,old.subcells),b(5,old.field),b(6,cur.field),b(7,cur.header),b(8,a.work),b(13,a.priority)],0,1,extent);
   dispatch("actual independent view probe angular requests",p.request,[b(0,hp),b(1,cur.probes),b(6,cur.field),b(7,cur.header),b(8,a.work),b(9,a.rays),b(10,a.proposalInverse),t(11,input.rt1),t(12,input.rt2),b(13,a.priority)],Math.ceil(a.phaseCapacity/64));
   dispatch("actual compact view angular count",p.dispatch,[b(0,a.work),b(1,a.args)],1);
