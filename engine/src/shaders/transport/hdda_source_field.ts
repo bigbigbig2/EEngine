@@ -18,7 +18,7 @@ fn hdda_pack_source(v:vec3f,candidate:u32,epoch:u32,age:u32)->vec4u{
  return vec4u(pack2x16float(scaled.xy),(pack2x16float(vec2f(scaled.z,0.0))&65535u)|(packedState<<16u),candidate,epoch);
 }
 fn hdda_unpack_source(record:vec4u,candidate:u32,epoch:u32)->vec4f{
- if (record.y>>16u&3u)!=2u||record.z!=candidate||candidate==0xffffffffu{return vec4f(0.0);}
+ if ((record.y>>16u)&3u)!=2u||record.z!=candidate||candidate==0xffffffffu{return vec4f(0.0);}
  let exponent=i32((record.y>>18u)&1023u)-160;
  let m=vec3f(unpack2x16float(record.x),unpack2x16float(record.y&65535u).x);
  let rgb=min(ldexp(m,vec3i(exponent)),vec3f(3.402823466e38));

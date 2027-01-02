@@ -7,38 +7,6 @@ import { residentGeometryBanks } from "../resident_geometry.js";
 import { GI_SCENE_RAY_WGSL } from "../gi/gi_scene_query.js";
 import { HDDA_SPARSE_GEOMETRY_WGSL } from "./hdda_sparse_geometry.js";
 
-/** Actual occupied source faces, not rays fired into a voxel. Work lanes use
- * the existing 8-header + 7*capacity u32 layout and the source target remains
- * coarseSlot*6+face. Unavailable candidates never become black/sky radiance. */
-export function hddaSourceRequestWgsl(retained:boolean):string{return /* wgsl */`
-${GI_SCENE_RAY_WGSL}${HDDA_SPARSE_GEOMETRY_WGSL}
-@group(0) @binding(0) var<uniform> p:vec4u; // cursor,inspect,capacity,reserved
-@group(0) @binding(1) var<storage,read> faceMask:array<u32>;
-@group(0) @binding(2) var<storage,read> candidates:array<u32>;
-@group(0) @binding(3) var<storage,read_write> work:array<atomic<u32>>;
-@group(0) @binding(4) var<storage,read_write> rays:array<GiSceneRay>;
-@group(0) @binding(5) var<uniform> domain:HddaDomain;
-${retained?"@group(0) @binding(6) var<storage,read> sourceValid:array<u32>;":""}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id:vec3u){
- let count=min(domain.control.y,min(arrayLength(&faceMask),arrayLength(&candidates)/6u));
- let total=count*6u;let capacity=min(p.z,min(arrayLength(&rays),(arrayLength(&work)-8u)/7u));
- let inspect=min(min(p.y,capacity),total);
- if id.x==0u{atomicStore(&work[1],total-inspect);atomicStore(&work[2],total);atomicStore(&work[3],inspect);}
- if id.x>=inspect{return;}
- let address=(p.x%total+id.x)%total;let face=address%6u;
- if (faceMask[address/6u]&(1u<<face))==0u{return;}
- ${retained?"if address<arrayLength(&sourceValid)&&sourceValid[address]!=0u{return;}":""}
- let candidate=candidates[address];if candidate==0xffffffffu{atomicAdd(&work[4],1u);return;}
- let lane=atomicAdd(&work[0],1u);
- atomicStore(&work[8u+lane],address);
- // Private pre-hit marker only; the actual source hit kernel replaces all
- // fields and does not send this marker through any geometry traversal.
- rays[lane]=GiSceneRay(vec4f(0.0,0.0,0.0,1.0),vec4f(0.0,0.0,0.0,-1.0),vec4u(0u,0u,0u,candidate));
-}
-`;}
-export const HDDA_SOURCE_REQUEST_WGSL=hddaSourceRequestWgsl(false);
-
 /** Original source triangle reconstruction. Same product/directory/row/
  * primitive publication as opticalPrimaryRasterHitWgsl, but actual clipped
  * world-cell surface integral point instead of camera pixel reconstruction.
