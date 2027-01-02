@@ -6,6 +6,7 @@ import { HashMap } from "../core/HashMap.js";
 import { WeightedCache } from "../core/WeightedCache.js";
 import { hashString } from "../core/memoryUtils.js";
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
+import { recordProductionPipelineAudit } from "./RuntimePipelineAudit.js";
 
 export type CachedShaderModuleDescriptor = GPUShaderModuleDescriptor;
 
@@ -585,6 +586,17 @@ export class RenderPipelineCache {
   }
 
   private nativeDescriptor(descriptor: CachedRenderPipelineDescriptor): GPURenderPipelineDescriptor {
+    const isPrimaryVisibility =
+      descriptor.depthStencil?.depthWriteEnabled === true &&
+      descriptor.fragment !== undefined &&
+      Array.from(descriptor.fragment.targets).some((t) => t != null);
+    recordProductionPipelineAudit(this.device, {
+      label: descriptor.label ?? descriptor.fragment?.entryPoint ?? descriptor.vertex.entryPoint ?? "render",
+      kind: "render",
+      layoutDescriptors: descriptor.layout.bindGroupLayouts,
+      fragmentWgsl: descriptor.fragment?.module.code,
+      isPrimaryVisibility
+    });
     const native: GPURenderPipelineDescriptor = {
       label: descriptor.label,
       layout: this.layouts.obtainPipelineLayout(descriptor.layout),
@@ -755,6 +767,11 @@ export class ComputePipelineCache {
   }
 
   private nativeDescriptor(descriptor: CachedComputePipelineDescriptor): GPUComputePipelineDescriptor {
+    recordProductionPipelineAudit(this.device, {
+      label: descriptor.label ?? descriptor.compute.entryPoint ?? "compute",
+      kind: "compute",
+      layoutDescriptors: descriptor.layout.bindGroupLayouts
+    });
     return {
       label: descriptor.label,
       layout: this.layouts.obtainPipelineLayout(descriptor.layout),

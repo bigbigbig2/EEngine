@@ -29,17 +29,28 @@ export async function readGlbModelDefinition(
   const nodes: ModelNodeInput[] = [],
     ids = new Set<number>();
   const visit = (id: number, parentId: number | null): void => {
-    const node = doc.nodes?.[id];
+    const node = doc.nodes?.[id] as
+      | (NonNullable<GltfCatalogDocument["nodes"]>[number] & {
+          name?: string;
+          camera?: number;
+          mesh?: number;
+          weights?: readonly number[];
+          extensions?: { KHR_lights_punctual?: { light: number } };
+        })
+      | undefined;
     if (!node || ids.has(id)) throw new Error("Selected model hierarchy is missing a node or is not a tree");
     ids.add(id);
-    if (node.skin !== undefined)
-      throw new Error("Model skinning is not supported by the current render profile");
     const lightIndex = node.extensions?.KHR_lights_punctual?.light;
     const camera = node.camera === undefined ? undefined : doc.cameras?.[node.camera];
     const light =
       lightIndex === undefined ? undefined : doc.extensions?.KHR_lights_punctual?.lights[lightIndex];
     if ((node.camera !== undefined && !camera) || (lightIndex !== undefined && !light))
       throw new Error("Model camera/light definition is missing");
+    const meshWeights =
+      node.mesh !== undefined
+        ? ((doc.meshes?.[node.mesh] as { weights?: readonly number[] } | undefined)?.weights ?? undefined)
+        : undefined;
+    const defaultWeights = node.weights ?? meshWeights;
     nodes.push({
       id,
       parentId,
@@ -47,6 +58,8 @@ export async function readGlbModelDefinition(
       localMatrix: nodeLocalMatrix(node, id),
       camera,
       light,
+      ...(node.skin !== undefined ? { skinIndex: node.skin } : {}),
+      ...(defaultWeights !== undefined ? { defaultWeights } : {}),
       ...(node.matrix === undefined
         ? {
             trs: {

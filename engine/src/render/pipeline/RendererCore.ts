@@ -1,4 +1,4 @@
-import { PrimaryVisibilityPass } from "../transport/PrimaryVisibilityPass.js";
+import { snapshotRuntimePipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
 import { UnifiedTransportPass } from "../transport/UnifiedTransportPass.js";
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
 import { ATMOSPHERE_SUN_ANGULAR_RADIUS, resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
@@ -514,11 +514,7 @@ export class Renderer {
             hasDeferredSlab2:native.hasDeferredSlab2,
             hasDeferredThinFilm:native.hasDeferredThinFilm,
             debugView: debug !== RenderDebugViewValue.None && isNativeSurfaceOverlay(debug),
-            incidentTransport: this._globalIlluminationSettings.enabled && native.hasOpaqueLit,
-            primaryVisibility:
-              localLightDemand.localShadowCasters &&
-              this.device.limits.maxStorageBuffersPerShaderStage >= 9 &&
-              runtime.transparentInstanceCount === 0
+            incidentTransport: this._globalIlluminationSettings.enabled && native.hasOpaqueLit
           }
         ),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
@@ -2183,8 +2179,10 @@ export class Renderer {
       return null;
     }
     const activeScene = this.defaultView?.scene;
-    const worldState = activeScene ? this.worldStates.get(activeScene) : undefined;
-    const transportProd = worldState?.incident?.currentProduct ?? null;
+    const transportProd = activeScene
+      ? (this._graphics.world_if_created?.activeIncidentPass(activeScene)?.currentProduct ?? null)
+      : null;
+    const runtimePipelineAudit = this.device ? snapshotRuntimePipelineAudit(this.device) : null;
     return {
       surface,
       taaHdr: state.nativeTaa.lastOutputTexture,
@@ -2202,9 +2200,13 @@ export class Renderer {
       exposureBuffer: state.exposure.lastExposureBuffer,
       transport: this.transportAvailability(activeScene),
       transportDiagnostics: {
-        visibilityTexture: transportProd?.visibilityTexture ?? null,
-        statusTexture: transportProd?.statusTexture ?? null
+        diffuseIncidentTexture: transportProd?.diffuseIncidentTexture ?? null,
+        specularIncidentTexture: transportProd?.specularIncidentTexture ?? null,
+        statusTexture: transportProd?.statusTexture ?? null,
+        traceScale: transportProd?.traceScale ?? 4
       },
+      runtimePipelineAudit,
+      gpuWorld: this._graphics.world_if_created?.productionSnapshot() ?? null,
       internalWidth: state.width,
       internalHeight: state.height,
       outputWidth: state.outputWidth,
@@ -3144,7 +3146,7 @@ export class Renderer {
       }
     } else {
       fence = this.device.queue.onSubmittedWorkDone();
-      if (effects?.worldQuery) {
+      if (this._graphics.world_if_created?.hasSceneQuery(scene)) {
         fence = Promise.all([
           fence,
           this.releaseWorldSceneQuery(scene, fence)
@@ -3615,7 +3617,7 @@ export class Renderer {
       if (!native && (scene.instanceCount || scene.hasModelInstances || scene.sources.length)) {
         pending.push("current scene material publication");
       }
-      const activeQuery = this.worldStates.get(scene)?.worldQuery?.currentSnapshot;
+      const activeQuery = this._graphics.world_if_created?.activeQuerySnapshot(scene) ?? null;
       if (activeQuery?.demand.visibility && (!activeQuery.transportVisibilityQuery || !activeQuery.epochsConsistent)) {
         pending.push("current Core-8 CWBVH-8 geometry visibility support");
       }
@@ -3656,13 +3658,7 @@ export class Renderer {
   }
 
   private releaseWorldSceneQuery(scene: Scene, fence: Promise<void>): Promise<void> | undefined {
-    const world = this.worldStates.get(scene);
-    const worldQuery = world?.worldQuery ?? null;
-    if (world === undefined || worldQuery === null) {
-      return undefined;
-    }
-    world.worldQuery = null;
-    return worldQuery.releaseWorld(fence);
+    return this._graphics.world_if_created?.releaseScene(scene, fence);
   }
 
   createView(options: ViewOptions): View {
@@ -4468,175 +4464,180 @@ export class Renderer {
     }
   }
 
-  /** Publish world facts before any camera's transient frame graph or temporal
-   * state begins. A pending query submits preparation work only; none of the
-   * views may treat the previous query as a current visibility product. */
+  /** Publish world facts through the single authoritative `GpuWorld` before any camera's
+   * transient frame graph or temporal state begins. */
   private prepareSceneWorld(scene: Scene, group: SceneFrameGroup, batch: ViewFrameBatch): boolean {
-    const runtime=this._graphics.render_world_if_created?.runtime(scene);
-    if(!runtime)return true; // truly empty scenes use the independent environment path
-    const world=group.world, command=batch.frame.command, material=runtime.nativeMaterials!;
-    const scenePrepare=command.diagnostics?.beginCpu(10);
-    try{
-      const coverageChanged=material.prepareFrame(command);
-      group.coverageChanged=coverageChanged||world.pendingCoverageChange;
+    const runtime = this._graphics.render_world_if_created?.runtime(scene);
+    if (!runtime) return true; // truly empty scenes use the independent environment path
+    const world = group.world;
+    const command = batch.frame.command;
+    const material = runtime.nativeMaterials!;
+    const scenePrepare = command.diagnostics?.beginCpu(10);
+    try {
       this.assertRequestedTransport(scene);
-      const patch=this._frameCoordinator.hasDeferredSceneTransaction?null:
-        (this._publications.get(scene)?.encodeFields(this._graphics.render_world,command)??this._graphics.render_world.encodePendingPatch(scene,command));
-      this.assertRequestedTransport(scene);
-      const moved=(patch?.transformCount??0)>0;
-      group.motionRevision=world.motionRevision+Number(moved);
-      group.hasMovingInstances=moved||world.pendingMotion;
-      // Preserve conservative moving bounds across preparation-only submissions.
-      const before=world.pendingMovingBounds, after=moved?(patch?.movingWorldBounds??null):null;
-      group.movingBounds=world.pendingMotion&&before===null||moved&&after===null?null:
-        before&&after?{
-          min:[Math.min(before.min[0],after.min[0]),Math.min(before.min[1],after.min[1]),Math.min(before.min[2],after.min[2])],
-          max:[Math.max(before.max[0],after.max[0]),Math.max(before.max[1],after.max[1]),Math.max(before.max[2],after.max[2])]
-        }:before??after;
-      if(coverageChanged||(patch!==null&&(patch.staticCount>0||patch.materialCount>0||patch.visibilityCount>0))){
-        const previous=world.casterRevision;
-        if(previous>=0xfffffffe)throw new RangeError("VSM caster revision exhausted");
-        world.casterRevision=previous+1;
-        command.onAborted.addOne(()=>{world.casterRevision=previous;});
-      }
-      batch.commits.push(fence=>{
-        world.motionRevision=group.motionRevision;
-        world.lastFence=fence;
-        world.pendingMotion=!group.rendered&&group.hasMovingInstances;
-        world.pendingMovingBounds=world.pendingMotion?group.movingBounds:null;
-        world.pendingCoverageChange=!group.rendered&&group.coverageChanged;
-      });
-      const facts=sceneLightFacts(scene.lights), environment=this._environments.obtain(scene);
-      const mediaEnabled=group.media.height.enabled||group.media.volumes.length>0;
-      const fogActive=mediaEnabled&&group.media.height.froxelEnabled;
-      // Transparent shadow consumers are not implemented, and have already
-      // been rejected in transportAvailability. Do not assign atlas maps to
-      // forward paths that cannot evaluate them.
-      const localVsmAllowed=this._shadowVisibilityEnabled&&this._vsmSettings.localShadowsEnabled&&
-        material.hasOpaqueLit&&facts.localShadowCasters&&world.unifiedShadows!==null&&world.unifiedShadows.isReady;
-      const priority=groupPriority(group.observations);
-      const prepared=world.localVsmDirector.prepare(scene.lights,priority.center,world.casterRevision>>>0,{
-        enabled:localVsmAllowed,
-        filterMode:this._vsmSettings.localShadowFilterMode, normalBias:this._vsmSettings.localShadowNormalBias,
-        maxLights:16,maxFaces:64,mapEligible:()=>material.hasOpaqueLit
-      });
-      group.localVsmPlan=prepared.plan;
-      this._lastLocalVsmPlan=prepared.plan;
-      if(material.hasLit||mediaEnabled||scene.physical_environment.source==="authored"){
-        environment.lights.update(command,prepared.shadowIdsChanged,scene.physical_environment.source==="authored");
-
-      }
-      const needWind=material.hasWindAnimated||(scene.groundCoverSurface!==null&&scene.groundCoverLayers.some(l=>l.enabled));
-      group.windOwner=needWind?this._graphics.windFieldForScene(scene):null;
-      const windSnapshot=scene.wind.snapshot();
-      if(group.windOwner!==null)group.windOwner.encode(command,windSnapshot);
-      const sunRaster=this._shadowVisibilityEnabled&&world.physical!==null&&scene.physical_environment.solarEnabled&&
-        (scene.physical_environment.source==="authored"||scene.physical_environment.sunDirectionWorld[1]>-0.01)&&(material.hasLit||fogActive&&scene.volumetrics.heightFog.shadows);
-      if(world.unifiedShadows!==null&&(sunRaster||prepared.plan.active)){
-        const windActive=material.hasWindAnimated&&(group.windOwner?.publicationFor(command)?.plan.activeMaxDisplacement??0)>0;
-        const pending=world.unifiedShadows.prepareMaskedRaster(command,material.publication,windActive);
-        if(pending.length){for(const task of pending)this.observePendingWakeup(task);return false;}
-      }
-      // CSM and local VSM raster their own actual visibility; neither consumes
-      // a world ray query. Only the froxel optical consumers currently need it.
-      // Geometry residency for these consumers is an exact per-segment fact.
-      const mediumGeometry = world.physical !== null && fogActive && scene.volumetrics.heightFog.shadows &&
-        (scene.physical_environment.solarEnabled || scene.volumetrics.heightFog.localLighting && facts.localSourceShadowCasters);
-      const primaryVisibilityWanted =
-        this.device.limits.maxStorageBuffersPerShaderStage >= 9 &&
-        runtime.transparentInstanceCount === 0 &&
-        material.hasOpaqueLit &&
+      const facts = sceneLightFacts(scene.lights);
+      const environment = this._environments.obtain(scene);
+      const mediaEnabled = group.media.height.enabled || group.media.volumes.length > 0;
+      const fogActive = mediaEnabled && group.media.height.froxelEnabled;
+      const localVsmAllowed =
         this._shadowVisibilityEnabled &&
         this._vsmSettings.localShadowsEnabled &&
-        (facts.localSourceShadowCasters || facts.hasShadowedDirectionalSources);
-      const ordinaryIncidentWanted = this._globalIlluminationSettings.enabled && material.hasOpaqueLit &&
+        material.hasOpaqueLit &&
+        facts.localShadowCasters &&
+        world.unifiedShadows !== null &&
+        world.unifiedShadows.isReady;
+      const priority = groupPriority(group.observations);
+      const prepared = world.localVsmDirector.prepare(scene.lights, priority.center, world.casterRevision >>> 0, {
+        enabled: localVsmAllowed,
+        filterMode: this._vsmSettings.localShadowFilterMode,
+        normalBias: this._vsmSettings.localShadowNormalBias,
+        maxLights: 16,
+        maxFaces: 64,
+        mapEligible: () => material.hasOpaqueLit
+      });
+      group.localVsmPlan = prepared.plan;
+      this._lastLocalVsmPlan = prepared.plan;
+
+      const needWind =
+        material.hasWindAnimated ||
+        (scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled));
+      group.windOwner = needWind ? this._graphics.windFieldForScene(scene) : null;
+      const windSnapshot = scene.wind.snapshot();
+      if (group.windOwner !== null) group.windOwner.encode(command, windSnapshot);
+
+      const sunRaster =
+        this._shadowVisibilityEnabled &&
+        world.physical !== null &&
+        scene.physical_environment.solarEnabled &&
+        (scene.physical_environment.source === "authored" || scene.physical_environment.sunDirectionWorld[1] > -0.01) &&
+        (material.hasLit || (fogActive && scene.volumetrics.heightFog.shadows));
+      if (world.unifiedShadows !== null && (sunRaster || prepared.plan.active)) {
+        const windActive =
+          material.hasWindAnimated && (group.windOwner?.publicationFor(command)?.plan.activeMaxDisplacement ?? 0) > 0;
+        const pending = world.unifiedShadows.prepareMaskedRaster(command, material.publication, windActive);
+        if (pending.length) {
+          for (const task of pending) this.observePendingWakeup(task);
+          return false;
+        }
+      }
+
+      const mediumGeometry =
+        world.physical !== null &&
+        fogActive &&
+        scene.volumetrics.heightFog.shadows &&
+        (scene.physical_environment.solarEnabled ||
+          (scene.volumetrics.heightFog.localLighting && facts.localSourceShadowCasters));
+      const ordinaryIncidentWanted =
+        this._globalIlluminationSettings.enabled &&
+        material.hasOpaqueLit &&
         runtime.activeShadingSummary.textureSetRefCounts.some((count) => count > 0);
-      // Stage 2 Core-8 UnifiedTransportPass consumes ONLY the in-place Core-8 CWBVH-8 visibility structure
-      // (`visibility: true`, `standalone: false`, `surfaceVoxelization: false`, zero duplicated voxel/probe pools).
       const demand: WorldSceneQueryDemand = {
-        visibility: mediumGeometry || primaryVisibilityWanted || ordinaryIncidentWanted,
+        visibility: mediumGeometry || ordinaryIncidentWanted,
         surface: false,
         standalone: false,
         surfaceVoxelization: false,
-        materials: mediumGeometry || primaryVisibilityWanted ? "coverage" : "none",
+        materials: mediumGeometry ? "coverage" : "none",
         sourceOptics: ordinaryIncidentWanted && runtime.transparentInstanceCount > 0
       };
-      let query: WorldSceneQuerySnapshot | null = null;
-      if (hasActiveWorldSceneQueryConsumer(demand)) {
-        const products = this._publications.get(scene)?.products ?? [];
-        if (products.length === 0) return false;
-        if (world.worldQuery?.retired) {
-          world.worldQuery.retire(world.lastFence);
-          world.worldQuery = null;
-        }
-        world.worldQuery ??= new WorldSceneQuery(this._graphics, () => this._modelResidency?.streaming ?? undefined);
-        const queryDeps = this.scenePreparationJobIds.length > 0 ? this.scenePreparationJobIds : this.initialPreparationJobIds;
-        query = PipelineCompilationQueue.forDevice(this.device).withScope(
-          { caller: "RendererCore.worldQuery", phase: "gi-world", dependencies: queryDeps },
-          () =>
-            world.worldQuery!.prepare(command, {
-              runtime,
-              products,
-              priorityCenter: priority.center,
-              priorityHalfExtent: priority.halfExtent,
-              trailingTransactions: this._frameCoordinator.hasTrailingSceneMutation,
-              demand,
-              windOwner: group.windOwner ?? undefined,
-              windSnapshot,
-              pipelineDependencies: queryDeps
-            })
-        );
-      }
-      // Synchronize authoritative Stage 2 GpuWorld & SharedTraversalWorkspace frame state.
-      this._graphics.shared_traversal.beginFrame();
-      this._graphics.world.syncProductionWorld({
+      const queryDeps =
+        this.scenePreparationJobIds.length > 0 ? this.scenePreparationJobIds : this.initialPreparationJobIds;
+
+      // Authoritative Stage 2 GpuWorld frame publication (material prep, instance patch,
+      // LightDatabase update, SharedTraversalWorkspace, CWBVH-8 query, GPU deformations, UnifiedTransportPass).
+      const worldFrame = this._graphics.world.prepareSceneFrame({
+        scene,
         runtime,
-        sceneBindings: this._graphics.render_world.bindings().scene,
-        querySnapshot: query,
-        workspaceEvidence: this._graphics.shared_traversal.evidence(),
-        lightCount: environment.lights.activeLocalLightIds.length
+        command,
+        publication: this._publications.get(scene),
+        hasDeferredSceneTransaction: this._frameCoordinator.hasDeferredSceneTransaction,
+        lights: environment.lights,
+        updateLights: material.hasLit || mediaEnabled || scene.physical_environment.source === "authored",
+        shadowIdsChanged: prepared.shadowIdsChanged,
+        authoredEnvironment: scene.physical_environment.source === "authored",
+        demand,
+        priorityCenter: priority.center,
+        priorityHalfExtent: priority.halfExtent,
+        trailingTransactions: this._frameCoordinator.hasTrailingSceneMutation,
+        windOwner: group.windOwner,
+        windSnapshot,
+        pipelineDependencies: queryDeps,
+        lastFence: world.lastFence,
+        getStreaming: () => this._modelResidency?.streaming ?? undefined,
+        ordinaryIncidentWanted,
+        timeSeconds: scene.physical_environment.timeSeconds
       });
-      this._graphics.world.encodeDeformations(command.gpu_encoder, scene.physical_environment.timeSeconds);
-      let primaryReady = !primaryVisibilityWanted;
-      if (primaryVisibilityWanted && query) {
-        if (query.hasTransparentCasters && !query.directionChangingTransparentCasters) {
-          // Stage 2: fall back cleanly to Local VSM without throwing on transparent casters.
-          primaryReady = true;
-        } else {
-          world.primaryVisibility ??= new PrimaryVisibilityPass(this.device);
-          primaryReady = world.primaryVisibility.prepare(query);
-        }
-      } else if (world.primaryVisibility && !primaryVisibilityWanted) {
-        world.primaryVisibility.destroy();
-        world.primaryVisibility = null;
+
+      this.assertRequestedTransport(scene);
+      const patch = worldFrame.patch;
+      const coverageChanged = worldFrame.coverageChanged;
+      group.coverageChanged = coverageChanged || world.pendingCoverageChange;
+      const moved = (patch?.transformCount ?? 0) > 0;
+      group.motionRevision = world.motionRevision + Number(moved);
+      group.hasMovingInstances = moved || world.pendingMotion;
+      const before = world.pendingMovingBounds;
+      const after = moved ? (patch?.movingWorldBounds ?? null) : null;
+      group.movingBounds =
+        (world.pendingMotion && before === null) || (moved && after === null)
+          ? null
+          : before && after
+            ? {
+                min: [
+                  Math.min(before.min[0], after.min[0]),
+                  Math.min(before.min[1], after.min[1]),
+                  Math.min(before.min[2], after.min[2])
+                ],
+                max: [
+                  Math.max(before.max[0], after.max[0]),
+                  Math.max(before.max[1], after.max[1]),
+                  Math.max(before.max[2], after.max[2])
+                ]
+              }
+            : (before ?? after);
+      if (coverageChanged || (patch !== null && (patch.staticCount > 0 || patch.materialCount > 0 || patch.visibilityCount > 0))) {
+        const previous = world.casterRevision;
+        if (previous >= 0xfffffffe) throw new RangeError("VSM caster revision exhausted");
+        world.casterRevision = previous + 1;
+        command.onAborted.addOne(() => {
+          world.casterRevision = previous;
+        });
       }
-      let incidentReady = !ordinaryIncidentWanted;
-      if (ordinaryIncidentWanted && query) {
-        world.incident ??= new UnifiedTransportPass(this.device, this._graphics.resource_accounting);
-        incidentReady = world.incident.prepare(query);
-      } else if (world.incident && !ordinaryIncidentWanted) {
-        world.incident.retire();
-        world.incident = null;
+      batch.commits.push((fence) => {
+        world.motionRevision = group.motionRevision;
+        world.lastFence = fence;
+        world.pendingMotion = !group.rendered && group.hasMovingInstances;
+        world.pendingMovingBounds = world.pendingMotion ? group.movingBounds : null;
+        world.pendingCoverageChange = !group.rendered && group.coverageChanged;
+      });
+      if (worldFrame.needsProducts) {
+        return false;
       }
-      const primaryActive =
-        primaryVisibilityWanted &&
-        primaryReady &&
-        world.primaryVisibility !== null &&
-        !(query?.hasTransparentCasters && !query.directionChangingTransparentCasters);
+
+      const query = worldFrame.query;
       group.transport = Object.freeze({
         frameIndex: this._frame_count,
         runtime,
         lights: environment.lights,
         query,
-        incident: ordinaryIncidentWanted && incidentReady ? world.incident : null,
-        primaryVisibility: primaryActive ? world.primaryVisibility : null,
+        incident: worldFrame.incident,
+        deformedFrame: worldFrame.deformedFrame,
+        deformedGeometryPass: worldFrame.deformedGeometryPass,
         lightRevision: environment.lights.publicationRevision,
         materialIdentity: material.identity,
         materialRevision: material.revision,
         geometryCasterRevision: world.casterRevision
       });
-      return incidentReady && primaryReady && (!mediumGeometry || !!(query?.inlineReady && query.epochsConsistent && (!query.query?.hasAlphaTestedShadowCasters || query.coverageMaterials !== null)));
-    }finally{if(scenePrepare)command.diagnostics!.endCpu(scenePrepare);}
+      return (
+        worldFrame.incidentReady &&
+        (!mediumGeometry ||
+          !!(
+            query?.inlineReady &&
+            query.epochsConsistent &&
+            (!query.query?.hasAlphaTestedShadowCasters || query.coverageMaterials !== null)
+          ))
+      );
+    } finally {
+      if (scenePrepare) command.diagnostics!.endCpu(scenePrepare);
+    }
   }
 
   private renderFrame(
@@ -5057,7 +5058,9 @@ export class Renderer {
         scene.groundCoverSurface !== null &&
         scene.groundCoverLayers.some((l) => l.enabled);
       const hasWindDynamic = hasWindMaterials;
-      const hasDynamicVelocity = hasImpostorsDynamic || hasGroundCoverDynamic || hasWindDynamic;
+      const hasDeformedDynamic = scene.deformations.length > 0;
+      const hasDynamicVelocity =
+        hasImpostorsDynamic || hasGroundCoverDynamic || hasWindDynamic || hasDeformedDynamic;
       state.seed.prepare(
         width,
         height,
@@ -6030,11 +6033,12 @@ export class Renderer {
       }
       const renderedViews=readyViews.filter(observation=>this.renderFrame(observation,batch,timeDeltaSeconds));
       // Retire only after the one scene transaction and all its views are encoded.
-      for(const group of batch.scenes.values()){
-        const world=group.world;
-        if(world.worldQuery && !group.transport?.query)batch.commits.push(fence=>{
-          if(world.worldQuery){world.worldQuery.retire(fence);world.worldQuery=null;}
-        });
+      for (const [sceneKey, group] of batch.scenes) {
+        if (this._graphics.world_if_created?.hasSceneQuery(sceneKey) && !group.transport?.query) {
+          batch.commits.push((fence) => {
+            this._graphics.world_if_created?.retireIdleQuery(sceneKey, fence);
+          });
+        }
       }
       // Canvas textures expire at presentation; acquire them after every View.
       for (const observation of renderedViews) {

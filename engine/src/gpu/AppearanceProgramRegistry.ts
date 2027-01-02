@@ -15,9 +15,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   /** M2 Roofline specialization: when false (punctual-only scenes), strips LTC LUT + rect shader path. */
   readonly hasRectAreaLights?: boolean;
   readonly ambientOcclusion: "off";
-  /** Stage 2 UnifiedTransportPass visibility modulation in Pass 2B (0 extra storage buffers). */
+  /** Stage 2 UnifiedTransportPass contract in Pass 2B (0 extra storage buffers). */
   readonly incidentTransport?: boolean;
-  readonly primaryVisibility?: boolean;
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
   /** When false, compiles out Slab2/ThinFilm/Aniso/Fuzz/F82 branches from Pass 2B extended path. */

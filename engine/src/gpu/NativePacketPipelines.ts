@@ -20,6 +20,7 @@ import {
   type NativePacketVisibilityShader
 } from "../shaders/native/native_packet_visibility.js";
 import { detectWebGpuGeometryCapabilities } from "../shaders/subgroup_primitives.js";
+import { assertFragmentShaderEarlyZCompliant } from "../primitives/PrimaryVisibilityAndFeedback.js";
 
 function packetPipelineLayout(shader: NativePacketVisibilityShader) {
   return {
@@ -29,8 +30,11 @@ function packetPipelineLayout(shader: NativePacketVisibilityShader) {
 }
 
 export function nativePacketPipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
+  const label = `NativePacket/Visibility/${cullMode}`;
+  assertFragmentShaderEarlyZCompliant(label, shader.source);
   const module = { code: shader.source };
   return {
+    label,
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
@@ -58,8 +62,11 @@ export function nativePacketDepthIdPipelineDescriptor(
   shader: NativePacketVisibilityShader,
   cullMode: GPUCullMode
 ) {
+  const label = `NativePacket/DepthId/${cullMode}`;
+  assertFragmentShaderEarlyZCompliant(label, shader.source);
   const module = { code: shader.source };
   return {
+    label,
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
@@ -88,6 +95,7 @@ export function nativePacketMrtPipelineDescriptor(
   cullMode: GPUCullMode,
   withRt3Aux = false
 ) {
+  const label = `NativePacket/MRT/${cullMode}${withRt3Aux ? "/rt3" : ""}`;
   const module = { code: shader.source };
   const targets: GPUColorTargetState[] = [
     { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
@@ -103,6 +111,7 @@ export function nativePacketMrtPipelineDescriptor(
       : [])
   ];
   return {
+    label,
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
@@ -130,8 +139,11 @@ export function nativePacketVtFeedbackPipelineDescriptor(
   cullMode: GPUCullMode,
   masked = false
 ) {
+  const label = `NativePacket/VtFeedback/${masked ? "masked" : "opaque"}/${cullMode}`;
+  assertFragmentShaderEarlyZCompliant(label, shader.source);
   const module = { code: shader.source };
   return {
+    label,
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
@@ -156,8 +168,11 @@ export function nativeWindVelocityPipelineDescriptor(
   shader: NativePacketVisibilityShader,
   cullMode: GPUCullMode
 ) {
+  const label = `NativePacket/WindVelocity/${cullMode}`;
+  assertFragmentShaderEarlyZCompliant(label, shader.source);
   const module = { code: shader.source };
   return {
+    label,
     layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {

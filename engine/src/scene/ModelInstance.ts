@@ -57,7 +57,12 @@ export function modelGeometryContent(content: ModelInstanceContent, geometry: nu
   }
   return scope;
 }
-type Pose = { translation?: Float32Array; rotation?: Float32Array; scale?: Float32Array };
+type Pose = {
+  translation?: Float32Array;
+  rotation?: Float32Array;
+  scale?: Float32Array;
+  weights?: Float32Array;
+};
 type Override = Pose & { matrix?: Float32Array; visible?: boolean; materials?: Map<number, number> };
 
 /** One spatial root; immutable authored nodes are not expanded into Node objects. */
@@ -195,7 +200,11 @@ export class ModelInstance extends Node3D {
       for (const channel of clip.channels) {
         channel.sample(time, scratch);
         const pose = candidate.get(channel.nodeId) ?? {};
-        const values = (pose[channel.property] ??= new Float32Array(channel.componentCount));
+        const existing = pose[channel.property];
+        const values =
+          existing && existing.length === channel.componentCount
+            ? existing
+            : (pose[channel.property] = new Float32Array(channel.componentCount));
         for (let i = 0; i < channel.componentCount; i++) values[i] = scratch[i]!;
         candidate.set(channel.nodeId, pose);
       }
@@ -278,6 +287,27 @@ export class ModelInstance extends Node3D {
       { x: rotation[0]!, y: rotation[1]!, z: rotation[2]!, w: rotation[3]! },
       { x: scale[0]!, y: scale[1]!, z: scale[2]! }
     );
+  }
+
+  /** Returns live animated/overridden morph target weights for `id`, falling back to authored defaults. */
+  getNodeWeights(id: number): readonly number[] {
+    const node = this.definition.node(id);
+    const state = this.#overrides.get(id);
+    const pose = this.#pose.get(id);
+    if (state?.weights) return Array.from(state.weights);
+    if (pose?.weights) return Array.from(pose.weights);
+    return node.defaultWeights ?? [];
+  }
+
+  /** Overrides morph target weights for `id` (triggers poseRevision bump for GPU deformation sync). */
+  setNodeWeights(id: number, weights: ArrayLike<number>): void {
+    this.assertAlive();
+    this.definition.node(id);
+    this.beforeModelPoseChange();
+    const state = this.#overrides.get(id) ?? {};
+    state.weights = Float32Array.from(weights);
+    this.#overrides.set(id, state);
+    this.changed();
   }
 
   /** @internal Preserve authored TRS (including zero scale) in editable views. */

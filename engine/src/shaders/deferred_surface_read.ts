@@ -18,6 +18,7 @@ import {
   SPARSE_CLOSURE_POOL_CODEC_WGSL,
   SPARSE_CLOSURE_POOL_READ_WGSL
 } from "../gpu/SparseTileClosurePoolAbi.js";
+import { SURFACE_OCT16_CODEC_WGSL } from "../primitives/SurfaceInteraction.js";
 
 /**
  * Shared Split Unified MRT G-Buffer (`16 B/px` core `RT0..RT2`) + Card G.3 `8x8` Dual-Bitmap `POPC`
@@ -83,36 +84,23 @@ export const OPAQUE_DEFERRED_LOCAL_EXT_MASK =
   OPAQUE_DEFERRED_FLAG_CANOPY;
 
 export const DEFERRED_OCT_CODEC_WGSL = /* wgsl */ `
+${SURFACE_OCT16_CODEC_WGSL}
+
 fn deferred_oct_encode(n: vec3f) -> vec2f {
-  let l1 = abs(n.x) + abs(n.y) + abs(n.z);
-  var p = n.xy / max(l1, 1.0e-20);
-  if (n.z < 0.0) {
-    let signs = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
-    p = (vec2f(1.0) - abs(p.yx)) * signs;
-  }
-  return clamp(p, vec2f(-1.0), vec2f(1.0));
+  return encode_oct16_snorm(n);
 }
 
 fn deferred_oct_decode(e: vec2f) -> vec3f {
-  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
-  if (n.z < 0.0) {
-    let signs = select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
-    n = vec3f((vec2f(1.0) - abs(n.yx)) * signs, n.z);
-  }
-  let len2 = dot(n, n);
-  return select(vec3f(0.0, 0.0, 1.0), n * inverseSqrt(max(len2, 1.0e-20)), len2 > 1.0e-20);
+  return decode_oct16_snorm(e);
 }
 
 // Signed 8-bit x 2 octahedral packing for geometry_normal & distinct coat normals (exact 0 on axis-aligned faces, ~0.4 deg step).
 fn deferred_pack_oct8(n: vec3f) -> u32 {
-  let e = clamp(deferred_oct_encode(n), vec2f(-1.0), vec2f(1.0));
-  let q = vec2u(vec2i(round(e * 127.0)) + vec2i(127));
-  return (q.x & 255u) | ((q.y & 255u) << 8u);
+  return pack_oct8_normal(n);
 }
 
 fn deferred_unpack_oct8(packed16: u32) -> vec3f {
-  let e = (vec2f(f32(packed16 & 255u), f32((packed16 >> 8u) & 255u)) - vec2f(127.0)) * (1.0 / 127.0);
-  return deferred_oct_decode(e);
+  return unpack_oct8_normal(packed16);
 }
 
 fn deferred_is_water_coat(flags: u32) -> bool {

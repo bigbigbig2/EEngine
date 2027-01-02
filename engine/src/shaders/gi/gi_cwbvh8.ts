@@ -5251,7 +5251,7 @@ fn sh_trace_shadow_ray(
  *
  * ZERO primitive hacks (no sphere/cylinder hardcoding!): intersects exact quantized CWBVH-8 triangles,
  * returns exact world-space geometric normal `(worldToObject_3x3)^T * cross(e1, e2)` oriented against the
- * ray or outward, `hitT`, `instOrdinal`, and `matSlot`, reusing the exact `encodeInlineShadowGroup` bind group!
+ * ray or outward, `hitT`, `instOrdinal`, and `matSlot`, reusing the Core-8 inline CWBVH-8 bind group!
  * - `filterOrdinal == 0xffffffffu`: intersects all active instances matching `rayMask` (opaque / refractive).
  * - `filterOrdinal != 0xffffffffu`: intersects ONLY triangles of that single solid instance (for exact exit & TIR!).
  */

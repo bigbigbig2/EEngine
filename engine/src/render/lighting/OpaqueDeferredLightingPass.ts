@@ -6,6 +6,7 @@ import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
 } from "../../gpu/PipelineCompilationQueue.js";
+import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
 import {
   estimateTextureBytes,
   type AccountedResourceCategory,
@@ -25,10 +26,9 @@ import {
   OPAQUE_DEFERRED_FOG_INSCATTER_BINDING,
   OPAQUE_DEFERRED_FOG_PARAMS_BINDING,
   OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING,
-  OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING,
+  OPAQUE_DEFERRED_TRANSPORT_DIFFUSE_BINDING,
+  OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING,
   OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING,
-  OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,
-  OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING,
   OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING,
   OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING,
   OPAQUE_DEFERRED_LIGHTING_TERMS_BINDING,
@@ -161,7 +161,6 @@ const LOCAL_EXT_AND_IND_INDIRECT_RESET = new Uint32Array([
 function localShadeProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
     Number(profile.localShadows),
-    Number(profile.primaryVisibility===true),
     Number(profile.hasRectAreaLights !== false)
   ].join("/");
 }
@@ -205,7 +204,6 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(hasThinFilm),
     Number(profile.hasIndependentSourceClosures === true),
     Number(profile.incidentTransport === true),
-    Number(profile.primaryVisibility === true),
     Number(inlineAerial),
     Number(inlineAnalyticFog),
     Number(debugView),
@@ -278,7 +276,6 @@ export class OpaqueDeferredLightingPass {
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
   private localShadowResolvePipeline: LocalPipelineEntry | null = null;
-  private primaryVisibilityBuffer:GPUBuffer|null=null;
   private localShadowMaskTexture: GPUTexture | null = null;
   private localShadowMaskView: GPUTextureView | null = null;
   private localShadowTileLitBuffer: GPUBuffer | null = null;
@@ -435,6 +432,14 @@ export class OpaqueDeferredLightingPass {
     return mod;
   }
 
+  private readonly layoutAuditEntries = new WeakMap<GPUBindGroupLayout, readonly GPUBindGroupLayoutEntry[]>();
+
+  private createAuditedBindGroupLayout(descriptor: GPUBindGroupLayoutDescriptor): GPUBindGroupLayout {
+    const layout = this.device.createBindGroupLayout(descriptor);
+    this.layoutAuditEntries.set(layout, [...descriptor.entries]);
+    return layout;
+  }
+
   private compileComputePipeline(
     label: string,
     layouts: readonly GPUBindGroupLayout[],
@@ -442,6 +447,15 @@ export class OpaqueDeferredLightingPass {
     priority: PipelineCompilationPriority,
     constants?: Record<string, GPUPipelineConstantValue>
   ): Promise<GPUComputePipeline> {
+    const auditLayouts: GPUBindGroupLayoutDescriptor[] = layouts.map((layout) => ({
+      entries: this.layoutAuditEntries.get(layout) ?? []
+    }));
+    recordProductionPipelineAudit(this.device, {
+      label,
+      kind: "compute",
+      layoutDescriptors: auditLayouts,
+      isPrimaryVisibility: false
+    });
     return PipelineCompilationQueue.forDevice(this.device).run(
       async () => {
         const module = this.obtainShaderModule(label, source);
@@ -482,7 +496,7 @@ export class OpaqueDeferredLightingPass {
       );
     }
     if (profile.localLights) {
-      const hasLocalShadows = profile.primaryVisibility===true||profile.localShadows && (demand?.localShadowCasters ?? true);
+      const hasLocalShadows = profile.localShadows && (demand?.localShadowCasters ?? true);
       const hasShadowedRect =
         hasLocalShadows && (demand === undefined ? profile.hasRectAreaLights !== false : demand.hasShadowedRectAreaLights === true);
       const hasRect =
@@ -728,7 +742,7 @@ export class OpaqueDeferredLightingPass {
     if (this.localShadowResolvePipeline !== null) {
       return this.localShadowResolvePipeline.ready;
     }
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       label: "LocalShadow/Atlas-PCF-Resolve g0",
       entries: [
         { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
@@ -842,7 +856,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(2, "unfilterable-float"),
@@ -854,7 +868,7 @@ export class OpaqueDeferredLightingPass {
         ...(opts.hasLocalShadows ? [read(13)] : [])
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [read(0), uniform(1), read(3), uniform(4)]
     });
     const layouts = [g0Layout, g1Layout];
@@ -895,7 +909,7 @@ export class OpaqueDeferredLightingPass {
     if (this.localIndirectFinalizePipeline !== null) {
       return this.localIndirectFinalizePipeline.ready;
     }
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         { binding: 0, visibility: COMPUTE, buffer: { type: "storage" } },
         { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } }
@@ -949,7 +963,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
     const needRanges = opts.hasShadowedRect;
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(1, "unfilterable-float"),
@@ -964,7 +978,7 @@ export class OpaqueDeferredLightingPass {
         read(13)
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [
         read(0),
         read(3),
@@ -1013,7 +1027,7 @@ export class OpaqueDeferredLightingPass {
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
     const needRanges = opts.hasShadowedRect;
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(1, "unfilterable-float"),
@@ -1032,7 +1046,7 @@ export class OpaqueDeferredLightingPass {
         rw(13)
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [
         read(0),
         read(3),
@@ -1098,7 +1112,7 @@ export class OpaqueDeferredLightingPass {
     const rw = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
     const needRanges = opts.localShadows;
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(1, "unfilterable-float"),
@@ -1114,7 +1128,7 @@ export class OpaqueDeferredLightingPass {
         rw(12)
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [
         read(0),
         read(3),
@@ -1173,7 +1187,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
     const needRanges = opts.localShadows;
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(1, "unfilterable-float"),
@@ -1187,7 +1201,7 @@ export class OpaqueDeferredLightingPass {
         read(10)
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [
         read(0),
         read(3),
@@ -1255,7 +1269,7 @@ export class OpaqueDeferredLightingPass {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, buffer: { type: "read-only-storage" } });
     const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({ binding, visibility: COMPUTE, texture: { sampleType } });
     const needRanges = opts.localShadows;
-    const g0Layout = this.device.createBindGroupLayout({
+    const g0Layout = this.createAuditedBindGroupLayout({
       entries: [
         uniform(0),
         texture(1, "unfilterable-float"),
@@ -1269,7 +1283,7 @@ export class OpaqueDeferredLightingPass {
         read(10)
       ]
     });
-    const g1Layout = this.device.createBindGroupLayout({
+    const g1Layout = this.createAuditedBindGroupLayout({
       entries: [
         read(0),
         read(3),
@@ -1541,8 +1555,7 @@ export class OpaqueDeferredLightingPass {
       ...(localTerms
         ? [{ binding: 7, visibility: COMPUTE, storageTexture: { format: "rgba32uint" as const, access: "write-only" as const } }]
         : []),
-      read(11),
-      ...(profile.primaryVisibility?[{binding:OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,visibility:COMPUTE,buffer:{type:"storage" as const}}]:[])
+      read(11)
     ];
     const includeRect = profile.hasRectAreaLights !== false;
     const localG1: GPUBindGroupLayoutEntry[] = [
@@ -1571,8 +1584,8 @@ export class OpaqueDeferredLightingPass {
     ];
     return {
       layouts: [
-        this.device.createBindGroupLayout({ entries: localG0 }),
-        this.device.createBindGroupLayout({ entries: localG1 })
+        this.createAuditedBindGroupLayout({ entries: localG0 }),
+        this.createAuditedBindGroupLayout({ entries: localG1 })
       ],
       source: opaqueDeferredLocalLightWgsl(profile)
     };
@@ -1631,11 +1644,11 @@ export class OpaqueDeferredLightingPass {
       read(OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING),
       ...(profile.incidentTransport
         ? [
-            texture(OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING, "unfilterable-float"),
-            ...(hasDebugView ? [texture(OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, "unfilterable-float")] : [])
+            texture(OPAQUE_DEFERRED_TRANSPORT_DIFFUSE_BINDING, "unfilterable-float"),
+            texture(OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, "unfilterable-float"),
+            texture(OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING, "unfilterable-float")
           ]
-        : []),
-      ...(profile.primaryVisibility ? [read(OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING)] : [])
+        : [])
     ];
     const envTerms = profile.lightingTerms === true && !hasDebugView;
     const inlineAerial =
@@ -1688,18 +1701,18 @@ export class OpaqueDeferredLightingPass {
     const allowSlab2 = profile.hasSlab2 !== false;
     const allowThinFilm = profile.hasThinFilm !== false;
     const useSplit = profile.lightingTerms !== true && profile.debugView !== true;
-    const g1Layout = this.device.createBindGroupLayout({ entries: envG1 });
+    const g1Layout = this.createAuditedBindGroupLayout({ entries: envG1 });
     const fastG0Entries = envG0;
     const fastG1Layout = g1Layout;
     return {
       layouts: [
-        this.device.createBindGroupLayout({ entries: envG0 }),
+        this.createAuditedBindGroupLayout({ entries: envG0 }),
         g1Layout
       ],
       ...(useSplit
         ? {
             fastLayouts: [
-              this.device.createBindGroupLayout({
+              this.createAuditedBindGroupLayout({
                 entries: [
                   ...fastG0Entries,
                   rw(OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING),
@@ -1709,7 +1722,7 @@ export class OpaqueDeferredLightingPass {
               fastG1Layout
             ],
             extLayouts: [
-              this.device.createBindGroupLayout({
+              this.createAuditedBindGroupLayout({
                 entries: [
                   ...envG0,
                   read(OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING),
@@ -1888,7 +1901,6 @@ export class OpaqueDeferredLightingPass {
     frame: {
       readonly profile: OpaqueDeferredLightingDescriptorProfile;
       readonly transportProduct?: UnifiedTransportProduct | null;
-      readonly primaryVisibility?: Readonly<{ owner: import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass; snapshot: import("../WorldSceneQuery.js").WorldSceneQuerySnapshot }>;
       readonly width: number;
       readonly height: number;
       readonly settings: GPUBuffer;
@@ -1973,33 +1985,20 @@ export class OpaqueDeferredLightingPass {
       !debugView &&
       termsBytes <= this.device.limits.maxStorageBufferBindingSize &&
       termsExtBytes <= this.device.limits.maxStorageBufferBindingSize;
-    const wantVisible = false;
-    const primary=frame.primaryVisibility;
-    let primaryBuffer:GPUBuffer|null=null;
-    if(primary){
-      const bytes=frame.width*frame.height*16;
-      if(bytes>this.device.limits.maxStorageBufferBindingSize||bytes>this.device.limits.maxBufferSize)throw new RangeError("Physical primary visibility product exceeds device storage domain");
-      if(this.primaryVisibilityBuffer===null||this.primaryVisibilityBuffer.size!==bytes){
-        this.releaseTracked(this.primaryVisibilityBuffer);
-        this.primaryVisibilityBuffer=this.trackBuffer(this.device.createBuffer({label:"Primary visibility/sample then resolved contribution",size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC}),bytes,"Primary visibility compact product","LocalLights","work-cache");
-      }
-      primaryBuffer=this.primaryVisibilityBuffer;
-      encoder.clearBuffer(primaryBuffer);
-    }else if(this.primaryVisibilityBuffer){this.releaseTracked(this.primaryVisibilityBuffer);this.primaryVisibilityBuffer=null;}
     let ranLocalPass = false;
     let localTermsReady = true;
 
-    // Pass 2A: Current clustered local direct and atlas/selected exact visibility.
+    // Pass 2A: Current clustered local direct and atlas visibility.
     if (
       frame.profile.localLights &&
       frame.hasActiveLocalPassWork !== false &&
       frame.deferredLocalDirect !== undefined
     ) {
       ranLocalPass = true;
-      const localShadows = primary!==undefined || (
+      const localShadows =
         frame.profile.localShadows &&
         frame.hasActiveLocalShadows !== false &&
-        frame.lightingEntries.some((entry) => entry.binding === 10));
+        frame.lightingEntries.some((entry) => entry.binding === 10);
       const hasShadowedRect = frame.hasShadowedRectAreaLights === true && localShadows;
       const hasUnshadowedRect = frame.hasUnshadowedRectAreaLights === true;
       const hasRectLights=frame.hasShadowedRectAreaLights===true||hasUnshadowedRect;
@@ -2015,7 +2014,6 @@ export class OpaqueDeferredLightingPass {
         ? {
             ...frame.profile,
             localShadows,
-            primaryVisibility: primary !== undefined,
             hasRectAreaLights: hasRectLights,
             hasIndependentSourceClosures: hasIndLocal,
             lightingTerms: true
@@ -2029,7 +2027,7 @@ export class OpaqueDeferredLightingPass {
       }
       const localTermsView = localTerms ? this.ensureLocalTermsView(frame.width, frame.height) : null;
       const localProfile: OpaqueDeferredLightingDescriptorProfile =
-        localShadows === frame.profile.localShadows && (primary!==undefined)===(frame.profile.primaryVisibility===true) &&
+        localShadows === frame.profile.localShadows &&
         localTerms === (frame.profile.lightingTerms === true) &&
         hasRectLights === (frame.profile.hasRectAreaLights !== false) &&
         hasIndLocal === (frame.profile.hasIndependentSourceClosures === true)
@@ -2037,7 +2035,6 @@ export class OpaqueDeferredLightingPass {
           : {
               ...frame.profile,
               localShadows,
-              primaryVisibility:primary!==undefined,
               hasRectAreaLights: hasRectLights,
               hasIndependentSourceClosures: hasIndLocal,
               lightingTerms: localTerms
@@ -2118,9 +2115,7 @@ export class OpaqueDeferredLightingPass {
 
       let localShadowMaskView: GPUTextureView | null = null;
       let localShadowTileLitBuf: GPUBuffer | null = null;
-      if (localProfile.localShadows && frame.hasActiveLocalShadows===false && primary) {
-        localShadowMaskView=this.ensureLocalShadowMaskResources(1,1,1,1).view;
-      } else if (localProfile.localShadows) {
+      if (localProfile.localShadows) {
         if (this.localShadowResolvePipeline === null) {
           void this.prepareLocalShadowResolve(PipelineCompilationPriority.Material).catch(() => undefined);
         }
@@ -2421,7 +2416,6 @@ export class OpaqueDeferredLightingPass {
               { binding: 5, resource: frame.deferredGbuf.rt2View },
               { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
               ...(localTermsView !== null ? [{ binding: 7, resource: localTermsView }] : []),
-              ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,resource:{buffer:primaryBuffer}}]:[]),
               { binding: 11, resource: { buffer: closureCtrlBuffer } }
             ]
           });
@@ -2455,7 +2449,6 @@ export class OpaqueDeferredLightingPass {
               { binding: 5, resource: frame.deferredGbuf.rt2View },
               { binding: 6, resource: { buffer: frame.deferredGbuf.closurePoolBuffer } },
               ...(localTermsView !== null ? [{ binding: 7, resource: localTermsView }] : []),
-              ...(primaryBuffer?[{binding:OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING,resource:{buffer:primaryBuffer}}]:[]),
               { binding: 11, resource: { buffer: closureCtrlBuffer } }
             ]
           });
@@ -2473,22 +2466,6 @@ export class OpaqueDeferredLightingPass {
     } else {
       this.destroyLocalExtResources();
       this.destroyLocalShadowMask();
-    }
-
-    // Every selected light is resolved by the actual common world query before
-    // any current environment closure consumes the direct result. For a real
-    // sparse closure spill, consume its local requests before replaying material
-    // closure storage for final environment evaluation. No duplicate light loop.
-    if(primary&&primaryBuffer){
-      if(!ranLocalPass||!frame.command)throw new Error("Current primary visibility source is not ready");
-      if(waveLocal&&frame.consumeLocalClosureWaves){
-        const w=waveLocal;frame.consumeLocalClosureWaves((pass,indirect,offset)=>this.dispatchClosureWave(pass,w,indirect,offset));
-        waveLocal=undefined;replayEnvironment=true;
-      }
-      const lights=frame.lightingEntries.find(e=>e.binding===0)?.resource as GPUBufferBinding|undefined;
-      const shading=frame.lightingEntries.find(e=>e.binding===4)?.resource as GPUBufferBinding|undefined;
-      if(!lights?.buffer||!shading?.buffer||!primary.owner.encode(frame.command,primary.snapshot,primaryBuffer,frame.settings,shading.buffer,depthView,frame.deferredGbuf.rt2View,lights.buffer,frame.width,frame.height))
-        throw new Error("Primary selected physical light visibility not resolved");
     }
 
     // Card H2 Pillar 1: consume external `rgba8unorm` SunShadowPass mask (`.rgb = T_rgb`, `.a = 1` debug).
@@ -2567,7 +2544,6 @@ export class OpaqueDeferredLightingPass {
       !debugView &&
       !lightingTerms;
     const envProfileBase: OpaqueDeferredLightingDescriptorProfile =
-      (primary !== undefined) === (frame.profile.primaryVisibility === true) &&
       hasTransportProduct === (frame.profile.incidentTransport === true) &&
       effectiveSunShadows === (frame.profile.sunShadows === true) &&
       clouds === (frame.profile.clouds === true) &&
@@ -2586,7 +2562,6 @@ export class OpaqueDeferredLightingPass {
             ...frame.profile,
             sunShadows: effectiveSunShadows,
             incidentTransport: hasTransportProduct,
-            primaryVisibility: primary !== undefined,
             clouds,
             ambientOcclusion: "off",
             hasCoat,
@@ -2655,15 +2630,12 @@ export class OpaqueDeferredLightingPass {
         return null;
       }
     }
-    const envDebugView = envProfile.debugView === true;
     const envG0Entries: GPUBindGroupEntry[] = [
-      ...(primaryBuffer ? [{ binding: OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING, resource: { buffer: primaryBuffer } }] : []),
       ...(hasTransportProduct && envProfile.incidentTransport
         ? [
-            { binding: OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING, resource: frame.transportProduct!.visibilityView },
-            ...(envDebugView
-              ? [{ binding: OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, resource: frame.transportProduct!.statusView }]
-              : [])
+            { binding: OPAQUE_DEFERRED_TRANSPORT_DIFFUSE_BINDING, resource: frame.transportProduct!.diffuseIncidentView },
+            { binding: OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING, resource: frame.transportProduct!.statusView },
+            { binding: OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING, resource: frame.transportProduct!.specularIncidentView }
           ]
         : []),
       { binding: 0, resource: { buffer: frame.settings } },
@@ -2853,8 +2825,8 @@ export class OpaqueDeferredLightingPass {
       replayEnvironment,
       opticalSun: effectiveSunShadows,
       opticalLocal: ranLocalPass ? (frame.deferredLocalDirect ?? null) : null,
-      opticalLocalWorld: primaryBuffer!==null&&ranLocalPass,
-      opticalLocalSelected:primaryBuffer,
+      opticalLocalWorld: false,
+      opticalLocalSelected: null,
       ...(waveEnv !== undefined ? { env: waveEnv } : {})
     };
   }
@@ -2887,7 +2859,6 @@ export class OpaqueDeferredLightingPass {
   }
 
   releaseFrameResources(): void {
-    this.releaseTracked(this.primaryVisibilityBuffer);this.primaryVisibilityBuffer=null;
     this.bindGroups.clear();
     this.destroyLightingTerms();
     this.lastSunShadowMaskTexture = null;
@@ -2899,7 +2870,6 @@ export class OpaqueDeferredLightingPass {
 
   destroy(): void {
     this.destroyed = true;
-    this.releaseTracked(this.primaryVisibilityBuffer,true);this.primaryVisibilityBuffer=null;
     this.localPipelines.clear();
     this.localTileCullPipelines.clear();
     this.localIndirectFinalizePipeline = null;

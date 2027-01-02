@@ -15,7 +15,8 @@ export type WorldTransportFrame = Readonly<{
   lights:GPULightCollection;
   query:WorldSceneQuerySnapshot|null;
   incident: import("./UnifiedTransportPass.js").UnifiedTransportPass | null;
-  primaryVisibility:import("./PrimaryVisibilityPass.js").PrimaryVisibilityPass|null;
+  deformedFrame?: import("../../world/DeformationComputePass.js").DeformedFrameProduct | null;
+  deformedGeometryPass?: import("../../world/DeformedGeometryPass.js").DeformedGeometryPass | null;
   lightRevision:number;
   materialIdentity:number;
   materialRevision:number;

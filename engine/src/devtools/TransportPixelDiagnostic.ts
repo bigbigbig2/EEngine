@@ -44,19 +44,23 @@ struct TransportReadParams {
   pad: vec2u,
 }
 
-@group(0) @binding(0) var visTex: texture_2d<f32>;
-@group(0) @binding(1) var statusTex: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> params: TransportReadParams;
-@group(0) @binding(3) var<storage, read_write> outValues: array<vec4f, 2>;
+@group(0) @binding(0) var diffuseTex: texture_2d<f32>;
+@group(0) @binding(1) var specularTex: texture_2d<f32>;
+@group(0) @binding(2) var statusTex: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> params: TransportReadParams;
+@group(0) @binding(4) var<storage, read_write> outValues: array<vec4f, 3>;
 
 @compute @workgroup_size(1)
 fn main() {
-  let visDims = textureDimensions(visTex);
+  let diffDims = textureDimensions(diffuseTex);
+  let specDims = textureDimensions(specularTex);
   let statusDims = textureDimensions(statusTex);
-  let vc = min(params.coord, max(visDims, vec2u(1u)) - vec2u(1u));
-  let sc = min(params.coord, max(statusDims, vec2u(1u)) - vec2u(1u));
-  outValues[0] = textureLoad(visTex, vec2i(vc), 0);
-  outValues[1] = textureLoad(statusTex, vec2i(sc), 0);
+  let dc = min(params.coord, max(diffDims, vec2u(1u)) - vec2u(1u));
+  let spc = min(params.coord, max(specDims, vec2u(1u)) - vec2u(1u));
+  let stc = min(params.coord, max(statusDims, vec2u(1u)) - vec2u(1u));
+  outValues[0] = textureLoad(diffuseTex, vec2i(dc), 0);
+  outValues[1] = textureLoad(specularTex, vec2i(spc), 0);
+  outValues[2] = textureLoad(statusTex, vec2i(stc), 0);
 }
 `;
 
@@ -77,8 +81,9 @@ function getTransportReadPipelines(device: GPUDevice): TransportReadPipelines {
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
       { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
     ]
   });
   const readPixel = device.createComputePipeline({
@@ -243,16 +248,22 @@ export async function readPixelTransportAndClosure(
           reason: "requires armed lighting_terms + taa.input tap on an opaque pixel"
         };
 
-  // 3. Stage 2 UnifiedTransportPass CWBVH-8 3-state visibility & status
+  // 3. Stage 2/3 UnifiedTransportPass CWBVH-8 permanent contract (diffuse irradiance, specular radiance+dist, 3-state status)
   const td = audit.transportDiagnostics;
   let unifiedTransport: Record<string, unknown> = {
     provenance: "unavailable" as EcpDataProvenance,
     reason: "UnifiedTransportPass inactive on this frame"
   };
-  if (td?.visibilityTexture && td.statusTexture) {
+  if (td?.diffuseIncidentTexture && td.specularIncidentTexture && td.statusTexture) {
     const pipes = getTransportReadPipelines(device);
-    const halfX = Math.min(td.visibilityTexture.width - 1, Math.floor((px * td.visibilityTexture.width) / Math.max(1, audit.internalWidth)));
-    const halfY = Math.min(td.visibilityTexture.height - 1, Math.floor((py * td.visibilityTexture.height) / Math.max(1, audit.internalHeight)));
+    const traceX = Math.min(
+      td.diffuseIncidentTexture.width - 1,
+      Math.floor((px * td.diffuseIncidentTexture.width) / Math.max(1, audit.internalWidth))
+    );
+    const traceY = Math.min(
+      td.diffuseIncidentTexture.height - 1,
+      Math.floor((py * td.diffuseIncidentTexture.height) / Math.max(1, audit.internalHeight))
+    );
     const paramBuf = device.createBuffer({
       label: "ECP2/unified-transport-param",
       size: 16,
@@ -260,24 +271,25 @@ export async function readPixelTransportAndClosure(
     });
     const outBuf = device.createBuffer({
       label: "ECP2/unified-transport-out",
-      size: 32,
+      size: 48,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
     });
     const staging = device.createBuffer({
       label: "ECP2/unified-transport-staging",
-      size: 32,
+      size: 48,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
     });
     try {
-      device.queue.writeBuffer(paramBuf, 0, new Uint32Array([halfX, halfY, 0, 0]));
+      device.queue.writeBuffer(paramBuf, 0, new Uint32Array([traceX, traceY, 0, 0]));
       const bg = device.createBindGroup({
         label: "ECP2/unified-transport-bg",
         layout: pipes.bgl,
         entries: [
-          { binding: 0, resource: td.visibilityTexture.createView() },
-          { binding: 1, resource: td.statusTexture.createView() },
-          { binding: 2, resource: { buffer: paramBuf } },
-          { binding: 3, resource: { buffer: outBuf } }
+          { binding: 0, resource: td.diffuseIncidentTexture.createView() },
+          { binding: 1, resource: td.specularIncidentTexture.createView() },
+          { binding: 2, resource: td.statusTexture.createView() },
+          { binding: 3, resource: { buffer: paramBuf } },
+          { binding: 4, resource: { buffer: outBuf } }
         ]
       });
       const enc = device.createCommandEncoder({ label: "ECP2/unified-transport-enc" });
@@ -286,24 +298,25 @@ export async function readPixelTransportAndClosure(
       pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(1);
       pass.end();
-      enc.copyBufferToBuffer(outBuf, 0, staging, 0, 32);
+      enc.copyBufferToBuffer(outBuf, 0, staging, 0, 48);
       device.queue.submit([enc.finish()]);
-      await staging.mapAsync(GPUMapMode.READ, 0, 32);
-      const vals = new Float32Array(staging.getMappedRange(0, 32).slice(0));
+      await staging.mapAsync(GPUMapMode.READ, 0, 48);
+      const vals = new Float32Array(staging.getMappedRange(0, 48).slice(0));
       staging.unmap();
       unifiedTransport = {
         provenance: "actual_captured" as EcpDataProvenance,
         frameIndex: audit.frameIndex,
-        halfResCoord: [halfX, halfY],
-        halfResExtent: [td.visibilityTexture.width, td.visibilityTexture.height],
-        skyVisibility: roundNum(vals[0]!, 5),
-        specularVisibility: roundNum(vals[1]!, 5),
-        transparentFraction: roundNum(vals[2]!, 5),
-        resolvedFraction: roundNum(vals[3]!, 5),
-        statusResolved: roundNum(vals[4]!, 5),
-        statusTransparent: roundNum(vals[5]!, 5),
-        statusUnresolved: roundNum(vals[6]!, 5),
-        statusOccluded: roundNum(vals[7]!, 5)
+        traceCoord: [traceX, traceY],
+        traceExtent: [td.diffuseIncidentTexture.width, td.diffuseIncidentTexture.height],
+        traceScale: td.traceScale ?? 4,
+        diffuseIncidentIrradiance: [roundNum(vals[0]!, 5), roundNum(vals[1]!, 5), roundNum(vals[2]!, 5)],
+        skyVisibility: roundNum(vals[3]!, 5),
+        specularIncidentRadiance: [roundNum(vals[4]!, 5), roundNum(vals[5]!, 5), roundNum(vals[6]!, 5)],
+        specularHitDistanceMeters: roundNum(vals[7]!, 4),
+        statusResolved: roundNum(vals[8]!, 5),
+        statusTransparent: roundNum(vals[9]!, 5),
+        statusUnresolved: roundNum(vals[10]!, 5),
+        specRoughnessValid: roundNum(vals[11]!, 5)
       };
     } finally {
       paramBuf.destroy();
@@ -374,11 +387,12 @@ export async function captureBoundedSpatialSnapshot(
     },
     focusPos: focusPos.map((n) => roundNum(n, 4)),
     radiusMeters: radius,
-    unifiedTransport: td?.visibilityTexture
+    unifiedTransport: td?.diffuseIncidentTexture
       ? {
           provenance: "actual_captured" as EcpDataProvenance,
-          halfResExtent: [td.visibilityTexture.width, td.visibilityTexture.height],
-          contract: "CWBVH-8 3-state (RESOLVED | TRANSPARENT | UNRESOLVED)"
+          traceExtent: [td.diffuseIncidentTexture.width, td.diffuseIncidentTexture.height],
+          traceScale: td.traceScale ?? 4,
+          contract: "Stage-3 UnifiedTransportProduct (diffuseIrradiance+V_diff, specularRadiance+hitDist, 3-state status)"
         }
       : { provenance: "unavailable" as EcpDataProvenance, reason: "UnifiedTransportPass inactive" },
     worldProbes: {

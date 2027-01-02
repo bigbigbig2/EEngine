@@ -1,4 +1,5 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../fog.js";
+import { MEDIUM_INTEGRAL_PRIMITIVES_WGSL } from "../../primitives/LightAndMediumPrimitives.js";
 import {
   NATIVE_SHARED_SHADOW_PARAMS_BINDING,
   NATIVE_SHARED_SHADOW_VOLUME_BINDING,
@@ -844,7 +845,9 @@ ${profile.fogRgbExtinction ? FOG_RGB_CAMERA_WGSL : ""}
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
 @group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;
 ${profile.fogRgbExtinction ? "@group(1) @binding(26) var fog_integrated_trans:texture_3d<f32>;" : ""}`
-    : ""
+    : profile.physical
+      ? MEDIUM_INTEGRAL_PRIMITIVES_WGSL
+      : ""
 }
 ${
   profile.physical && !profile.unlit && profile.sharedShadowVolume
@@ -926,15 +929,17 @@ struct NativeOitOutput { @location(0) color: vec4f, @location(1) vel_accum: vec4
   `
   }
 ${shared.material}
-  // Honest dielectric Fresnel + transmission blend for refractive glass routed through bounded SeparateTranslucency.
+  // Exact Maxwell dielectric Fresnel interface reflectance (from SurfaceInteraction.ts -> F_Dielectric_Exact)
+  // for refractive glass routed through bounded SeparateTranslucency (zero hardcoded 0.04/0.06 fudge constants).
   let trans_f = clamp(${scalar("transmission", "0.0")}, 0.0, 1.0);
   var alpha = raw_alpha;
   if (trans_f > 0.001) {
     let v_glass = native_safe_normal(view.camera_position.xyz - position, vec3f(0.0, 1.0, 0.0));
     let n_glass = ${profile.unlit ? "v_glass" : "native_safe_normal(geometric, v_glass)"};
     let nov_glass = abs(dot(n_glass, v_glass));
-    let fres_glass = 0.04 + 0.96 * pow(clamp(1.0 - nov_glass, 0.0, 1.0), 5.0);
-    alpha = clamp(raw_alpha * (1.0 - trans_f) + trans_f * clamp(fres_glass + 0.06, 0.06, 0.92), 0.04, 1.0);
+    let ior_glass = max(${scalar("ior", "1.5")}, 1.0);
+    let fres_glass = ${profile.unlit ? "clamp(((ior_glass - 1.0) / max(ior_glass + 1.0, 1.0e-4)) * ((ior_glass - 1.0) / max(ior_glass + 1.0, 1.0e-4)), 0.0, 1.0)" : "F_Dielectric_Exact(ior_glass, nov_glass)"};
+    alpha = clamp(raw_alpha * (1.0 - trans_f) + trans_f * fres_glass, 0.0, 1.0);
   }
   let shaded_color = color;
   var radiance = clamp(
@@ -991,8 +996,14 @@ ${shared.material}
         air_aerial_perspective,
         air_sampler
       );
-      seg_inscatter += seg_trans * transport.inscattering * native_physical_sun.sky_luminance_scale;
-      seg_trans *= transport.transmittance;
+      let composed_med = compose_medium_segments(
+        seg_inscatter,
+        seg_trans,
+        transport.inscattering * native_physical_sun.sky_luminance_scale,
+        transport.transmittance
+      );
+      seg_inscatter = composed_med.inscattering;
+      seg_trans = composed_med.transmittance;
     }
     radiance = eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans);
   }`

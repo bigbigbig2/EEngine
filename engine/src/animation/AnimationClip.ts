@@ -33,7 +33,20 @@ export class AnimationPlayer {
   #speed = 1;
   #playing = false;
   loop = true;
-  readonly #scratch = new Float32Array(4);
+  #scratch = new Float32Array(4);
+
+  #ensureScratch(clip: AnimationClip | undefined): Float32Array {
+    if (clip) {
+      let needed = this.#scratch.length;
+      for (const ch of clip.channels) {
+        if (ch.componentCount > needed) needed = ch.componentCount;
+      }
+      if (needed > this.#scratch.length) {
+        this.#scratch = new Float32Array(needed);
+      }
+    }
+    return this.#scratch;
+  }
 
   #clips: readonly AnimationClip[];
   constructor(
@@ -65,7 +78,7 @@ export class AnimationPlayer {
       typeof clip === "string" ? this.clips.filter((value) => value.name === clip) : [this.clips[clip]];
     if (matches.length !== 1 || !matches[0]) throw new Error("Animation clip is missing or ambiguous");
     const selected = matches[0];
-    this.apply(selected, selected.startTime, this.#scratch);
+    this.apply(selected, selected.startTime, this.#ensureScratch(selected));
     this.#clip = selected;
     this.#playing = true;
     this.#time = 0;
@@ -80,7 +93,7 @@ export class AnimationPlayer {
       duration > 0 && this.loop
         ? ((time % duration) + duration) % duration
         : Math.min(duration, Math.max(0, time));
-    this.apply(clip, clip.startTime + next, this.#scratch);
+    this.apply(clip, clip.startTime + next, this.#ensureScratch(clip));
     this.#time = next;
   }
 

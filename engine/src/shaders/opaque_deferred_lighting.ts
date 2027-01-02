@@ -94,6 +94,7 @@ import {
   atmosphereUniformSunWgsl
 } from "./atmosphere/runtime.js";
 import { FOG_CORE_TYPES_WGSL } from "./atmosphere/height_fog.js";
+import { MEDIUM_INTEGRAL_PRIMITIVES_WGSL } from "../primitives/LightAndMediumPrimitives.js";
 import {
   LINEAR_REC2020_TO_REC709_WGSL,
   LINEAR_REC709_TO_REC2020_WGSL
@@ -137,11 +138,10 @@ export const OPAQUE_DEFERRED_LOCAL_TERMS_BINDING = 13;
 export const OPAQUE_DEFERRED_LIGHTING_TERMS_EXT_BINDING = 14;
 /** R0.19 sparse closure wave-spill control buffer binding inside Group 0 of the env-gi pass. */
 export const OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING = 18;
-/** Stage 2 UnifiedTransportPass half-res visibility & three-state status textures (`0` storage buffers). */
-export const OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING = 23;
+/** Permanent Stage-3-ready UnifiedTransportPass incident diffuse/specular & three-state status textures (`0` storage buffers). */
+export const OPAQUE_DEFERRED_TRANSPORT_DIFFUSE_BINDING = 23;
 export const OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING = 24;
-export const OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING = 8;
-export const OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING = 20;
+export const OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING = 25;
 /** Phase 6 Wave 6L sparse extended-tile indirect jobs buffer binding inside Group 0 of EnvGiFast/EnvGiExt. */
 export const OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING = 21;
 /** Wave 4.8D per-8x8-tile local-light active mask binding inside Group 0 of EnvGiFast/EnvGiExt. */
@@ -302,7 +302,7 @@ ${DEFERRED_LOCAL_UNPACK_WGSL}
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${profile.primaryVisibility?`\n@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_REQUEST_BINDING}) var<storage,read_write> primary_visibility_requests:array<vec4u>;`:""}${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
+@group(0) @binding(6) var<storage, read> deferred_closure_pool: array<vec4u>;${terms ? "\n@group(0) @binding(7) var local_terms_out: texture_storage_2d<rgba32uint, write>;" : ""}${includeWaveCtrl ? "\n@group(0) @binding(11) var<storage, read> deferred_closure_ctrl: array<u32>;\noverride CLOSURE_WAVE_SPILL: bool = false;" : ""}
 
 // Group 1: Local lighting (read-only lighting_directory -> Turing L1 RO cache) and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -426,12 +426,6 @@ ${
   let local_direct = local_sample.rgb * local_sample.a;
 
   let pre_exp = max(settings.camera_position_exposure.w, 1.0e-6);
-  ${profile.primaryVisibility?`let selected=native_primary_visibility_demand;
-  let primary_index=pixel.y*dims.x+pixel.x;
-  if selected.valid==1u {
-    let weighted=(selected.diffuse+selected.specular)*local_sample.a*pre_exp;
-    primary_visibility_requests[primary_index]=vec4u(selected.tuple+1u,bitcast<vec3u>(weighted));
-  } else if selected.valid==2u {primary_visibility_requests[primary_index]=vec4u(0xffffffffu,0u,0u,0u);}`:""}
   textureStore(local_direct_out, vec2i(pixel), vec4f(clamp(local_direct * pre_exp, vec3f(0.0), vec3f(65504.0)), ${profile.localShadows ? "select(0.0,-1.0,native_local_visibility_pending)" : "0.0"}));${
     terms
       ? `
@@ -3606,19 +3600,7 @@ ${
   }
   return clamp((clamp(no_l, 0.0, 1.0) + 0.1) * inverseSqrt(1.0000001 - visibility), 0.0, 1.0);
 }
-fn deferred_brdf_ggx(no_l: f32, no_v: f32, no_h: f32, vo_h: f32, f0: vec3f, alpha: f32) -> vec3f {
-  let alpha2 = alpha * alpha;
-  let denom = no_h * no_h * (alpha2 - 1.0) + 1.0;
-  let d = alpha2 / (PI * denom * denom);
-  let lv = no_l * sqrt(fma(no_v * no_v, 1.0 - alpha2, alpha2));
-  let ll = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha2, alpha2));
-  let v = 0.5 / max(lv + ll, EPSILON);
-  let om = 1.0 - saturate(vo_h);
-  let om2 = om * om;
-  let f = f0 + (vec3f(1.0) - f0) * (om2 * om2 * om);
-  return f * (v * d);
-}
-${atmosphereUniformSunWgsl()}${inlineAerial ? `\n${atmosphereAerialLookupWgsl()}` : ""}
+${atmosphereUniformSunWgsl()}${inlineAerial ? `\n${atmosphereAerialLookupWgsl()}` : ""}${inlineAerial && !inlineAnalyticFog ? `\n${MEDIUM_INTEGRAL_PRIMITIVES_WGSL}` : ""}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
 ${clouds ? cloudBindingsWgsl(1, 21, true) : ""}${
   inlineAerial
@@ -3747,43 +3729,78 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_ENV_CLOSURE_CTRL_BINDING}) var<storage, read> deferred_closure_ctrl: array<u32>;
 ${
   profile.incidentTransport
-    ? `@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_VIS_BINDING}) var transport_vis_in: texture_2d<f32>;${
-        hasDebugView
-          ? `\n@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING}) var transport_status_in: texture_2d<f32>;`
-          : ""
-      }
-fn transport_sample_vis_bilateral(pixel: vec2u, dims: vec2u, rz: f32) -> vec4f {
-  let hdims = textureDimensions(transport_vis_in);
-  let hc = min(pixel >> vec2u(1u), hdims - vec2u(1u));
-  if (((pixel.x | pixel.y) & 1u) == 0u) {
-    return textureLoad(transport_vis_in, vec2i(hc), 0);
-  }
+    ? `@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_DIFFUSE_BINDING}) var transport_diffuse_in: texture_2d<f32>;
+@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_STATUS_BINDING}) var transport_status_in: texture_2d<f32>;
+@group(0) @binding(${OPAQUE_DEFERRED_TRANSPORT_SPECULAR_BINDING}) var transport_specular_in: texture_2d<f32>;
+
+struct TransportBilateralSample {
+  diffuse_irr_vis: vec4f,
+  specular_rad_dist: vec4f,
+  status: vec4f,
+}
+
+fn transport_sample_bilateral(
+  pixel: vec2u,
+  dims: vec2u,
+  rz: f32,
+  normal: vec3f
+) -> TransportBilateralSample {
+  let tdims = max(textureDimensions(transport_diffuse_in), vec2u(1u));
+  let t_scale = max((dims + tdims - vec2u(1u)) / tdims, vec2u(1u));
+  let half_off = t_scale >> vec2u(1u);
+  let fcoord = (vec2f(pixel) - vec2f(half_off)) / vec2f(t_scale);
+  let base_i = vec2i(floor(fcoord));
+  let frac = clamp(fcoord - vec2f(base_i), vec2f(0.0), vec2f(1.0));
+  let tmax = vec2i(tdims) - vec2i(1);
   let dmax = vec2i(dims) - vec2i(1);
-  let hmax = vec2i(hdims) - vec2i(1);
-  let sx = select(-1, 1, (pixel.x & 1u) != 0u);
-  let sy = select(-1, 1, (pixel.y & 1u) != 0u);
-  let c0 = vec2i(hc);
-  let c1 = clamp(c0 + vec2i(sx, 0), vec2i(0), hmax);
-  let c2 = clamp(c0 + vec2i(0, sy), vec2i(0), hmax);
-  let c3 = clamp(c0 + vec2i(sx, sy), vec2i(0), hmax);
-  let z0 = textureLoad(scene_depth, clamp(c0 * 2, vec2i(0), dmax), 0);
-  let z1 = textureLoad(scene_depth, clamp(c1 * 2, vec2i(0), dmax), 0);
-  let z2 = textureLoad(scene_depth, clamp(c2 * 2, vec2i(0), dmax), 0);
-  let z3 = textureLoad(scene_depth, clamp(c3 * 2, vec2i(0), dmax), 0);
   let thr = max(rz * 0.04, 1.0e-5);
-  let w0 = 0.5625 / (1.0 + abs(rz - z0) / thr);
-  let w1 = 0.1875 / (1.0 + abs(rz - z1) / thr);
-  let w2 = 0.1875 / (1.0 + abs(rz - z2) / thr);
-  let w3 = 0.0625 / (1.0 + abs(rz - z3) / thr);
-  let v0 = textureLoad(transport_vis_in, c0, 0);
-  let v1 = textureLoad(transport_vis_in, c1, 0);
-  let v2 = textureLoad(transport_vis_in, c2, 0);
-  let v3 = textureLoad(transport_vis_in, c3, 0);
-  return (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3) / max(w0 + w1 + w2 + w3, 1.0e-5);
+
+  let coords = array<vec2i, 4>(
+    clamp(base_i, vec2i(0), tmax),
+    clamp(base_i + vec2i(1, 0), vec2i(0), tmax),
+    clamp(base_i + vec2i(0, 1), vec2i(0), tmax),
+    clamp(base_i + vec2i(1, 1), vec2i(0), tmax)
+  );
+  let bweights = array<f32, 4>(
+    (1.0 - frac.x) * (1.0 - frac.y),
+    frac.x * (1.0 - frac.y),
+    (1.0 - frac.x) * frac.y,
+    frac.x * frac.y
+  );
+
+  var diff_acc = vec4f(0.0);
+  var spec_acc = vec4f(0.0);
+  var stat_acc = vec4f(0.0);
+  var w_sum = 0.0;
+  for (var k = 0u; k < 4u; k = k + 1u) {
+    let tc = coords[k];
+    let p_k = clamp(tc * vec2i(t_scale) + vec2i(half_off), vec2i(0), dmax);
+    let zk = textureLoad(scene_depth, p_k, 0);
+    if (zk > 0.0 && zk <= 1.0) {
+      let rt2_k = textureLoad(deferred_rt2, p_k, 0).x;
+      let n_k = deferred_oct_decode(unpack2x16snorm(rt2_k));
+      let nw = max(dot(normal, n_k), 0.05);
+      let zw = 1.0 / (1.0 + abs(rz - zk) / thr);
+      let w = max(bweights[k], 1.0e-4) * zw * (nw * nw);
+      diff_acc += textureLoad(transport_diffuse_in, tc, 0) * w;
+      spec_acc += textureLoad(transport_specular_in, tc, 0) * w;
+      stat_acc += textureLoad(transport_status_in, tc, 0) * w;
+      w_sum += w;
+    }
+  }
+  if (w_sum <= 1.0e-5) {
+    let nc = clamp(vec2i(pixel / t_scale), vec2i(0), tmax);
+    return TransportBilateralSample(
+      textureLoad(transport_diffuse_in, nc, 0),
+      textureLoad(transport_specular_in, nc, 0),
+      textureLoad(transport_status_in, nc, 0)
+    );
+  }
+  let inv_w = 1.0 / w_sum;
+  return TransportBilateralSample(diff_acc * inv_w, spec_acc * inv_w, stat_acc * inv_w);
 }`
     : ""
 }
-${profile.primaryVisibility?`@group(0) @binding(${OPAQUE_DEFERRED_PRIMARY_RESULT_BINDING}) var<storage,read> primary_visibility_result:array<vec4u>;`:""}
 ${fastSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read_write> env_ext_jobs: array<atomic<u32>>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : extSplit ? `@group(0) @binding(${OPAQUE_DEFERRED_ENV_EXT_JOBS_BINDING}) var<storage, read> env_ext_jobs: array<u32>;\n@group(0) @binding(${OPAQUE_DEFERRED_LOCAL_TILE_ACTIVE_BINDING}) var<storage, read> local_tile_active: array<u32>;` : ""}
 
 ${fastSplit || extSplit ? "const CLOSURE_WAVE_SPILL: bool = false;" : "override CLOSURE_WAVE_SPILL: bool = false;"}${
@@ -4316,9 +4333,7 @@ fn main(
       let inv_pre_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-6);
       let local_product=textureLoad(local_direct_in,vec2i(pixel),0);
       local_visibility_complete=local_product.a>=0.0;
-      ${profile.primaryVisibility?`let vis_result=primary_visibility_result[pixel.y*dims.x+pixel.x];
-      local_visibility_complete=vis_result.x==0u;
-      let local_rad=(local_product.rgb+select(vec3f(0.0),bitcast<vec3f>(vis_result.yzw),local_visibility_complete))*inv_pre_exp;`:`let local_rad = local_product.rgb * inv_pre_exp;`}
+      let local_rad = local_product.rgb * inv_pre_exp;
       direct += local_rad;${hasDebugView ? " dbg_local = max(local_rad, vec3f(0.0));" : ""}${T(`
       t_local = direct - t_emit;
       if (all(textureDimensions(local_terms_in) == dims)) {
@@ -4685,32 +4700,39 @@ fn main(
     }
     var transport_sky_vis = 1.0;
     var transport_spec_vis = 1.0;
+    var irradiance = vec3f(0.0);
     ${
       profile.incidentTransport
-        ? `let t_vis = transport_sample_vis_bilateral(pixel, dims, reverse_z);
-    transport_sky_vis = clamp(t_vis.x, 0.0, 1.0);
-    transport_spec_vis = clamp(t_vis.y, 0.0, 1.0);
-    incident_complete = t_vis.w >= 0.99;
-    incident_reactivity = 0.0;${
+        ? `let t_sample = transport_sample_bilateral(pixel, dims, reverse_z, normal);
+    irradiance = max(t_sample.diffuse_irr_vis.rgb, vec3f(0.0));
+    transport_sky_vis = clamp(t_sample.diffuse_irr_vis.a, 0.0, 1.0);
+    let transport_spec_rad = max(t_sample.specular_rad_dist.rgb, vec3f(0.0));
+    transport_spec_vis = saturate(t_sample.specular_rad_dist.a * (1.0 / 65000.0));
+    incident_complete = t_sample.status.b < 0.01;
+    incident_reactivity = clamp(t_sample.status.b, 0.0, 1.0);${
       hasDebugView
-        ? `\n    let th_dims = textureDimensions(transport_status_in);
-    dbg_transport_status = textureLoad(transport_status_in, vec2i(min(pixel >> vec2u(1u), th_dims - vec2u(1u))), 0);
-    dbg_sp_valid = t_vis.w;
+        ? `\n    dbg_transport_status = t_sample.status;
+    dbg_sp_valid = t_sample.status.r;
     dbg_sp_temp = transport_sky_vis;`
         : ""
     }`
-        : ""
-    }
-    let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u) * transport_sky_vis;${hasDebugView ? "\n    dbg_sp_irr = irradiance;" : ""}
+        : `irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, normal, 0u);`
+    }${hasDebugView ? "\n    dbg_sp_irr = irradiance;" : ""}
     let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
     diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
     ${
       fastSplit
-        ? `radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflect(-direction, normal), mat_roughness) * transport_spec_vis;`
+        ? profile.incidentTransport
+          ? `radiance = transport_spec_rad;`
+          : `radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflect(-direction, normal), mat_roughness);`
         : `if (HAS_SLAB2 && aniso_s_p3 > 1.0e-3) {
       radiance = env_eval_aniso_ibl(normal, direction, aniso_t_p3, mat_roughness, aniso_s_p3, false, vec3f(0.0), 1.0) * transport_spec_vis;
     } else {
-      radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness) * transport_spec_vis;
+      radiance = ${
+        profile.incidentTransport
+          ? `transport_spec_rad;`
+          : `sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);`
+      }
     }`
     }${T("\n    diffuse_env = diffuse;\n    t_rad_env = radiance;")}
 
@@ -4940,26 +4962,13 @@ fn main(
       let sigma_t = fog_params.primary_extinction_falloff.rgb;
       if (t_end > eff_start + 1e-4 && any(sigma_t > vec3f(1e-8))) {
         let dir_y = -direction.y;
-        var total_path = 0.0;
-        if (fog_frame.flags_and_h1.w > 0.5 && end_world_ap.y >= fog_params.height_range_and_flags.x) {
-          let k1 = fog_params.primary_extinction_falloff.w * dir_y;
-          let x1 = k1 * t_end;
-          let base_exp1 = fog_frame.flags_and_h1.z;
-          if (abs(x1) <= 0.5) {
-            total_path = base_exp1 * t_end * (1.0 - x1 * (0.5 - x1 * (0.16666667 - x1 * (0.04166667 - x1 * 0.00833333))));
-          } else {
-            total_path = base_exp1 * (1.0 - exp(-clamp(x1, -80.0, 80.0))) / k1;
-          }
-          total_path = max(total_path, 0.0);
-        } else {
-          total_path = fog_exponential_layer_integral(
-            origin_ap.y, dir_y, eff_start, t_end,
-            fog_params.height_range_and_flags.x, fog_params.primary_extinction_falloff.w
-          );
-        }
+        var total_path = medium_exponential_layer_integral(
+          origin_ap.y, dir_y, eff_start, t_end,
+          fog_params.height_range_and_flags.x, fog_params.primary_extinction_falloff.w
+        );
         let density2 = fog_params.second_layer_and_noise.x;
         if (density2 > 1e-6) {
-          total_path += density2 * fog_exponential_layer_integral(
+          total_path += density2 * medium_exponential_layer_integral(
             origin_ap.y, dir_y, eff_start, t_end,
             fog_params.height_range_and_flags.z, fog_params.height_range_and_flags.w
           );
@@ -4981,17 +4990,9 @@ fn main(
             }
           }
           let insc_raw = max(in_rad * (vec3f(1.0) - trans_raw), vec3f(0.0));
-          let max_op = clamp(fog_params.inscatter_color_and_max_opacity.w, 0.0, 1.0);
-          if (max_op < 0.9999) {
-            let raw_op = clamp(vec3f(1.0) - clamp(trans_raw, vec3f(0.0), vec3f(1.0)), vec3f(0.0), vec3f(1.0));
-            let clamped_op = min(raw_op, vec3f(max_op));
-            let op_scale = select(vec3f(1.0), clamped_op / max(raw_op, vec3f(1e-6)), raw_op > vec3f(1e-6));
-            seg_inscatter = max(insc_raw * op_scale, vec3f(0.0));
-            seg_trans = clamp(vec3f(1.0) - clamped_op, vec3f(0.0), vec3f(1.0));
-          } else {
-            seg_inscatter = insc_raw;
-            seg_trans = clamp(trans_raw, vec3f(0.0), vec3f(1.0));
-          }
+          let clamped_fog = medium_apply_max_opacity(insc_raw, trans_raw, fog_params.inscatter_color_and_max_opacity.w);
+          seg_inscatter = clamped_fog.inscattering;
+          seg_trans = clamped_fog.transmittance;
         }
       }
     }`
@@ -5012,8 +5013,14 @@ fn main(
           aerial_perspective,
           environment_sampler
         );
-        seg_inscatter += seg_trans * transport_ap.inscattering * native_physical_sun.sky_luminance_scale;
-        seg_trans *= transport_ap.transmittance;
+        let composed_ap = compose_medium_segments(
+          seg_inscatter,
+          seg_trans,
+          transport_ap.inscattering * native_physical_sun.sky_luminance_scale,
+          transport_ap.transmittance
+        );
+        seg_inscatter = composed_ap.inscattering;
+        seg_trans = composed_ap.transmittance;
       }
     }`
         : ""
@@ -5149,14 +5156,14 @@ fn main(
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giValidity}u: {
         // Honest CWBVH-8 Three-State Transport Status:
-        // magenta = UNRESOLVED, cyan = TRANSPARENT(T), green->amber = RESOLVED (clear vs occluded)
+        // magenta = UNRESOLVED, cyan = TRANSPARENT(T), green->dark-green = RESOLVED (sky vs occluded)
         if (!local_visibility_complete || dbg_transport_status.b > 0.01) {
           dbg_rgb = vec3f(1.0, 0.05, 0.85);
         } else if (dbg_transport_status.g > 0.01) {
           dbg_rgb = mix(vec3f(0.10, 0.78, 0.92), vec3f(0.25, 0.95, 1.0), dbg_transport_status.g) * dbg_shade;
         } else {
-          let occ = clamp(dbg_transport_status.a, 0.0, 1.0);
-          dbg_rgb = mix(vec3f(0.15, 0.92, 0.30), vec3f(0.12, 0.35, 0.18), occ) * dbg_shade;
+          let sky_frac = clamp(dbg_sp_temp, 0.0, 1.0);
+          dbg_rgb = mix(vec3f(0.12, 0.35, 0.18), vec3f(0.15, 0.92, 0.30), sky_frac) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.giTemporalSupport}u: {
@@ -5188,7 +5195,7 @@ fn main(
         } else if (dbg_transport_status.g > 0.01) {
           dbg_rgb = vec3f(0.12, 0.88, 0.98) * dbg_shade;
         } else {
-          dbg_rgb = mix(vec3f(0.15, 0.92, 0.30), vec3f(0.12, 0.35, 0.18), clamp(dbg_transport_status.a, 0.0, 1.0)) * dbg_shade;
+          dbg_rgb = mix(vec3f(0.12, 0.35, 0.18), vec3f(0.15, 0.92, 0.30), clamp(dbg_sp_temp, 0.0, 1.0)) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalClassification}u: {
@@ -5197,7 +5204,7 @@ fn main(
         } else if (dbg_transport_status.g > 0.01) {
           dbg_rgb = vec3f(0.08, 0.92, 0.98) * dbg_shade;
         } else {
-          dbg_rgb = vec3f(0.14, 0.82, 0.28) * mix(1.0, 0.35, clamp(dbg_transport_status.a, 0.0, 1.0)) * dbg_shade;
+          dbg_rgb = vec3f(0.14, 0.82, 0.28) * mix(0.35, 1.0, clamp(dbg_transport_status.a, 0.0, 1.0)) * dbg_shade;
         }
       }
       case ${NATIVE_SURFACE_DEBUG_MODE.opticalRadiance}u: {

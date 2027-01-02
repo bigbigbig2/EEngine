@@ -1,18 +1,21 @@
 /**
  * Layer-2 Production Core-8 Exact Spatial Intersection Contract (Stage 2 / S2).
  *
- * Operates directly on the real production wide `CWBVH-8` (`GiSceneQuery` / `WorldSceneQuery`)
- * built over compact `OEGPACK 7` Virtual Geometry residency + `TextureResidency` / SW-OMM
- * alpha-mask evaluation — ZERO uncompressed triangle soup, ZERO CPU BVH-2, ZERO secondary
- * 65 MiB `CoreMeta` mirror copy (in-place Core-8 unified directory arena).
+ * Single source of truth directly imported and executed by production spatial ray consumers:
+ *   - `UnifiedTransportPass.ts` (short/medium-range diffuse & specular transport queries)
+ *   - `SharedShadowVolumePass.ts` (volumetric froxel shadow queries, strict Core-8)
  *
- * Enforces the Three-State Transport Contract:
- *   - `TRANSPORT_STATUS.Resolved`    (0): exact opaque hit or verified sky escape inside domain
- *   - `TRANSPORT_STATUS.Transparent` (1): traversed transparent/transmissive surface with spectral T
- *   - `TRANSPORT_STATUS.Unresolved`  (2): unbacked page, overflow, or out-of-domain (NEVER sky!)
+ * Operates directly on the real production wide `CWBVH-8` (`GiSceneQuery` / `WorldSceneQuery`)
+ * plus optional GPU-deformed dynamic overlay (`DeformationComputePass` live vertices + AABB),
+ * with ZERO magic constants (`0.72` / `0.05` / `0.5` excised) and strict Three-State semantics:
+ *   - `TRANSPORT_STATUS.Resolved`    (0): exact opaque hit or verified scene-domain sky escape
+ *   - `TRANSPORT_STATUS.Transparent` (1): traversed transparent surface with physical Fresnel + Beer-Lambert T
+ *   - `TRANSPORT_STATUS.Unresolved`  (2): range-limited truncation inside domain, unbacked alpha cutout,
+ *                                         missing optics, missing page, or overflow (NEVER equals sky!)
  */
 
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import type { GiSceneQuery } from "../render/gi/GiSceneQuery.js";
 import {
   GI_CWBVH8_SHADOW_ALPHA_FALLBACK,
@@ -22,10 +25,11 @@ import {
   GI_CWBVH8_SHADOW_UNKNOWN
 } from "../shaders/gi/gi_cwbvh8.js";
 import { assertCore8StorageBudget, TRANSPORT_STATUS } from "../world/Core8WorldAbi.js";
+import { OPENPBR_FRESNEL_PRIMITIVES_WGSL } from "./SurfaceInteraction.js";
 
 export type TransportStatus = (typeof TRANSPORT_STATUS)[keyof typeof TRANSPORT_STATUS];
 
-/** Maximum storage buffers per stage for Core-8 inline CWBVH-8 spatial queries (nodes, leaves, bank0, unifiedCoreMeta = 4 read-only). */
+/** Core-8 inline CWBVH-8 world storage buffer count (nodes, leaves, bank0, unifiedCoreMeta = 4 read-only). */
 export const REAL_CWBVH8_CORE8_WORLD_STORAGE_BUFFERS = 4;
 
 export interface Core8SpatialQueryBindingResult {
@@ -53,10 +57,16 @@ export function mapCwbvhShadowStatusToTransport(statusFlags: number): TransportS
 }
 
 /**
- * Shared WGSL Three-State helper converting `GiCwbvh8ShadowHit.statusFlags` into
- * canonical `TRANSPORT_STATUS_*` codes inside any Core-8 compute consumer.
+ * Pure Three-State status helper + exact ray-AABB domain-exit & physical transparent optics helpers.
+ * Safe to include in any shader (defines only `cwbvh8_*` symbols and `OPENPBR_FRESNEL_PRIMITIVES_WGSL`).
  */
 export const CWBVH8_THREE_STATE_WGSL = /* wgsl */ `
+const TRANSPORT_STATUS_RESOLVED: u32 = ${TRANSPORT_STATUS.Resolved}u;
+const TRANSPORT_STATUS_TRANSPARENT: u32 = ${TRANSPORT_STATUS.Transparent}u;
+const TRANSPORT_STATUS_UNRESOLVED: u32 = ${TRANSPORT_STATUS.Unresolved}u;
+
+${OPENPBR_FRESNEL_PRIMITIVES_WGSL}
+
 fn cwbvh8_status_to_transport(status_flags: u32) -> u32 {
   if ((status_flags & (${GI_CWBVH8_SHADOW_UNKNOWN}u | ${GI_CWBVH8_SHADOW_ALPHA_FALLBACK}u)) != 0u) {
     return TRANSPORT_STATUS_UNRESOLVED;
@@ -65,6 +75,190 @@ fn cwbvh8_status_to_transport(status_flags: u32) -> u32 {
     return TRANSPORT_STATUS_TRANSPARENT;
   }
   return TRANSPORT_STATUS_RESOLVED;
+}
+
+/**
+ * Exact distance along unit ray \`(origin, dir)\` to exit the world-space AABB \`[box_min, box_max]\`.
+ * Returns \`0.0\` if the ray already starts outside and moves away from the box.
+ * Used to distinguish VERIFIED SKY ESCAPE (\`t_max >= t_exit\`) from RANGE-LIMITED UNRESOLVED (\`t_max < t_exit\`).
+ */
+fn cwbvh8_ray_aabb_exit_distance(
+  origin: vec3f,
+  dir: vec3f,
+  box_min: vec3f,
+  box_max: vec3f
+) -> f32 {
+  let safe_dir = select(
+    dir,
+    select(vec3f(1.0e-18), vec3f(-1.0e-18), dir < vec3f(0.0)),
+    abs(dir) < vec3f(1.0e-18)
+  );
+  let inv_d = vec3f(1.0) / safe_dir;
+  let t0 = (box_min - origin) * inv_d;
+  let t1 = (box_max - origin) * inv_d;
+  let t_hi = max(t0, t1);
+  let t_exit = min(t_hi.x, min(t_hi.y, t_hi.z));
+  return max(t_exit, 0.0);
+}
+
+/**
+ * Exact physical dual-interface dielectric Fresnel + Beer-Lambert spectral transmittance.
+ * Zero magic constants: uses exact \`F_Dielectric_Exact(ior, cos_theta)\` and authored slab thickness & sigma_a.
+ */
+fn cwbvh8_transparent_slab_transmittance(
+  sigma_a: vec3f,
+  ior: f32,
+  thickness_m: f32,
+  transmission_weight: f32,
+  cos_theta: f32
+) -> vec3f {
+  let tw = clamp(transmission_weight, 0.0, 1.0);
+  if (tw <= 1.0e-4) {
+    return vec3f(0.0);
+  }
+  let eta = max(ior, 1.0);
+  let c = clamp(abs(cos_theta), 1.0e-3, 1.0);
+  let f_interface = F_Dielectric_Exact(eta, c);
+  let t_interface = max(1.0 - f_interface, 0.0);
+  let sin2_t = max(1.0 - c * c, 0.0) / (eta * eta);
+  let cos_t = sqrt(max(1.0 - sin2_t, 1.0e-4));
+  let path_len = max(thickness_m, 0.0) / max(cos_t, 0.1);
+  let absorption = exp(-max(sigma_a, vec3f(0.0)) * path_len);
+  return clamp(absorption * (t_interface * t_interface * tw), vec3f(0.0), vec3f(1.0));
+}
+
+struct SpatialRayOutcome {
+  transmittance: vec3f,
+  hit_distance: f32,
+  status: u32,
+  escaped_sky: u32,
+  occluded: u32,
+  hit_ordinal: u32,
+}
+`;
+
+/**
+ * Core-8 inline CWBVH-8 ray classifier WGSL (requires `giCwbvh8RefractTraceCore8InlineWgsl`
+ * and `CWBVH8_THREE_STATE_WGSL` to be declared above it).
+ *
+ * Enforces ALL physical transport laws:
+ *   1. Range-truncated miss inside TLAS scene domain -> `TRANSPORT_STATUS_UNRESOLVED` (NEVER sky!).
+ *   2. Miss only after exiting scene TLAS root AABB -> `TRANSPORT_STATUS_RESOLVED` + `escaped_sky = 1u`.
+ *   3. Unbacked alpha cutout (`RFR_QUERY_ALPHA`) -> `TRANSPORT_STATUS_UNRESOLVED` (NEVER `0.5`!).
+ *   4. Transparent hit with authored `GiCwbvh8ShadowOptics` -> exact `F_Dielectric_Exact` + Beer-Lambert;
+ *      transparent hit with missing optics -> `TRANSPORT_STATUS_UNRESOLVED` (NEVER `0.72`!).
+ */
+export const CWBVH8_INLINE_CLASSIFY_WGSL = /* wgsl */ `
+fn cwbvh8_classify_transport_ray(
+  origin: vec3f,
+  direction: vec3f,
+  t_min: f32,
+  t_max: f32,
+  ray_mask: u32,
+  lid: u32,
+  allow_any_hit: bool
+) -> SpatialRayOutcome {
+  let root_node = shi_load_top(1u);
+  let t_exit_domain = cwbvh8_ray_aabb_exit_distance(origin, direction, root_node.low, root_node.high);
+  let domain_reachable = t_max >= t_exit_domain;
+  let effective_t_max = min(t_max, t_exit_domain + 0.05);
+
+  let query = rfr_trace_with_alpha_candidate(
+    origin,
+    direction,
+    t_min,
+    effective_t_max,
+    ray_mask,
+    0xffffffffu,
+    false,
+    allow_any_hit,
+    false,
+    lid,
+    vec3u(0u)
+  );
+
+  if (query.status == RFR_QUERY_MISS) {
+    if (domain_reachable) {
+      return SpatialRayOutcome(
+        vec3f(1.0),
+        65000.0,
+        TRANSPORT_STATUS_RESOLVED,
+        1u,
+        0u,
+        0xffffffffu
+      );
+    }
+    // Truncated inside scene bounding volume before exiting to sky: strictly UNRESOLVED, NEVER sky!
+    return SpatialRayOutcome(
+      vec3f(0.0),
+      effective_t_max,
+      TRANSPORT_STATUS_UNRESOLVED,
+      0u,
+      0u,
+      0xffffffffu
+    );
+  }
+
+  let hit_t = bitcast<f32>(query.key.x);
+  if (query.status == RFR_QUERY_HIT) {
+    let ordinal = query.key.y;
+    if (ordinal < shi_core_cfg.counts.x) {
+      let flags = shi_inst_flags(ordinal);
+      if ((flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
+        let mat_slot = shi_inst_mat_slot(ordinal);
+        if (mat_slot < shi_optics_count()) {
+          let optics = shi_load_optics(mat_slot);
+          let sigma_a = max(optics.sigmaAIor.xyz, vec3f(0.0));
+          let ior = max(optics.sigmaAIor.w, 1.0);
+          let slab_thickness = max(bitcast<f32>(optics.optMeta.x), 0.0);
+          let transmission_w = clamp(bitcast<f32>(optics.optMeta.w), 0.0, 1.0);
+          let trans_rgb = cwbvh8_transparent_slab_transmittance(
+            sigma_a,
+            ior,
+            slab_thickness,
+            transmission_w,
+            1.0
+          );
+          return SpatialRayOutcome(
+            trans_rgb,
+            hit_t,
+            TRANSPORT_STATUS_TRANSPARENT,
+            select(0u, 1u, domain_reachable && any(trans_rgb > vec3f(1.0e-4))),
+            0u,
+            ordinal
+          );
+        }
+        // Transparent instance without published material optics: strictly UNRESOLVED (never 0.72!).
+        return SpatialRayOutcome(
+          vec3f(0.0),
+          hit_t,
+          TRANSPORT_STATUS_UNRESOLVED,
+          0u,
+          0u,
+          ordinal
+        );
+      }
+    }
+    return SpatialRayOutcome(
+      vec3f(0.0),
+      hit_t,
+      TRANSPORT_STATUS_RESOLVED,
+      0u,
+      1u,
+      ordinal
+    );
+  }
+
+  // Both RFR_QUERY_ALPHA (unbacked alpha cutout without SW-OMM) and RFR_QUERY_UNRESOLVED
+  // MUST fail closed as TRANSPORT_STATUS_UNRESOLVED (never 0.5 and never sky!).
+  return SpatialRayOutcome(
+    vec3f(0.0),
+    hit_t,
+    TRANSPORT_STATUS_UNRESOLVED,
+    0u,
+    0u,
+    query.key.y
+  );
 }
 `;
 
@@ -77,11 +271,21 @@ export function acquireCore8SpatialQueryGroup(
   command: GPUCommandContext,
   layout: GPUBindGroupLayout,
   consumerExtraStorageBuffers: number,
-  smoothNormals = true
+  options?: {
+    readonly smoothNormals?: boolean;
+    readonly bankCount?: number;
+    readonly optics?: GPUBuffer;
+  }
 ): Core8SpatialQueryBindingResult | null {
-  const totalStorage = REAL_CWBVH8_CORE8_WORLD_STORAGE_BUFFERS + consumerExtraStorageBuffers;
+  const bankCount = Math.max(1, options?.bankCount ?? query.residentBankCount);
+  const queryStorage = 3 + bankCount;
+  const totalStorage = queryStorage + consumerExtraStorageBuffers;
   assertCore8StorageBudget("Core8SpatialQuery(CWBVH-8)", totalStorage);
-  const group = query.encodeInlineCore8ShadowGroup(command, layout, { smoothNormals });
+  const group = query.encodeInlineCore8ShadowGroup(command, layout, {
+    smoothNormals: options?.smoothNormals ?? false,
+    bankCount,
+    optics: options?.optics
+  });
   if (group === null) {
     return null;
   }

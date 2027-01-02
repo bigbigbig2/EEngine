@@ -1,6 +1,6 @@
 import { quat } from "gl-matrix";
 
-export type AnimationProperty = "translation" | "rotation" | "scale";
+export type AnimationProperty = "translation" | "rotation" | "scale" | "weights";
 export type AnimationInterpolation = "STEP" | "LINEAR" | "CUBICSPLINE";
 
 /** Immutable glTF sampler targeting a definition ID, never a live Node. */
@@ -18,22 +18,32 @@ export class AnimationChannel {
     interpolation?: AnimationInterpolation;
     times: ArrayLike<number>;
     values: ArrayLike<number>;
+    componentCount?: number;
   }) {
     this.nodeId = input.nodeId;
     this.property = input.property;
     this.interpolation = input.interpolation ?? "LINEAR";
-    this.componentCount = input.property === "rotation" ? 4 : 3;
+    const factor = this.interpolation === "CUBICSPLINE" ? 3 : 1;
+    if (input.property === "weights") {
+      const inferred =
+        input.componentCount ??
+        (input.times.length > 0 ? Math.round(input.values.length / (input.times.length * factor)) : 0);
+      this.componentCount = inferred;
+    } else {
+      this.componentCount = input.property === "rotation" ? 4 : 3;
+    }
     if (
       !Number.isSafeInteger(input.nodeId) ||
       input.nodeId < 0 ||
-      !["translation", "rotation", "scale"].includes(input.property) ||
-      !["STEP", "LINEAR", "CUBICSPLINE"].includes(this.interpolation)
+      !["translation", "rotation", "scale", "weights"].includes(input.property) ||
+      !["STEP", "LINEAR", "CUBICSPLINE"].includes(this.interpolation) ||
+      !Number.isSafeInteger(this.componentCount) ||
+      this.componentCount < 1
     ) {
       throw new RangeError("Invalid animation target, property or interpolation");
     }
     this.#times = Float32Array.from(input.times);
     this.#values = Float32Array.from(input.values);
-    const factor = this.interpolation === "CUBICSPLINE" ? 3 : 1;
     if (
       !this.#times.length ||
       this.#values.length !== this.#times.length * this.componentCount * factor ||

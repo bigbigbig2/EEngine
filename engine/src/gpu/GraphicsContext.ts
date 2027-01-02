@@ -212,7 +212,7 @@ export class GraphicsContext {
 
   /** Lazily creates the single authoritative Core-8 GpuWorld (Stage 2 / S1). */
   get world(): GpuWorld {
-    this.gpuWorldValue ??= new GpuWorld(this.device, this.resource_accounting);
+    this.gpuWorldValue ??= new GpuWorld(this);
     return this.gpuWorldValue;
   }
 

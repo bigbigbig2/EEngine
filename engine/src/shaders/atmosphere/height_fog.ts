@@ -10,6 +10,11 @@
  * Rec.2020 & pre-exposure conversion happens once at the Resolve / OIT consumer boundary (Anchor A4).
  */
 
+import {
+  MEDIUM_INTEGRAL_PRIMITIVES_WGSL,
+  MEDIUM_PHASE_PRIMITIVES_WGSL
+} from "../../primitives/LightAndMediumPrimitives.js";
+
 export const FOG_UNIFORM_BYTES = 320;
 
 export const FOG_FLAG_ENABLED = 1 << 0;
@@ -24,15 +29,13 @@ export const FOG_FLAG_REVERT_W4_CLOUD_FLOOR = 1 << 9;
 export const FOG_FLAG_OFFAXIS_ISOTROPIC=1<<10;
 
 export const HG_DRAINE_PHASE_WGSL = /* wgsl */ `
+${MEDIUM_PHASE_PRIMITIVES_WGSL}
 const FOG_PI: f32 = 3.141592653589793;
 const FOG_INV_2PI: f32 = 0.15915494309189535;
 const FOG_INV_4PI: f32 = 0.07957747154594767;
 
 fn fog_hg_phase(g: f32, cos_theta: f32) -> f32 {
-  let g2 = g * g;
-  let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
-  let inv_s = inverseSqrt(denom);
-  return FOG_INV_4PI * (1.0 - g2) * (inv_s * inv_s * inv_s);
+  return medium_hg_phase(cos_theta, g);
 }
 
 // Jendersie & d'Eon (SIGGRAPH 2023): Draine phase function.
@@ -66,6 +69,8 @@ fn fog_hg_draine_phase(cos_theta: f32, g: f32) -> f32 {
 `;
 
 export const FOG_CORE_TYPES_WGSL = /* wgsl */ `
+${MEDIUM_INTEGRAL_PRIMITIVES_WGSL}
+
 struct FogParameters {
   inv_view_proj: mat4x4f,
   prev_view_proj: mat4x4f,
@@ -167,8 +172,7 @@ fn fog_froxel_depth_to_slice(linear_depth: f32, near_m: f32, far_m: f32) -> f32 
   return log(d / n) / log(f / n);
 }
 
-// Exact closed-form integral of exp(-falloff * max(y0 + t * dy - base_h, 0)) over t in [t0, t1].
-// Uses Taylor expansion when |dy * falloff| < 1e-4 to avoid 0/0 singularities on horizontal rays.
+// Exact closed-form integral delegated to the single canonical primitive in LightAndMediumPrimitives.ts.
 fn fog_exponential_layer_integral(
   y0: f32,
   dy: f32,
@@ -177,50 +181,7 @@ fn fog_exponential_layer_integral(
   base_h: f32,
   falloff: f32
 ) -> f32 {
-  let seg_len = max(t1 - t0, 0.0);
-  if (seg_len <= 1e-5) {
-    return 0.0;
-  }
-  if (falloff <= 1e-6) {
-    return seg_len;
-  }
-  // Split at y = base_h so altitudes below base_h clamp cleanly to density = 1.0 (not > 1.0!).
-  let h0 = y0 + dy * t0 - base_h;
-  let h1 = y0 + dy * t1 - base_h;
-  if (h0 <= 0.0 && h1 <= 0.0) {
-    return seg_len;
-  }
-
-  var a = t0;
-  var b = t1;
-  var clamped_part = 0.0;
-  if (h0 < 0.0 && h1 > 0.0) {
-    let t_cross = (base_h - y0) / max(dy, 1e-6);
-    clamped_part = clamp(t_cross - t0, 0.0, seg_len);
-    a = clamp(t_cross, t0, t1);
-  } else if (h0 > 0.0 && h1 < 0.0) {
-    let t_cross = (base_h - y0) / min(dy, -1e-6);
-    clamped_part = clamp(t1 - t_cross, 0.0, seg_len);
-    b = clamp(t_cross, t0, t1);
-  }
-
-  let exp_len = max(b - a, 0.0);
-  if (exp_len <= 1e-5) {
-    return clamped_part;
-  }
-  let ha = max(y0 + dy * a - base_h, 0.0);
-  let k = falloff * dy;
-  let base_exp = exp(-min(falloff * ha, 80.0));
-  var exp_part = 0.0;
-  if (abs(k * exp_len) < 1e-3) {
-    // Second-order Taylor expansion around k * exp_len = 0.
-    let x = k * exp_len;
-    exp_part = base_exp * exp_len * (1.0 - 0.5 * x + (x * x) / 6.0);
-  } else {
-    let decay = exp(-clamp(k * exp_len, -80.0, 80.0));
-    exp_part = base_exp * (1.0 - decay) / k;
-  }
-  return clamped_part + max(exp_part, 0.0);
+  return medium_exponential_layer_integral(y0, dy, t0, t1, base_h, falloff);
 }
 
 // Closed-form O(1) solar self-extinction through the dual-layer height fog along the sun ray:
@@ -272,20 +233,14 @@ ${FOG_CORE_TYPES_WGSL}
 // with optional WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
 ${FOG_SOLAR_PHASE_WGSL}
 
-// Applies UE5/WickedEngine maxOpacity clamp once on the composed fog optical result while
-// preserving the physical inscattering-to-opacity color ratio.
+// Applies maxOpacity clamp via the single canonical primitive in LightAndMediumPrimitives.ts.
 fn fog_apply_max_opacity(res: FogOpticalResult, fog: FogParameters) -> FogOpticalResult {
-  let max_op = clamp(fog.inscatter_color_and_max_opacity.w, 0.0, 1.0);
-  if (max_op >= 0.9999) {
-    return res;
-  }
-  let raw_op = clamp(vec3f(1.0) - res.transmittance, vec3f(0.0), vec3f(1.0));
-  let clamped_op = min(raw_op, vec3f(max_op));
-  let scale = select(vec3f(1.0), clamped_op / max(raw_op, vec3f(1e-6)), raw_op > vec3f(1e-6));
-  return FogOpticalResult(
-    max(res.inscattering * scale, vec3f(0.0)),
-    clamp(vec3f(1.0) - clamped_op, vec3f(0.0), vec3f(1.0))
+  let clamped = medium_apply_max_opacity(
+    res.inscattering,
+    res.transmittance,
+    fog.inscatter_color_and_max_opacity.w
   );
+  return FogOpticalResult(clamped.inscattering, clamped.transmittance);
 }
 
 // Internal analytic dual-layer exponential height fog over [max(t_start, startDistance), t_end]
@@ -577,12 +532,17 @@ fn fog_compose_camera_segments(near_opt:FogOpticalResult,origin_world:vec3f,dir_
     );
   }
 
-  // Compose near (front) over far (back): L = L_near + T_near * L_far, T = T_near * T_far.
-  let composed = FogOpticalResult(
-    near_opt.inscattering + near_opt.transmittance * far_opt.inscattering,
-    near_opt.transmittance * far_opt.transmittance
+  // Compose near (front) over far (back) via canonical compose_medium_segments primitive.
+  let composed_seg = compose_medium_segments(
+    near_opt.inscattering,
+    near_opt.transmittance,
+    far_opt.inscattering,
+    far_opt.transmittance
   );
-  return fog_apply_max_opacity(composed, fog);
+  return fog_apply_max_opacity(
+    FogOpticalResult(composed_seg.inscattering, composed_seg.transmittance),
+    fog
+  );
 }
 
 fn fog_evaluate_unified_lit(

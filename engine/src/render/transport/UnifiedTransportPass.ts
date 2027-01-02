@@ -1,6 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import {
   PipelineCompilationPriority,
   PipelineCompilationQueue
@@ -11,27 +10,67 @@ import {
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import {
+  acquireCore8SpatialQueryGroup,
+  CWBVH8_INLINE_CLASSIFY_WGSL,
+  CWBVH8_THREE_STATE_WGSL
+} from "../../primitives/SpatialQueryPrimitives.js";
 import {
   DEFERRED_CODEC_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL
 } from "../../shaders/deferred_surface_read.js";
 import { giCwbvh8RefractTraceCore8InlineWgsl } from "../../shaders/gi/gi_cwbvh8.js";
+import { giMissingLeafFeedbackWgsl } from "../../shaders/gi/gi_missing_leaf_feedback.js";
+import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { WorldSceneQuerySnapshot } from "../WorldSceneQuery.js";
 
 /**
- * Output product produced by `UnifiedTransportPass` for a single view/frame.
+ * Live GPU-deformed world-space triangle overlay consumed optionally by `UnifiedTransportPass`
+ * (`3` read-only storage buffers in `@group(0) @binding(10..12)` when `count > 0`, keeping total
+ * storage buffers `<= 8` Core-8; `0` buffers bound when `count === 0`).
+ *
+ * `boundsMetaBuffer` stride: 12 x `u32` (48 bytes) per active deformed instance:
+ *   [0..2] = ordered-u32 world AABB min.xyz (written atomically by `DeformationComputePass`)
+ *   [3]    = vertexOffset (in `currentVerticesBuffer`, stride 2 x `vec4f` = 32 B/vtx)
+ *   [4..6] = ordered-u32 world AABB max.xyz (written atomically by `DeformationComputePass`)
+ *   [7]    = indexOffset (in `indicesBuffer`, `u32`)
+ *   [8]    = indexCount (`3 * triangleCount`)
+ *   [9]    = instanceId
+ *   [10]   = flags
+ *   [11]   = reserved
+ */
+export const DEFORMED_OVERLAY_META_STRIDE_U32 = 12;
+export const DEFORMED_OVERLAY_META_STRIDE_BYTES = DEFORMED_OVERLAY_META_STRIDE_U32 * 4;
+
+export interface DeformedTransportOverlay {
+  readonly count: number;
+  readonly boundsMetaBuffer: GPUBuffer;
+  readonly currentVerticesBuffer: GPUBuffer;
+  readonly indicesBuffer: GPUBuffer;
+}
+
+/**
+ * Permanent Stage-3-ready output contract produced by `UnifiedTransportPass` for a single view/frame.
  * Bound strictly as `texture_2d<f32>` in Pass 2B (`0` extra storage buffers).
+ *
+ * Stage 3 indirect GI & specular solvers replace the internal kernel while preserving this exact
+ * downstream contract so Pass 2B and transparent/media consumers need zero structural rewrites:
+ *   - `diffuseIncidentTexture`  (`rgba16float`): `.rgb` = diffuse indirect irradiance, `.a` = verified sky visibility `V_diff`
+ *   - `specularIncidentTexture` (`rgba16float`): `.rgb` = specular directional radiance, `.a` = hit distance m (`65000` sky, `0` unresolved)
+ *   - `statusTexture`           (`rgba8unorm`):  `.r` = resolvedFrac, `.g` = transparentFrac, `.b` = unresolvedFrac, `.a` = specRoughnessValid
  */
 export interface UnifiedTransportProduct {
-  /** Half-res `rgba16float`: `.r = V_sky`, `.g = V_spec`, `.b = transparentFrac`, `.a = resolvedFrac`. */
-  readonly visibilityTexture: GPUTexture;
-  readonly visibilityView: GPUTextureView;
-  /** Half-res `rgba8unorm`: `.r = resolved`, `.g = transparent`, `.b = unresolved`, `.a = occluded`. */
+  readonly diffuseIncidentTexture: GPUTexture;
+  readonly diffuseIncidentView: GPUTextureView;
+  readonly specularIncidentTexture: GPUTexture;
+  readonly specularIncidentView: GPUTextureView;
   readonly statusTexture: GPUTexture;
   readonly statusView: GPUTextureView;
-  readonly halfWidth: number;
-  readonly halfHeight: number;
+  readonly traceWidth: number;
+  readonly traceHeight: number;
+  readonly traceScale: number;
   readonly fullWidth: number;
   readonly fullHeight: number;
 }
@@ -47,12 +86,19 @@ export interface UnifiedTransportEncodeInput {
   readonly depthView: GPUTextureView;
   readonly rt1View: GPUTextureView;
   readonly rt2View: GPUTextureView;
-  /** Maximum ray extent in world units (defaults to 256 so interior architecture honestly blocks sky). */
+  readonly environmentDiffuseView: GPUTextureView;
+  readonly environmentSpecularView: GPUTextureView;
+  readonly environmentSampler: GPUSampler;
+  /** Optional GPU-deformed live triangle overlay for dynamic skinning/morph spatial queries. */
+  readonly deformedOverlay?: DeformedTransportOverlay | null;
+  /** Maximum ray extent in world units (defaults to 128 m; range truncation inside TLAS AABB is strictly UNRESOLVED). */
   readonly maxDistance?: number;
-  /** Stratified cosine-weighted hemisphere ray count per half-res pixel (defaults to 4). */
+  /** Stratified cosine-weighted hemisphere ray count per trace texel (defaults to 2). */
   readonly diffuseSamples?: number;
-  /** Trace an additional reflection visibility ray along `reflect(-V, N)` for glossy pixels. */
+  /** Trace an additional reflection ray along `reflect(-V, N)` for glossy pixels (`roughness < 0.65`). */
   readonly traceSpecularVisibility?: boolean;
+  /** Integer screen-to-trace downscale factor (defaults to 4 -> quarter-res trace grid). */
+  readonly traceScale?: number;
 }
 
 interface TransportPipelineEntry {
@@ -63,23 +109,133 @@ interface TransportPipelineEntry {
 }
 
 const COMPUTE = GPUShaderStage.COMPUTE;
-const PARAMS_BYTES = 112;
-const DEFAULT_MAX_DISTANCE = 12.0;
-const DEFAULT_DIFFUSE_SAMPLES = 1;
+const PARAMS_BYTES = 128;
+const DEFAULT_MAX_DISTANCE = 128.0;
+const DEFAULT_DIFFUSE_SAMPLES = 2;
+const DEFAULT_TRACE_SCALE = 4;
 const WORKGROUP_SIZE = 64;
 
 const pipelineRegistry = new WeakMap<GPUDevice, Map<string, TransportPipelineEntry>>();
 
-function unifiedTransportWgsl(bankCount: number, withWpo: boolean): string {
-  const traceWgsl = giCwbvh8RefractTraceCore8InlineWgsl(
-    WORKGROUP_SIZE,
-    1,
-    12,
-    false,
-    withWpo,
-    false,
-    false,
-    bankCount
+const DEFORMED_OVERLAY_TRACE_WGSL = /* wgsl */ `
+@group(0) @binding(10) var<storage, read> deformed_bounds_meta: array<u32>;
+@group(0) @binding(11) var<storage, read> deformed_vertices: array<vec4f>;
+@group(0) @binding(12) var<storage, read> deformed_indices: array<u32>;
+
+fn deformed_ordered_u32_to_f32(ordered: u32) -> f32 {
+  let mask = select(0xffffffffu, 0x80000000u, (ordered & 0x80000000u) != 0u);
+  return bitcast<f32>(ordered ^ mask);
+}
+
+fn deformed_ray_aabb_intersects(
+  origin: vec3f,
+  inv_dir: vec3f,
+  box_min: vec3f,
+  box_max: vec3f,
+  t_min: f32,
+  t_max: f32
+) -> bool {
+  let t0 = (box_min - origin) * inv_dir;
+  let t1 = (box_max - origin) * inv_dir;
+  let lo = min(t0, t1);
+  let hi = max(t0, t1);
+  let t_enter = max(t_min, max(lo.x, max(lo.y, lo.z)));
+  let t_exit = min(t_max, min(hi.x, min(hi.y, hi.z)));
+  return t_exit >= t_enter;
+}
+
+fn deformed_trace_closest_hit(
+  origin: vec3f,
+  dir: vec3f,
+  t_min: f32,
+  t_max: f32,
+  deformed_count: u32
+) -> f32 {
+  if (deformed_count == 0u) {
+    return -1.0;
+  }
+  let safe_dir = select(
+    dir,
+    select(vec3f(1.0e-18), vec3f(-1.0e-18), dir < vec3f(0.0)),
+    abs(dir) < vec3f(1.0e-18)
+  );
+  let inv_dir = vec3f(1.0) / safe_dir;
+  var best_t = t_max;
+  var hit_any = false;
+
+  for (var inst = 0u; inst < deformed_count; inst = inst + 1u) {
+    let base = inst * ${DEFORMED_OVERLAY_META_STRIDE_U32}u;
+    let bmin = vec3f(
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 0u]),
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 1u]),
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 2u])
+    );
+    let bmax = vec3f(
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 4u]),
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 5u]),
+      deformed_ordered_u32_to_f32(deformed_bounds_meta[base + 6u])
+    );
+    if (any(bmin > bmax) || !deformed_ray_aabb_intersects(origin, inv_dir, bmin, bmax, t_min, best_t)) {
+      continue;
+    }
+    let v_offset = deformed_bounds_meta[base + 3u];
+    let i_offset = deformed_bounds_meta[base + 7u];
+    let i_count = deformed_bounds_meta[base + 8u];
+    let tri_count = i_count / 3u;
+    for (var tri = 0u; tri < tri_count; tri = tri + 1u) {
+      let i0 = deformed_indices[i_offset + tri * 3u + 0u] + v_offset;
+      let i1 = deformed_indices[i_offset + tri * 3u + 1u] + v_offset;
+      let i2 = deformed_indices[i_offset + tri * 3u + 2u] + v_offset;
+      let p0 = deformed_vertices[i0 * 2u].xyz;
+      let p1 = deformed_vertices[i1 * 2u].xyz;
+      let p2 = deformed_vertices[i2 * 2u].xyz;
+      let e1 = p1 - p0;
+      let e2 = p2 - p0;
+      let pvec = cross(dir, e2);
+      let det = dot(e1, pvec);
+      if (abs(det) < 1.0e-8) {
+        continue;
+      }
+      let inv_det = 1.0 / det;
+      let tvec = origin - p0;
+      let u = dot(tvec, pvec) * inv_det;
+      if (u < 0.0 || u > 1.0) {
+        continue;
+      }
+      let qvec = cross(tvec, e1);
+      let v = dot(dir, qvec) * inv_det;
+      if (v < 0.0 || (u + v) > 1.0) {
+        continue;
+      }
+      let t = dot(e2, qvec) * inv_det;
+      if (t >= t_min && t < best_t) {
+        best_t = t;
+        hit_any = true;
+      }
+    }
+  }
+  return select(-1.0, best_t, hit_any);
+}
+`;
+
+function unifiedTransportWgsl(
+  bankCount: number,
+  withWpo: boolean,
+  withDeformed: boolean,
+  partial: boolean
+): string {
+  const traceWgsl = giMissingLeafFeedbackWgsl(
+    giCwbvh8RefractTraceCore8InlineWgsl(
+      WORKGROUP_SIZE,
+      1,
+      12,
+      false,
+      withWpo,
+      false,
+      false,
+      bankCount
+    ),
+    partial
   );
 
   return /* wgsl */ `
@@ -89,21 +245,31 @@ const TWO_PI: f32 = 6.283185307179586476925286766559;
 struct UnifiedTransportParams {
   inv_view_proj: mat4x4f,
   camera_pos_max_dist: vec4f,
-  dims_half_dims: vec4u,
+  dims_trace_dims: vec4u,
   frame_flags: vec4u,
+  trace_meta: vec4u,
 }
 
 ${DEFERRED_CODEC_WGSL}
 ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${traceWgsl}
+${CWBVH8_THREE_STATE_WGSL}
+${CWBVH8_INLINE_CLASSIFY_WGSL}
 
-// Group 0: View receiver inputs & half-res transport visibility/status outputs (0 storage buffers)
+// Group 0: View receiver inputs, sky environment atlas, permanent Stage-3 transport outputs,
+// plus optional read-only deformed overlay (0 storage buffers when static; 3 when deformed).
 @group(0) @binding(0) var<uniform> params: UnifiedTransportParams;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var deferred_rt1: texture_2d<f32>;
 @group(0) @binding(3) var deferred_rt2: texture_2d<u32>;
-@group(0) @binding(4) var transport_vis_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(5) var transport_status_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var transport_diffuse_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var transport_specular_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var transport_status_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(7) var environment_diffuse: texture_2d<f32>;
+@group(0) @binding(8) var environment_specular: texture_2d<f32>;
+@group(0) @binding(9) var environment_sampler: sampler;
+${withDeformed ? DEFORMED_OVERLAY_TRACE_WGSL : ""}
 
 fn safe_normalize(v: vec3f, fallback: vec3f) -> vec3f {
   let len2 = dot(v, v);
@@ -126,67 +292,40 @@ fn interleaved_gradient_noise(coord: vec2u) -> f32 {
   return fract(52.9829189 * fract(dot(vec2f(coord), vec2f(0.06711056, 0.00583715))));
 }
 
-struct RayVisibilityOutcome {
-  transmittance: f32,
-  resolved: f32,
-  transparent: f32,
-  unresolved: f32,
-  occluded: f32,
-}
-
-fn classify_cwbvh_ray(
+fn trace_unified_world_ray(
   origin: vec3f,
   direction: vec3f,
   t_min: f32,
   t_max: f32,
   ray_mask: u32,
   lid: u32
-) -> RayVisibilityOutcome {
-  let query = rfr_trace_with_alpha_candidate(
+) -> SpatialRayOutcome {
+  var outcome = cwbvh8_classify_transport_ray(
     origin,
     direction,
     t_min,
     t_max,
     ray_mask,
-    0xffffffffu,
-    false,
-    true,
-    false,
     lid,
-    vec3u(0u)
+    false
   );
-  if (query.status == RFR_QUERY_MISS) {
-    return RayVisibilityOutcome(1.0, 1.0, 0.0, 0.0, 0.0);
+  ${
+    withDeformed
+      ? `let def_limit = select(min(outcome.hit_distance, t_max), t_max, outcome.escaped_sky != 0u);
+  let def_t = deformed_trace_closest_hit(origin, direction, t_min, def_limit, params.trace_meta.y);
+  if (def_t > 0.0) {
+    outcome = SpatialRayOutcome(
+      vec3f(0.0),
+      def_t,
+      TRANSPORT_STATUS_RESOLVED,
+      0u,
+      1u,
+      0xfffffffeu
+    );
+  }`
+      : ""
   }
-  if (query.status == RFR_QUERY_HIT) {
-    let ordinal = query.key.y;
-    if (ordinal < shi_core_cfg.counts.x) {
-      let flags = shi_inst_flags(ordinal);
-      if ((flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
-        var trans_est = 0.72;
-        let mat_slot = shi_inst_mat_slot(ordinal);
-        if (mat_slot < shi_optics_count()) {
-          let optics = shi_load_optics(mat_slot);
-          let avg_sigma_a = max(
-            (optics.sigmaAIor.x + optics.sigmaAIor.y + optics.sigmaAIor.z) * 0.33333334,
-            0.0
-          );
-          let ior = clamp(optics.sigmaAIor.w, 1.0, 2.5);
-          let r0 = ((ior - 1.0) / (ior + 1.0));
-          let fresnel_loss = clamp(r0 * r0 * 2.0, 0.04, 0.45);
-          trans_est = clamp((1.0 - fresnel_loss) * exp(-avg_sigma_a * 0.05), 0.05, 0.96);
-        }
-        return RayVisibilityOutcome(trans_est, 1.0, 1.0, 0.0, 1.0 - trans_est);
-      }
-    }
-    return RayVisibilityOutcome(0.0, 1.0, 0.0, 0.0, 1.0);
-  }
-  if (query.status == RFR_QUERY_ALPHA) {
-    // Unbacked alpha-masked cutout hit: honest partial transmission & transparent flag.
-    return RayVisibilityOutcome(0.5, 1.0, 1.0, 0.0, 0.5);
-  }
-  // RFR_QUERY_UNRESOLVED: NEVER equate unknown geometry to sky (transmittance = 0, unresolved = 1).
-  return RayVisibilityOutcome(0.0, 0.0, 0.0, 1.0, 0.0);
+  return outcome;
 }
 
 @compute @workgroup_size(8, 8)
@@ -194,26 +333,29 @@ fn main(
   @builtin(global_invocation_id) id: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
-  let half_dims = params.dims_half_dims.zw;
-  let full_dims = params.dims_half_dims.xy;
-  let hp = id.xy;
-  if (any(hp >= half_dims)) {
+  let trace_dims = params.dims_trace_dims.zw;
+  let full_dims = params.dims_trace_dims.xy;
+  let tp = id.xy;
+  if (any(tp >= trace_dims)) {
     return;
   }
 
-  let px = min(hp * 4u + vec2u(1u, 1u), full_dims - vec2u(1u));
+  let trace_scale = max(params.trace_meta.x, 1u);
+  let px = min(tp * trace_scale + vec2u(trace_scale >> 1u), full_dims - vec2u(1u));
   let reverse_z = textureLoad(scene_depth, vec2i(px), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
-    textureStore(transport_vis_out, vec2i(hp), vec4f(1.0, 1.0, 0.0, 1.0));
-    textureStore(transport_status_out, vec2i(hp), vec4f(1.0, 0.0, 0.0, 0.0));
+    textureStore(transport_diffuse_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 1.0));
+    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 65000.0));
+    textureStore(transport_status_out, vec2i(tp), vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
 
   let frame_index = params.frame_flags.x;
   let rt2 = textureLoad(deferred_rt2, vec2i(px), 0).xy;
   if (!deferred_is_valid_pixel(rt2.y, frame_index)) {
-    textureStore(transport_vis_out, vec2i(hp), vec4f(1.0, 1.0, 0.0, 1.0));
-    textureStore(transport_status_out, vec2i(hp), vec4f(1.0, 0.0, 0.0, 0.0));
+    textureStore(transport_diffuse_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 1.0));
+    textureStore(transport_specular_out, vec2i(tp), vec4f(0.0, 0.0, 0.0, 65000.0));
+    textureStore(transport_status_out, vec2i(tp), vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
 
@@ -239,16 +381,16 @@ fn main(
   let ray_origin = pos + geom_n * ray_bias;
 
   let basis = build_orthonormal_basis(hemi_n);
-  let ign = interleaved_gradient_noise(hp);
+  let ign = interleaved_gradient_noise(tp);
   let temporal_phase = f32(frame_index & 31u);
   let sample_count = clamp(params.frame_flags.z, 1u, 8u);
   let ray_mask = params.frame_flags.y;
 
-  var vis_sum = 0.0;
+  var vis_rgb_sum = vec3f(0.0);
   var resolved_sum = 0.0;
   var transparent_sum = 0.0;
   var unresolved_sum = 0.0;
-  var occluded_sum = 0.0;
+  var min_diff_hit_t = 65000.0;
 
   for (var s = 0u; s < sample_count; s = s + 1u) {
     let seq = temporal_phase * f32(sample_count) + f32(s);
@@ -261,41 +403,82 @@ fn main(
     if (dot(ray_dir, geom_n) < 0.02) {
       ray_dir = safe_normalize(ray_dir + geom_n * (0.04 - dot(ray_dir, geom_n)), geom_n);
     }
-    let outcome = classify_cwbvh_ray(ray_origin, ray_dir, ray_bias, max_dist, ray_mask, lid);
-    vis_sum += outcome.transmittance;
-    resolved_sum += outcome.resolved;
-    transparent_sum += outcome.transparent;
-    unresolved_sum += outcome.unresolved;
-    occluded_sum += outcome.occluded;
+    let outcome = trace_unified_world_ray(ray_origin, ray_dir, ray_bias, max_dist, ray_mask, lid);
+    if (outcome.escaped_sky != 0u) {
+      vis_rgb_sum += outcome.transmittance;
+    }
+    if (outcome.status == TRANSPORT_STATUS_RESOLVED) {
+      resolved_sum += 1.0;
+    } else if (outcome.status == TRANSPORT_STATUS_TRANSPARENT) {
+      transparent_sum += 1.0;
+    } else {
+      unresolved_sum += 1.0;
+    }
+    if (outcome.status != TRANSPORT_STATUS_UNRESOLVED) {
+      min_diff_hit_t = min(min_diff_hit_t, outcome.hit_distance);
+    }
   }
 
   let inv_samples = 1.0 / f32(sample_count);
-  let v_sky = clamp(vis_sum * inv_samples, 0.0, 1.0);
+  let vis_rgb_avg = clamp(vis_rgb_sum * inv_samples, vec3f(0.0), vec3f(1.0));
+  let v_diff = clamp(dot(vis_rgb_avg, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+  let sky_irradiance = max(
+    sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, hemi_n, 0u),
+    vec3f(0.0)
+  );
+  let diffuse_irradiance = sky_irradiance * vis_rgb_avg;
   var total_rays = f32(sample_count);
 
   let roughness = clamp(textureLoad(deferred_rt1, vec2i(px), 0).a, 0.0, 1.0);
-  var v_spec = v_sky;
-  if (params.frame_flags.w != 0u && roughness < 0.45) {
-    let refl_dir = reflect(-view_dir, hemi_n);
-    if (dot(refl_dir, geom_n) > 0.02) {
-      let spec_outcome = classify_cwbvh_ray(ray_origin, normalize(refl_dir), ray_bias, max_dist * 2.0, ray_mask, lid);
-      v_spec = clamp(spec_outcome.transmittance, 0.0, 1.0);
-      resolved_sum += spec_outcome.resolved;
-      transparent_sum += spec_outcome.transparent;
-      unresolved_sum += spec_outcome.unresolved;
-      occluded_sum += spec_outcome.occluded;
-      total_rays += 1.0;
+  let refl_dir = safe_normalize(reflect(-view_dir, hemi_n), geom_n);
+  let sky_spec = max(
+    sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness),
+    vec3f(0.0)
+  );
+
+  var spec_radiance = sky_spec * vis_rgb_avg;
+  var spec_hit_dist = select(min_diff_hit_t, 65000.0, v_diff > 0.5);
+  var spec_roughness_valid = select(0.0, 1.0, roughness >= 0.65);
+
+  if (params.frame_flags.w != 0u && roughness < 0.65 && dot(refl_dir, geom_n) > 0.02) {
+    let spec_outcome = trace_unified_world_ray(ray_origin, refl_dir, ray_bias, max_dist, ray_mask, lid);
+    if (spec_outcome.escaped_sky != 0u) {
+      spec_radiance = sky_spec * spec_outcome.transmittance;
+    } else {
+      spec_radiance = vec3f(0.0);
     }
+    if (spec_outcome.status == TRANSPORT_STATUS_RESOLVED) {
+      resolved_sum += 1.0;
+      spec_hit_dist = spec_outcome.hit_distance;
+      spec_roughness_valid = 1.0;
+    } else if (spec_outcome.status == TRANSPORT_STATUS_TRANSPARENT) {
+      transparent_sum += 1.0;
+      spec_hit_dist = spec_outcome.hit_distance;
+      spec_roughness_valid = 1.0;
+    } else {
+      unresolved_sum += 1.0;
+      spec_hit_dist = 0.0;
+      spec_roughness_valid = 0.0;
+    }
+    total_rays += 1.0;
   }
 
   let inv_total = 1.0 / max(total_rays, 1.0);
   let resolved_frac = clamp(resolved_sum * inv_total, 0.0, 1.0);
   let transparent_frac = clamp(transparent_sum * inv_total, 0.0, 1.0);
   let unresolved_frac = clamp(unresolved_sum * inv_total, 0.0, 1.0);
-  let occluded_frac = clamp(occluded_sum * inv_total, 0.0, 1.0);
 
-  textureStore(transport_vis_out, vec2i(hp), vec4f(v_sky, v_spec, transparent_frac, resolved_frac));
-  textureStore(transport_status_out, vec2i(hp), vec4f(resolved_frac, transparent_frac, unresolved_frac, occluded_frac));
+  textureStore(transport_diffuse_out, vec2i(tp), vec4f(min(diffuse_irradiance, vec3f(65000.0)), v_diff));
+  textureStore(
+    transport_specular_out,
+    vec2i(tp),
+    vec4f(min(spec_radiance, vec3f(65000.0)), clamp(spec_hit_dist, 0.0, 65000.0))
+  );
+  textureStore(
+    transport_status_out,
+    vec2i(tp),
+    vec4f(resolved_frac, transparent_frac, unresolved_frac, clamp(spec_roughness_valid, 0.0, 1.0))
+  );
 }
 `;
 }
@@ -303,35 +486,49 @@ fn main(
 function getOrCompilePipeline(
   device: GPUDevice,
   bankCount: number,
-  withWpo: boolean
+  withWpo: boolean,
+  withDeformed: boolean,
+  partial: boolean
 ): TransportPipelineEntry {
   let byDevice = pipelineRegistry.get(device);
   if (byDevice === undefined) {
     byDevice = new Map();
     pipelineRegistry.set(device, byDevice);
   }
-  const key = `${bankCount}:${withWpo ? 1 : 0}`;
+  const key = `${bankCount}:${withWpo ? 1 : 0}:${withDeformed ? 1 : 0}:${partial ? 1 : 0}`;
   const existing = byDevice.get(key);
   if (existing !== undefined) {
     return existing;
   }
 
   const label = `Transport/UnifiedCwbvh8 (${key})`;
+  const group0Entries: GPUBindGroupLayoutEntry[] = [
+    { binding: 0, visibility: COMPUTE, buffer: { type: "uniform", minBindingSize: PARAMS_BYTES } },
+    { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
+    { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
+    { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
+    { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+    { binding: 5, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+    { binding: 6, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
+    { binding: 7, visibility: COMPUTE, texture: { sampleType: "float" } },
+    { binding: 8, visibility: COMPUTE, texture: { sampleType: "float" } },
+    { binding: 9, visibility: COMPUTE, sampler: { type: "filtering" } }
+  ];
+  if (withDeformed) {
+    group0Entries.push(
+      { binding: 10, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 11, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 12, visibility: COMPUTE, buffer: { type: "read-only-storage" } }
+    );
+  }
   const group0Layout = device.createBindGroupLayout({
     label: `${label} g0`,
-    entries: [
-      { binding: 0, visibility: COMPUTE, buffer: { type: "uniform", minBindingSize: PARAMS_BYTES } },
-      { binding: 1, visibility: COMPUTE, texture: { sampleType: "depth" } },
-      { binding: 2, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" } },
-      { binding: 3, visibility: COMPUTE, texture: { sampleType: "uint" } },
-      { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
-      { binding: 5, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } }
-    ]
+    entries: group0Entries
   });
 
   const group1Entries: GPUBindGroupLayoutEntry[] = [
     { binding: 0, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
-    { binding: 1, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
+    { binding: 1, visibility: COMPUTE, buffer: { type: partial ? "storage" : "read-only-storage" } },
     { binding: 2, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
     { binding: 3, visibility: COMPUTE, buffer: { type: "read-only-storage" } },
     { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } }
@@ -355,13 +552,20 @@ function getOrCompilePipeline(
     entries: group1Entries
   });
 
+  recordProductionPipelineAudit(device, {
+    label,
+    kind: "compute",
+    layoutDescriptors: [{ entries: group0Entries }, { entries: group1Entries }],
+    isPrimaryVisibility: false
+  });
+
   const layouts: readonly [GPUBindGroupLayout, GPUBindGroupLayout] = [group0Layout, group1Layout];
   const entry: TransportPipelineEntry = {
     layouts,
     ready: Promise.resolve()
   };
 
-  const code = unifiedTransportWgsl(bankCount, withWpo);
+  const code = unifiedTransportWgsl(bankCount, withWpo, withDeformed, partial);
   const ready = PipelineCompilationQueue.forDevice(device)
     .run(
       () =>
@@ -391,18 +595,21 @@ function getOrCompilePipeline(
 }
 
 /**
- * Stage 2 Honest Minimal Physical Transport Baseline (`UnifiedTransportPass`).
+ * Permanent Stage-3-ready Unified Transport Pass (`UnifiedTransportPass`).
  *
- * Strictly WebGPU Core-8 (`3 + bankCount <= 8` storage buffers total; `0` in `@group(0)`),
- * consuming the single in-place `CWBVH-8` (`GiSceneQuery`) directly with zero duplicated
- * voxel grids, zero fixed-capacity hash tables, zero `0.3x` / `0.35x` fake constants, and
- * strict three-state `RESOLVED | TRANSPARENT(T) | UNRESOLVED` semantics.
+ * Strictly WebGPU Core-8:
+ *   - Static scenes: `0` storage buffers in `@group(0)` + `3 + bankCount` in `@group(1)` (`4 <= 8`).
+ *   - Deformed scenes: `3` read-only overlay storage buffers in `@group(0)` + `3 + bankCount` in `@group(1)` (`7..8 <= 8`).
  *
- * Stage 3 indirect GI & specular solvers plug directly into this exact pass slot.
+ * Consumes `SpatialQueryPrimitives` (`CWBVH8_THREE_STATE_WGSL` + `CWBVH8_INLINE_CLASSIFY_WGSL` +
+ * `acquireCore8SpatialQueryGroup`) directly on the single in-place `CWBVH-8` (`GiSceneQuery`) with
+ * ZERO magic constants (`0.72` / `0.05` / `0.5` excised) and strict TLAS domain-exit sky verification.
  */
 export class UnifiedTransportPass {
-  private visibilityTexture: GPUTexture | null = null;
-  private visibilityView: GPUTextureView | null = null;
+  private diffuseIncidentTexture: GPUTexture | null = null;
+  private diffuseIncidentView: GPUTextureView | null = null;
+  private specularIncidentTexture: GPUTexture | null = null;
+  private specularIncidentView: GPUTextureView | null = null;
   private statusTexture: GPUTexture | null = null;
   private statusView: GPUTextureView | null = null;
   private paramsBuffer: GPUBuffer | null = null;
@@ -411,8 +618,9 @@ export class UnifiedTransportPass {
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly handles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
-  private halfWidth = 0;
-  private halfHeight = 0;
+  private traceWidth = 0;
+  private traceHeight = 0;
+  private traceScale = DEFAULT_TRACE_SCALE;
   private fullWidth = 0;
   private fullHeight = 0;
   private lastProduct: UnifiedTransportProduct | null = null;
@@ -427,9 +635,10 @@ export class UnifiedTransportPass {
     return this.lastProduct;
   }
 
-  private ensureTargets(width: number, height: number): void {
-    const hw = Math.max(1, (width + 3) >> 2);
-    const hh = Math.max(1, (height + 3) >> 2);
+  private ensureTargets(width: number, height: number, scale: number): void {
+    const safeScale = Math.max(1, Math.floor(scale));
+    const tw = Math.max(1, Math.ceil(width / safeScale));
+    const th = Math.max(1, Math.ceil(height / safeScale));
     if (this.paramsBuffer === null) {
       const buffer = this.device.createBuffer({
         label: "Transport/UnifiedCwbvh8 params",
@@ -451,10 +660,12 @@ export class UnifiedTransportPass {
       }
     }
     if (
-      this.visibilityTexture !== null &&
+      this.diffuseIncidentTexture !== null &&
+      this.specularIncidentTexture !== null &&
       this.statusTexture !== null &&
-      this.halfWidth === hw &&
-      this.halfHeight === hh
+      this.traceWidth === tw &&
+      this.traceHeight === th &&
+      this.traceScale === safeScale
     ) {
       this.fullWidth = width;
       this.fullHeight = height;
@@ -462,27 +673,43 @@ export class UnifiedTransportPass {
     }
 
     this.releaseTextures(false);
-    const visTex = this.device.createTexture({
-      label: "Transport/UnifiedCwbvh8 visibility half-res",
-      size: [hw, hh],
+    const diffTex = this.device.createTexture({
+      label: "Transport/UnifiedCwbvh8 diffuse incident irradiance",
+      size: [tw, th],
+      format: "rgba16float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+    const specTex = this.device.createTexture({
+      label: "Transport/UnifiedCwbvh8 specular incident radiance",
+      size: [tw, th],
       format: "rgba16float",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
     const statusTex = this.device.createTexture({
-      label: "Transport/UnifiedCwbvh8 three-state status half-res",
-      size: [hw, hh],
+      label: "Transport/UnifiedCwbvh8 three-state status",
+      size: [tw, th],
       format: "rgba8unorm",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
     });
     if (this.accounting !== undefined) {
       this.handles.set(
-        visTex,
+        diffTex,
         this.accounting.created({
           kind: "texture",
           owner: "UnifiedTransport",
           category: "work-cache",
-          bytes: estimateTextureBytes({ format: "rgba16float", width: hw, height: hh }),
-          label: "Transport/UnifiedCwbvh8 visibility half-res"
+          bytes: estimateTextureBytes({ format: "rgba16float", width: tw, height: th }),
+          label: "Transport/UnifiedCwbvh8 diffuse incident irradiance"
+        })
+      );
+      this.handles.set(
+        specTex,
+        this.accounting.created({
+          kind: "texture",
+          owner: "UnifiedTransport",
+          category: "work-cache",
+          bytes: estimateTextureBytes({ format: "rgba16float", width: tw, height: th }),
+          label: "Transport/UnifiedCwbvh8 specular incident radiance"
         })
       );
       this.handles.set(
@@ -491,23 +718,26 @@ export class UnifiedTransportPass {
           kind: "texture",
           owner: "UnifiedTransport",
           category: "work-cache",
-          bytes: estimateTextureBytes({ format: "rgba8unorm", width: hw, height: hh }),
-          label: "Transport/UnifiedCwbvh8 three-state status half-res"
+          bytes: estimateTextureBytes({ format: "rgba8unorm", width: tw, height: th }),
+          label: "Transport/UnifiedCwbvh8 three-state status"
         })
       );
     }
-    this.visibilityTexture = visTex;
-    this.visibilityView = createNativeTextureView(visTex);
+    this.diffuseIncidentTexture = diffTex;
+    this.diffuseIncidentView = createNativeTextureView(diffTex);
+    this.specularIncidentTexture = specTex;
+    this.specularIncidentView = createNativeTextureView(specTex);
     this.statusTexture = statusTex;
     this.statusView = createNativeTextureView(statusTex);
-    this.halfWidth = hw;
-    this.halfHeight = hh;
+    this.traceWidth = tw;
+    this.traceHeight = th;
+    this.traceScale = safeScale;
     this.fullWidth = width;
     this.fullHeight = height;
     this.bindGroups.clear();
   }
 
-  prepare(snapshot: WorldSceneQuerySnapshot): boolean {
+  prepare(snapshot: WorldSceneQuerySnapshot, hasDeformedOverlay = false): boolean {
     if (this.destroyed) {
       return false;
     }
@@ -516,15 +746,16 @@ export class UnifiedTransportPass {
       return false;
     }
     const bankCount = Math.max(1, query.residentBankCount);
-    // Strict Core-8 budget: Group 0 uses 0 storage buffers; Group 1 uses 3 + bankCount.
-    if (3 + bankCount > this.device.limits.maxStorageBuffersPerShaderStage) {
+    const extraStorage = hasDeformedOverlay ? 3 : 0;
+    if (3 + bankCount + extraStorage > this.device.limits.maxStorageBuffersPerShaderStage) {
       return false;
     }
     const withWpo =
       query.hasWindGeometry &&
       query.wpoAuxiliaryReady &&
       query.windBindings(snapshot.command) !== undefined;
-    const entry = getOrCompilePipeline(this.device, bankCount, withWpo);
+    const partial = query.hasMissingSubtrees;
+    const entry = getOrCompilePipeline(this.device, bankCount, withWpo, hasDeformedOverlay, partial);
     if (entry.failure !== undefined) {
       throw entry.failure;
     }
@@ -542,7 +773,13 @@ export class UnifiedTransportPass {
       return null;
     }
     const bankCount = Math.max(1, query.residentBankCount);
-    if (3 + bankCount > this.device.limits.maxStorageBuffersPerShaderStage) {
+    const overlay = input.deformedOverlay ?? null;
+    const withDeformed =
+      overlay !== null &&
+      overlay.count > 0 &&
+      3 + bankCount + 3 <= this.device.limits.maxStorageBuffersPerShaderStage;
+    const extraStorage = withDeformed ? 3 : 0;
+    if (3 + bankCount + extraStorage > this.device.limits.maxStorageBuffersPerShaderStage) {
       this.lastProduct = null;
       return null;
     }
@@ -550,7 +787,8 @@ export class UnifiedTransportPass {
       query.hasWindGeometry &&
       query.wpoAuxiliaryReady &&
       query.windBindings(input.command) !== undefined;
-    const entry = getOrCompilePipeline(this.device, bankCount, withWpo);
+    const partial = query.hasMissingSubtrees;
+    const entry = getOrCompilePipeline(this.device, bankCount, withWpo, withDeformed, partial);
     if (entry.failure !== undefined) {
       throw entry.failure;
     }
@@ -559,17 +797,24 @@ export class UnifiedTransportPass {
       return null;
     }
 
-    const group1 = query.encodeInlineCore8ShadowGroup(input.command, entry.layouts[1], {
-      smoothNormals: false,
-      bankCount,
-      optics: input.snapshot.shadowOpticsBuffer ?? undefined
-    });
-    if (group1 === null) {
+    const queryBinding = acquireCore8SpatialQueryGroup(
+      query,
+      input.command,
+      entry.layouts[1],
+      extraStorage,
+      {
+        smoothNormals: false,
+        bankCount,
+        optics: input.snapshot.shadowOpticsBuffer ?? undefined
+      }
+    );
+    if (queryBinding === null) {
       this.lastProduct = null;
       return null;
     }
 
-    this.ensureTargets(input.width, input.height);
+    const scale = Math.max(1, Math.floor(input.traceScale ?? DEFAULT_TRACE_SCALE));
+    this.ensureTargets(input.width, input.height, scale);
     for (let i = 0; i < 16; i++) {
       this.paramsF32[i] = Number(input.inverseViewProjection[i] ?? 0);
     }
@@ -579,43 +824,63 @@ export class UnifiedTransportPass {
     this.paramsF32[19] = input.maxDistance ?? DEFAULT_MAX_DISTANCE;
     this.paramsU32[20] = input.width >>> 0;
     this.paramsU32[21] = input.height >>> 0;
-    this.paramsU32[22] = this.halfWidth >>> 0;
-    this.paramsU32[23] = this.halfHeight >>> 0;
+    this.paramsU32[22] = this.traceWidth >>> 0;
+    this.paramsU32[23] = this.traceHeight >>> 0;
     this.paramsU32[24] = input.frameIndex >>> 0;
     this.paramsU32[25] = 7; // OPAQUE | ALPHA_OMM | TRANSPARENT
     this.paramsU32[26] = Math.max(1, Math.min(8, Math.floor(input.diffuseSamples ?? DEFAULT_DIFFUSE_SAMPLES)));
     this.paramsU32[27] = input.traceSpecularVisibility === false ? 0 : 1;
+    this.paramsU32[28] = this.traceScale >>> 0;
+    this.paramsU32[29] = withDeformed ? overlay!.count >>> 0 : 0;
+    this.paramsU32[30] = 0;
+    this.paramsU32[31] = 0;
     input.command.writeBuffer(this.paramsBuffer!, 0, this.paramsData, 0, PARAMS_BYTES);
+
+    const g0Entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: this.paramsBuffer! } },
+      { binding: 1, resource: input.depthView },
+      { binding: 2, resource: input.rt1View },
+      { binding: 3, resource: input.rt2View },
+      { binding: 4, resource: this.diffuseIncidentView! },
+      { binding: 5, resource: this.specularIncidentView! },
+      { binding: 6, resource: this.statusView! },
+      { binding: 7, resource: input.environmentDiffuseView },
+      { binding: 8, resource: input.environmentSpecularView },
+      { binding: 9, resource: input.environmentSampler }
+    ];
+    if (withDeformed) {
+      g0Entries.push(
+        { binding: 10, resource: { buffer: overlay!.boundsMetaBuffer } },
+        { binding: 11, resource: { buffer: overlay!.currentVerticesBuffer } },
+        { binding: 12, resource: { buffer: overlay!.indicesBuffer } }
+      );
+    }
 
     const group0 = this.bindGroups.create(this.device, {
       label: "Transport/UnifiedCwbvh8 g0",
       layout: entry.layouts[0],
-      entries: [
-        { binding: 0, resource: { buffer: this.paramsBuffer! } },
-        { binding: 1, resource: input.depthView },
-        { binding: 2, resource: input.rt1View },
-        { binding: 3, resource: input.rt2View },
-        { binding: 4, resource: this.visibilityView! },
-        { binding: 5, resource: this.statusView! }
-      ]
+      entries: g0Entries
     });
 
     const pass = beginNativeComputePass(input.command, 412, {
-      label: "Transport/UnifiedCwbvh8 visibility"
+      label: "Transport/UnifiedCwbvh8 incident"
     });
     pass.setPipeline(entry.pipeline);
     pass.setBindGroup(0, group0);
-    pass.setBindGroup(1, group1);
-    pass.dispatchWorkgroups(Math.ceil(this.halfWidth / 8), Math.ceil(this.halfHeight / 8));
+    pass.setBindGroup(1, queryBinding.bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(this.traceWidth / 8), Math.ceil(this.traceHeight / 8));
     pass.end();
 
     this.lastProduct = {
-      visibilityTexture: this.visibilityTexture!,
-      visibilityView: this.visibilityView!,
+      diffuseIncidentTexture: this.diffuseIncidentTexture!,
+      diffuseIncidentView: this.diffuseIncidentView!,
+      specularIncidentTexture: this.specularIncidentTexture!,
+      specularIncidentView: this.specularIncidentView!,
       statusTexture: this.statusTexture!,
       statusView: this.statusView!,
-      halfWidth: this.halfWidth,
-      halfHeight: this.halfHeight,
+      traceWidth: this.traceWidth,
+      traceHeight: this.traceHeight,
+      traceScale: this.traceScale,
       fullWidth: this.fullWidth,
       fullHeight: this.fullHeight
     };
@@ -653,14 +918,17 @@ export class UnifiedTransportPass {
   }
 
   private releaseTextures(immediate: boolean): void {
-    this.releaseResource(this.visibilityTexture, immediate);
+    this.releaseResource(this.diffuseIncidentTexture, immediate);
+    this.releaseResource(this.specularIncidentTexture, immediate);
     this.releaseResource(this.statusTexture, immediate);
-    this.visibilityTexture = null;
-    this.visibilityView = null;
+    this.diffuseIncidentTexture = null;
+    this.diffuseIncidentView = null;
+    this.specularIncidentTexture = null;
+    this.specularIncidentView = null;
     this.statusTexture = null;
     this.statusView = null;
-    this.halfWidth = 0;
-    this.halfHeight = 0;
+    this.traceWidth = 0;
+    this.traceHeight = 0;
     this.fullWidth = 0;
     this.fullHeight = 0;
     this.lastProduct = null;

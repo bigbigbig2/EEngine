@@ -2244,6 +2244,7 @@ export class EcpAuditReadback {
       (h) => h.invalidationCount > 3 && h.active
     );
 
+    const liveAudit = renderer.inspectAuditProducts();
     return {
       available: true,
       frameCount: renderer.frame_count,
@@ -2264,7 +2265,9 @@ export class EcpAuditReadback {
       historyStorms,
       submission,
       exposure: exposureDiag,
-      memory
+      memory,
+      runtimePipelineAudit: liveAudit?.runtimePipelineAudit ?? null,
+      gpuWorld: liveAudit?.gpuWorld ?? null
     };
   }
 }

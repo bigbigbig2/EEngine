@@ -20,10 +20,16 @@ import {
 import { orderedU32ToFloat } from "../../.test-dist/world/DeformationComputePass.js";
 import {
   assertFragmentShaderEarlyZCompliant,
+  auditPrimaryVisibilityExecution,
   packVisibilityKey,
   VISIBILITY_PROXY_KIND
 } from "../../.test-dist/primitives/PrimaryVisibilityAndFeedback.js";
 import { mapCwbvhShadowStatusToTransport } from "../../.test-dist/primitives/SpatialQueryPrimitives.js";
+import {
+  recordProductionPipelineAudit,
+  resetRuntimePipelineAudit,
+  snapshotRuntimePipelineAudit
+} from "../../.test-dist/gpu/RuntimePipelineAudit.js";
 import {
   GI_CWBVH8_SHADOW_ALPHA_FALLBACK,
   GI_CWBVH8_SHADOW_CLEAR,
@@ -31,7 +37,13 @@ import {
   GI_CWBVH8_SHADOW_TRANSMISSIVE,
   GI_CWBVH8_SHADOW_UNKNOWN
 } from "../../.test-dist/shaders/gi/gi_cwbvh8.js";
-import { buildPackedGltfSource } from "../../.test-dist/loaders/load_gltf.js";
+import { buildPackedGltfSource, createSceneDeformationsFromPacked } from "../../.test-dist/loaders/load_gltf.js";
+import { AnimationChannel } from "../../.test-dist/animation/AnimationChannel.js";
+import { AnimationClip, AnimationPlayer } from "../../.test-dist/animation/AnimationClip.js";
+import { ModelDefinition } from "../../.test-dist/assets/ModelDefinition.js";
+import { readGlbAnimationClips } from "../../.test-dist/loaders/gltf/gltfAnimations.js";
+import { readGlbModelDefinition } from "../../.test-dist/loaders/gltf/GlbModelDefinition.js";
+import { ModelInstance } from "../../.test-dist/scene/ModelInstance.js";
 
 test("S0: ShadowCapabilities succeeds on strict WebGPU Core-8 device (maxStorageBuffersPerShaderStage = 8)", () => {
   const core8Device = {
@@ -163,7 +175,81 @@ test("S1: Core8WorldAbi enforces <= 8 storage buffers and packs aligned records"
   assert.equal(new DataView(lightBuf).getUint32(64, true), WORLD_LIGHT_TYPE.RectArea);
 });
 
-test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and glTF skin+morph loading", () => {
+test("S2/S4: RuntimePipelineAudit derives Core-8 and Early-Z dynamically (never hardcoded)", () => {
+  const fakeDevice = { limits: { maxStorageBuffersPerShaderStage: 8 } };
+  resetRuntimePipelineAudit(fakeDevice);
+
+  // Zero pipelines audited -> MUST report false/0 (never hardcoded true/4!).
+  const emptySnap = snapshotRuntimePipelineAudit(fakeDevice);
+  assert.equal(emptySnap.pipelineCount, 0);
+  assert.equal(emptySnap.maxObservedStorageBuffersPerStage, 0);
+  assert.equal(emptySnap.core8Compliant, false);
+  assert.equal(emptySnap.hardwareEarlyZPreserved, false);
+
+  const emptyVisAudit = auditPrimaryVisibilityExecution(1, false, fakeDevice);
+  assert.equal(emptyVisAudit.fragmentUavFree, false);
+  assert.equal(emptyVisAudit.hardwareEarlyZPreserved, false);
+
+  // Record a compliant primary visibility pipeline (6 vertex storage, 0 fragment UAVs).
+  recordProductionPipelineAudit(fakeDevice, {
+    label: "NativePacket/PrimaryVis",
+    kind: "render",
+    layoutDescriptors: [
+      {
+        entries: Array.from({ length: 6 }, (_, i) => ({
+          binding: i,
+          visibility: GPUShaderStage.VERTEX,
+          buffer: { type: "read-only-storage" }
+        }))
+      }
+    ],
+    fragmentWgsl: "@fragment fn fs_main() -> @location(0) vec2u { return vec2u(1u, 2u); }",
+    isPrimaryVisibility: true
+  });
+  const okSnap = snapshotRuntimePipelineAudit(fakeDevice);
+  assert.equal(okSnap.pipelineCount, 1);
+  assert.equal(okSnap.maxObservedStorageBuffersPerStage, 6);
+  assert.equal(okSnap.core8Compliant, true);
+  assert.equal(okSnap.fragmentUavFree, true);
+  assert.equal(okSnap.hardwareEarlyZPreserved, true);
+
+  // Recording a 9-storage-buffer pipeline MUST flip core8Compliant to false!
+  recordProductionPipelineAudit(fakeDevice, {
+    label: "Bad/NineStorage",
+    kind: "compute",
+    layoutDescriptors: [
+      {
+        entries: Array.from({ length: 9 }, (_, i) => ({
+          binding: i,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "read-only-storage" }
+        }))
+      }
+    ]
+  });
+  const badCore8 = snapshotRuntimePipelineAudit(fakeDevice);
+  assert.equal(badCore8.maxObservedStorageBuffersPerStage, 9);
+  assert.equal(badCore8.core8Compliant, false);
+
+  // Recording a primary visibility fragment shader with read_write storage MUST flip Early-Z to false!
+  recordProductionPipelineAudit(fakeDevice, {
+    label: "Bad/PrimaryWithUav",
+    kind: "render",
+    layoutDescriptors: [
+      {
+        entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "storage" } }]
+      }
+    ],
+    fragmentWgsl: "@group(0) @binding(0) var<storage, read_write> bad_uav: array<u32>;",
+    isPrimaryVisibility: true
+  });
+  const badEarlyZ = snapshotRuntimePipelineAudit(fakeDevice);
+  assert.equal(badEarlyZ.fragmentUavFree, false);
+  assert.equal(badEarlyZ.hardwareEarlyZPreserved, false);
+  assert.ok(badEarlyZ.violations.length >= 2);
+});
+
+test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and glTF skin+morph+weights loading", async () => {
   for (const val of [-123.5, -0.001, 0, 0.001, 42.25]) {
     const tmp = new ArrayBuffer(4);
     new DataView(tmp).setFloat32(0, val, true);
@@ -174,7 +260,9 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
   }
 
   // Primary visibility Early-Z rule #1: reject any fragment shader declaring storage read_write UAVs!
-  assert.doesNotThrow(() => assertFragmentShaderEarlyZCompliant("clean", "@fragment fn fs() -> @location(0) vec2u { return vec2u(0u); }"));
+  assert.doesNotThrow(() =>
+    assertFragmentShaderEarlyZCompliant("clean", "@fragment fn fs() -> @location(0) vec2u { return vec2u(0u); }")
+  );
   assert.throws(() => assertFragmentShaderEarlyZCompliant("uav", "var<storage, read_write> bad: array<u32>;"));
 
   const [r, g] = packVisibilityKey(12, 345, VISIBILITY_PROXY_KIND.GroundCover, 1);
@@ -189,7 +277,27 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
   assert.equal(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_UNKNOWN), TRANSPORT_STATUS.Unresolved);
   assert.equal(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_ALPHA_FALLBACK), TRANSPORT_STATUS.Unresolved);
 
-  // Real glTF skinning + morph target loading (no longer throws on node.skin!)
+  // Morph "weights" AnimationChannel + AnimationPlayer (> 4 morph targets tests scratch growth!).
+  const wChannel = new AnimationChannel({
+    nodeId: 0,
+    property: "weights",
+    componentCount: 6,
+    times: [0, 1],
+    values: [0, 0, 0, 0, 0, 0, 1, 0.5, 0.25, 0.75, 0.1, 0.9]
+  });
+  const clip = new AnimationClip("Morph6", [wChannel]);
+  let sampledWeights = null;
+  const player = new AnimationPlayer([clip], (c, t, scratch) => {
+    if (!c) return;
+    c.channels[0].sample(t, scratch);
+    sampledWeights = Array.from(scratch.subarray(0, 6));
+  });
+  player.play(0);
+  player.seek(0.5);
+  assert.ok(Math.abs(sampledWeights[0] - 0.5) < 1e-5);
+  assert.ok(Math.abs(sampledWeights[5] - 0.45) < 1e-5);
+
+  // Real glTF skinning + morph target loading + readGlbAnimationClips("weights") + readGlbModelDefinition(skin)
   const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
   const nrm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
   const idx = new Uint16Array([0, 1, 2]);
@@ -197,7 +305,9 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
   const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
   const morphPos = new Float32Array([0, 0.5, 0, 0, 0.5, 0, 0, 0.5, 0]);
   const ibm = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-  const parts = [pos, nrm, idx, joints, weights, morphPos, ibm];
+  const animTimes = new Float32Array([0, 1]);
+  const animWeights = new Float32Array([0.0, 1.0]);
+  const parts = [pos, nrm, idx, joints, weights, morphPos, ibm, animTimes, animWeights];
   let totalBytes = 0;
   const offsets = parts.map((p) => {
     const off = (totalBytes + 3) & ~3;
@@ -205,7 +315,9 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
     return off;
   });
   const bin = new ArrayBuffer(totalBytes);
-  parts.forEach((p, i) => new Uint8Array(bin, offsets[i], p.byteLength).set(new Uint8Array(p.buffer, p.byteOffset, p.byteLength)));
+  parts.forEach((p, i) =>
+    new Uint8Array(bin, offsets[i], p.byteLength).set(new Uint8Array(p.buffer, p.byteOffset, p.byteLength))
+  );
   const doc = {
     buffers: [bin],
     bufferViews: parts.map((p, i) => ({ buffer: 0, byteOffset: offsets[i], byteLength: p.byteLength })),
@@ -216,30 +328,97 @@ test("S1/S2: real Early-Z guard, CWBVH-8 3-state mapping, orderedU32 bounds, and
       { bufferView: 3, componentType: 5123, count: 3, type: "VEC4" },
       { bufferView: 4, componentType: 5126, count: 3, type: "VEC4" },
       { bufferView: 5, componentType: 5126, count: 3, type: "VEC3" },
-      { bufferView: 6, componentType: 5126, count: 1, type: "MAT4" }
+      { bufferView: 6, componentType: 5126, count: 1, type: "MAT4" },
+      { bufferView: 7, componentType: 5126, count: 2, type: "SCALAR" },
+      { bufferView: 8, componentType: 5126, count: 2, type: "SCALAR" }
     ],
-    meshes: [{
-      name: "SkinnedTri",
-      weights: [0.5],
-      primitives: [{
-        attributes: { POSITION: 0, NORMAL: 1, JOINTS_0: 3, WEIGHTS_0: 4 },
-        indices: 2,
-        targets: [{ POSITION: 5 }]
-      }]
-    }],
+    meshes: [
+      {
+        name: "SkinnedTri",
+        weights: [0.5],
+        primitives: [
+          {
+            attributes: { POSITION: 0, NORMAL: 1, JOINTS_0: 3, WEIGHTS_0: 4 },
+            indices: 2,
+            targets: [{ POSITION: 5 }]
+          }
+        ]
+      }
+    ],
     skins: [{ joints: [1], inverseBindMatrices: 6 }],
     nodes: [
-      { name: "Character", mesh: 0, skin: 0, worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]) },
-      { name: "RootBone", worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1]) }
+      {
+        name: "Character",
+        mesh: 0,
+        skin: 0,
+        worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+      },
+      {
+        name: "RootBone",
+        translation: [2, 0, 0],
+        worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1])
+      }
+    ],
+    animations: [
+      {
+        name: "MorphAnim",
+        samplers: [{ input: 7, output: 8, interpolation: "LINEAR" }],
+        channels: [{ sampler: 0, target: { node: 0, path: "weights" } }]
+      }
     ]
   };
   const packed = buildPackedGltfSource(doc);
   assert.equal(packed.deformations?.length, 1);
+  assert.equal(packed.geometryIndices.length, 0, "Deformed primitive must not duplicate static bind-pose ghost");
   const d = packed.deformations[0];
   assert.equal(d.enableSkinning, true);
   assert.equal(d.enableMorph, true);
   assert.equal(d.vertexCount, 3);
+  assert.equal(d.indices.length, 3);
   assert.equal(d.boneMatrices[12], 2);
   assert.equal(d.morphWeights[0], 0.5);
   assert.equal(d.morphDeltas[1], 0.5);
+
+  const sceneDefs = createSceneDeformationsFromPacked(packed);
+  assert.equal(sceneDefs.length, 1);
+  assert.equal(sceneDefs[0].indices.length, 3);
+
+  // Verify readGlbAnimationClips + readGlbModelDefinition accept node.skin & "weights" channel!
+  const fakeSource = {
+    json: { ...doc, buffers: [{ byteLength: bin.byteLength }] },
+    jsonBytes: new Uint8Array(64),
+    readBufferRange: async (_bi, byteOffset, byteLength) =>
+      bin.slice(byteOffset, byteOffset + byteLength)
+  };
+  const glbClips = await readGlbAnimationClips(fakeSource, new Set([0, 1]), 1024 * 1024);
+  assert.equal(glbClips.length, 1);
+  assert.equal(glbClips[0].channels[0].property, "weights");
+  assert.equal(glbClips[0].channels[0].componentCount, 1);
+
+  const glbDef = await readGlbModelDefinition(fakeSource, {
+    scenes: [0, 1],
+    instances: [],
+    primitives: [],
+    textures: []
+  });
+  assert.equal(glbDef.node(0).skinIndex, 0);
+  assert.deepEqual(glbDef.node(0).defaultWeights, [0.5]);
+  assert.equal(glbDef.animations.length, 1);
+
+  // Verify ModelInstance animates morph "weights" without throwing!
+  const stubContent = {
+    identity: {},
+    disposed: false,
+    definition: glbDef,
+    retain: () => () => {},
+    acquireGeometry: () => { throw new Error("unused"); },
+    mapProduct: async () => { throw new Error("unused"); },
+    readImage: async () => { throw new Error("unused"); },
+    renderVariant: () => stubContent
+  };
+  const mi = new ModelInstance(stubContent);
+  assert.deepEqual(mi.getNodeWeights(0), [0.5]);
+  mi.animations.play("MorphAnim");
+  mi.animations.seek(0.75);
+  assert.ok(Math.abs(mi.getNodeWeights(0)[0] - 0.75) < 1e-5);
 });

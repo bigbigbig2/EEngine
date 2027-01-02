@@ -22,6 +22,8 @@ import {
   SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL,
   sharedShadowVolumeWgsl
 } from "../../shaders/lighting/shared_shadow_volume.js";
+import { recordProductionPipelineAudit } from "../../gpu/RuntimePipelineAudit.js";
+import { acquireCore8SpatialQueryGroup } from "../../primitives/SpatialQueryPrimitives.js";
 import type { GiSceneQuery } from "../gi/GiSceneQuery.js";
 
 const COMPUTE = 4; // GPUShaderStage.COMPUTE (safe under Node/SSR import)
@@ -234,8 +236,10 @@ export class SharedShadowVolumePass {
     };
   }
 
-  private canQualifyStatus(vsm:boolean,cwbvh:boolean):boolean {
-    return this.device.limits.maxStorageBuffersPerShaderStage >= (cwbvh?10:0)+(vsm?1:0)+1;
+  private canQualifyStatus(vsm: boolean, cwbvh: boolean): boolean {
+    // Core-8 storage count: status(1) + vsm(0..1) + cwbvh(0..4) <= 6 <= 8.
+    const needed = 1 + (vsm ? 1 : 0) + (cwbvh ? 4 : 0);
+    return this.device.limits.maxStorageBuffersPerShaderStage >= needed;
   }
 
   private pipelineKey(vsm:boolean,clouds:boolean,cwbvh:boolean,transmissive:boolean,
@@ -245,7 +249,13 @@ export class SharedShadowVolumePass {
 
   private ensureStatusReset():PipelineEntry {
     if(this.statusReset!==null)return this.statusReset;
-    const layouts=[this.device.createBindGroupLayout({entries:[{binding:0,visibility:COMPUTE,buffer:{type:"storage"}}]})];
+    const resetEntries: GPUBindGroupLayoutEntry[] = [{ binding: 0, visibility: COMPUTE, buffer: { type: "storage" } }];
+    recordProductionPipelineAudit(this.device, {
+      label: "SharedShadowVolume/qualification reset",
+      kind: "compute",
+      layoutDescriptors: [{ entries: resetEntries }]
+    });
+    const layouts=[this.device.createBindGroupLayout({entries:resetEntries})];
     const module=this.device.createShaderModule({label:"SharedShadowVolume/qualification reset",code:SHARED_SHADOW_VOLUME_STATUS_RESET_WGSL});
     const entry:PipelineEntry={layouts,ready:Promise.resolve()};
     const ready=PipelineCompilationQueue.forDevice(this.device).run(
@@ -263,18 +273,19 @@ export class SharedShadowVolumePass {
     if (this.destroyed) {
       return Promise.resolve();
     }
-    const allowCwbvh = options.cwbvh && (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11;
+    // Strict Core-8 budget: status(0..1) + vsm(0..1) + Core-8 CWBVH(4) <= 6 <= 8 storage buffers!
+    const allowCwbvh = options.cwbvh && (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 6;
     const transmissive = allowCwbvh && options.transmissive === true;
-    const mode=options.alphaMode??"base";
-    const status=this.canQualifyStatus(options.vsm,allowCwbvh);
-    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive,mode,status,options.withWpo,options.partial);
-    if(status) this.ensureStatusReset();
+    const mode = "base";
+    const status = this.canQualifyStatus(options.vsm, allowCwbvh);
+    const key = this.pipelineKey(options.vsm, options.clouds, allowCwbvh, transmissive, mode, status, options.withWpo, options.partial);
+    if (status) this.ensureStatusReset();
     const existing = this.pipelines.get(key);
     if (existing !== undefined) {
       return existing.ready;
     }
     const g0Entries: GPUBindGroupLayoutEntry[] = [
-      { binding: 0, visibility: COMPUTE, buffer: { type: status?"storage":"uniform" } },
+      { binding: 0, visibility: COMPUTE, buffer: { type: status ? "storage" : "uniform" } },
       { binding: 1, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
       { binding: 2, visibility: COMPUTE, sampler: { type: "filtering" } },
       {
@@ -297,54 +308,49 @@ export class SharedShadowVolumePass {
         { binding: 9, visibility: COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } }
       );
     }
-    if(mode==="append") g0Entries.push(
-      {binding:10,visibility:COMPUTE,buffer:{type:"storage"}},
-      {binding:11,visibility:COMPUTE,buffer:{type:"storage"}},
-      {binding:12,visibility:COMPUTE,buffer:{type:"uniform",hasDynamicOffset:true,minBindingSize:16}});
-    const layouts: GPUBindGroupLayout[] = [
-      this.device.createBindGroupLayout({ label: `SharedShadowVolume/g0/${key}`, entries: g0Entries })
+    const layoutDescriptors: GPUBindGroupLayoutDescriptor[] = [
+      { label: `SharedShadowVolume/g0/${key}`, entries: g0Entries }
     ];
-    if(mode==="resolve") {
-      layouts.push(this.device.createBindGroupLayout({entries:[
-        {binding:0,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
-        {binding:1,visibility:COMPUTE,buffer:{type:"read-only-storage"}},
-        {binding:2,visibility:COMPUTE,buffer:{type:"uniform"}}]}));
-    } else if (allowCwbvh) {
+    const layouts: GPUBindGroupLayout[] = [
+      this.device.createBindGroupLayout(layoutDescriptors[0]!)
+    ];
+    if (allowCwbvh) {
       const read = (binding: number): GPUBindGroupLayoutEntry => ({
         binding,
         visibility: COMPUTE,
         buffer: { type: "read-only-storage" }
       });
-      layouts.push(
-        this.device.createBindGroupLayout({
-          label: `SharedShadowVolume/g1-cwbvh8/${key}`,
-          entries: [
-            read(0),
-            options.partial ? {binding:1,visibility:COMPUTE,buffer:{type:"storage"}} : read(1),
-            read(2),
-            read(3),
-            read(4),
-            read(5),
-            read(6),
-            read(7),
-            read(8),
-            { binding: 9, visibility: COMPUTE, buffer: { type: "uniform" } },
-            read(10),
-            ...(options.withWpo ? [
-              {binding:11,visibility:COMPUTE,buffer:{type:"uniform"}},
-              {binding:12,visibility:COMPUTE,buffer:{type:"uniform"}},
-              {binding:13,visibility:COMPUTE,texture:{sampleType:"float"}},
-              {binding:14,visibility:COMPUTE,sampler:{type:"filtering"}}
-            ] as GPUBindGroupLayoutEntry[] : [])
-          ]
-        })
-      );
+      const g1Entries: GPUBindGroupLayoutEntry[] = [
+        read(0),
+        options.partial ? { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } } : read(1),
+        read(2),
+        read(3),
+        { binding: 4, visibility: COMPUTE, buffer: { type: "uniform" } },
+        ...(options.withWpo
+          ? ([
+              { binding: 11, visibility: COMPUTE, buffer: { type: "uniform" } },
+              { binding: 12, visibility: COMPUTE, texture: { sampleType: "float" } },
+              { binding: 13, visibility: COMPUTE, sampler: { type: "filtering" } }
+            ] as GPUBindGroupLayoutEntry[])
+          : [])
+      ];
+      layoutDescriptors.push({ label: `SharedShadowVolume/g1-core8/${key}`, entries: g1Entries });
+      layouts.push(this.device.createBindGroupLayout(layoutDescriptors[1]!));
     }
+    recordProductionPipelineAudit(this.device, {
+      label: `SharedShadowVolume/froxel/${key}`,
+      kind: "compute",
+      layoutDescriptors
+    });
     const source = sharedShadowVolumeWgsl({
       vsm: options.vsm,
       clouds: options.clouds,
       cwbvh: allowCwbvh,
-      transmissive,alphaMode:mode,qualifiedStatus:status,withWpo:options.withWpo,partial:options.partial
+      transmissive,
+      alphaMode: mode,
+      qualifiedStatus: status,
+      withWpo: options.withWpo,
+      partial: options.partial
     });
     const entry: PipelineEntry = { layouts, ready: Promise.resolve() };
     const ready = PipelineCompilationQueue.forDevice(this.device)
@@ -379,42 +385,31 @@ export class SharedShadowVolumePass {
   }
 
   encode(input: SharedShadowVolumeEncodeInput): boolean {
-    if(this.pending!==null)throw new Error("Volume shadow already has an unsubmitted publication");
+    if (this.pending !== null) throw new Error("Volume shadow already has an unsubmitted publication");
     if (this.destroyed) {
       return false;
     }
     const hasVsm = input.vsm != null;
     const hasClouds = input.clouds != null;
-    const hasCwbvh = (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 11 && input.shadowQuery != null && input.shadowQuery.shadowInlineReady;
+    const hasCwbvh =
+      (this.device.limits?.maxStorageBuffersPerShaderStage ?? 8) >= 6 &&
+      input.shadowQuery != null &&
+      input.shadowQuery.shadowInlineReady &&
+      input.shadowQuery.canEncodeCoreMeta();
     if (input.shadowQuery != null && !hasCwbvh) return false;
     const withWpo = input.shadowQuery?.hasWindGeometry === true;
     const partial = input.shadowQuery?.hasMissingSubtrees === true;
     if (withWpo && (!input.shadowQuery!.wpoAuxiliaryReady || input.shadowQuery!.windBindings(input.command) === undefined)) return false;
     const transmissive = hasCwbvh && Boolean(input.shadowQuery?.hasTransparentShadowCasters);
-    const status=this.canQualifyStatus(hasVsm,hasCwbvh);
-    const key = this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"base",status,withWpo,partial);
-    const base=this.pipelines.get(key);
-    if(base?.pipeline===undefined || (status && this.ensureStatusReset().pipeline===undefined)) {
-      void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial},PipelineCompilationPriority.Material).catch(()=>undefined);
+    const status = this.canQualifyStatus(hasVsm, hasCwbvh);
+    const key = this.pipelineKey(hasVsm, hasClouds, hasCwbvh, transmissive, "base", status, withWpo, partial);
+    const base = this.pipelines.get(key);
+    if (base?.pipeline === undefined || (status && this.ensureStatusReset().pipeline === undefined)) {
+      void this.prepare({ vsm: hasVsm, clouds: hasClouds, cwbvh: hasCwbvh, transmissive, withWpo, partial }, PipelineCompilationPriority.Material).catch(() => undefined);
       return false;
     }
-    const domain=SHARED_SHADOW_VOLUME_DIMS[0]*SHARED_SHADOW_VOLUME_DIMS[1]*SHARED_SHADOW_VOLUME_DIMS[2];
-    const source=hasCwbvh && input.shadowQuery!.hasAlphaTestedShadowCasters && status &&
-      this.device.limits.maxStorageBuffersPerShaderStage>=14 ? input.shadowQuery!.resolveInlineShadowAlpha(input.command,domain*2):null;
-    const appendKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"append",status,withWpo,partial);
-    const resolveKey=this.pipelineKey(hasVsm,hasClouds,hasCwbvh,transmissive,"resolve",status,withWpo,partial);
-    const append=source!==null?this.pipelines.get(appendKey):null;
-    const resolve=source!==null?this.pipelines.get(resolveKey):null;
-    if(source!==null) {
-      if(append?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial,alphaMode:"append"},PipelineCompilationPriority.Material).catch(()=>undefined);
-      if(resolve?.pipeline===undefined)void this.prepare({vsm:hasVsm,clouds:hasClouds,cwbvh:hasCwbvh,transmissive,withWpo,partial,alphaMode:"resolve"},PipelineCompilationPriority.Material).catch(()=>undefined);
-    }
-    const useAlpha=source!==null&&append?.pipeline!==undefined&&resolve?.pipeline!==undefined;
-    if(hasCwbvh&&input.shadowQuery!.hasAlphaTestedShadowCasters&&!useAlpha)return false;
-    const entry=useAlpha?append!:base;
+    const entry = base;
     const res = this.ensureResources();
-    // Invalidate temporal history on pipeline feature transitions (e.g. CWBVH-8 becoming ready on cold start)
-    // so pre-CWBVH v_sky=1.0 froxels never linger inside sealed rooms for ~96 frames.
     const historyValid = this.historyValid && input.resetHistory !== true && this.lastPipelineKey === key;
     const packed = packSharedShadowVolumeParams(
       {
@@ -472,49 +467,39 @@ export class SharedShadowVolumePass {
         { binding: 9, resource: input.clouds.bsm }
       );
     }
-    const batch=useAlpha?source!.batch:null;
-    const partition=batch!==null?batch.partition(input.command,domain,64,2):null;
-    if(partition!==null)source!.coverage.materials.resetGatedDispatchArgs(input.command);
     const g0 = this.bindGroups.create(this.device, {
-      layout:entry.layouts[0]!,
-      entries:[...g0Entries,...(partition!==null?[
-        {binding:10,resource:{buffer:batch!.requests}},
-        {binding:11,resource:{buffer:batch!.args}},
-        {binding:12,resource:{buffer:partition.args,size:16}}
-      ]:[])]
+      layout: entry.layouts[0]!,
+      entries: g0Entries
     });
-    const g1 = hasCwbvh&&entry.layouts[1]!==undefined
-      ? input.shadowQuery!.encodeInlineShadowGroup(input.command,entry.layouts[1]!):null;
-    if(hasCwbvh&&g1===null)return false;
-    const pass=beginNativeComputePass(input.command.gpu_encoder,381,{label:"SharedShadowVolume/froxel"});
-    if(status) {
-      const reset=this.ensureStatusReset();
-      const resetGroup=this.bindGroups.create(this.device,{layout:reset.layouts[0]!,entries:[{binding:0,resource:{buffer:res.paramsBuf}}]});
-      pass.setPipeline(reset.pipeline!);pass.setBindGroup(0,resetGroup);pass.dispatchWorkgroups(1);
+    const extraStorage = (status ? 1 : 0) + (hasVsm ? 1 : 0);
+    const spatialBinding =
+      hasCwbvh && entry.layouts[1] !== undefined
+        ? acquireCore8SpatialQueryGroup(input.shadowQuery!, input.command, entry.layouts[1]!, extraStorage, {
+            smoothNormals: false,
+            bankCount: 1
+          })
+        : null;
+    const g1 = spatialBinding?.bindGroup ?? null;
+    if (hasCwbvh && g1 === null) return false;
+    const pass = beginNativeComputePass(input.command.gpu_encoder, 381, { label: "SharedShadowVolume/froxel" });
+    if (status) {
+      const reset = this.ensureStatusReset();
+      const resetGroup = this.bindGroups.create(this.device, {
+        layout: reset.layouts[0]!,
+        entries: [{ binding: 0, resource: { buffer: res.paramsBuf } }]
+      });
+      pass.setPipeline(reset.pipeline!);
+      pass.setBindGroup(0, resetGroup);
+      pass.dispatchWorkgroups(1);
     }
-    if(partition!==null&&batch!==null&&source!==null&&resolve?.pipeline!==undefined&&g1!==null) {
-      const r0=this.bindGroups.create(this.device,{layout:resolve.layouts[0]!,entries:g0Entries});
-      const r1=this.bindGroups.create(this.device,{layout:resolve.layouts[1]!,entries:[
-        {binding:0,resource:{buffer:batch.requests}},
-        {binding:1,resource:{buffer:batch.state}},
-        {binding:2,resource:{buffer:batch.args,size:16}}
-      ]});
-      partition.encode(pass);
-      for(let i=0;i<partition.chunks;i++) {
-        const offset=i*partition.stride;
-        batch.reset(input.command,pass);
-        pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0,[offset]);pass.setBindGroup(1,g1);
-        pass.dispatchWorkgroupsIndirect(partition.args,offset);
-        if(!batch.encode(input.command,pass,input.shadowQuery!,source.coverage.materials,source.feedback)){
-          pass.end();throw new Error("Shared volume Alpha visibility is not ready");
-        }
-        pass.setPipeline(resolve.pipeline);pass.setBindGroup(0,r0);pass.setBindGroup(1,r1);pass.dispatchWorkgroupsIndirect(batch.args,0);
-      }
-    } else {
-      pass.setPipeline(entry.pipeline!);pass.setBindGroup(0,g0);
-      if(g1!==null)pass.setBindGroup(1,g1);
-      pass.dispatchWorkgroups(Math.ceil(SHARED_SHADOW_VOLUME_DIMS[0]/4),Math.ceil(SHARED_SHADOW_VOLUME_DIMS[1]/4),Math.ceil(SHARED_SHADOW_VOLUME_DIMS[2]/4));
-    }
+    pass.setPipeline(entry.pipeline!);
+    pass.setBindGroup(0, g0);
+    if (g1 !== null) pass.setBindGroup(1, g1);
+    pass.dispatchWorkgroups(
+      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[0] / 4),
+      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[1] / 4),
+      Math.ceil(SHARED_SHADOW_VOLUME_DIMS[2] / 4)
+    );
     pass.end();
 
     const nextVP=Float32Array.from(input.currViewProjection);

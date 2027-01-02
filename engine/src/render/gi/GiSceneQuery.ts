@@ -3107,51 +3107,13 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     const inPlaceBusyInCommand =
       current !== null && this.coreMetaSnapshots.some((item) => item.inPlace && item.lastCommand === current);
-    if (canInPlace && !inPlaceBusyInCommand) {
-      return this.byteLength + 2 * configBytes + (this.missingFeedbackRing === null ? 3 * this.feedbackBytes : 0) <= this.maximumBytes;
+    if (!canInPlace || inPlaceBusyInCommand) {
+      return false;
     }
     return (
-      bytes <= this.device.limits.maxStorageBufferBindingSize &&
-      bytes <= this.device.limits.maxBufferSize &&
-      this.byteLength + bytes + 2 * configBytes + (this.missingFeedbackRing === null ? 3 * this.feedbackBytes : 0) <=
-        this.maximumBytes
+      this.byteLength + 2 * configBytes + (this.missingFeedbackRing === null ? 3 * this.feedbackBytes : 0) <=
+      this.maximumBytes
     );
-  }
-
-  /**
-   * Ensures TLAS is up to date and creates the shared 11-binding `@group(1)` inline CWBVH-8 shadow
-   * bind group consumed by Card H2 (`SunShadowPass`, `MegaLights`, `SharedShadowVolume`).
-   */
-  encodeInlineShadowGroup(
-    command: GPUCommandContext,
-    layout: GPUBindGroupLayout,
-    override?: { readonly ommWords?: GPUBuffer; readonly optics?: GPUBuffer }
-  ): GPUBindGroup | null {
-    const bank0 = this.primaryResidentBank;
-    if (bank0 === null || this.residentBankCount !== 1) {
-      return null;
-    }
-    this.observe(command);
-    this.ensureTopLevelBuilt(command);
-    return this.device.createBindGroup({
-      label: "GI Merged-CWBVH-8 inline shadow group",
-      layout,
-      entries: [
-        { binding: 0, resource: { buffer: this.cwbvh8Nodes } },
-        { binding: 1, resource: { buffer: this.cwbvh8Leaves } },
-        { binding: 2, resource: { buffer: bank0 } },
-        { binding: 3, resource: { buffer: this.instanceCwbvh } },
-        { binding: 4, resource: { buffer: this.source.sourceSnapshot } },
-        { binding: 5, resource: { buffer: this.source.records } },
-        { binding: 6, resource: { buffer: this.top } },
-        { binding: 7, resource: { buffer: override?.ommWords ?? this.shadowOmmWords ?? this.empty } },
-        { binding: 8, resource: { buffer: override?.optics ?? this.shadowOpticsBuffer ?? this.emptyShadowOptics } },
-        { binding: 9, resource: { buffer: this.limits } },
-        { binding: 10, resource: { buffer: this.directories } },
-        ...(this.hasWindGeometry ? [{ binding: 11, resource: { buffer: this.wpoInfo! } }] : []),
-        ...this.windEntries(command, 12)
-      ]
-    });
   }
 
   private captureMissingFeedback(command:GPUCommandContext):void{
@@ -3282,22 +3244,31 @@ export class GiSceneQuery extends GiGpuOwner {
     const ommSourceChanged=snapshot!==undefined&&snapshot.omm!==omm;
     const dynamicSourcesChanged=snapshot!==undefined&&!sameDynamic(snapshot);
     if(!snapshot){
+      // Strictly in-place unified Core-8 metadata arena inside `this.directories` (zero duplicate mirror allocation).
       const inPlaceBusyInCommand = this.coreMetaSnapshots.some((item) => item.inPlace && item.lastCommand === command);
-      const useInPlace = bytes <= this.directories.size && !inPlaceBusyInCommand;
-      if (useInPlace) {
-        const layout = this.computeCoreMetaLayout(sources, true);
-        snapshot={optics,omm,arena:this.directories,inPlace:true,offsets:layout.offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
-          revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
-        this.coreMetaSnapshots.push(snapshot);
-      } else {
-        if(bytes>this.device.limits.maxStorageBufferBindingSize||
-           bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+192+(this.missingFeedbackRing===null?3*this.feedbackBytes:0)>this.maximumBytes)return null;
-        const arena=this.allocate("Core8 merged CWBVH meta arena",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
-        const layout = this.computeCoreMetaLayout(sources, false);
-        snapshot={optics,omm,arena,inPlace:false,offsets:layout.offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
-          revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
-        this.coreMetaSnapshots.push(snapshot);
+      if (bytes > this.directories.size || inPlaceBusyInCommand) {
+        return null;
       }
+      const layout = this.computeCoreMetaLayout(sources, true);
+      snapshot = {
+        optics,
+        omm,
+        arena: this.directories,
+        inPlace: true,
+        offsets: layout.offsets,
+        layoutBytes: bytes,
+        staticSources: sources.slice(6),
+        authoredIndex,
+        dynamicSources: sources.slice(0, 4),
+        configs: new Map(),
+        shadowGroups: new Map(),
+        shadeGroups: new Map(),
+        revision: -1,
+        opticsEpoch: -2,
+        ommEpoch: -2,
+        lastCommand: null
+      };
+      this.coreMetaSnapshots.push(snapshot);
     }
     if (this.coreMetaCommand === null) {
       this.coreMetaCommand = command;

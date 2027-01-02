@@ -6,6 +6,7 @@ import { WEB_COOK_TRANSFER_BYTES } from "../assets/web-cook/protocol/CookSession
 
 import { StandardMaterial } from "../material/StandardMaterial.js";
 import { TransparencyMode } from "../material/enums.js";
+import type { SceneDeformation } from "../scene/Scene.js";
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import {
   buildSparseOpacityMicromapN3,
@@ -99,15 +100,51 @@ export interface PackedGltfDeformation {
   readonly baseVertices: Float32Array;
   /** Packed SkinInfluence[vertexCount] (32 B/vtx: joints u32x4, weights f32x4) matching DeformationComputePass ABI. */
   readonly skinData: ArrayBuffer;
+  /** Triangle index list (`u32`, length = 3 * triangleCount) for GPU primary/shadow/spatial query consumers. */
+  readonly indices: Uint32Array;
   /** Column-major mat4x4f per joint (`jointWorld * inverseBindMatrix`). */
   readonly boneMatrices: Float32Array;
   readonly jointNodeIndices: Uint32Array;
   readonly inverseBindMatrices: Float32Array;
+  /** Node world transform applied after morph & skinning (identity when skinning already puts joints in world space). */
+  readonly worldMatrix: Float32Array;
   /** Packed morph POSITION deltas (up to 8 targets x vertexCount x vec4f). */
   readonly morphDeltas: Float32Array;
   readonly morphWeights: Float32Array;
+  readonly baseColor: readonly [number, number, number];
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly ior: number;
+  readonly doubleSided: boolean;
   readonly enableSkinning: boolean;
   readonly enableMorph: boolean;
+}
+
+/** Convert packed glTF deformation payloads into live mutable `SceneDeformation` records for `scene.addDeformation()`. */
+export function createSceneDeformationsFromPacked(packed: PackedGltfSource): SceneDeformation[] {
+  const src = packed.deformations ?? [];
+  return src.map((d, idx) => ({
+    id: d.instanceIndex + 1 + idx * 0,
+    vertexCount: d.vertexCount,
+    baseVertices: d.baseVertices,
+    skinData: d.skinData,
+    indices: d.indices,
+    morphDeltas: d.morphDeltas,
+    morphWeights: Float32Array.from(d.morphWeights),
+    boneMatrices: Float32Array.from(d.boneMatrices),
+    worldMatrix: Float32Array.from(d.worldMatrix),
+    baseColor: d.baseColor,
+    metallic: d.metallic,
+    roughness: d.roughness,
+    ior: d.ior,
+    ao: 1.0,
+    enableSkinning: d.enableSkinning,
+    enableMorph: d.enableMorph,
+    enableWind: false,
+    castsShadow: true,
+    doubleSided: d.doubleSided,
+    revision: 1
+  }));
 }
 
 export interface PackedGltfSource {
@@ -270,7 +307,9 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
     skinIndex: number,
     meshIndex: number,
     primitive: GltfPrimitive,
-    source: SourceGeometry
+    source: SourceGeometry,
+    material: StandardMaterial,
+    nodeWorld: ArrayLike<number>
   ): PackedGltfDeformation | null => {
     const hasSkin = skinIndex >= 0 && doc.skins?.[skinIndex] !== undefined;
     const rawTargets = primitive.targets ?? [];
@@ -394,6 +433,15 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       }
     }
 
+    const identityMat4 = new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1
+    ]);
+    const worldMatrix = enableSkinning ? identityMat4 : Float32Array.from(nodeWorld);
+    const indices =
+      source.indices instanceof Uint32Array ? source.indices : Uint32Array.from(source.indices);
     return Object.freeze({
       instanceIndex,
       nodeIndex,
@@ -401,11 +449,22 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       vertexCount,
       baseVertices,
       skinData,
+      indices,
       boneMatrices,
       jointNodeIndices: Uint32Array.from(jointNodes),
       inverseBindMatrices,
+      worldMatrix,
       morphDeltas,
       morphWeights,
+      baseColor: [
+        material.diffuse_color.r,
+        material.diffuse_color.g,
+        material.diffuse_color.b
+      ] as readonly [number, number, number],
+      metallic: material.metallic_factor ?? 0,
+      roughness: material.roughness_factor ?? 0.5,
+      ior: material.ior_factor ?? 1.5,
+      doubleSided: source.materialRanges[0]?.doubleSided === true,
       enableSkinning,
       enableMorph: morphCount > 0
     });
@@ -518,7 +577,10 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
         geometryMap.set(geometryKey, geometryIndex);
       }
       const source = packedGeometries[geometryIndex]!;
+      const materialIndex = product.materialIndex;
+      const material = packedMaterials[materialIndex]!;
       const instanceIndex = geometryIndices.length;
+      let isDeformedPrimitive = false;
       if (product.rawPrimitive !== undefined) {
         const deform = buildDeformationPayload(
           instanceIndex,
@@ -526,14 +588,20 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
           skinIndex,
           node.mesh,
           product.rawPrimitive,
-          source
+          source,
+          material,
+          world
         );
         if (deform !== null) {
           deformations.push(deform);
+          isDeformedPrimitive = true;
         }
       }
-      const materialIndex = product.materialIndex;
-      const material = packedMaterials[materialIndex]!;
+      if (isDeformedPrimitive) {
+        // Rendered live via GpuWorld -> DeformationComputePass -> DeformedGeometryPass
+        // (no frozen bind-pose duplicate static ghost in GpuScene).
+        continue;
+      }
       let instanceFlags = instanceShadowFlagsFromExtras(node.extras);
       if (material.transparency_mode === TransparencyMode.AlphaTested) {
         instanceFlags |= GPU_INSTANCE_FLAGS.AlphaTested;
@@ -573,8 +641,8 @@ export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
       }
     }
   }
-  if (geometryIndices.length === 0) {
-    throw new Error("glTF contains no static triangle primitives for Packed import");
+  if (geometryIndices.length === 0 && deformations.length === 0) {
+    throw new Error("glTF contains no triangle primitives for Packed import");
   }
   return Object.freeze({
     geometries: Object.freeze(packedGeometries),

@@ -1,24 +1,40 @@
 /**
- * Unified GPU Dynamic Deformation Compute Pass (Stage 2 / S1 — Geometry Contract).
+ * Unified GPU Dynamic Deformation Compute Pass (Stage 2 / S1+S2 — Geometry Contract).
  *
  * Unifies Linear Blend Skinning (4 bone influences), Morph Target blending (up to 8
  * active morph targets), and Wind displacement into ONE Core-8 compliant compute
- * pass (<= 6 storage buffers), producing ping-pong current/previous deformed
- * vertex positions & normals plus per-instance world dirty AABBs.
+ * pass (`6 <= 8` storage buffers), outputting WORLD-SPACE ping-pong current/previous
+ * deformed vertex positions & normals plus per-instance atomic world dirty AABBs into
+ * ONE consolidated overlay consumed directly by:
+ *   1. `DeformedGeometryPass.encodePrimaryMrt` (Primary Visibility MRT + Identity + Motion Vectors)
+ *   2. `DeformedGeometryPass.encodeShadowDepth` (Unified Sun CSM & Local Shadow Atlas)
+ *   3. `UnifiedTransportPass` (`DeformedTransportOverlay` live ray-triangle & AABB intersection)
  *
  * Zero cost when a scene has 0 deformed instances (0 buffers allocated, 0 passes).
  */
 
 import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
+import {
+  DEFORMED_OVERLAY_META_STRIDE_BYTES,
+  DEFORMED_OVERLAY_META_STRIDE_U32,
+  type DeformedTransportOverlay
+} from "../render/transport/UnifiedTransportPass.js";
 import { assertCore8StorageBudget } from "./Core8WorldAbi.js";
 
 export const DEFORM_BASE_VERTEX_STRIDE_BYTES = 32; // pos.xyz + pad, normal.xyz + windWeight
 export const DEFORM_SKIN_STRIDE_BYTES = 32; // joints u32x4 + weights f32x4
-export const DEFORM_OUT_VERTEX_STRIDE_BYTES = 32; // pos.xyz + pad, normal.xyz + pad
-export const DEFORM_BOUNDS_STRIDE_BYTES = 32; // min.xyz (ordered u32) + pad, max.xyz (ordered u32) + pad
+export const DEFORM_OUT_VERTEX_STRIDE_BYTES = 32; // world pos.xyz + 1.0, world normal.xyz + 0.0
+export const DEFORM_BOUNDS_STRIDE_BYTES = DEFORMED_OVERLAY_META_STRIDE_BYTES; // 48 B = 12 u32
 
-export const DEFORMATION_PARAMS_BYTES = 64;
+export const DEFORMATION_PARAMS_BYTES = 144;
+
+const IDENTITY_MAT4 = new Float32Array([
+  1, 0, 0, 0,
+  0, 1, 0, 0,
+  0, 0, 1, 0,
+  0, 0, 0, 1
+]);
 
 export interface DeformationDispatchInput {
   readonly vertexCount: number;
@@ -27,11 +43,40 @@ export interface DeformationDispatchInput {
   readonly boneMatrices: GPUBuffer;
   readonly morphDeltas: GPUBuffer;
   readonly morphWeights: ArrayLike<number>; // up to 8 active weights
+  readonly worldMatrix?: ArrayLike<number>; // column-major mat4x4f applied after skin/morph
   readonly windDirectionAndStrength: readonly [number, number, number, number];
   readonly timeSeconds: number;
   readonly enableSkinning: boolean;
   readonly enableMorph: boolean;
   readonly enableWind: boolean;
+}
+
+export interface DeformationBatchItem extends DeformationDispatchInput {
+  readonly id: number;
+  readonly indexOffset: number;
+  readonly indexCount: number;
+  readonly baseColor: readonly [number, number, number];
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly ior: number;
+  readonly ao: number;
+  readonly castsShadow: boolean;
+  readonly doubleSided: boolean;
+}
+
+export interface DeformedInstanceDraw {
+  readonly id: number;
+  readonly vertexOffset: number;
+  readonly vertexCount: number;
+  readonly indexOffset: number;
+  readonly indexCount: number;
+  readonly baseColor: readonly [number, number, number];
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly ior: number;
+  readonly ao: number;
+  readonly castsShadow: boolean;
+  readonly doubleSided: boolean;
 }
 
 export interface DeformedGeometryProduct {
@@ -43,8 +88,22 @@ export interface DeformedGeometryProduct {
   readonly previousValid: boolean;
 }
 
+export interface DeformedFrameProduct {
+  readonly count: number;
+  readonly totalVertices: number;
+  readonly currentVerticesBuffer: GPUBuffer;
+  readonly previousVerticesBuffer: GPUBuffer;
+  readonly indicesBuffer: GPUBuffer;
+  readonly boundsMetaBuffer: GPUBuffer;
+  readonly previousValid: boolean;
+  readonly frameRevision: number;
+  readonly draws: readonly DeformedInstanceDraw[];
+  readonly overlay: DeformedTransportOverlay;
+}
+
 const DEFORMATION_COMPUTE_WGSL = /* wgsl */ `
 struct DeformParams {
+  world_matrix: mat4x4f,
   vertex_count: u32,
   morph_count: u32,
   flags: u32,
@@ -52,6 +111,7 @@ struct DeformParams {
   wind_dir_strength: vec4f,
   morph_weights_0: vec4f,
   morph_weights_1: vec4f,
+  offsets_meta: vec4u, // x=outVertexOffset, y=boundsInstIndex, z=0, w=0
 }
 
 struct BaseVertex {
@@ -69,17 +129,6 @@ struct DeformedVertex {
   normal_pad: vec4f,
 }
 
-struct AtomicBounds {
-  min_x: atomic<u32>,
-  min_y: atomic<u32>,
-  min_z: atomic<u32>,
-  pad0: u32,
-  max_x: atomic<u32>,
-  max_y: atomic<u32>,
-  max_z: atomic<u32>,
-  pad1: u32,
-}
-
 // Core-8 compliant: 1 uniform + 6 storage buffers (<= 8 storage buffer hard limit).
 @group(0) @binding(0) var<uniform> params: DeformParams;
 @group(0) @binding(1) var<storage, read> base_vertices: array<BaseVertex>;
@@ -87,7 +136,7 @@ struct AtomicBounds {
 @group(0) @binding(3) var<storage, read> bone_matrices: array<mat4x4f>;
 @group(0) @binding(4) var<storage, read> morph_deltas: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> out_vertices: array<DeformedVertex>;
-@group(0) @binding(6) var<storage, read_write> out_bounds: AtomicBounds;
+@group(0) @binding(6) var<storage, read_write> out_bounds_meta: array<atomic<u32>>;
 
 fn float_to_ordered_u32(v: f32) -> u32 {
   let bits = bitcast<u32>(v);
@@ -151,14 +200,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     pos = pos + params.wind_dir_strength.xyz * sway;
   }
 
-  out_vertices[vid] = DeformedVertex(vec4f(pos, 1.0), vec4f(nrm, 0.0));
+  // 4. Transform to world space so Primary MRT, Motion Vectors, Shadow Atlas & Spatial Queries share exact world coords.
+  let world_pos = (params.world_matrix * vec4f(pos, 1.0)).xyz;
+  let world_nrm_raw = (params.world_matrix * vec4f(nrm, 0.0)).xyz;
+  let wn_len = length(world_nrm_raw);
+  let world_nrm = select(vec3f(0.0, 1.0, 0.0), world_nrm_raw / wn_len, wn_len > 1e-6);
 
-  atomicMin(&out_bounds.min_x, float_to_ordered_u32(pos.x));
-  atomicMin(&out_bounds.min_y, float_to_ordered_u32(pos.y));
-  atomicMin(&out_bounds.min_z, float_to_ordered_u32(pos.z));
-  atomicMax(&out_bounds.max_x, float_to_ordered_u32(pos.x));
-  atomicMax(&out_bounds.max_y, float_to_ordered_u32(pos.y));
-  atomicMax(&out_bounds.max_z, float_to_ordered_u32(pos.z));
+  let out_idx = params.offsets_meta.x + vid;
+  out_vertices[out_idx] = DeformedVertex(vec4f(world_pos, 1.0), vec4f(world_nrm, 0.0));
+
+  let base = params.offsets_meta.y * ${DEFORMED_OVERLAY_META_STRIDE_U32}u;
+  atomicMin(&out_bounds_meta[base + 0u], float_to_ordered_u32(world_pos.x));
+  atomicMin(&out_bounds_meta[base + 1u], float_to_ordered_u32(world_pos.y));
+  atomicMin(&out_bounds_meta[base + 2u], float_to_ordered_u32(world_pos.z));
+  atomicMax(&out_bounds_meta[base + 4u], float_to_ordered_u32(world_pos.x));
+  atomicMax(&out_bounds_meta[base + 5u], float_to_ordered_u32(world_pos.y));
+  atomicMax(&out_bounds_meta[base + 6u], float_to_ordered_u32(world_pos.z));
 }
 `;
 
@@ -176,18 +233,14 @@ export class DeformationComputePass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
   private readonly paramsBuffer: GPUBuffer;
-  private readonly boundsInitBuffer: GPUBuffer;
   private readonly paramsStaging = new ArrayBuffer(DEFORMATION_PARAMS_BYTES);
-  private readonly maxDispatchesPerSubmit = 32;
+  private readonly maxDispatchesPerSubmit = 64;
   private nextDispatchSlot = 0;
-  private readonly boundsInit = new Uint32Array([
-    0xffffffff, 0xffffffff, 0xffffffff, 0,
-    0x00000000, 0x00000000, 0x00000000, 0
-  ]);
 
   private vertexBuffers: [GPUBuffer, GPUBuffer] | null = null;
   private dirtyBoundsBuffer: GPUBuffer | null = null;
   private capacityVertices = 0;
+  private capacityInstances = 0;
   private writeIndex: 0 | 1 = 0;
   private frameRevision = 0;
   private destroyed = false;
@@ -197,91 +250,138 @@ export class DeformationComputePass {
     this.accounting = accounting;
     assertCore8StorageBudget("DeformationComputePass", 6);
 
+    const layoutEntries: GPUBindGroupLayoutEntry[] = [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: DEFORMATION_PARAMS_BYTES }
+      },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+    ];
     this.layout = device.createBindGroupLayout({
       label: "DeformationComputePass/bgl",
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: DEFORMATION_PARAMS_BYTES }
-        },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
-      ]
+      entries: layoutEntries
     });
-    this.pipeline = new PreparedComputePipeline(device, {
-      label: "DeformationComputePass/pipeline",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
-      compute: {
-        module: device.createShaderModule({
-          label: "DeformationComputePass/wgsl",
-          code: DEFORMATION_COMPUTE_WGSL
-        }),
-        entryPoint: "main"
+    this.pipeline = new PreparedComputePipeline(
+      device,
+      {
+        label: "DeformationComputePass/pipeline",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+        compute: {
+          module: device.createShaderModule({
+            label: "DeformationComputePass/wgsl",
+            code: DEFORMATION_COMPUTE_WGSL
+          }),
+          entryPoint: "main"
+        }
+      },
+      {
+        layoutDescriptors: [{ entries: layoutEntries }]
       }
-    });
+    );
     this.paramsBuffer = device.createBuffer({
       label: "DeformationComputePass/params-ring",
       size: this.maxDispatchesPerSubmit * 256,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
-    this.boundsInitBuffer = device.createBuffer({
-      label: "DeformationComputePass/bounds-init",
-      size: DEFORM_BOUNDS_STRIDE_BYTES,
-      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-    });
-    device.queue.writeBuffer(this.boundsInitBuffer, 0, this.boundsInit);
     this.accounting?.trackBuffer(this.paramsBuffer, "DeformationComputePass", "resident");
-    this.accounting?.trackBuffer(this.boundsInitBuffer, "DeformationComputePass", "resident");
+  }
+
+  get isReady(): boolean {
+    return this.pipeline.isPrepared;
   }
 
   async prepare(): Promise<void> {
     await this.pipeline.prepare();
   }
 
-  private ensureCapacity(vertexCount: number): void {
-    if (this.vertexBuffers !== null && this.capacityVertices >= vertexCount) {
-      return;
-    }
-    if (this.vertexBuffers !== null) {
-      for (const buf of this.vertexBuffers) {
-        this.accounting?.destroyedPhysical(buf);
-        buf.destroy();
+  private ensureCapacity(totalVertices: number, instanceCount: number): void {
+    const needVerts = Math.max(256, totalVertices);
+    const needInsts = Math.max(1, instanceCount);
+    if (this.vertexBuffers === null || this.capacityVertices < needVerts) {
+      if (this.vertexBuffers !== null) {
+        for (const buf of this.vertexBuffers) {
+          this.accounting?.destroyedPhysical(buf);
+          buf.destroy();
+        }
       }
+      const bytes = needVerts * DEFORM_OUT_VERTEX_STRIDE_BYTES;
+      const bufA = this.device.createBuffer({
+        label: "DeformationComputePass/deformed-A",
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      const bufB = this.device.createBuffer({
+        label: "DeformationComputePass/deformed-B",
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      });
+      this.accounting?.trackBuffer(bufA, "DeformationComputePass", "history");
+      this.accounting?.trackBuffer(bufB, "DeformationComputePass", "history");
+      this.vertexBuffers = [bufA, bufB];
+      this.capacityVertices = needVerts;
+      this.frameRevision = 0;
     }
-    const cap = Math.max(256, vertexCount);
-    const bytes = cap * DEFORM_OUT_VERTEX_STRIDE_BYTES;
-    const bufA = this.device.createBuffer({
-      label: "DeformationComputePass/deformed-A",
-      size: bytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-    });
-    const bufB = this.device.createBuffer({
-      label: "DeformationComputePass/deformed-B",
-      size: bytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
-    });
-    this.accounting?.trackBuffer(bufA, "DeformationComputePass", "history");
-    this.accounting?.trackBuffer(bufB, "DeformationComputePass", "history");
-    this.vertexBuffers = [bufA, bufB];
-    this.capacityVertices = cap;
-    this.frameRevision = 0;
 
-    if (this.dirtyBoundsBuffer === null) {
+    if (this.dirtyBoundsBuffer === null || this.capacityInstances < needInsts) {
+      if (this.dirtyBoundsBuffer !== null) {
+        this.accounting?.destroyedPhysical(this.dirtyBoundsBuffer);
+        this.dirtyBoundsBuffer.destroy();
+      }
+      const boundsBytes = needInsts * DEFORM_BOUNDS_STRIDE_BYTES;
       this.dirtyBoundsBuffer = this.device.createBuffer({
-        label: "DeformationComputePass/dirty-bounds",
-        size: DEFORM_BOUNDS_STRIDE_BYTES,
+        label: "DeformationComputePass/dirty-bounds-meta",
+        size: boundsBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       });
       this.accounting?.trackBuffer(this.dirtyBoundsBuffer, "DeformationComputePass", "transient");
+      this.capacityInstances = needInsts;
     }
   }
 
-  /** Encode unified Skinning / Morph / Wind deformation and output ping-pong vertices + dirty AABB. */
+  private writeParams(
+    input: DeformationDispatchInput,
+    outVertexOffset: number,
+    boundsInstIndex: number
+  ): number {
+    const flags =
+      (input.enableSkinning ? 1 : 0) |
+      (input.enableMorph ? 2 : 0) |
+      (input.enableWind ? 4 : 0);
+    const view = new DataView(this.paramsStaging);
+    const m = input.worldMatrix ?? IDENTITY_MAT4;
+    for (let i = 0; i < 16; i++) {
+      view.setFloat32(i * 4, Number(m[i] ?? (i % 5 === 0 ? 1 : 0)), true);
+    }
+    view.setUint32(64, input.vertexCount >>> 0, true);
+    view.setUint32(68, Math.min(8, input.morphWeights.length) >>> 0, true);
+    view.setUint32(72, flags >>> 0, true);
+    view.setFloat32(76, input.timeSeconds, true);
+    view.setFloat32(80, input.windDirectionAndStrength[0], true);
+    view.setFloat32(84, input.windDirectionAndStrength[1], true);
+    view.setFloat32(88, input.windDirectionAndStrength[2], true);
+    view.setFloat32(92, input.windDirectionAndStrength[3], true);
+    for (let i = 0; i < 8; i++) {
+      view.setFloat32(96 + i * 4, input.morphWeights[i] ?? 0, true);
+    }
+    view.setUint32(128, outVertexOffset >>> 0, true);
+    view.setUint32(132, boundsInstIndex >>> 0, true);
+    view.setUint32(136, 0, true);
+    view.setUint32(140, 0, true);
+
+    const slot = this.nextDispatchSlot % this.maxDispatchesPerSubmit;
+    this.nextDispatchSlot = (this.nextDispatchSlot + 1) % this.maxDispatchesPerSubmit;
+    const dynamicOffset = slot * 256;
+    this.device.queue.writeBuffer(this.paramsBuffer, dynamicOffset, this.paramsStaging);
+    return dynamicOffset;
+  }
+
+  /** Single-mesh encode helper (keeps isolated deformation checks & batching unified on the exact same kernel). */
   encode(encoder: GPUCommandEncoder, input: DeformationDispatchInput): DeformedGeometryProduct {
     if (this.destroyed) {
       throw new Error("DeformationComputePass has been destroyed");
@@ -289,30 +389,18 @@ export class DeformationComputePass {
     if (input.vertexCount <= 0) {
       throw new RangeError("DeformationComputePass requires vertexCount > 0");
     }
-    this.ensureCapacity(input.vertexCount);
+    this.ensureCapacity(input.vertexCount, 1);
+    const metaInit = new Uint32Array(DEFORMED_OVERLAY_META_STRIDE_U32);
+    metaInit[0] = 0xffffffff;
+    metaInit[1] = 0xffffffff;
+    metaInit[2] = 0xffffffff;
+    metaInit[3] = 0;
+    metaInit[4] = 0x00000000;
+    metaInit[5] = 0x00000000;
+    metaInit[6] = 0x00000000;
+    this.device.queue.writeBuffer(this.dirtyBoundsBuffer!, 0, metaInit);
 
-    const flags =
-      (input.enableSkinning ? 1 : 0) |
-      (input.enableMorph ? 2 : 0) |
-      (input.enableWind ? 4 : 0);
-    const view = new DataView(this.paramsStaging);
-    view.setUint32(0, input.vertexCount >>> 0, true);
-    view.setUint32(4, Math.min(8, input.morphWeights.length) >>> 0, true);
-    view.setUint32(8, flags >>> 0, true);
-    view.setFloat32(12, input.timeSeconds, true);
-    view.setFloat32(16, input.windDirectionAndStrength[0], true);
-    view.setFloat32(20, input.windDirectionAndStrength[1], true);
-    view.setFloat32(24, input.windDirectionAndStrength[2], true);
-    view.setFloat32(28, input.windDirectionAndStrength[3], true);
-    for (let i = 0; i < 8; i++) {
-      view.setFloat32(32 + i * 4, input.morphWeights[i] ?? 0, true);
-    }
-    const slot = this.nextDispatchSlot % this.maxDispatchesPerSubmit;
-    this.nextDispatchSlot = (this.nextDispatchSlot + 1) % this.maxDispatchesPerSubmit;
-    const dynamicOffset = slot * 256;
-    this.device.queue.writeBuffer(this.paramsBuffer, dynamicOffset, this.paramsStaging);
-    encoder.copyBufferToBuffer(this.boundsInitBuffer, 0, this.dirtyBoundsBuffer!, 0, DEFORM_BOUNDS_STRIDE_BYTES);
-
+    const dynamicOffset = this.writeParams(input, 0, 0);
     const writeBuf = this.vertexBuffers![this.writeIndex]!;
     const prevBuf = this.vertexBuffers![1 - this.writeIndex]!;
     const group = this.device.createBindGroup({
@@ -349,15 +437,133 @@ export class DeformationComputePass {
     });
   }
 
+  /**
+   * Production consolidated batch encode: deforms all active scene instances in ONE compute pass
+   * into ONE ping-pong world-space vertex buffer + ONE atomic world dirty-AABB metadata array.
+   */
+  encodeBatch(
+    encoder: GPUCommandEncoder,
+    items: readonly DeformationBatchItem[],
+    consolidatedIndicesBuffer: GPUBuffer
+  ): DeformedFrameProduct | null {
+    if (this.destroyed || items.length === 0 || !this.pipeline.isPrepared) {
+      return null;
+    }
+    let totalVertices = 0;
+    for (const item of items) {
+      totalVertices += item.vertexCount;
+    }
+    if (totalVertices <= 0) {
+      return null;
+    }
+    this.ensureCapacity(totalVertices, items.length);
+
+    const metaInit = new Uint32Array(items.length * DEFORMED_OVERLAY_META_STRIDE_U32);
+    const draws: DeformedInstanceDraw[] = [];
+    const dispatches: Array<{ readonly dynamicOffset: number; readonly group: GPUBindGroup; readonly groupsX: number }> = [];
+
+    const writeBuf = this.vertexBuffers![this.writeIndex]!;
+    const prevBuf = this.vertexBuffers![1 - this.writeIndex]!;
+    let vertexOffset = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const base = i * DEFORMED_OVERLAY_META_STRIDE_U32;
+      metaInit[base + 0] = 0xffffffff;
+      metaInit[base + 1] = 0xffffffff;
+      metaInit[base + 2] = 0xffffffff;
+      metaInit[base + 3] = vertexOffset >>> 0;
+      metaInit[base + 4] = 0x00000000;
+      metaInit[base + 5] = 0x00000000;
+      metaInit[base + 6] = 0x00000000;
+      metaInit[base + 7] = item.indexOffset >>> 0;
+      metaInit[base + 8] = item.indexCount >>> 0;
+      metaInit[base + 9] = item.id >>> 0;
+      metaInit[base + 10] = (item.castsShadow ? 1 : 0) | (item.doubleSided ? 2 : 0);
+      metaInit[base + 11] = 0;
+
+      const dynamicOffset = this.writeParams(item, vertexOffset, i);
+      const group = this.device.createBindGroup({
+        label: `DeformationComputePass/bg-${i}`,
+        layout: this.layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsBuffer, offset: 0, size: DEFORMATION_PARAMS_BYTES } },
+          { binding: 1, resource: { buffer: item.baseVertices } },
+          { binding: 2, resource: { buffer: item.skinData } },
+          { binding: 3, resource: { buffer: item.boneMatrices } },
+          { binding: 4, resource: { buffer: item.morphDeltas } },
+          { binding: 5, resource: { buffer: writeBuf } },
+          { binding: 6, resource: { buffer: this.dirtyBoundsBuffer! } }
+        ]
+      });
+      dispatches.push({
+        dynamicOffset,
+        group,
+        groupsX: Math.ceil(item.vertexCount / 64)
+      });
+      draws.push(
+        Object.freeze({
+          id: item.id,
+          vertexOffset,
+          vertexCount: item.vertexCount,
+          indexOffset: item.indexOffset,
+          indexCount: item.indexCount,
+          baseColor: item.baseColor,
+          metallic: item.metallic,
+          roughness: item.roughness,
+          ior: item.ior,
+          ao: item.ao,
+          castsShadow: item.castsShadow,
+          doubleSided: item.doubleSided
+        })
+      );
+      vertexOffset += item.vertexCount;
+    }
+
+    this.device.queue.writeBuffer(this.dirtyBoundsBuffer!, 0, metaInit);
+
+    const pass = encoder.beginComputePass({ label: "Deformation/SkinMorphWindBatch" });
+    pass.setPipeline(this.pipeline.requirePrepared());
+    for (const d of dispatches) {
+      pass.setBindGroup(0, d.group, [d.dynamicOffset]);
+      pass.dispatchWorkgroups(d.groupsX);
+    }
+    pass.end();
+
+    const prevValid = this.frameRevision > 0;
+    this.frameRevision++;
+    this.writeIndex = this.writeIndex === 0 ? 1 : 0;
+
+    const overlay: DeformedTransportOverlay = Object.freeze({
+      count: items.length,
+      boundsMetaBuffer: this.dirtyBoundsBuffer!,
+      currentVerticesBuffer: writeBuf,
+      indicesBuffer: consolidatedIndicesBuffer
+    });
+    return Object.freeze({
+      count: items.length,
+      totalVertices,
+      currentVerticesBuffer: writeBuf,
+      previousVerticesBuffer: prevBuf,
+      indicesBuffer: consolidatedIndicesBuffer,
+      boundsMetaBuffer: this.dirtyBoundsBuffer!,
+      previousValid: prevValid,
+      frameRevision: this.frameRevision,
+      draws: Object.freeze(draws),
+      overlay
+    });
+  }
+
+  resetHistory(): void {
+    this.frameRevision = 0;
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;
     }
     this.destroyed = true;
     this.accounting?.destroyedPhysical(this.paramsBuffer);
-    this.accounting?.destroyedPhysical(this.boundsInitBuffer);
     this.paramsBuffer.destroy();
-    this.boundsInitBuffer.destroy();
     if (this.vertexBuffers !== null) {
       for (const buf of this.vertexBuffers) {
         this.accounting?.destroyedPhysical(buf);

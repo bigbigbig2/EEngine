@@ -805,7 +805,8 @@ export class WorldSceneQuery {
       return snapshot;
     }
 
-    const needStandaloneTrace = demand.standalone && maxStorage >= 12;
+    // Strict Core-8 contract: standalone 12-storage-buffer trace path is retired.
+    const needStandaloneTrace = false;
     if (this.lease === null) {
       this.lease = new GiSceneLease(device, this.graphics.gpu_scene, this.graphics.resource_accounting, this.streaming, {
         accountingOwner: "WorldSceneQuery",

@@ -80,7 +80,7 @@ const FACTS = [
     "Complete IBL publication staged; effective only on submit",
   ],
   ["transport.worldPreparationOnly", "WorldSceneQuery", "count", "Number of observations held only for their actual scene preparation"],
-  ["transport.unifiedVisibilityBytes", "UnifiedTransport", "bytes", "Current accounted half-res CWBVH-8 3-state visibility and status textures"],
+  ["transport.unifiedVisibilityBytes", "UnifiedTransport", "bytes", "Current accounted UnifiedTransportPass incident diffuse/specular and 3-state status textures"],
 ] as const;
 
 export type WorkFactId = (typeof FACTS)[number][0];

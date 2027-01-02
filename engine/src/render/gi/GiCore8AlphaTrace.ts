@@ -69,8 +69,9 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
     return Math.ceil(GI_CORE8_ALPHA_INTERNAL_ARGS_BYTES / alignment) * alignment;
   }
 
-  private static canCompact(device: GPUDevice): boolean {
-    return (device.limits.maxStorageBuffersPerShaderStage ?? 8) >= 12;
+  private static canCompact(_device: GPUDevice): boolean {
+    // Strict Core-8 contract: 12-storage-buffer compacted frontier path is retired.
+    return false;
   }
 
   static allocationBytes(device: GPUDevice, capacity: number): number {
@@ -116,45 +117,9 @@ export class GiCore8AlphaTrace extends GiGpuOwner {
   }
   /** Optional rare any-hit service. Never allocate or compile for a scene that
    * has not actually requested Native local alpha. All bytes are accounted. */
-  prepareAnyHitFrontier(command:GPUCommandContext,query:GiSceneQuery):boolean{
-    if(!this.valid||this.device.limits.maxStorageBuffersPerShaderStage<(this.partial?10:9))return false;
-    if(this.compacted&&this.device.limits.maxStorageBuffersPerShaderStage<12)return false;
-    if(!this.frontierTask){
-      let map=frontierPipelines.get(this.device);if(!map){map=new Map();frontierPipelines.set(this.device,map);}
-      const key=String(this.withWpo)+"/"+String(this.partial)+"/"+String(this.compacted)+"/"+String(this.capacity)+"/"+String(this.bankCount);
-      let task=map.get(key);
-      if(!task){
-        const queue=PipelineCompilationQueue.forDevice(this.device);
-        const definitions=[
-          ["final candidate",giCore8FrontierFinalizeWgsl(this.compacted)],
-          ["reset",giCore8AlphaResetIndirectWgsl(SLOTS_PER_BANK,this.waveStride/4,true,this.capacity)],
-          ["actual finite candidates",giCore8FrontierTraceWgsl(this.withWpo,this.partial,this.compacted,this.bankCount)],
-          ["candidate status",GI_CORE8_FRONTIER_CLEAR_WGSL],
-          ["physical coverage reduction",GI_CORE8_FRONTIER_REDUCE_WGSL],
-          ["resolve",giCore8FrontierFinishWgsl(this.compacted)]
-        ] as const;
-        const compile=([label,code]:readonly [string,string])=>queue.run(()=>this.device.createComputePipelineAsync({label:"Core8 alpha frontier "+label,layout:"auto",compute:{module:this.device.createShaderModule({code}),entryPoint:label==="reset"?"core8_alpha_reset_indirect":"main"}}),"Core8 alpha frontier "+label);
-        task=Promise.all([compile(definitions[0]),compile(definitions[1]),compile(definitions[2]),compile(definitions[3]),compile(definitions[4]),compile(definitions[5])]);
-        map.set(key,task);const cache=map;void task.catch(()=>cache.delete(key));
-      }
-      this.frontierTask=task;void task.then(p=>{if(this.valid)this.frontierReady=p;},()=>{this.frontierTask=null;});
-    }
-    if(!this.frontierReady)return false;
-    this.frontierLayout??=this.frontierReady[2].getBindGroupLayout(1);
-    const group=query.encodeInlineCore8ShadowGroup(command,this.frontierLayout,{smoothNormals:false,bankCount:this.bankCount});if(!group)return false;
-    if(!this.frontierRays){
-      // Same existing actual candidate capacity, not a fixed per-ray layer cap.
-      this.frontierRays=this.allocate("actual alpha tail candidate rays",this.capacity*GI_SCENE_RAY_BYTES,GPUBufferUsage.STORAGE);
-      this.frontierArgs=this.allocate("actual alpha tail candidate counts",48,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-      this.frontierDebt=this.allocate("actual alpha rejection debt extent",32,GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-      if (this.compacted) {
-        this.frontierDebtLanes=this.allocate("actual alpha compacted debt lanes",this.capacity*4,GPUBufferUsage.STORAGE);
-      }
-      this.frontierReceipt=this.allocate("alpha frontier actual candidates receipt",16,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
-      this.device.queue.writeBuffer(this.frontierArgs,0,new Uint32Array([0,1,1,0,0,1,1,0,0,1,1,0]));
-      this.device.queue.writeBuffer(this.frontierDebt,0,new Uint32Array([0,1,1,0,0,0,0,0]));
-    }
-    this.frontierCore={command,group};return true;
+  prepareAnyHitFrontier(_command: GPUCommandContext, _query: GiSceneQuery): boolean {
+    // Strict Core-8 contract: legacy >= 9 storage buffer frontier path is retired.
+    return false;
   }
   private getFrontierGroups(rays:GPUBuffer,state:GPUBuffer,limit:GPUBuffer):readonly GPUBindGroup[]{
     const old=this.frontierGroups.find(x=>x.rays===rays&&x.state===state&&x.limit===limit);if(old)return old.groups;

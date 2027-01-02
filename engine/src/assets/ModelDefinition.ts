@@ -17,6 +17,8 @@ export interface ModelNodeInput {
   };
   readonly camera?: Readonly<Record<string, unknown>>;
   readonly light?: Readonly<Record<string, unknown>>;
+  readonly skinIndex?: number;
+  readonly defaultWeights?: readonly number[];
 }
 
 export interface ModelNodeDefinition {
@@ -31,6 +33,8 @@ export interface ModelNodeDefinition {
   readonly isTrs: boolean;
   readonly camera?: Readonly<Record<string, unknown>>;
   readonly light?: Readonly<Record<string, unknown>>;
+  readonly skinIndex?: number;
+  readonly defaultWeights?: readonly number[];
 }
 
 export interface ModelPrimitiveInput {
@@ -127,7 +131,11 @@ export class ModelDefinition {
           scale: Object.freeze([...(node.trs?.scale ?? transform.scale.toArray())]),
           isTrs: !!node.trs || transform.isTrs,
           ...(node.camera ? { camera: immutableRecord(node.camera) } : {}),
-          ...(node.light ? { light: immutableRecord(node.light) } : {})
+          ...(node.light ? { light: immutableRecord(node.light) } : {}),
+          ...(node.skinIndex !== undefined ? { skinIndex: node.skinIndex } : {}),
+          ...(node.defaultWeights !== undefined
+            ? { defaultWeights: Object.freeze([...node.defaultWeights]) }
+            : {})
         });
         this.#byId.set(node.id, definition);
         return definition;
@@ -190,7 +198,8 @@ export class ModelDefinition {
     this.animations = Object.freeze([...(input.animations ?? [])]);
     for (const clip of this.animations)
       for (const channel of clip.channels) {
-        if (!this.node(channel.nodeId).isTrs)
+        const node = this.node(channel.nodeId);
+        if (channel.property !== "weights" && !node.isTrs)
           throw new Error("Animated model nodes must have editable TRS defaults");
       }
     Object.freeze(this);

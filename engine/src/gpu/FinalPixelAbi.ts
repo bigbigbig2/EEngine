@@ -27,6 +27,7 @@ export const NATIVE_TEMPORAL_HASHED_COVERAGE_BIT = 32;
 export const NATIVE_TEMPORAL_IDENTITY_FORMAT = "r32uint" as const;
 export const NATIVE_TEMPORAL_IDENTITY_BYTES = 4;
 export const NATIVE_TEMPORAL_INSTANCE_REV_STRIDE = 16;
+export const NATIVE_TEMPORAL_DEFORMED_SENTINEL = 0xfffffffc;
 export const NATIVE_TEMPORAL_GROUND_COVER_SENTINEL = 0xfffffffd;
 export const NATIVE_TEMPORAL_IMPOSTOR_SENTINEL = 0xfffffffe;
 export const NATIVE_TEMPORAL_SKY_SENTINEL = 0xffffffff;
@@ -231,13 +232,16 @@ struct TemporalReprojResult {
 }
 
 fn temporal_identity_expand(id: u32, rev_base: u32, rev_cap: u32) -> vec4u {
-  if (id >= 1u && id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
+  if (id >= 1u && id < ${NATIVE_TEMPORAL_DEFORMED_SENTINEL}u) {
     let slot = id - 1u;
     if (slot < rev_cap && rev_base + slot < arrayLength(&${instanceRevs})) {
       let rev = ${instanceRevs}[rev_base + slot];
       return vec4u(id, rev.x, rev.y, rev.z);
     }
     return vec4u(id, 0u, 0u, 0u);
+  }
+  if (id == ${NATIVE_TEMPORAL_DEFORMED_SENTINEL}u) {
+    return vec4u(${NATIVE_TEMPORAL_DEFORMED_SENTINEL}u, 1u, 0u, 1u);
   }
   if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
     return vec4u(${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u, 1u, 0u, 1u);
@@ -277,7 +281,11 @@ fn temporal_reproject_pixel(pixel: vec2u, depth: f32, id: u32) -> TemporalReproj
   if (${view}.control.z == 0u || id == 0u) {
     return result;
   }
-  if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u || id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u) {
+  if (
+    id == ${NATIVE_TEMPORAL_DEFORMED_SENTINEL}u ||
+    id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u ||
+    id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u
+  ) {
     if (${view}.control.w != 0u) {
       let dyn_raw = textureLoad(${dynamicVelocity}, vec2i(pixel), 0).xy;
       let dyn_facts = unpack_temporal_seed(dyn_raw);

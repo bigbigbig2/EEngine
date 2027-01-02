@@ -1,16 +1,10 @@
 import { AUTHORED_SPHERE_SAMPLE_WGSL } from "./authored_sphere_sample.js";
+import { LIGHT_ATTENUATION_PRIMITIVES_WGSL } from "../primitives/LightAndMediumPrimitives.js";
 /**
- * Local-light distance and cone attenuation, shared by direct lighting (LightDatabase incident chunk, ReSTIR DI)
- * and the GI surface cache's local-light gather (M1 R6, 2026-12-10). One copy, so the cache's E_loc can no longer
- * drift from what the screen shades for the same light.
+ * Local-light distance and cone attenuation, shared directly via `LIGHT_ATTENUATION_PRIMITIVES_WGSL`
+ * across direct lighting (`LightDatabase`), local lighting, and Layer-2 light sampling.
  */
-export const LIGHT_ATTENUATION_WGSL = AUTHORED_SPHERE_SAMPLE_WGSL + /* wgsl */ `
-// Smooth is the authored Cycles Quadratic node law in square metres. Apply
-// it to the actual emitter sample distance, never an arbitrary center bound.
-fn light_quadratic_smooth_factor(sample_distance_squared: f32, smooth_m2: f32) -> f32 {
-    if (smooth_m2 <= 0.0) { return 1.0; }
-    return sample_distance_squared / (sample_distance_squared + smooth_m2);
-}
+export const LIGHT_ATTENUATION_WGSL = AUTHORED_SPHERE_SAMPLE_WGSL + LIGHT_ATTENUATION_PRIMITIVES_WGSL + /* wgsl */ `
 
 // The existing GI light-grid type tag carries a one-based sparse profile
 // ordinal, limited by CPU packing to an exact integer. Zero tag bits mean
@@ -52,32 +46,6 @@ fn light_grid_quadratic_smooth(grid: ptr<storage, array<u32>, read>, type_tag: f
 fn light_grid_has_authored_sky(_type_tag:f32)->bool{return false;}
 fn light_grid_authored_sky_le(_grid:ptr<storage,array<u32>,read>, _type_tag:f32, _wo:vec3f, _emitter_direction:vec3f)->vec3f {
     return vec3f(0.0);
-}
-fn light_finite_sphere_surface_window(
-    center_distance: f32,
-    radius: f32,
-    cutoff: f32
-) -> f32 {
-    if (cutoff <= 0.0 || cutoff >= 1.0e18) {
-        return 1.0;
-    }
-    let surface_distance = max(0.0, center_distance - max(radius, 0.0));
-    let ratio = surface_distance / cutoff;
-    let ratio2 = ratio * ratio;
-    let w = max(0.0, 1.0 - ratio2 * ratio2);
-    return w * w;
-}
-
-fn light_sample_distance_window(
-    sample_distance_sq: f32,
-    cutoff: f32
-) -> f32 {
-    if (cutoff <= 0.0 || cutoff >= 1.0e18) {
-        return 1.0;
-    }
-    let ratio2 = sample_distance_sq / (cutoff * cutoff);
-    let w = max(0.0, 1.0 - ratio2 * ratio2);
-    return w * w;
 }
 
 fn authored_sphere_sample_incident(s: EeAuthoredSphereSample, intensity:vec3f, radius:f32, cutoff:f32, smooth_factor:f32)->vec3f {

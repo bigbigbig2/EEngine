@@ -61,6 +61,8 @@ import type { MovingShadowCasterBounds } from "../lighting/SunShadowPass.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import type { LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
+import type { DeformedFrameProduct } from "../../world/DeformationComputePass.js";
+import type { DeformedGeometryPass } from "../../world/DeformedGeometryPass.js";
 
 const SCOPE_SHADOW_CSM = 402;
 
@@ -154,6 +156,8 @@ export interface UnifiedShadowSunInputs {
   readonly cameraBuffer: GPUBuffer;
   readonly demandFrameIndex: number;
   readonly sseThreshold: number;
+  readonly deformedFrame?: DeformedFrameProduct | null;
+  readonly deformedGeometryPass?: DeformedGeometryPass | null;
 }
 
 export interface UnifiedShadowLocalInputs {
@@ -178,6 +182,8 @@ export interface UnifiedShadowLocalInputs {
     buffer: GPUBuffer;
     plan: FinalPixelLightingDirectoryPlan;
   }>;
+  readonly deformedFrame?: DeformedFrameProduct | null;
+  readonly deformedGeometryPass?: DeformedGeometryPass | null;
 }
 
 function normalize3(x: number, y: number, z: number): [number, number, number] {
@@ -1348,6 +1354,19 @@ export class UnifiedShadowSystem {
       }
       throw new Error("Current Sun shadow alpha raster pipeline is unavailable");
     }
+    if (
+      inputs.deformedFrame &&
+      inputs.deformedFrame.count > 0 &&
+      inputs.deformedGeometryPass &&
+      dirtyIndices.length > 0
+    ) {
+      inputs.deformedGeometryPass.encodeShadowDepth(
+        command.gpu_encoder,
+        inputs.deformedFrame,
+        this.atlasDepthView,
+        dirtyIndices.map(makeSunView)
+      );
+    }
     {
       this.lastSunDir = [basis.s[0], basis.s[1], basis.s[2]];
       this.lastSunSceneRev = inputs.staticSceneVersion;
@@ -1763,6 +1782,19 @@ export class UnifiedShadowSystem {
         cache.prevDynScissor = null;
       }
       throw new Error("Current local shadow alpha raster pipeline is unavailable");
+    }
+    if (
+      inputs.deformedFrame &&
+      inputs.deformedFrame.count > 0 &&
+      inputs.deformedGeometryPass &&
+      dirtyViews.length > 0
+    ) {
+      inputs.deformedGeometryPass.encodeShadowDepth(
+        command.gpu_encoder,
+        inputs.deformedFrame,
+        this.atlasDepthView,
+        dirtyViews
+      );
     }
     {
       for (const fi of dirtyFaces) {

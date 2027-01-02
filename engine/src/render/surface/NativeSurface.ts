@@ -196,7 +196,6 @@ export interface NativeSurfaceFrame {
 
 export interface NativeSurfaceDeferredResolveInput {
   readonly transportProduct?: UnifiedTransportProduct | null;
-  readonly primaryVisibility?:Readonly<{owner:import("../transport/PrimaryVisibilityPass.js").PrimaryVisibilityPass;snapshot:import("../WorldSceneQuery.js").WorldSceneQuerySnapshot}>;
   readonly lightingEntries?: readonly GPUBindGroupEntry[];
   readonly depthPyramid?: GPUTexture;
   readonly sunShadowMask?: GPUTexture;
@@ -1434,7 +1433,6 @@ export class NativeSurface {
       readonly hasDeferredThinFilm?:boolean;
       readonly debugView?: boolean;
       readonly incidentTransport?: boolean;
-      readonly primaryVisibility?: boolean;
     }>
   ): Promise<void> {
     const queue = PipelineCompilationQueue.forDevice(this.device);
@@ -1586,7 +1584,6 @@ export class NativeSurface {
       readonly hasDeferredThinFilm?:boolean;
       readonly debugView?: boolean;
       readonly incidentTransport?: boolean;
-      readonly primaryVisibility?: boolean;
     }>
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
@@ -1598,8 +1595,6 @@ export class NativeSurface {
             ambientOcclusion: "off",
             sunShadows: profile.physicalSun && sunShadows,
             incidentTransport: deferredFlags?.incidentTransport === true,
-            primaryVisibility: deferredFlags?.primaryVisibility === true,
-            localShadows:profile.localShadows||deferredFlags?.primaryVisibility===true,
             ...(deferredFlags?.hasDeferredCoat !== undefined ? { hasCoat: deferredFlags.debugView===true||deferredFlags.hasDeferredCoat } : {}),
             ...(deferredFlags?.hasDeferredSlab2!==undefined&&deferredFlags?.hasDeferredThinFilm!==undefined?{
               hasSlab2:deferredFlags.debugView===true||(deferredFlags.hasDeferredExtended!==false&&(deferredFlags.hasDeferredSlab2||deferredFlags.hasDeferredThinFilm)),
@@ -3681,7 +3676,6 @@ export class NativeSurface {
       const spillCtx = this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
         transportProduct: resolve?.transportProduct,
-        primaryVisibility: resolve?.primaryVisibility,
         width: state.width,
         height: state.height,
         settings: state.settings,

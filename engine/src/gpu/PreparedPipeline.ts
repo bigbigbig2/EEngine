@@ -1,4 +1,11 @@
 import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
+import { recordProductionPipelineAudit } from "./RuntimePipelineAudit.js";
+
+export interface PreparedPipelineAuditMetadata {
+  readonly layoutDescriptors?: readonly GPUBindGroupLayoutDescriptor[];
+  readonly fragmentWgsl?: string;
+  readonly isPrimaryVisibility?: boolean;
+}
 
 /** Exact native descriptor owned by its pass. No automatic compilation in encode,
  * no descriptor scan, and no GPU work. Repeated preparation shares one job. */
@@ -9,9 +16,17 @@ export class PreparedComputePipeline {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly descriptor: GPUComputePipelineDescriptor
+    private readonly descriptor: GPUComputePipelineDescriptor,
+    audit?: PreparedPipelineAuditMetadata
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
+    if (audit?.layoutDescriptors !== undefined) {
+      recordProductionPipelineAudit(device, {
+        label: descriptor.label ?? descriptor.compute.entryPoint ?? "compute",
+        kind: "compute",
+        layoutDescriptors: audit.layoutDescriptors
+      });
+    }
   }
 
   prepare(): Promise<void> {
@@ -75,9 +90,19 @@ export class PreparedRenderPipeline {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly descriptor: GPURenderPipelineDescriptor
+    private readonly descriptor: GPURenderPipelineDescriptor,
+    audit?: PreparedPipelineAuditMetadata
   ) {
     this.queue = PipelineCompilationQueue.forDevice(device);
+    if (audit?.layoutDescriptors !== undefined) {
+      recordProductionPipelineAudit(device, {
+        label: descriptor.label ?? descriptor.fragment?.entryPoint ?? descriptor.vertex.entryPoint ?? "render",
+        kind: "render",
+        layoutDescriptors: audit.layoutDescriptors,
+        fragmentWgsl: audit.fragmentWgsl,
+        isPrimaryVisibility: audit.isPrimaryVisibility
+      });
+    }
   }
 
   prepare(): Promise<void> {

@@ -13,6 +13,7 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
 import { FOG_TYPES_AND_SAMPLING_WGSL, FOG_RGB_CAMERA_WGSL } from "../../shaders/fog.js";
+import { MEDIUM_INTEGRAL_PRIMITIVES_WGSL } from "../../primitives/LightAndMediumPrimitives.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { lightingTermsCaptureArmed } from "../../devtools/LightingTermsCapture.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
@@ -60,7 +61,7 @@ ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_RESOLVE_CONTROLS_WGSL}
 ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
-${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
+${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : MEDIUM_INTEGRAL_PRIMITIVES_WGSL}
 ${useRgbFog?FOG_RGB_CAMERA_WGSL:""}
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -572,10 +573,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           aerial_perspective,
           lut_sampler
         );
-        // AerialPerspective starts at aerial_start_distance_km / cos_view (= froxel_far / cos_view),
-        // so Froxel, Analytic Height Fog, and AerialPerspective never double-count even at FOV corners.
-        seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
-        seg_trans *= transport.transmittance;
+        // Compose fog and aerial perspective through the single canonical compose_medium_segments primitive.
+        let composed_air = compose_medium_segments(
+          seg_inscatter,
+          seg_trans,
+          transport.inscattering * environment.sky_luminance_scale,
+          transport.transmittance
+        );
+        seg_inscatter = composed_air.inscattering;
+        seg_trans = composed_air.transmittance;
       }
     }
     optical_t = seg_trans;

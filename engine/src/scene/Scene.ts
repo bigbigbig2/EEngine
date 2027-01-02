@@ -1273,6 +1273,43 @@ class SceneRoot extends Node3D {
 
 let nextSceneId = 0;
 
+/**
+ * Live dynamic deformed mesh registered on a `Scene` (glTF skinning / morph targets / wind).
+ * Owned by scene state and executed on-demand by `GpuWorld` -> `DeformationComputePass` ->
+ * `DeformedGeometryPass` (Primary MRT, Motion Vectors, Shadows) + `UnifiedTransportPass` (Spatial Query).
+ * Zero GPU cost when `scene.deformations.length === 0`.
+ */
+export interface SceneDeformation {
+  readonly id: number;
+  readonly vertexCount: number;
+  /** Packed BaseVertex[vertexCount] (32 B/vtx: pos.xyz, 0, normal.xyz, windWeight). */
+  readonly baseVertices: Float32Array;
+  /** Packed SkinInfluence[vertexCount] (32 B/vtx: joints u32x4, weights f32x4). */
+  readonly skinData: ArrayBuffer;
+  /** Triangle indices (`u32`, length = 3 * triangleCount). */
+  readonly indices: Uint32Array;
+  /** Packed morph POSITION deltas (`max(1, morphCount) * vertexCount * 4` f32). */
+  readonly morphDeltas: Float32Array;
+  /** Mutable live morph target weights (up to 8 active targets). */
+  readonly morphWeights: Float32Array;
+  /** Mutable live column-major mat4x4f per joint (`jointWorld * inverseBindMatrix`). */
+  readonly boneMatrices: Float32Array;
+  /** Mutable column-major mat4x4f model-to-world transform applied after skin/morph. */
+  readonly worldMatrix: Float32Array;
+  readonly baseColor: readonly [number, number, number];
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly ior: number;
+  readonly ao?: number;
+  readonly enableSkinning: boolean;
+  readonly enableMorph: boolean;
+  readonly enableWind?: boolean;
+  readonly castsShadow?: boolean;
+  readonly doubleSided?: boolean;
+  /** Increment whenever `boneMatrices`, `morphWeights`, or `worldMatrix` change. */
+  revision: number;
+}
+
 export class Scene {
   readonly onDisposed = new ChangeSignal<Scene>();
   readonly id = nextSceneId++;
@@ -1340,6 +1377,32 @@ export class Scene {
   private _groundCoverSurface: GroundCoverSurface | null = null;
   private readonly _groundCoverLayers: GroundCoverLayer[] = [];
   private _groundCoverMaxInstances = DEFAULT_GROUND_COVER_MAX_INSTANCES;
+  private readonly _deformations: SceneDeformation[] = [];
+  private _deformationTopologyRevision = 0;
+  /** Active dynamic skinned/morph deformed meshes (0 B / 0 Pass when empty). */
+  get deformations(): readonly SceneDeformation[] {
+    return this._deformations;
+  }
+  get deformationTopologyRevision(): number {
+    return this._deformationTopologyRevision;
+  }
+  addDeformation(deformation: SceneDeformation): void {
+    if (this._deformations.includes(deformation)) return;
+    this._deformations.push(deformation);
+    this._deformationTopologyRevision++;
+  }
+  removeDeformation(deformation: SceneDeformation): boolean {
+    const idx = this._deformations.indexOf(deformation);
+    if (idx < 0) return false;
+    this._deformations.splice(idx, 1);
+    this._deformationTopologyRevision++;
+    return true;
+  }
+  clearDeformations(): void {
+    if (this._deformations.length === 0) return;
+    this._deformations.length = 0;
+    this._deformationTopologyRevision++;
+  }
   /** Generic terrain/floor surface provider for Channel B procedural ground cover. */
   get groundCoverSurface(): GroundCoverSurface | null {
     return this._groundCoverSurface;

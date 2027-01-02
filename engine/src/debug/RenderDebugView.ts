@@ -352,7 +352,7 @@ export const RENDER_DEBUG_VIEW_OPTIONS: readonly RenderDebugViewStatus[] = [
     RenderDebugView.GiTemporalSupport,
     "Transport · Sky Visibility [0..1]",
     "supported",
-    "UnifiedTransportPass CWBVH-8 half-res bilateral-upsampled hemisphere sky visibility scalar"
+    "UnifiedTransportPass CWBVH-8 bilateral-upsampled hemisphere sky visibility scalar (trace-grid to full-res)"
   ),
   descriptor(
     RenderDebugView.GiProbeConfidence,

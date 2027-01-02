@@ -1,36 +1,50 @@
 /**
- * Single Authoritative GpuWorld Facade (Stage 2 / S1+S2 — World Contract Owner).
+ * Single Authoritative GpuWorld Coordinator (Stage 2 Closure — World Contract Owner).
  *
- * Unifies the real production `OEGPACK 7` Virtual Geometry residency (`GpuRenderWorld`),
- * compact instance table (`GpuScene`), Core-8 wide `CWBVH-8` (`WorldSceneQuery` / `GiSceneQuery`),
- * serially-reused `SharedTraversalWorkspace`, and GPU dynamic deformation (`DeformationComputePass`)
- * under ONE authoritative Core-8 world contract (<= 8 storage buffers per stage, zero secondary
- * 65 MiB `CoreMeta` mirror copy, zero parallel toy triangle arrays).
+ * Directly owns and drives the production scene-frame world lifecycle:
+ *   - Per-scene Core-8 wide `CWBVH-8` (`WorldSceneQuery`) creation, preparation & fence retirement
+ *   - Per-scene permanent `UnifiedTransportPass` preparation & retirement
+ *   - Per-scene GPU dynamic deformation admission, live bone/morph upload & `DeformationComputePass`
+ *     + `DeformedGeometryPass` (0 B / 0 Pass when `scene.deformations.length === 0`)
+ *   - Authoritative coordination of `GpuRenderWorld` patch upload, `LightDatabase` update, and
+ *     `SharedTraversalWorkspace` frame begin
+ *   - Live runtime compliance introspection via `snapshotRuntimePipelineAudit(device)` (ZERO hardcoded booleans)
+ *
+ * Production materials (`GpuNativeMaterialPublication`) and production lights (`LightDatabase`)
+ * are the single authoritative GPU tables across the entire engine (zero dual-track test tables).
  */
 
-import type { ResourceAccounting } from "../gpu/ResourceAccounting.js";
+import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
 import type { GpuSceneBindings } from "../gpu/GpuScene.js";
-import type { WorldSceneQuerySnapshot } from "../render/WorldSceneQuery.js";
-import type { SharedTraversalWorkspaceEvidence } from "./SharedTraversalWorkspace.js";
-import type { PackedGltfDeformation } from "../loaders/load_gltf.js";
+import type { GPULightCollection } from "../gpu/LightDatabase.js";
+import { PipelineCompilationQueue } from "../gpu/PipelineCompilationQueue.js";
 import {
-  CORE8_WORLD_ABI_VERSION,
-  WORLD_HEADER_BYTES,
-  WORLD_LIGHT_STRIDE_BYTES,
-  WORLD_MATERIAL_STRIDE_BYTES,
-  assertCore8StorageBudget,
-  packWorldLightRecord,
-  packWorldMaterialRecord,
-  type WorldLightRecordInput,
-  type WorldMaterialRecordInput
-} from "./Core8WorldAbi.js";
+  snapshotRuntimePipelineAudit,
+  type RuntimePipelineAuditSnapshot
+} from "../gpu/RuntimePipelineAudit.js";
+import type { ScenePublication } from "../gpu/ScenePublication.js";
+import type { GlobalWindField } from "../render/foliage/GlobalWindField.js";
+import type { FoliageWindSnapshot } from "../render/foliage/WindState.js";
+import { UnifiedTransportPass } from "../render/transport/UnifiedTransportPass.js";
+import {
+  hasActiveWorldSceneQueryConsumer,
+  WorldSceneQuery,
+  type WorldSceneQueryDemand,
+  type WorldSceneQuerySnapshot
+} from "../render/WorldSceneQuery.js";
+import type { Scene, SceneDeformation } from "../scene/Scene.js";
+import { CORE8_WORLD_ABI_VERSION } from "./Core8WorldAbi.js";
 import {
   DEFORM_BASE_VERTEX_STRIDE_BYTES,
   DEFORM_SKIN_STRIDE_BYTES,
   DeformationComputePass,
-  type DeformedGeometryProduct
+  type DeformationBatchItem,
+  type DeformedFrameProduct
 } from "./DeformationComputePass.js";
+import { DeformedGeometryPass } from "./DeformedGeometryPass.js";
+import type { SharedTraversalWorkspaceEvidence } from "./SharedTraversalWorkspace.js";
 
 export interface GpuWorldProductionSnapshot {
   readonly abiVersion: number;
@@ -41,270 +55,486 @@ export interface GpuWorldProductionSnapshot {
   readonly deformedInstanceCount: number;
   readonly hasRealVirtualGeometry: boolean;
   readonly hasCore8SpatialQuery: boolean;
-  readonly core8StorageBuffersPerStage: number;
+  /** Dynamically observed across all actually compiled production pipelines on this GPUDevice (never hardcoded). */
+  readonly maxObservedStorageBuffersPerStage: number;
+  readonly core8Compliant: boolean;
+  readonly fragmentUavFree: boolean;
+  readonly hardwareEarlyZPreserved: boolean;
+  readonly auditedPipelineCount: number;
   readonly sharedWorkspace: SharedTraversalWorkspaceEvidence | null;
+  readonly runtimeAudit: RuntimePipelineAuditSnapshot;
 }
 
-interface UploadedDeformationRecord {
-  readonly source: PackedGltfDeformation;
+export interface GpuWorldPrepareSceneFrameInput {
+  readonly scene: Scene;
+  readonly runtime: GpuRenderWorldRuntime;
+  readonly command: GPUCommandContext;
+  readonly publication: ScenePublication | undefined;
+  readonly hasDeferredSceneTransaction: boolean;
+  readonly lights: GPULightCollection;
+  readonly updateLights: boolean;
+  readonly shadowIdsChanged: boolean;
+  readonly authoredEnvironment: boolean;
+  readonly demand: WorldSceneQueryDemand;
+  readonly priorityCenter: readonly [number, number, number];
+  readonly priorityHalfExtent: number;
+  readonly trailingTransactions: boolean;
+  readonly windOwner: GlobalWindField | null;
+  readonly windSnapshot: FoliageWindSnapshot;
+  readonly pipelineDependencies: readonly number[];
+  readonly lastFence: Promise<void>;
+  readonly getStreaming: ConstructorParameters<typeof WorldSceneQuery>[1];
+  readonly ordinaryIncidentWanted: boolean;
+  readonly timeSeconds: number;
+}
+
+export interface WorldFrameSnapshot {
+  readonly publicationEpoch: number;
+  readonly coverageChanged: boolean;
+  readonly patch: ReturnType<GraphicsContext["render_world"]["encodePendingPatch"]>;
+  readonly query: WorldSceneQuerySnapshot | null;
+  readonly incident: UnifiedTransportPass | null;
+  readonly incidentReady: boolean;
+  readonly deformedFrame: DeformedFrameProduct | null;
+  readonly deformedGeometryPass: DeformedGeometryPass | null;
+  readonly sceneBindings: GpuSceneBindings;
+  readonly workspaceEvidence: SharedTraversalWorkspaceEvidence;
+  readonly needsProducts: boolean;
+}
+
+interface UploadedSceneDeformation {
+  readonly source: SceneDeformation;
   readonly baseVertices: GPUBuffer;
   readonly skinData: GPUBuffer;
   readonly boneMatrices: GPUBuffer;
   readonly morphDeltas: GPUBuffer;
+  readonly indexOffset: number;
+  readonly indexCount: number;
+  uploadedRevision: number;
+}
+
+interface SceneDeformationRuntime {
+  topologyRevision: number;
+  indicesBuffer: GPUBuffer | null;
+  readonly records: UploadedSceneDeformation[];
+  lastFrame: DeformedFrameProduct | null;
+}
+
+interface SceneWorldState {
+  query: WorldSceneQuery | null;
+  incident: UnifiedTransportPass | null;
+  deformations: SceneDeformationRuntime | null;
+  preparePromise: Promise<void> | null;
 }
 
 /**
- * Authoritative World coordinator for Stage 2's unique production skeleton.
- * Binds live `GpuScene` + `GpuRenderWorldRuntime` + `WorldSceneQuerySnapshot` +
- * on-demand `DeformationComputePass` (0 B / 0 Pass when a scene has 0 deformed instances).
+ * Single authoritative Layer-1 World coordinator.
+ * Owns per-scene `WorldSceneQuery`, `UnifiedTransportPass`, and GPU deformation resources while
+ * driving `GpuRenderWorld`, `LightDatabase`, and `SharedTraversalWorkspace` per frame.
  */
 export class GpuWorld {
   private readonly device: GPUDevice;
-  private readonly accounting?: ResourceAccounting;
+  private readonly scenes = new Map<Scene, SceneWorldState>();
 
   private publicationEpoch = 0;
   private lastRuntime: GpuRenderWorldRuntime | null = null;
   private lastSceneBindings: GpuSceneBindings | null = null;
   private lastQuerySnapshot: WorldSceneQuerySnapshot | null = null;
   private lastWorkspaceEvidence: SharedTraversalWorkspaceEvidence | null = null;
-  private lightCount = 0;
+  private lastLightCount = 0;
+  private lastDeformedCount = 0;
 
-  // On-demand GPU deformation pass & uploaded glTF skin/morph buffers (0 B when unused).
+  // Strictly lazy on-demand deformation compute + raster owners (0 B on static scenes).
   private deformationPass: DeformationComputePass | null = null;
-  private readonly deformations: UploadedDeformationRecord[] = [];
-  private readonly deformationProducts: DeformedGeometryProduct[] = [];
-
-  // Optional lightweight Core-8 world light/material uniform/storage tables for Layer-2 kernels.
-  private headerBuffer: GPUBuffer | null = null;
-  private materialBuffer: GPUBuffer | null = null;
-  private lightBuffer: GPUBuffer | null = null;
+  private deformedGeometryPass: DeformedGeometryPass | null = null;
   private destroyed = false;
 
-  constructor(device: GPUDevice, accounting?: ResourceAccounting) {
-    this.device = device;
-    this.accounting = accounting;
-    assertCore8StorageBudget("GpuWorld", 4);
+  constructor(private readonly graphics: GraphicsContext) {
+    this.device = graphics.device;
+  }
+
+  private obtainSceneState(scene: Scene): SceneWorldState {
+    let state = this.scenes.get(scene);
+    if (state === undefined) {
+      state = { query: null, incident: null, deformations: null, preparePromise: null };
+      this.scenes.set(scene, state);
+    }
+    return state;
+  }
+
+  /** Read-only access to a scene's live `WorldSceneQuerySnapshot` (used by transportAvailability). */
+  activeQuerySnapshot(scene: Scene): WorldSceneQuerySnapshot | null {
+    return this.scenes.get(scene)?.query?.currentSnapshot ?? null;
+  }
+
+  /** Read-only access to a scene's live `UnifiedTransportPass` (used by audit diagnostics). */
+  activeIncidentPass(scene: Scene): UnifiedTransportPass | null {
+    return this.scenes.get(scene)?.incident ?? null;
+  }
+
+  /** True when a scene has an active `WorldSceneQuery` awaiting release. */
+  hasSceneQuery(scene: Scene): boolean {
+    return (this.scenes.get(scene)?.query ?? null) !== null;
   }
 
   /**
-   * Synchronize authoritative live production references from `GpuRenderWorld`, `GpuScene`,
-   * `WorldSceneQuery`, and `SharedTraversalWorkspace` (zero redundant GPU scene copies).
+   * Authoritative per-scene frame publication driven by `GpuWorld`.
+   * Executes material frame prep, instance patch upload, light table update, Core-8 CWBVH-8
+   * preparation, dynamic deformation compute, and `UnifiedTransportPass` readiness in ONE entry point.
    */
-  syncProductionWorld(input: {
-    readonly runtime: GpuRenderWorldRuntime;
-    readonly sceneBindings: GpuSceneBindings;
-    readonly querySnapshot: WorldSceneQuerySnapshot | null;
-    readonly workspaceEvidence: SharedTraversalWorkspaceEvidence | null;
-    readonly lightCount: number;
-  }): GpuWorldProductionSnapshot {
+  prepareSceneFrame(input: GpuWorldPrepareSceneFrameInput): WorldFrameSnapshot {
     if (this.destroyed) {
       throw new Error("GpuWorld has been destroyed");
     }
-    this.lastRuntime = input.runtime;
-    this.lastSceneBindings = input.sceneBindings;
-    this.lastQuerySnapshot = input.querySnapshot;
-    this.lastWorkspaceEvidence = input.workspaceEvidence;
-    this.lightCount = input.lightCount;
+    const { scene, runtime, command } = input;
+    const state = this.obtainSceneState(scene);
+    const material = runtime.nativeMaterials!;
+
+    // 1. Authoritative material & instance patch publication on the single production GPU scene.
+    const coverageChanged = material.prepareFrame(command);
+    const patch = input.hasDeferredSceneTransaction
+      ? null
+      : (input.publication?.encodeFields(this.graphics.render_world, command) ??
+        this.graphics.render_world.encodePendingPatch(scene, command));
+
+    // 2. Authoritative production LightDatabase update (single light table, zero dual-track copy).
+    if (input.updateLights) {
+      input.lights.update(command, input.shadowIdsChanged, input.authoredEnvironment);
+    }
+
+    // 3. Begin frame on the single serially-reused SharedTraversalWorkspace (Main + Shadow views).
+    this.graphics.shared_traversal.beginFrame();
+    const workspaceEvidence = this.graphics.shared_traversal.evidence();
+
+    // 4. Authoritative per-scene Core-8 CWBVH-8 WorldSceneQuery preparation.
+    let query: WorldSceneQuerySnapshot | null = null;
+    if (hasActiveWorldSceneQueryConsumer(input.demand)) {
+      const products = input.publication?.products ?? [];
+      if (products.length === 0) {
+        return {
+          publicationEpoch: this.publicationEpoch,
+          coverageChanged,
+          patch,
+          query: null,
+          incident: null,
+          incidentReady: false,
+          deformedFrame: null,
+          deformedGeometryPass: null,
+          sceneBindings: this.graphics.render_world.bindings().scene,
+          workspaceEvidence,
+          needsProducts: true
+        };
+      }
+      if (state.query?.retired) {
+        state.query.retire(input.lastFence);
+        state.query = null;
+      }
+      state.query ??= new WorldSceneQuery(this.graphics, input.getStreaming);
+      query = PipelineCompilationQueue.forDevice(this.device).withScope(
+        { caller: "GpuWorld.worldQuery", phase: "gi-world", dependencies: input.pipelineDependencies },
+        () =>
+          state.query!.prepare(command, {
+            runtime,
+            products,
+            priorityCenter: input.priorityCenter,
+            priorityHalfExtent: input.priorityHalfExtent,
+            trailingTransactions: input.trailingTransactions,
+            demand: input.demand,
+            windOwner: input.windOwner ?? undefined,
+            windSnapshot: input.windSnapshot,
+            pipelineDependencies: input.pipelineDependencies
+          })
+      );
+    }
+
+    // 5. On-demand GPU dynamic deformation (0 B / 0 Pass when scene.deformations is empty).
+    const deformedFrame = this.encodeSceneDeformations(
+      scene,
+      state,
+      command.gpu_encoder,
+      input.timeSeconds,
+      input.windSnapshot
+    );
+    const hasDeformedOverlay = deformedFrame !== null && deformedFrame.count > 0;
+
+    // 6. Authoritative per-scene UnifiedTransportPass preparation / retirement.
+    let incidentReady = !input.ordinaryIncidentWanted;
+    if (input.ordinaryIncidentWanted && query) {
+      state.incident ??= new UnifiedTransportPass(this.device, this.graphics.resource_accounting);
+      incidentReady = state.incident.prepare(query, hasDeformedOverlay);
+    } else if (state.incident && !input.ordinaryIncidentWanted) {
+      state.incident.retire();
+      state.incident = null;
+    }
+
+    // 7. Advance authoritative world publication epoch & snapshot pointers.
+    const sceneBindings = this.graphics.render_world.bindings().scene;
+    this.lastRuntime = runtime;
+    this.lastSceneBindings = sceneBindings;
+    this.lastQuerySnapshot = query;
+    this.lastWorkspaceEvidence = workspaceEvidence;
+    this.lastLightCount = input.lights.activeLocalLightIds.length;
+    this.lastDeformedCount = deformedFrame?.count ?? 0;
     this.publicationEpoch++;
-    return this.productionSnapshot();
+
+    return {
+      publicationEpoch: this.publicationEpoch,
+      coverageChanged,
+      patch,
+      query,
+      incident: input.ordinaryIncidentWanted && incidentReady ? state.incident : null,
+      incidentReady,
+      deformedFrame,
+      deformedGeometryPass: hasDeformedOverlay ? this.deformedGeometryPass : null,
+      sceneBindings,
+      workspaceEvidence,
+      needsProducts: false
+    };
   }
 
-  /** Register real glTF skinning / morph payloads from `buildPackedGltfSource()` for GPU deformation. */
-  async admitGltfDeformations(items: readonly PackedGltfDeformation[]): Promise<void> {
-    if (this.destroyed) {
-      throw new Error("GpuWorld has been destroyed");
-    }
-    this.clearDeformations();
-    if (items.length === 0) {
-      return;
-    }
-    this.deformationPass ??= new DeformationComputePass(this.device, this.accounting);
-    await this.deformationPass.prepare();
-
-    for (const item of items) {
-      const baseBytes = Math.max(DEFORM_BASE_VERTEX_STRIDE_BYTES, item.baseVertices.byteLength);
-      const skinBytes = Math.max(DEFORM_SKIN_STRIDE_BYTES, item.skinData.byteLength);
-      const boneBytes = Math.max(64, item.boneMatrices.byteLength);
-      const morphBytes = Math.max(16, item.morphDeltas.byteLength);
-
-      const baseVertices = this.device.createBuffer({
-        label: `GpuWorld/deform-base-${item.instanceIndex}`,
-        size: baseBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-      const skinData = this.device.createBuffer({
-        label: `GpuWorld/deform-skin-${item.instanceIndex}`,
-        size: skinBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-      const boneMatrices = this.device.createBuffer({
-        label: `GpuWorld/deform-bones-${item.instanceIndex}`,
-        size: boneBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-      const morphDeltas = this.device.createBuffer({
-        label: `GpuWorld/deform-morph-${item.instanceIndex}`,
-        size: morphBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-      });
-      this.device.queue.writeBuffer(
-        baseVertices,
-        0,
-        item.baseVertices.buffer,
-        item.baseVertices.byteOffset,
-        item.baseVertices.byteLength
-      );
-      this.device.queue.writeBuffer(skinData, 0, item.skinData);
-      this.device.queue.writeBuffer(
-        boneMatrices,
-        0,
-        item.boneMatrices.buffer,
-        item.boneMatrices.byteOffset,
-        item.boneMatrices.byteLength
-      );
-      this.device.queue.writeBuffer(
-        morphDeltas,
-        0,
-        item.morphDeltas.buffer,
-        item.morphDeltas.byteOffset,
-        item.morphDeltas.byteLength
-      );
-      this.accounting?.trackBuffer(baseVertices, "GpuWorld/Deformation", "resident");
-      this.accounting?.trackBuffer(skinData, "GpuWorld/Deformation", "resident");
-      this.accounting?.trackBuffer(boneMatrices, "GpuWorld/Deformation", "resident");
-      this.accounting?.trackBuffer(morphDeltas, "GpuWorld/Deformation", "resident");
-      this.deformations.push({ source: item, baseVertices, skinData, boneMatrices, morphDeltas });
+  /** Retire an unused scene query after the batch submission fence commits. */
+  retireIdleQuery(scene: Scene, fence: Promise<void>): void {
+    const state = this.scenes.get(scene);
+    if (state?.query) {
+      state.query.retire(fence);
+      state.query = null;
     }
   }
 
-  /**
-   * Encode unified GPU Skinning / Morph / Wind deformation for all admitted deformed instances.
-   * Zero-cost early return (0 GPU passes, 0 buffers) when no deformed instances exist.
-   */
-  encodeDeformations(
+  /** Fence-safe release of all world-owned scene query, transport, and deformation GPU resources. */
+  releaseScene(scene: Scene, fence: Promise<void>): Promise<void> | undefined {
+    const state = this.scenes.get(scene);
+    if (state === undefined) {
+      return undefined;
+    }
+    this.scenes.delete(scene);
+    state.incident?.retire();
+    state.incident = null;
+    this.destroySceneDeformations(state);
+    const query = state.query;
+    state.query = null;
+    return query?.releaseWorld(fence);
+  }
+
+  private encodeSceneDeformations(
+    scene: Scene,
+    state: SceneWorldState,
     encoder: GPUCommandEncoder,
     timeSeconds: number,
-    windDirectionAndStrength: readonly [number, number, number, number] = [0, 0, 0, 0]
-  ): readonly DeformedGeometryProduct[] {
-    this.deformationProducts.length = 0;
-    if (this.deformations.length === 0 || this.deformationPass === null) {
-      return this.deformationProducts;
+    windSnapshot: FoliageWindSnapshot
+  ): DeformedFrameProduct | null {
+    const defs = scene.deformations;
+    if (defs.length === 0) {
+      if (state.deformations !== null) {
+        this.destroySceneDeformations(state);
+      }
+      return null;
     }
-    const windActive = Math.abs(windDirectionAndStrength[3]) > 1e-5;
-    for (const rec of this.deformations) {
-      const product = this.deformationPass.encode(encoder, {
+
+    this.deformationPass ??= new DeformationComputePass(this.device, this.graphics.resource_accounting);
+    this.deformedGeometryPass ??= new DeformedGeometryPass(this.device, this.graphics.resource_accounting);
+    if (!this.deformationPass.isReady) {
+      state.preparePromise ??= this.deformationPass.prepare().finally(() => {
+        state.preparePromise = null;
+      });
+      return null;
+    }
+
+    if (
+      state.deformations === null ||
+      state.deformations.topologyRevision !== scene.deformationTopologyRevision
+    ) {
+      this.destroySceneDeformations(state);
+      state.deformations = this.uploadSceneDeformations(defs, scene.deformationTopologyRevision);
+      this.deformationPass.resetHistory();
+    }
+
+    const runtime = state.deformations;
+    const windSpeed = Math.max(0, windSnapshot.speed + windSnapshot.gust);
+    const windDirStrength: readonly [number, number, number, number] = [
+      windSnapshot.direction[0],
+      0,
+      windSnapshot.direction[1],
+      windSpeed > 1e-4 ? windSnapshot.maxDisplacement : 0
+    ];
+
+    const batchItems: DeformationBatchItem[] = [];
+    for (const rec of runtime.records) {
+      if (rec.uploadedRevision !== rec.source.revision) {
+        this.device.queue.writeBuffer(
+          rec.boneMatrices,
+          0,
+          rec.source.boneMatrices.buffer,
+          rec.source.boneMatrices.byteOffset,
+          rec.source.boneMatrices.byteLength
+        );
+        rec.uploadedRevision = rec.source.revision;
+      }
+      batchItems.push({
+        id: rec.source.id,
         vertexCount: rec.source.vertexCount,
         baseVertices: rec.baseVertices,
         skinData: rec.skinData,
         boneMatrices: rec.boneMatrices,
         morphDeltas: rec.morphDeltas,
         morphWeights: rec.source.morphWeights,
-        windDirectionAndStrength,
+        worldMatrix: rec.source.worldMatrix,
+        windDirectionAndStrength: windDirStrength,
         timeSeconds,
         enableSkinning: rec.source.enableSkinning,
         enableMorph: rec.source.enableMorph,
-        enableWind: windActive
+        enableWind: rec.source.enableWind === true && windDirStrength[3] > 1e-5,
+        indexOffset: rec.indexOffset,
+        indexCount: rec.indexCount,
+        baseColor: rec.source.baseColor,
+        metallic: rec.source.metallic,
+        roughness: rec.source.roughness,
+        ior: rec.source.ior,
+        ao: rec.source.ao ?? 1.0,
+        castsShadow: rec.source.castsShadow !== false,
+        doubleSided: rec.source.doubleSided === true
       });
-      this.deformationProducts.push(product);
     }
-    return this.deformationProducts;
+
+    runtime.lastFrame = this.deformationPass.encodeBatch(encoder, batchItems, runtime.indicesBuffer!);
+    return runtime.lastFrame;
   }
 
-  /** Publish compact OpenPBR material + light tables for Layer-2 compute consumers (on demand). */
-  publishMaterialAndLightTables(
-    materials: readonly WorldMaterialRecordInput[],
-    lights: readonly WorldLightRecordInput[]
-  ): Readonly<{ headerBuffer: GPUBuffer; materialBuffer: GPUBuffer; lightBuffer: GPUBuffer }> {
-    if (this.destroyed) {
-      throw new Error("GpuWorld has been destroyed");
+  private uploadSceneDeformations(
+    defs: readonly SceneDeformation[],
+    topologyRevision: number
+  ): SceneDeformationRuntime {
+    const accounting = this.graphics.resource_accounting;
+    let totalIndices = 0;
+    for (const d of defs) {
+      totalIndices += d.indices.length;
     }
-    const matBytes = Math.max(WORLD_MATERIAL_STRIDE_BYTES, materials.length * WORLD_MATERIAL_STRIDE_BYTES);
-    const lightBytes = Math.max(WORLD_LIGHT_STRIDE_BYTES, lights.length * WORLD_LIGHT_STRIDE_BYTES);
-    if (this.headerBuffer === null) {
-      this.headerBuffer = this.device.createBuffer({
-        label: "GpuWorld/header",
-        size: WORLD_HEADER_BYTES,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      });
-      this.accounting?.trackBuffer(this.headerBuffer, "GpuWorld", "resident");
-    }
-    if (this.materialBuffer === null || this.materialBuffer.size < matBytes) {
-      if (this.materialBuffer !== null) {
-        this.accounting?.destroyedPhysical(this.materialBuffer);
-        this.materialBuffer.destroy();
-      }
-      this.materialBuffer = this.device.createBuffer({
-        label: "GpuWorld/materials",
-        size: matBytes,
+    const mergedIndices = new Uint32Array(Math.max(3, totalIndices));
+    const records: UploadedSceneDeformation[] = [];
+    let indexOffset = 0;
+
+    for (const d of defs) {
+      const baseBytes = Math.max(DEFORM_BASE_VERTEX_STRIDE_BYTES, d.baseVertices.byteLength);
+      const skinBytes = Math.max(DEFORM_SKIN_STRIDE_BYTES, d.skinData.byteLength);
+      const boneBytes = Math.max(64, d.boneMatrices.byteLength);
+      const morphBytes = Math.max(16, d.morphDeltas.byteLength);
+
+      const baseVertices = this.device.createBuffer({
+        label: `GpuWorld/deform-base-${d.id}`,
+        size: baseBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
-      this.accounting?.trackBuffer(this.materialBuffer, "GpuWorld", "resident");
-    }
-    if (this.lightBuffer === null || this.lightBuffer.size < lightBytes) {
-      if (this.lightBuffer !== null) {
-        this.accounting?.destroyedPhysical(this.lightBuffer);
-        this.lightBuffer.destroy();
-      }
-      this.lightBuffer = this.device.createBuffer({
-        label: "GpuWorld/lights",
-        size: lightBytes,
+      const skinData = this.device.createBuffer({
+        label: `GpuWorld/deform-skin-${d.id}`,
+        size: skinBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       });
-      this.accounting?.trackBuffer(this.lightBuffer, "GpuWorld", "resident");
+      const boneMatrices = this.device.createBuffer({
+        label: `GpuWorld/deform-bones-${d.id}`,
+        size: boneBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      const morphDeltas = this.device.createBuffer({
+        label: `GpuWorld/deform-morph-${d.id}`,
+        size: morphBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      this.device.queue.writeBuffer(
+        baseVertices,
+        0,
+        d.baseVertices.buffer,
+        d.baseVertices.byteOffset,
+        d.baseVertices.byteLength
+      );
+      this.device.queue.writeBuffer(skinData, 0, d.skinData);
+      this.device.queue.writeBuffer(
+        boneMatrices,
+        0,
+        d.boneMatrices.buffer,
+        d.boneMatrices.byteOffset,
+        d.boneMatrices.byteLength
+      );
+      this.device.queue.writeBuffer(
+        morphDeltas,
+        0,
+        d.morphDeltas.buffer,
+        d.morphDeltas.byteOffset,
+        d.morphDeltas.byteLength
+      );
+      accounting.trackBuffer(baseVertices, "GpuWorld/Deformation", "resident");
+      accounting.trackBuffer(skinData, "GpuWorld/Deformation", "resident");
+      accounting.trackBuffer(boneMatrices, "GpuWorld/Deformation", "resident");
+      accounting.trackBuffer(morphDeltas, "GpuWorld/Deformation", "resident");
+
+      mergedIndices.set(d.indices, indexOffset);
+      records.push({
+        source: d,
+        baseVertices,
+        skinData,
+        boneMatrices,
+        morphDeltas,
+        indexOffset,
+        indexCount: d.indices.length,
+        uploadedRevision: d.revision
+      });
+      indexOffset += d.indices.length;
     }
-    if (materials.length > 0) {
-      const staging = new ArrayBuffer(materials.length * WORLD_MATERIAL_STRIDE_BYTES);
-      const dv = new DataView(staging);
-      for (let i = 0; i < materials.length; i++) {
-        packWorldMaterialRecord(dv, i * WORLD_MATERIAL_STRIDE_BYTES, materials[i]!);
-      }
-      this.device.queue.writeBuffer(this.materialBuffer, 0, staging);
-    }
-    if (lights.length > 0) {
-      const staging = new ArrayBuffer(lights.length * WORLD_LIGHT_STRIDE_BYTES);
-      const dv = new DataView(staging);
-      for (let i = 0; i < lights.length; i++) {
-        packWorldLightRecord(dv, i * WORLD_LIGHT_STRIDE_BYTES, lights[i]!);
-      }
-      this.device.queue.writeBuffer(this.lightBuffer, 0, staging);
-    }
-    const hdr = new Uint32Array(WORLD_HEADER_BYTES / 4);
-    hdr[0] = this.lastRuntime?.instanceCount ?? 0;
-    hdr[1] = materials.length >>> 0;
-    hdr[2] = lights.length >>> 0;
-    hdr[3] = (++this.publicationEpoch) >>> 0;
-    this.device.queue.writeBuffer(this.headerBuffer, 0, hdr);
-    return Object.freeze({
-      headerBuffer: this.headerBuffer,
-      materialBuffer: this.materialBuffer,
-      lightBuffer: this.lightBuffer
+
+    const indicesBuffer = this.device.createBuffer({
+      label: "GpuWorld/deform-indices",
+      size: mergedIndices.byteLength,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
+    this.device.queue.writeBuffer(indicesBuffer, 0, mergedIndices);
+    accounting.trackBuffer(indicesBuffer, "GpuWorld/Deformation", "resident");
+
+    return {
+      topologyRevision,
+      indicesBuffer,
+      records,
+      lastFrame: null
+    };
   }
 
+  private destroySceneDeformations(state: SceneWorldState): void {
+    const rt = state.deformations;
+    if (rt === null) {
+      return;
+    }
+    const accounting = this.graphics.resource_accounting;
+    for (const rec of rt.records) {
+      for (const buf of [rec.baseVertices, rec.skinData, rec.boneMatrices, rec.morphDeltas]) {
+        accounting.destroyedPhysical(buf);
+        buf.destroy();
+      }
+    }
+    if (rt.indicesBuffer !== null) {
+      accounting.destroyedPhysical(rt.indicesBuffer);
+      rt.indicesBuffer.destroy();
+    }
+    state.deformations = null;
+  }
+
+  /** Authoritative runtime snapshot using live `RuntimePipelineAudit` introspection (zero hardcoded booleans). */
   productionSnapshot(): GpuWorldProductionSnapshot {
+    const runtimeAudit = snapshotRuntimePipelineAudit(this.device);
     return Object.freeze({
       abiVersion: CORE8_WORLD_ABI_VERSION,
       publicationEpoch: this.publicationEpoch,
       instanceCount: this.lastRuntime?.instanceCount ?? 0,
       materialCount: this.lastRuntime?.materials.length ?? 0,
-      lightCount: this.lightCount,
-      deformedInstanceCount: this.deformations.length,
+      lightCount: this.lastLightCount,
+      deformedInstanceCount: this.lastDeformedCount,
       hasRealVirtualGeometry: this.lastRuntime?.virtualGeometry != null,
       hasCore8SpatialQuery: this.lastQuerySnapshot?.query?.canEncodeCoreMeta() === true,
-      core8StorageBuffersPerStage: 4,
-      sharedWorkspace: this.lastWorkspaceEvidence
+      maxObservedStorageBuffersPerStage: runtimeAudit.maxObservedStorageBuffersPerStage,
+      core8Compliant: runtimeAudit.core8Compliant,
+      fragmentUavFree: runtimeAudit.fragmentUavFree,
+      hardwareEarlyZPreserved: runtimeAudit.hardwareEarlyZPreserved,
+      auditedPipelineCount: runtimeAudit.pipelineCount,
+      sharedWorkspace: this.lastWorkspaceEvidence,
+      runtimeAudit
     });
-  }
-
-  private clearDeformations(): void {
-    for (const rec of this.deformations) {
-      for (const buf of [rec.baseVertices, rec.skinData, rec.boneMatrices, rec.morphDeltas]) {
-        this.accounting?.destroyedPhysical(buf);
-        buf.destroy();
-      }
-    }
-    this.deformations.length = 0;
-    this.deformationProducts.length = 0;
   }
 
   destroy(): void {
@@ -312,18 +542,16 @@ export class GpuWorld {
       return;
     }
     this.destroyed = true;
-    this.clearDeformations();
+    for (const state of this.scenes.values()) {
+      state.query?.retire(Promise.resolve());
+      state.incident?.destroy();
+      this.destroySceneDeformations(state);
+    }
+    this.scenes.clear();
     this.deformationPass?.destroy();
     this.deformationPass = null;
-    for (const buf of [this.headerBuffer, this.materialBuffer, this.lightBuffer]) {
-      if (buf !== null) {
-        this.accounting?.destroyedPhysical(buf);
-        buf.destroy();
-      }
-    }
-    this.headerBuffer = null;
-    this.materialBuffer = null;
-    this.lightBuffer = null;
+    this.deformedGeometryPass?.destroy();
+    this.deformedGeometryPass = null;
     this.lastRuntime = null;
     this.lastSceneBindings = null;
     this.lastQuerySnapshot = null;

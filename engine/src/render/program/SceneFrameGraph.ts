@@ -597,16 +597,18 @@ export function compileSceneFrameGraph(
               frameIndex: f.aoSampleIndex,
               staticSceneVersion: f.unifiedShadowSun.staticSceneVersion,
               streamingContentRevision: f.unifiedShadowSun.streamingContentRevision,
-              hasMovingInstances: f.hasMovingInstances === true,
+              hasMovingInstances: f.hasMovingInstances === true || (f.transport.world.deformedFrame?.count ?? 0) > 0,
               movingCasterBounds: f.movingCasterBounds ?? null,
               windTicked: f.unifiedShadowSun.windTicked,
-              forceRefresh: f.unifiedShadowSun.forceRefresh,
+              forceRefresh: f.unifiedShadowSun.forceRefresh || (f.transport.world.deformedFrame?.count ?? 0) > 0,
               runtime: f.runtime,
               scene: f.job.scene,
               mainExecution: f.job.prepared.execution,
               cameraBuffer: f.view.gpu_camera_state.buffer,
               demandFrameIndex: f.job.demandFrameIndex ?? f.frameIndex,
-              sseThreshold: f.job.sseThreshold
+              sseThreshold: f.job.sseThreshold,
+              deformedFrame: f.transport.world.deformedFrame ?? null,
+              deformedGeometryPass: f.transport.world.deformedGeometryPass ?? null
             });
           }
         )
@@ -635,10 +637,10 @@ export function compileSceneFrameGraph(
               tanHalfFovY: f.localVsmCamera.tanHalfFovY,
               staticSceneVersion: f.localVsm.staticSceneVersion,
               streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
-              hasMovingInstances: f.hasMovingInstances === true,
+              hasMovingInstances: f.hasMovingInstances === true || (f.transport.world.deformedFrame?.count ?? 0) > 0,
               movingCasterBounds: f.movingCasterBounds ?? null,
               windTicked: f.unifiedShadowSun?.windTicked === true,
-              forceRefresh: f.unifiedShadowSun?.forceRefresh === true,
+              forceRefresh: f.unifiedShadowSun?.forceRefresh === true || (f.transport.world.deformedFrame?.count ?? 0) > 0,
               runtime: f.runtime,
               scene: f.job.scene,
               mainExecution: f.job.prepared.execution,
@@ -647,7 +649,9 @@ export function compileSceneFrameGraph(
               sseThreshold: f.job.sseThreshold,
               lightingDirectory: f.transport.finalPixelLighting
                 ? { buffer: f.transport.finalPixelLighting.buffer, plan: f.transport.finalPixelLighting.plan }
-                : undefined
+                : undefined,
+              deformedFrame: f.transport.world.deformedFrame ?? null,
+              deformedGeometryPass: f.transport.world.deformedGeometryPass ?? null
             });
           }
         )
@@ -1190,11 +1194,47 @@ export function compileSceneFrameGraph(
   // surviving Micro-Tri / Hashed / Unlit VisBuffer pixels into the shared Split MRT (0.00 ms
   // auto-skip when micro_written == 0), then ContactAO & GI read normal-mapped RT2 directly.
   if (usesDeferred) {
+    const gbufferIdentity = identity;
+    const gbufferSeed = seed;
     const gbufferNode = graph.withStage("surface-gbuffer", "NativeSurface", () =>
       graph.add("NativeSurface/GBuffer", nativeFrame, (data, resources, context) => {
         prepareNative(data, resources, false);
         const command = context.encoder as GPUCommandContext;
         owners.surface.encodeGBuffer(command.gpu_encoder);
+        const f = data.bindings;
+        const deformed = f.transport.world.deformedFrame;
+        const defPass = f.transport.world.deformedGeometryPass;
+        const mrt = owners.surface.preparedDeferredMrt;
+        if (deformed && deformed.count > 0 && defPass && mrt) {
+          const prevCam = f.temporalSeed.previousCamera;
+          const prevVp = new Float32Array(16);
+          const p = prevCam.projection;
+          const v = prevCam.view;
+          for (let col = 0; col < 4; col++) {
+            const c = col * 4;
+            const v0 = v[c]!, v1 = v[c + 1]!, v2 = v[c + 2]!, v3 = v[c + 3]!;
+            prevVp[c] = p[0]! * v0 + p[4]! * v1 + p[8]! * v2 + p[12]! * v3;
+            prevVp[c + 1] = p[1]! * v0 + p[5]! * v1 + p[9]! * v2 + p[13]! * v3;
+            prevVp[c + 2] = p[2]! * v0 + p[6]! * v1 + p[10]! * v2 + p[14]! * v3;
+            prevVp[c + 3] = p[3]! * v0 + p[7]! * v1 + p[11]! * v2 + p[15]! * v3;
+          }
+          defPass.encodePrimaryMrt(command.gpu_encoder, {
+            deformed,
+            viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
+            previousViewProjection: prevVp,
+            previousView: prevCam.view,
+            frameIndex: f.frameIndex,
+            hasPreviousCamera: f.temporalSeed.frame.previousValid,
+            width: request.internalWidth,
+            height: request.internalHeight,
+            depthView: resolveTextureView(resources.get(result.frame.depth)),
+            rt0View: mrt.rt0View,
+            rt1View: mrt.rt1View,
+            rt2View: mrt.rt2View,
+            identityView: resolveTextureView(resources.get(gbufferIdentity)),
+            dynamicVelocityView: resolveTextureView(resources.get(gbufferSeed))
+          });
+        }
       })
     );
     if (mipSafetyId !== undefined) {
@@ -1241,10 +1281,14 @@ export function compileSceneFrameGraph(
     });
     gbufferNode.read(executionTilesReady);
     gbufferNode.read(reactive);
+    gbufferNode.read(gbufferIdentity);
+    gbufferNode.read(gbufferSeed);
     if (deferredSurfaceProduct !== undefined) {
       gbufferNode.read(deferredSurfaceProduct);
     }
     reactive = gbufferNode.write(reactive);
+    identity = gbufferNode.write(gbufferIdentity);
+    seed = gbufferNode.write(gbufferSeed);
     deferredSurfaceProduct = gbufferNode.write(deferredSurfaceProduct!);
   }
 
@@ -1514,7 +1558,7 @@ export function compileSceneFrameGraph(
 
   let incidentPass: ReturnType<FrameGraph["add"]> | undefined;
   if (request.incidentTransport && usesDeferred && deferredSurfaceProduct !== undefined) {
-    const incident = graph.add("Transport/UnifiedCwbvh8 visibility", nativeFrame, (data, resources, context) => {
+    const incident = graph.add("Transport/UnifiedCwbvh8 incident", nativeFrame, (data, resources, context) => {
       const f = data.bindings;
       const world = f.transport.world;
       const owner = world.incident;
@@ -1524,6 +1568,21 @@ export function compileSceneFrameGraph(
       }
       const depth = resolveTextureView(resources.get(result.frame.depth));
       const invView = f.view.gpu_camera_state.view_matrix_inverse;
+      const absentEnv = owners.surface.absentEnvironmentEntries;
+      const envDiffView =
+        surfaceEnvironment !== undefined
+          ? resolveTextureView(resources.get(surfaceEnvironment.diffuse))
+          : (absentEnv.find((e) => e.binding === 5)!.resource as GPUTextureView);
+      const envSpecView =
+        surfaceEnvironment !== undefined
+          ? resolveTextureView(resources.get(surfaceEnvironment.specular))
+          : (absentEnv.find((e) => e.binding === 6)!.resource as GPUTextureView);
+      const envSampler =
+        surfaceEnvironment !== undefined
+          ? request.environmentSource === "authored"
+            ? f.transport.world.lights.authoredIbl.sampler
+            : f.transport.environment!.ibl!.sampler
+          : (absentEnv.find((e) => e.binding === 15)!.resource as GPUSampler);
       owner.encode({
         command: context.encoder as GPUCommandContext,
         snapshot: world.query,
@@ -1534,7 +1593,11 @@ export function compileSceneFrameGraph(
         inverseViewProjection: f.view.gpu_camera_state.view_projection_matrix_inverse,
         depthView: depth,
         rt1View: mrt.rt1View,
-        rt2View: mrt.rt2View
+        rt2View: mrt.rt2View,
+        environmentDiffuseView: envDiffView,
+        environmentSpecularView: envSpecView,
+        environmentSampler: envSampler,
+        deformedOverlay: f.transport.world.deformedFrame?.overlay ?? null
       });
     });
     for (const id of [
@@ -1542,7 +1605,9 @@ export function compileSceneFrameGraph(
       cameraBuffer,
       result.frame.depth,
       frameInstancesAfterShadow,
-      result.frame.frameGeometry
+      result.frame.frameGeometry,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular
     ]) {
       if (id !== undefined && id !== null) {
         incident.read(id);
@@ -1658,7 +1723,6 @@ export function compileSceneFrameGraph(
     return {
           lightingEntries: entries,
           transportProduct: request.incidentTransport ? (frame.transport.world.incident?.currentProduct ?? null) : null,
-          primaryVisibility: frame.transport.world.primaryVisibility && frame.transport.world.query ? { owner: frame.transport.world.primaryVisibility, snapshot: frame.transport.world.query } : undefined,
           depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
           sunShadowMask: sunShadowMask !== undefined ? texture(sunShadowMask) : undefined,
           hasActiveSunShadows: sunShadowMask !== undefined,

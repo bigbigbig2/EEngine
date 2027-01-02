@@ -22,9 +22,12 @@ import {
   GI_CWBVH8_MASK_ALPHA_OMM,
   GI_CWBVH8_MASK_OPAQUE,
   GI_CWBVH8_MASK_TRANSPARENT_TINT,
-  giCwbvh8ShadowInlineWgsl
+  giCwbvh8RefractTraceCore8InlineWgsl
 } from "../gi/gi_cwbvh8.js";
-import { giInlineShadowAlphaAppendWgsl,giInlineShadowAlphaReadWgsl } from "../gi/gi_inline_shadow_alpha.js";
+import {
+  CWBVH8_INLINE_CLASSIFY_WGSL,
+  CWBVH8_THREE_STATE_WGSL
+} from "../../primitives/SpatialQueryPrimitives.js";
 import { cloudBindingsWgsl } from "../clouds.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 
@@ -310,15 +313,20 @@ ${vsmSamplingWgsl(false, "point")}
 
   const cloudBlock = clouds ? cloudBindingsWgsl(0, 8, true) : "";
 
-  const cwbvhBlock = cwbvh && mode!=="resolve" ? giMissingLeafFeedbackWgsl(giCwbvh8ShadowInlineWgsl(transmissive, 64, 1, true, false, false, true, false, undefined, false, false, options.withWpo), options.partial === true) : "";
+  const cwbvhBlock = cwbvh
+    ? `${CWBVH8_THREE_STATE_WGSL}
+${giMissingLeafFeedbackWgsl(
+  giCwbvh8RefractTraceCore8InlineWgsl(64, 1, 12, false, Boolean(options.withWpo), false, false, 1),
+  options.partial === true
+)}
+${CWBVH8_INLINE_CLASSIFY_WGSL}`
+    : "";
 
   return /* wgsl */ `
 ${SHARED_SHADOW_VOLUME_CONSUMER_WGSL}
 ${vsmBlock}
 ${cloudBlock}
 ${cwbvhBlock}
-${mode==="append" ? giInlineShadowAlphaAppendWgsl(0,10,11)+"@group(0) @binding(12) var<uniform> alpha_chunk:vec4u;" : ""}
-${mode==="resolve" ? giInlineShadowAlphaReadWgsl(1,0,1,2) : ""}
 ${status ? `
 struct ShvStorageParams {
   inv_view_proj:mat4x4f,prev_view_proj:mat4x4f,curr_view_proj:mat4x4f,
@@ -363,22 +371,10 @@ fn shv_hash3(c: vec3u, frame: u32) -> f32 {
   return f32((x ^ (x >> 16u)) & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
-${mode==="base" ? `@compute @workgroup_size(4,4,4)
-fn main(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lid:u32) {` :
-mode==="append" ? `@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) ext:vec3u,@builtin(local_invocation_index) lid:u32) {` :
-`@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index) lid:u32) {`}
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lid: u32) {
   ${status ? "shv_load_params();" : ""}
-  let dims=shv_params.dims_flags.xyz;
-  ${mode==="append" ? `let local_i=(wg.x+ext.x*(wg.y+ext.y*wg.z))*64u+lid;
-  let cap=(arrayLength(&shi_alpha_requests)/8u/64u)*64u;
-  if local_i>=cap {return;}
-  let linear=alpha_chunk.w+local_i;
-  let id=vec3u(linear%dims.x,(linear/dims.x)%dims.y,linear/(dims.x*dims.y));` :
-  mode==="resolve" ? `if gid.x>=shi_alpha_count.w || (gid.x&1u)!=0u {return;}
-  let linear=shi_alpha_resolve_id(gid.x);
-  let id=vec3u(linear%dims.x,(linear/dims.x)%dims.y,linear/(dims.x*dims.y));` : ""}
+  let dims = shv_params.dims_flags.xyz;
 
   if (any(id >= dims)) {
     return;
@@ -443,25 +439,23 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
   ${
     cwbvh
       ? `if (use_cwbvh) {
-    let cwbvh_res = ${mode==="resolve" ? "shi_alpha_resolve_value(gid.x)" : `sh_trace_shadow_ray(world_pos,sun_dir,0.02,48.0,${rayMask},lid)`};
-    sunResult=cwbvh_res;
+    let sun_outcome = cwbvh8_classify_transport_ray(world_pos, sun_dir, 0.02, 48.0, ${rayMask}, lid, true);
+    sunResult = vec4f(sun_outcome.transmittance, select(sun_outcome.hit_distance, -1.0, sun_outcome.status == TRANSPORT_STATUS_UNRESOLVED));
     let handoff = smoothstep(cwbvh_handoff_start, max(cwbvh_max_d, cwbvh_handoff_start + 0.5), linear_depth);
-    // Inside [0, 39 m] short-range CWBVH-8 delivers exact opaque + Beer-Lambert RGB tinted glass shadows
-    // (colored volumetric light shafts!), then smoothly blends into VSM 2.0 over [39 m, 45 m].
-    vis_rgb = mix(cwbvh_res.xyz, vis_rgb, handoff);
+    vis_rgb = mix(sun_outcome.transmittance, vis_rgb, handoff);
     let wg_sky_hash = (id.x >> 2u) * 3u + (id.y >> 2u) * 5u;
     let need_sky_ray = handoff < 0.999 && (!prev_valid || ((((id.z >> 1u) + wg_sky_hash + (frame >> 1u)) & 3u) == 0u));
     if (need_sky_ray) {
       sky_ray_sampled = true;
       let sky_phi = shv_hash3(id ^ vec3u(17u, 53u, 97u), frame) * 6.2831853;
       let sky_dir = normalize(vec3f(cos(sky_phi) * 0.52, 0.85, sin(sky_phi) * 0.52));
-      skyDir=sky_dir;
-      let sky_res=${mode==="resolve" ? "shi_alpha_resolve_value(gid.x+1u)" : `sh_trace_shadow_ray(world_pos,sky_dir,0.08,22.0,${GI_CWBVH8_MASK_OPAQUE|GI_CWBVH8_MASK_ALPHA_OMM}u,lid)`};
-      skyResult=sky_res;
-      v_sky_a = mix(clamp(dot(sky_res.xyz, vec3f(0.33333334)), 0.0, 1.0), 1.0, handoff);
+      skyDir = sky_dir;
+      let sky_outcome = cwbvh8_classify_transport_ray(world_pos, sky_dir, 0.08, 48.0, ${GI_CWBVH8_MASK_OPAQUE | GI_CWBVH8_MASK_ALPHA_OMM}u, lid, true);
+      skyResult = vec4f(sky_outcome.transmittance, select(sky_outcome.hit_distance, -1.0, sky_outcome.status == TRANSPORT_STATUS_UNRESOLVED));
+      v_sky_a = mix(clamp(dot(sky_outcome.transmittance, vec3f(0.33333334)), 0.0, 1.0), 1.0, handoff);
     } else {
       v_sky_a = prev_val.a;
-      skyResult=vec4f(vec3f(v_sky_a),65000.0);
+      skyResult = vec4f(vec3f(v_sky_a), 65000.0);
     }
   }`
       : ""
@@ -474,15 +468,13 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
       : ""
   }
 
-  // A missing VSM endpoint cannot be replaced by an unproven blend of the near ray.
-  if vsm_pending {sunResult.w=-1.0;}
-  if sunResult.w<0.0 || skyResult.w<0.0 {
-    ${mode==="append" ? `if sunResult.w!=-1.0 && skyResult.w!=-1.0 {
-      _=shi_append_alpha_pair(sunResult,skyResult,world_pos,sun_dir,skyDir,${rayMask},${GI_CWBVH8_MASK_OPAQUE|GI_CWBVH8_MASK_ALPHA_OMM}u,
-        (id.z*dims.y+id.y)*dims.x+id.x);
-    }` : ""}
-    textureStore(curr_shadow_volume,vec3i(id),vec4f(-1.0));
-    ${status && mode!=="resolve" ? "atomicOr(&shv_storage.status,0x40000000u); atomicAdd(&shv_storage.status,1u);" : ""}
+  // A missing VSM or UNRESOLVED CWBVH endpoint never becomes clear sky.
+  if (vsm_pending) {
+    sunResult.w = -1.0;
+  }
+  if (sunResult.w < 0.0 || skyResult.w < 0.0) {
+    textureStore(curr_shadow_volume, vec3i(id), vec4f(-1.0));
+    ${status ? "atomicOr(&shv_storage.status, 0x40000000u); atomicAdd(&shv_storage.status, 1u);" : ""}
     return;
   }
   let curr_val = vec4f(clamp(vis_rgb, vec3f(0.0), vec3f(1.0)), clamp(v_sky_a, 0.0, 1.0));
@@ -490,7 +482,6 @@ fn main(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocation_index
   let alpha_sky = select(alpha, max(alpha, 0.5), prev_valid && sky_ray_sampled && abs(curr_val.a - prev_val.a) > 0.35);
   let blended = vec4f(mix(prev_val.rgb, curr_val.rgb, alpha), mix(prev_val.a, curr_val.a, alpha_sky));
   textureStore(curr_shadow_volume, vec3i(id), blended);
-  ${mode==="resolve" && status ? "atomicSub(&shv_storage.status,1u);" : ""}
 }
 `;
 }

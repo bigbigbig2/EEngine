@@ -20,7 +20,6 @@ import {
   CLOSURE_TILE_FLAG_SLAB2, CLOSURE_TILE_FLAG_THIN_FILM, CLOSURE_TILE_FLAG_INDEPENDENT, CLOSURE_PIXEL_FLAG_THIN_FILM, CLOSURE_PIXEL_FLAG_SLAB2, CLOSURE_PIXEL_FLAG_INDEPENDENT,
   SPARSE_CLOSURE_POOL_META_V4, SPARSE_CLOSURE_TILE_HEADER_V4
 } from "../../gpu/SparseTileClosurePoolAbi.js";
-import { PRIMARY_VISIBILITY_WGSL } from "../transport/primary_visibility.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** Classification is the actual direct closure, not storage residency.
@@ -315,7 +314,6 @@ fn native_sample_half_local_shadow_mask(pixel_u: vec2u, dims: vec2u, rz: f32) ->
   if(best_dz==1e30){return vec4u(0xffffffffu);}
   return textureLoad(local_shadow_mask,vec2i(best_hc),0);
 }` : ""}` : "";
-  const exactPrimary = usePrecomputedMask && !assumeBaseRoute;
   const localShadowEval =
     finalPixel && localShadows
       ? usePrecomputedMask
@@ -347,22 +345,6 @@ fn native_sample_half_local_shadow_mask(pixel_u: vec2u, dims: vec2u, rz: f32) ->
     ? "  var ltc_ctx: LtcPixelContext;\n  ltc_ctx.flags_coat_f = 0u;"
     : "";
 
-  // Rect Direct has one light record and one nearest emitting point. Keeping
-  // its full LTC/closure state out of the punctual branch removes overlapping
-  // temporaries; visibility and both finite support checks retain the exact
-  // canonical arithmetic and light/receiver provenance.
-  // The exact producer consumes this invocation's actual physical sample.
-  // Known atlas and unshadowed paths retain their existing fast integration.
-  const exactRect = exactPrimary ? `if(primary_local_visibility(rt2,source.flags,source.shadow_id)<0.0){
-    native_primary_consider(tuple,pixel_u,rt2,local_s1,world_pos,mapped_normal,view_dir,
-      fast_surf,extended,surf_ext,ext_ready,primary_visibility_incident(&node,tuple,world_pos,pixel_u,shading_view.frame_index));
-    return;
-  }` : "";
-  const exactPunctual = exactPrimary ? `if(primary_local_visibility(rt2,source.flags,source.shadow_id)<0.0){
-    native_primary_consider(tuple,pixel_u,rt2,local_s1,world_pos,mapped_normal,view_dir,
-      fast_surf,extended,surf_ext,ext_ready,primary_visibility_incident(&node,tuple,world_pos,pixel_u,shading_view.frame_index));
-    return;
-  }` : "";
   const deferredRectAccumulator = includeRectLights ? /* wgsl */ `
 fn native_local_accumulate_rect(
   tuple:u32,slot:u32,pixel_u:vec2u,rt2:vec2u,local_s1:ClosureSlab1Load,
@@ -371,7 +353,6 @@ fn native_local_accumulate_rect(
   surf_ext:ptr<function,DeferredLocalSurfaceUnpacked>,ext_ready:ptr<function,u32>,
   ltc_ctx:ptr<function,LtcPixelContext>,reflected:ptr<function,ReflectedLight>) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    ${exactRect}
     if (!any(source.color != vec3f(0.0)) && !authored_rect_needs_sample(source)) {
       return;
     }
@@ -744,37 +725,6 @@ fn ensure_direct_extended_surface(pixel_u:vec2u,rt2:vec2u,s1:ClosureSlab1Load,
   }
 }
 
-${exactPrimary ? `
-fn primary_local_visibility(rt2:vec2u,flags:u32,slot:u32)->f32 {
-  if((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)==0u){return 1.0;}
-  let route=local_light_visibility_route(flags,slot);
-  if(route==LIGHT_VISIBILITY_EXACT){return -1.0;}
-  if(route!=LIGHT_VISIBILITY_ATLAS){return 1.0;}
-  if(slot>=lighting_ranges.local_shadow_meta.y){return -1.0;}
-  let q=(native_local_sh_mask[slot>>2u]>>((slot&3u)*8u))&255u;
-  return select(f32(q)*(1.0/254.0),-1.0,q==255u);
-}
-fn native_primary_consider(tuple:u32,pixel_u:vec2u,rt2:vec2u,local_s1:ClosureSlab1Load,
-  world_pos:vec3f,mapped_normal:vec3f,view_dir:vec3f,fast_surf:ptr<function,NativeFastLocalSurface>,
-  extended:bool,surf_ext:ptr<function,DeferredLocalSurfaceUnpacked>,ext_ready:ptr<function,u32>,
-  sample:GpuPrimitiveTypeTable) {
-  if(any(sample.color<vec3f(0.0))||!all(vec3<bool>(finite_f32(sample.color.x),finite_f32(sample.color.y),finite_f32(sample.color.z)))){
-    primary_visibility_invalid=true;return;
-  }
-  if(!any(sample.color>vec3f(0.0))){return;}
-  native_ensure_fast_surface(pixel_u,mapped_normal,view_dir,fast_surf);
-  var incident=sample;
-  incident.color*=native_light_visibility(1.0,native_micro_aperture(dot(mapped_normal,incident.direction),(*fast_surf).occ_vis));
-  var response:ReflectedLight;
-  if(!extended){
-    re_direct_standard_fast(incident,mapped_normal,view_dir,*fast_surf,&response);
-  }else{
-    ensure_direct_extended_surface(pixel_u,rt2,local_s1,surf_ext,ext_ready);
-    re_direct_physical(incident,SurfaceGeometry(mapped_normal,(*surf_ext).geometry_normal,world_pos,view_dir),(*surf_ext).material,&response);
-  }
-  primary_visibility_consider(pixel_u,shading_view.frame_index,tuple,world_pos,sample, response);
-}
-` : ""}
 ${deferredRectAccumulator}
 fn native_local_accumulate(
   tuple: u32,
@@ -803,14 +753,12 @@ fn native_local_accumulate(
   {
     if (kind == 0u) {
       let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      ${exactPunctual}
       light_flags = source.flags;
       light_shadow_id = source.shadow_id;
       light_pos = source.position;
       inc_punctual = get_point_light_info(source, world_pos);
     } else {
       let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-      ${exactPunctual}
       light_flags = source.flags;
       light_shadow_id = source.shadow_id;
       light_pos = source.position;
@@ -862,7 +810,6 @@ fn shade_standard_material_direct(
   view_dir: vec3f,
   view_depth: f32${wavePreloadedSlab1 ? ", wave_s1:ClosureSlab1Load, wave_preloaded:bool" : ""}
 ) -> vec4f {
-  ${exactPrimary ? "primary_visibility_begin(pixel_u,shading_view.frame_index);" : ""}
   var reflected:ReflectedLight;
   var fast_surf = NativeFastLocalSurface(vec3f(0.0),0.5,vec3f(0.04),1.0, 0.25, vec3f(1.0), 0.5, 1.0, 0.0, 0u);
   ${wavePreloadedSlab1 ? `var route:NativeLocalClosureRoute;
@@ -883,12 +830,6 @@ fn shade_standard_material_direct(
         let slot = countTrailingZeros(directional_mask);
         directional_mask &= ~(1u << slot);
         let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-        ${exactPrimary ? `if((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)!=0u && (source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u){
-          let tuple=(3u<<24u)|slot;
-          native_primary_consider(tuple,pixel_u,rt2,local_s1,world_pos,mapped_normal,view_dir,&fast_surf,extended,&surf_ext,&ext_ready,
-            primary_visibility_incident(&node,tuple,world_pos,pixel_u,shading_view.frame_index));
-          continue;
-        }` : ""}
         var incident = get_directional_light_info(source);
         incident.color *= native_light_visibility(1.0, native_micro_aperture(dot(mapped_normal, incident.direction), fast_surf.occ_vis));
         re_direct_standard_fast(incident, mapped_normal, view_dir, fast_surf, &reflected);
@@ -900,12 +841,6 @@ fn shade_standard_material_direct(
         let slot = countTrailingZeros(directional_mask);
         directional_mask &= ~(1u << slot);
         let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-        ${exactPrimary ? `if((rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u)!=0u && (source.flags & ${LIGHT_FLAG_SOURCE_SHADOW}u)!=0u){
-          let tuple=(3u<<24u)|slot;
-          native_primary_consider(tuple,pixel_u,rt2,local_s1,world_pos,mapped_normal,view_dir,&fast_surf,extended,&surf_ext,&ext_ready,
-            primary_visibility_incident(&node,tuple,world_pos,pixel_u,shading_view.frame_index));
-          continue;
-        }` : ""}
         var incident = get_directional_light_info(source);
         incident.color *= native_light_visibility(1.0, native_micro_aperture(dot(mapped_normal, incident.direction), fast_surf.occ_vis));
         re_direct_physical(incident, geom_d, surf_ext.material, &reflected);
@@ -913,7 +848,6 @@ fn shade_standard_material_direct(
     }
   }
   if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
-    ${exactPrimary ? "primary_visibility_invalid=true;primary_visibility_finalize();native_local_visibility_pending=true;" : ""}
     return vec4f(vec3f(3.402823e38),1.0);
   }
 ${ltcVarInit}
@@ -929,7 +863,6 @@ ${ltcVarInit}
     let tuple = local_light_receiver_tuple(i, range.offset, range.count);
     native_local_accumulate(tuple, pixel_u, rt2, local_s1, world_pos, mapped_normal, view_dir, &fast_surf, extended, &surf_ext, &ext_ready${ltcArg}, &reflected);
   }
-  ${exactPrimary ? "primary_visibility_finalize(); native_local_visibility_pending=native_primary_visibility_demand.valid!=0u;" : ""}
   let canopy_atten=select(1.0,closure_slab1_canopy_atten(local_s1),local_s1.valid&&(rt2.y & ${OPAQUE_DEFERRED_FLAG_CANOPY}u)!=0u);
   return vec4f(reflected.diffuse + reflected.specular,canopy_atten);
 }`
@@ -1130,7 +1063,6 @@ ${LIGHTING_BRDF_MATH_WGSL}
 ${ltcDecl}
 ${localShadowHelpers}
 ${localVisibilityPending}
-${exactPrimary ? PRIMARY_VISIBILITY_WGSL : ""}
 ${shadingBody}
 `,
   };

@@ -159,7 +159,23 @@ export {
 } from "./render/post/CubeLutParser.js";
 export type { CubeLut3D, RgbTuple } from "./render/post/CubeLutParser.js";
 export { Scene, SceneVolumetrics } from "./scene/Scene.js";
-export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
+export type {
+  HeightFogSettings,
+  ParticipatingMediaVolume,
+  ParticipatingMediaParticleSpec,
+  SceneDeformation
+} from "./scene/Scene.js";
+export {
+  buildPackedGltfSource,
+  createSceneDeformationsFromPacked,
+  type PackedGltfDeformation,
+  type PackedGltfSource
+} from "./loaders/load_gltf.js";
+export {
+  snapshotRuntimePipelineAudit,
+  type RuntimePipelineAuditSnapshot,
+  type AuditedPipelineRecord
+} from "./gpu/RuntimePipelineAudit.js";
 export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/PhysicalWeather.js";
 export type {
   CloudQuality,

@@ -1,14 +1,14 @@
 import { ResourceAccounting } from "../../.test-dist/gpu/ResourceAccounting.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE } from "../../.test-dist/gpu/VirtualGeometryResidency.js";
+import {
+  resetRuntimePipelineAudit,
+  snapshotRuntimePipelineAudit
+} from "../../.test-dist/gpu/RuntimePipelineAudit.js";
 import { negotiateShadowCapabilities } from "../../.test-dist/render/shadows/ShadowCapabilities.js";
 import {
   CORE8_MAX_STORAGE_BUFFERS_PER_STAGE,
-  TRANSPORT_STATUS,
-  WORLD_LIGHT_FLAGS,
-  WORLD_LIGHT_TYPE,
-  WORLD_MATERIAL_FLAGS
+  TRANSPORT_STATUS
 } from "../../.test-dist/world/Core8WorldAbi.js";
-import { GpuWorld } from "../../.test-dist/world/GpuWorld.js";
 import { SharedTraversalWorkspace } from "../../.test-dist/world/SharedTraversalWorkspace.js";
 import {
   DEFORM_BOUNDS_STRIDE_BYTES,
@@ -17,13 +17,22 @@ import {
   DeformationComputePass,
   orderedU32ToFloat
 } from "../../.test-dist/world/DeformationComputePass.js";
+import { DeformedGeometryPass } from "../../.test-dist/world/DeformedGeometryPass.js";
 import { assertFragmentShaderEarlyZCompliant } from "../../.test-dist/primitives/PrimaryVisibilityAndFeedback.js";
 import {
   CWBVH8_THREE_STATE_WGSL,
   REAL_CWBVH8_CORE8_WORLD_STORAGE_BUFFERS,
   mapCwbvhShadowStatusToTransport
 } from "../../.test-dist/primitives/SpatialQueryPrimitives.js";
-import { LIGHT_AND_MEDIUM_PRIMITIVES_WGSL } from "../../.test-dist/primitives/LightAndMediumPrimitives.js";
+import {
+  OPENPBR_CLOSURE_PRIMITIVES_WGSL,
+  OPENPBR_GGX_PRIMITIVES_WGSL,
+  SURFACE_OCT16_CODEC_WGSL
+} from "../../.test-dist/primitives/SurfaceInteraction.js";
+import {
+  LIGHT_ATTENUATION_PRIMITIVES_WGSL,
+  MEDIUM_INTEGRAL_PRIMITIVES_WGSL
+} from "../../.test-dist/primitives/LightAndMediumPrimitives.js";
 import {
   GI_CWBVH8_SHADOW_ALPHA_FALLBACK,
   GI_CWBVH8_SHADOW_CLEAR,
@@ -64,58 +73,24 @@ async function readBufferTyped(device, srcBuffer, byteLength, TypedArrayCtor) {
   }
 }
 
-function defaultMaterial(overrides) {
-  return {
-    baseColor: [0.5, 0.5, 0.5],
-    opacity: 1.0,
-    metallic: 0.0,
-    roughness: 0.5,
-    ior: 1.5,
-    specularWeight: 1.0,
-    specularColor: [1, 1, 1],
-    alphaCutoff: 0.5,
-    coatWeight: 0.0,
-    coatRoughness: 0.1,
-    coatIor: 1.5,
-    coatTint: [1, 1, 1],
-    transmissionWeight: 0.0,
-    transmissionDepth: 0.0,
-    transmissionColor: [1, 1, 1],
-    subsurfaceWeight: 0.0,
-    subsurfaceRadius: 0.0,
-    subsurfaceColor: [1, 1, 1],
-    thinFilmWeight: 0.0,
-    thinFilmThicknessNm: 0.0,
-    thinFilmIor: 1.3,
-    sheenWeight: 0.0,
-    sheenRoughness: 0.5,
-    sheenColor: [0, 0, 0],
-    emissive: [0, 0, 0],
-    anisotropy: 0.0,
-    flags: 0,
-    ...overrides
-  };
-}
-
-const IDENTITY_MAT4 = new Float32Array([
-  1, 0, 0, 0,
-  0, 1, 0, 0,
-  0, 0, 1, 0,
-  0, 0, 0, 1
-]);
-
 export async function runStage2S1S2Core8Gpu(device) {
   const accounting = new ResourceAccounting();
   const extraBuffers = [];
-  const trackCleanup = (buf) => {
+  const extraTextures = [];
+  const trackBuf = (buf) => {
     extraBuffers.push(buf);
     return buf;
   };
+  const trackTex = (tex) => {
+    extraTextures.push(tex);
+    return tex;
+  };
 
-  let world = null;
   let workspace = null;
   let deformPass = null;
+  let deformGeoPass = null;
 
+  resetRuntimePipelineAudit(device);
   device.pushErrorScope("validation");
   device.pushErrorScope("internal");
 
@@ -136,71 +111,7 @@ export async function runStage2S1S2Core8Gpu(device) {
       `ShadowCapabilities failed on strict Core-8 device: ${JSON.stringify(shadowCaps)}`
     );
 
-    // ── 1. Authoritative GpuWorld Material + Light Tables (Core-8 <= 4) ──────
-    const materials = [
-      defaultMaterial({ baseColor: [0.6, 0.55, 0.5], roughness: 0.7, ior: 1.5 }),
-      defaultMaterial({
-        baseColor: [0.9, 0.92, 0.95],
-        metallic: 0.0,
-        roughness: 0.08,
-        ior: 2.0,
-        transmissionWeight: 0.85,
-        transmissionDepth: 1.0,
-        transmissionColor: [0.4, 0.9, 0.7],
-        flags: WORLD_MATERIAL_FLAGS.HasTransmission
-      }),
-      defaultMaterial({ baseColor: [1.0, 0.78, 0.34], metallic: 1.0, roughness: 0.25, ior: 1.5 })
-    ];
-
-    const lights = [
-      {
-        type: WORLD_LIGHT_TYPE.Directional,
-        flags: WORLD_LIGHT_FLAGS.Enabled | WORLD_LIGHT_FLAGS.CastsShadow,
-        shadowTileIndex: 0,
-        positionOrDirection: [0, 0, 0],
-        range: 1000,
-        radiance: [5.0, 4.8, 4.5],
-        radiusOrCosOuter: 0.01,
-        directionOrAxisU: [0, -1, 0],
-        cosInnerOrHalfWidth: 0,
-        axisV: [0, 0, 0],
-        halfHeight: 0
-      },
-      {
-        type: WORLD_LIGHT_TYPE.Point,
-        flags: WORLD_LIGHT_FLAGS.Enabled,
-        shadowTileIndex: 0xffffffff,
-        positionOrDirection: [0, 2, 0],
-        range: 20,
-        radiance: [12.0, 10.0, 8.0],
-        radiusOrCosOuter: 0.05,
-        directionOrAxisU: [0, -1, 0],
-        cosInnerOrHalfWidth: 0,
-        axisV: [0, 0, 0],
-        halfHeight: 0
-      },
-      {
-        type: WORLD_LIGHT_TYPE.RectArea,
-        flags: WORLD_LIGHT_FLAGS.Enabled,
-        shadowTileIndex: 0xffffffff,
-        positionOrDirection: [0, 3, 0],
-        range: 30,
-        radiance: [4.0, 4.0, 4.0],
-        radiusOrCosOuter: 0,
-        directionOrAxisU: [1, 0, 0],
-        cosInnerOrHalfWidth: 1.0,
-        axisV: [0, 0, 1],
-        halfHeight: 1.0
-      }
-    ];
-
-    world = new GpuWorld(device, accounting);
-    const tables = world.publishMaterialAndLightTables(materials, lights);
-    const worldSnap = world.productionSnapshot();
-    check(worldSnap.core8StorageBuffersPerStage === 4, "GpuWorld must stay <= 4 storage buffers");
-    check(worldSnap.publicationEpoch === 1, "GpuWorld initial publicationEpoch must be 1");
-
-    // ── 2. SharedTraversalWorkspace Serial Reuse (Main + 4 Sun CSM = 5 views) ─
+    // ── 1. SharedTraversalWorkspace Serial Reuse (Main + 4 Sun CSM = 5 views) ─
     workspace = new SharedTraversalWorkspace(device, accounting);
     workspace.beginFrame();
     const serialShadowBuffers = [];
@@ -225,8 +136,8 @@ export async function runStage2S1S2Core8Gpu(device) {
     );
     check(
       serialShadowBuffers[0] === serialShadowBuffers[1] &&
-      serialShadowBuffers[1] === serialShadowBuffers[2] &&
-      serialShadowBuffers[2] === serialShadowBuffers[3],
+        serialShadowBuffers[1] === serialShadowBuffers[2] &&
+        serialShadowBuffers[2] === serialShadowBuffers[3],
       "4 serial shadow views must physically share ONE GPU buffer"
     );
     check(mainBuf !== serialShadowBuffers[0], "main-opaque domain must isolate from serial-nonraster");
@@ -235,8 +146,9 @@ export async function runStage2S1S2Core8Gpu(device) {
     check(wsEv.serialPoolReuseCount === 3, `expected 3 serial pool reuses, got ${wsEv.serialPoolReuseCount}`);
     check(wsEv.swQueueAllocated === false, "SW micro-tri queue must stay unallocated (0 B) when unused");
 
-    // ── 3. DeformationComputePass (Skinning + Morph + Wind + Ping-Pong + AABB) ─
+    // ── 2. DeformationComputePass + DeformedGeometryPass (Primary MRT + Vel + Shadow) ─
     deformPass = new DeformationComputePass(device, accounting);
+    deformGeoPass = new DeformedGeometryPass(device, accounting);
     await deformPass.prepare();
 
     const vertCount = 4;
@@ -251,13 +163,7 @@ export async function runStage2S1S2Core8Gpu(device) {
     for (let i = 0; i < vertCount; i++) {
       const off = i * DEFORM_SKIN_STRIDE_BYTES;
       skinView.setUint32(off + 0, 0, true);
-      skinView.setUint32(off + 4, 0, true);
-      skinView.setUint32(off + 8, 0, true);
-      skinView.setUint32(off + 12, 0, true);
       skinView.setFloat32(off + 16, 1.0, true);
-      skinView.setFloat32(off + 20, 0.0, true);
-      skinView.setFloat32(off + 24, 0.0, true);
-      skinView.setFloat32(off + 28, 0.0, true);
     }
     const boneData = new Float32Array([
       1, 0, 0, 0,
@@ -271,70 +177,157 @@ export async function runStage2S1S2Core8Gpu(device) {
       0, 0.8, 0, 0,
       0, 0.8, 0, 0
     ]);
+    const idxData = new Uint32Array([0, 1, 2]);
 
-    const baseVertBuf = trackCleanup(device.createBuffer({
-      label: "stage2-oracle/deform-base",
-      size: baseVertData.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    }));
-    const skinBuf = trackCleanup(device.createBuffer({
-      label: "stage2-oracle/deform-skin",
-      size: skinBufData.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    }));
-    const boneBuf = trackCleanup(device.createBuffer({
-      label: "stage2-oracle/deform-bones",
-      size: boneData.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    }));
-    const morphBuf = trackCleanup(device.createBuffer({
-      label: "stage2-oracle/deform-morph",
-      size: morphData.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    }));
+    const baseVertBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/deform-base",
+        size: baseVertData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+    );
+    const skinBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/deform-skin",
+        size: skinBufData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+    );
+    const boneBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/deform-bones",
+        size: boneData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+    );
+    const morphBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/deform-morph",
+        size: morphData.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+    );
+    const idxBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/deform-indices",
+        size: 16,
+        usage: GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+    );
     device.queue.writeBuffer(baseVertBuf, 0, baseVertData);
     device.queue.writeBuffer(skinBuf, 0, skinBufData);
     device.queue.writeBuffer(boneBuf, 0, boneData);
     device.queue.writeBuffer(morphBuf, 0, morphData);
+    device.queue.writeBuffer(idxBuf, 0, idxData);
 
     const encDef1 = device.createCommandEncoder({ label: "stage2-oracle/deform-f1" });
-    const prod1 = deformPass.encode(encDef1, {
-      vertexCount: vertCount,
-      baseVertices: baseVertBuf,
-      skinData: skinBuf,
-      boneMatrices: boneBuf,
-      morphDeltas: morphBuf,
-      morphWeights: [0.5],
-      windDirectionAndStrength: [0, 0, 1, 0.4],
-      timeSeconds: 0.0,
-      enableSkinning: true,
-      enableMorph: true,
-      enableWind: true
-    });
+    const prod1 = deformPass.encodeBatch(
+      encDef1,
+      [
+        {
+          id: 1,
+          vertexCount: vertCount,
+          baseVertices: baseVertBuf,
+          skinData: skinBuf,
+          boneMatrices: boneBuf,
+          morphDeltas: morphBuf,
+          morphWeights: [0.5],
+          windDirectionAndStrength: [0, 0, 1, 0.4],
+          timeSeconds: 0.0,
+          enableSkinning: true,
+          enableMorph: true,
+          enableWind: true,
+          indexOffset: 0,
+          indexCount: 3,
+          baseColor: [0.8, 0.2, 0.2],
+          metallic: 0.0,
+          roughness: 0.4,
+          ior: 1.5,
+          ao: 1.0,
+          castsShadow: true,
+          doubleSided: true
+        }
+      ],
+      idxBuf
+    );
     device.queue.submit([encDef1.finish()]);
-    check(prod1.previousValid === false && prod1.frameRevision === 1, "Deformation Frame 1 revision mismatch");
+    check(prod1 !== null && prod1.previousValid === false && prod1.frameRevision === 1, "Deformation Frame 1 mismatch");
 
     const encDef2 = device.createCommandEncoder({ label: "stage2-oracle/deform-f2" });
-    const prod2 = deformPass.encode(encDef2, {
-      vertexCount: vertCount,
-      baseVertices: baseVertBuf,
-      skinData: skinBuf,
-      boneMatrices: boneBuf,
-      morphDeltas: morphBuf,
-      morphWeights: [0.5],
-      windDirectionAndStrength: [0, 0, 1, 0.4],
-      timeSeconds: 0.5,
-      enableSkinning: true,
-      enableMorph: true,
-      enableWind: true
+    const prod2 = deformPass.encodeBatch(
+      encDef2,
+      [
+        {
+          id: 1,
+          vertexCount: vertCount,
+          baseVertices: baseVertBuf,
+          skinData: skinBuf,
+          boneMatrices: boneBuf,
+          morphDeltas: morphBuf,
+          morphWeights: [0.5],
+          windDirectionAndStrength: [0, 0, 1, 0.4],
+          timeSeconds: 0.5,
+          enableSkinning: true,
+          enableMorph: true,
+          enableWind: true,
+          indexOffset: 0,
+          indexCount: 3,
+          baseColor: [0.8, 0.2, 0.2],
+          metallic: 0.0,
+          roughness: 0.4,
+          ior: 1.5,
+          ao: 1.0,
+          castsShadow: true,
+          doubleSided: true
+        }
+      ],
+      idxBuf
+    );
+    // Execute DeformedGeometryPass Primary MRT + Motion Vectors + Shadow Depth on live GPU!
+    const rt0 = trackTex(device.createTexture({ size: [32, 32], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const rt1 = trackTex(device.createTexture({ size: [32, 32], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const rt2 = trackTex(device.createTexture({ size: [32, 32], format: "rg32uint", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const idTex = trackTex(device.createTexture({ size: [32, 32], format: "r32uint", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const velTex = trackTex(device.createTexture({ size: [32, 32], format: "rg32uint", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const depthTex = trackTex(device.createTexture({ size: [32, 32], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const shadowTex = trackTex(device.createTexture({ size: [64, 64], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT }));
+    const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    deformGeoPass.encodePrimaryMrt(encDef2, {
+      deformed: prod2,
+      viewProjection: idMat,
+      previousViewProjection: idMat,
+      previousView: idMat,
+      frameIndex: 2,
+      hasPreviousCamera: true,
+      width: 32,
+      height: 32,
+      depthView: depthTex.createView(),
+      rt0View: rt0.createView(),
+      rt1View: rt1.createView(),
+      rt2View: rt2.createView(),
+      identityView: idTex.createView(),
+      dynamicVelocityView: velTex.createView()
     });
+    deformGeoPass.encodeShadowDepth(encDef2, prod2, shadowTex.createView(), [
+      { rect: { ox: 0, oy: 0, size: 64 }, viewProj: idMat, viewProjOffset: 0 }
+    ]);
     device.queue.submit([encDef2.finish()]);
     check(prod2.previousValid === true && prod2.frameRevision === 2, "Deformation Frame 2 revision mismatch");
-    check(prod2.currentVertices !== prod2.previousVertices, "Deformation ping-pong must swap vertex buffers");
+    check(prod2.currentVerticesBuffer !== prod2.previousVerticesBuffer, "Deformation ping-pong must swap vertex buffers");
 
-    const curVerts = await readBufferTyped(device, prod2.currentVertices, vertCount * DEFORM_OUT_VERTEX_STRIDE_BYTES, Float32Array);
-    const prevVerts = await readBufferTyped(device, prod2.previousVertices, vertCount * DEFORM_OUT_VERTEX_STRIDE_BYTES, Float32Array);
-    const boundsWords = await readBufferTyped(device, prod2.dirtyBoundsBuffer, DEFORM_BOUNDS_STRIDE_BYTES, Uint32Array);
+    const curVerts = await readBufferTyped(
+      device,
+      prod2.currentVerticesBuffer,
+      vertCount * DEFORM_OUT_VERTEX_STRIDE_BYTES,
+      Float32Array
+    );
+    const prevVerts = await readBufferTyped(
+      device,
+      prod2.previousVerticesBuffer,
+      vertCount * DEFORM_OUT_VERTEX_STRIDE_BYTES,
+      Float32Array
+    );
+    const boundsWords = await readBufferTyped(device, prod2.boundsMetaBuffer, DEFORM_BOUNDS_STRIDE_BYTES, Uint32Array);
 
     const cpuDeform = (idx, timeSec) => {
       const bx = baseVertData[idx * 8 + 0];
@@ -381,7 +374,15 @@ export async function runStage2S1S2Core8Gpu(device) {
     approx(gpuBounds[4], expMaxY, 1e-4, "dirtyBounds.maxY");
     approx(gpuBounds[5], expMaxZ, 1e-4, "dirtyBounds.maxZ");
 
-    // ── 4. Early-Z Guard + CWBVH-8 Three-State Contract + OpenPBR + Medium ──
+    // Verify dynamic RuntimePipelineAudit reflects compiled DeformationComputePass & DeformedGeometryPass!
+    const liveAudit = snapshotRuntimePipelineAudit(device);
+    check(liveAudit.pipelineCount >= 5, `expected >= 5 audited pipelines, got ${liveAudit.pipelineCount}`);
+    check(liveAudit.core8Compliant === true, "live RuntimePipelineAudit must be Core-8 compliant");
+    check(liveAudit.fragmentUavFree === true, "live RuntimePipelineAudit must be fragment UAV free");
+    check(liveAudit.hardwareEarlyZPreserved === true, "live RuntimePipelineAudit must preserve Hardware Early-Z");
+    check(liveAudit.maxObservedStorageBuffersPerStage === 6, `expected max observed storage=6, got ${liveAudit.maxObservedStorageBuffersPerStage}`);
+
+    // ── 3. Production Primitives GPU Verification (oct16, OpenPBR, CWBVH-8 exit & slab T, Medium) ─
     assertFragmentShaderEarlyZCompliant("production-vis", "@fragment fn fs() -> @location(0) vec2u { return vec2u(0u); }");
     check(REAL_CWBVH8_CORE8_WORLD_STORAGE_BUFFERS === 4, "CWBVH-8 Core-8 world bindings must stay at 4 storage buffers");
     check(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_CLEAR) === TRANSPORT_STATUS.Resolved, "CLEAR -> Resolved");
@@ -391,72 +392,47 @@ export async function runStage2S1S2Core8Gpu(device) {
     check(mapCwbvhShadowStatusToTransport(GI_CWBVH8_SHADOW_ALPHA_FALLBACK) === TRANSPORT_STATUS.Unresolved, "ALPHA_FALLBACK must NEVER be sky");
 
     const evalWgsl = /* wgsl */ `
-${LIGHT_AND_MEDIUM_PRIMITIVES_WGSL}
+const PI: f32 = 3.1415926535897932384626433832795;
+const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
+${SURFACE_OCT16_CODEC_WGSL}
 ${CWBVH8_THREE_STATE_WGSL}
+${OPENPBR_GGX_PRIMITIVES_WGSL}
+${LIGHT_ATTENUATION_PRIMITIVES_WGSL}
+${MEDIUM_INTEGRAL_PRIMITIVES_WGSL}
 
-@group(0) @binding(0) var<storage, read> world_materials: array<WorldMaterialRecord>;
-@group(0) @binding(1) var<storage, read> world_lights: array<WorldLightRecord>;
-@group(0) @binding(2) var<storage, read_write> out_vec4: array<vec4f>;
+@group(0) @binding(0) var<storage, read_write> out_vec4: array<vec4f>;
 
 @compute @workgroup_size(1)
 fn main() {
   let n_ref = normalize(vec3f(-0.37, 0.42, -0.828));
-  let enc = encode_oct16_normal(n_ref);
-  let q = round(clamp(enc, vec2f(0.0), vec2f(1.0)) * 65535.0) / 65535.0;
-  let dec = decode_oct16_normal(q);
+  let enc_snorm = encode_oct16_snorm(n_ref);
+  let packed = pack2x16snorm(enc_snorm);
+  let dec = decode_oct16_snorm(unpack2x16snorm(packed));
   out_vec4[0] = vec4f(dec, clamp(dot(n_ref, dec), -1.0, 1.0));
 
-  let wo = vec3f(0.0, 1.0, 0.0);
-  let wi = vec3f(0.0, 1.0, 0.0);
-  let si_diel = reconstruct_surface_interaction(
-    vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0),
-    vec2f(0.0), vec2f(0.0), wo, world_materials[1], 13u, 103u
-  );
-  let si_metal = reconstruct_surface_interaction(
-    vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0),
-    vec2f(0.0), vec2f(0.0), wo, world_materials[2], 14u, 104u
-  );
-  let eval_diel = evaluate_openpbr_bsdf(si_diel, wo, wi);
-  let eval_metal = evaluate_openpbr_bsdf(si_metal, wo, wi);
-  let f0_diel = openpbr_dielectric_f0(si_diel.ior, si_diel.specular_weight, si_diel.specular_color);
-  out_vec4[1] = vec4f(eval_diel.diffuse.r, eval_diel.specular.r, f0_diel.r, eval_metal.diffuse.r);
-  out_vec4[2] = vec4f(eval_metal.specular, project_diffuse_albedo(si_metal).r);
+  let f0_ior2 = openpbr_dielectric_f0(2.0, 1.0, vec3f(1.0)).r;
+  let slab_t = cwbvh8_transparent_slab_transmittance(vec3f(0.5, 0.25, 0.0), 1.5, 0.2, 1.0, 1.0);
+  let t_exit = cwbvh8_ray_aabb_exit_distance(vec3f(0.0), vec3f(1.0, 0.0, 0.0), vec3f(-10.0), vec3f(25.0));
+  out_vec4[1] = vec4f(f0_ior2, slab_t.r, slab_t.b, t_exit);
 
-  let si_matte = reconstruct_surface_interaction(
-    vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 1.0, 0.0),
-    vec2f(0.0), vec2f(0.0), wo, world_materials[0], 10u, 100u
-  );
-  let s_dir = sample_world_light(si_matte, world_lights[0], vec2f(0.5, 0.5));
-  let s_pt = sample_world_light(si_matte, world_lights[1], vec2f(0.5, 0.5));
-  let s_rect = sample_world_light(si_matte, world_lights[2], vec2f(0.5, 0.5));
-  let d_dir = evaluate_direct_light(si_matte, wo, s_dir, vec3f(1.0));
-  let d_pt = evaluate_direct_light(si_matte, wo, s_pt, vec3f(1.0));
-  let d_rect = evaluate_direct_light(si_matte, wo, s_rect, vec3f(1.0));
-  out_vec4[3] = vec4f(d_dir.total.r, d_pt.total.r, d_rect.total.r, f32(s_dir.valid + s_pt.valid + s_rect.valid));
-
-  let med_params = MediumSegmentParams(
-    vec4f(0.05, 0.04, 0.03, 1.0),
-    vec4f(0.8, 0.85, 0.9, 0.4),
-    vec4f(0.0, 0.0, 500.0, 1.0),
-    vec4f(0.0, 1.0, 0.0, 4.0),
-    vec4f(1.0, 0.95, 0.9, 0.5),
-    vec4f(0.2, 0.3, 0.4, 0.0)
-  );
-  let med = evaluate_medium_segment(med_params, vec3f(0.0), vec3f(0.0, 0.0, -1.0), 0.0, 10.0, 1.0);
-  out_vec4[4] = vec4f(med.transmittance, f32(med.status));
-  out_vec4[5] = vec4f(
+  let seg = compose_medium_segments(vec3f(0.1, 0.2, 0.3), vec3f(0.5), vec3f(0.4, 0.6, 0.8), vec3f(0.8));
+  let path_len = medium_exponential_layer_integral(0.0, 0.0, 0.0, 10.0, 0.0, 0.1);
+  out_vec4[2] = vec4f(seg.inscattering, seg.transmittance.x);
+  out_vec4[3] = vec4f(
     f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_CLEAR}u)),
     f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_TRANSMISSIVE}u)),
     f32(cwbvh8_status_to_transport(${GI_CWBVH8_SHADOW_UNKNOWN}u)),
-    med.optical_depth_avg
+    path_len
   );
 }
 `;
-    const evalOutBuf = trackCleanup(device.createBuffer({
-      label: "stage2-oracle/eval-out",
-      size: 6 * 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-    }));
+    const evalOutBuf = trackBuf(
+      device.createBuffer({
+        label: "stage2-oracle/eval-out",
+        size: 4 * 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      })
+    );
     const evalPipe = await device.createComputePipelineAsync({
       label: "stage2-oracle/eval-pipeline",
       layout: "auto",
@@ -467,11 +443,7 @@ fn main() {
     });
     const evalBg = device.createBindGroup({
       layout: evalPipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: tables.materialBuffer } },
-        { binding: 1, resource: { buffer: tables.lightBuffer } },
-        { binding: 2, resource: { buffer: evalOutBuf } }
-      ]
+      entries: [{ binding: 0, resource: { buffer: evalOutBuf } }]
     });
     const evalEnc = device.createCommandEncoder({ label: "stage2-oracle/eval" });
     const evalPass = evalEnc.beginComputePass();
@@ -481,29 +453,23 @@ fn main() {
     evalPass.end();
     device.queue.submit([evalEnc.finish()]);
 
-    const evalVals = await readBufferTyped(device, evalOutBuf, 6 * 16, Float32Array);
+    const evalVals = await readBufferTyped(device, evalOutBuf, 4 * 16, Float32Array);
     const refLen = Math.hypot(-0.37, 0.42, -0.828);
     const refN = [-0.37 / refLen, 0.42 / refLen, -0.828 / refLen];
     const chord = Math.hypot(evalVals[0] - refN[0], evalVals[1] - refN[1], evalVals[2] - refN[2]);
     const octAngleDeg = (2 * Math.asin(Math.min(1, chord * 0.5)) * 180) / Math.PI;
-    check(octAngleDeg < 0.01, `oct16 rg16unorm error too large: ${octAngleDeg} deg`);
+    check(octAngleDeg < 0.01, `oct16 snorm error too large: ${octAngleDeg} deg`);
 
-    approx(evalVals[6], 1 / 9, 1e-4, "OpenPBR dielectric F0(ior=2.0)");
-    check(evalVals[4] > 0 && evalVals[5] > 0, "OpenPBR dielectric must have positive diffuse and specular");
-    approx(evalVals[7], 0.0, 1e-7, "OpenPBR pure metal diffuse must be exact 0");
-    approx(evalVals[11], 0.0, 1e-7, "OpenPBR pure metal projected diffuse albedo must be exact 0");
-    check(evalVals[8] > 0.5 && evalVals[9] > 0.3, "OpenPBR gold metal specular must be positive & tinted");
-
-    approx(evalVals[15], 3.0, 1e-5, "All 3 light types must be valid");
-    check(evalVals[12] > 0 && evalVals[13] > 0 && evalVals[14] > 0, "All 3 direct light evaluations must be positive");
-
-    approx(evalVals[16], Math.exp(-0.5), 1e-4, "Medium transmittance.r");
-    approx(evalVals[17], Math.exp(-0.4), 1e-4, "Medium transmittance.g");
-    approx(evalVals[18], Math.exp(-0.3), 1e-4, "Medium transmittance.b");
-    approx(evalVals[19], TRANSPORT_STATUS.Transparent, 1e-5, "Medium status must be TRANSPARENT");
-    approx(evalVals[20], TRANSPORT_STATUS.Resolved, 1e-5, "WGSL CWBVH8 CLEAR -> Resolved");
-    approx(evalVals[21], TRANSPORT_STATUS.Transparent, 1e-5, "WGSL CWBVH8 TRANSMISSIVE -> Transparent");
-    approx(evalVals[22], TRANSPORT_STATUS.Unresolved, 1e-5, "WGSL CWBVH8 UNKNOWN -> Unresolved");
+    approx(evalVals[4], 1 / 9, 1e-4, "OpenPBR dielectric F0(ior=2.0)");
+    approx(evalVals[5], 0.96 * 0.96 * Math.exp(-0.1), 1e-3, "Transparent slab physical Beer-Lambert + Fresnel T.r");
+    approx(evalVals[6], 0.96 * 0.96, 1e-3, "Transparent slab physical Fresnel T.b");
+    approx(evalVals[7], 25.0, 1e-4, "TLAS root AABB exit distance");
+    approx(evalVals[8], 0.1 + 0.5 * 0.4, 1e-4, "compose_medium_segments inscattering.r");
+    approx(evalVals[11], 0.4, 1e-4, "compose_medium_segments transmittance");
+    approx(evalVals[12], TRANSPORT_STATUS.Resolved, 1e-5, "WGSL CWBVH8 CLEAR -> Resolved");
+    approx(evalVals[13], TRANSPORT_STATUS.Transparent, 1e-5, "WGSL CWBVH8 TRANSMISSIVE -> Transparent");
+    approx(evalVals[14], TRANSPORT_STATUS.Unresolved, 1e-5, "WGSL CWBVH8 UNKNOWN -> Unresolved");
+    approx(evalVals[15], 10.0, 1e-4, "medium_exponential_layer_integral horizontal ray");
 
     const validationErr = await device.popErrorScope();
     const internalErr = await device.popErrorScope();
@@ -513,28 +479,21 @@ fn main() {
     const workspaceAllocatedBytes = wsEv.allocatedBytes;
     deformPass.destroy();
     deformPass = null;
+    deformGeoPass.destroy();
+    deformGeoPass = null;
     workspace.destroy();
     workspace = null;
-    world.destroy();
-    world = null;
 
     const postDestroyLiveBytes = accounting.liveBytes;
     const postDestroyTotalBytes = accounting.totalBytes;
     check(
       postDestroyLiveBytes === 0 && postDestroyTotalBytes === 0,
-      `ResourceAccounting leaked live=${postDestroyLiveBytes}, total=${postDestroyTotalBytes} bytes after S1/S2 destroy`
+      `ResourceAccounting leaked live=${postDestroyLiveBytes}, total=${postDestroyTotalBytes} bytes after destroy`
     );
 
     return {
       ok: true,
-      core8Limits: {
-        deviceMaxStorageBuffersPerShaderStage: maxStorage,
-        vgRequiredStorageBuffersPerStage: VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE,
-        worldStorageBuffers: 4,
-        cwbvh8StorageBuffers: REAL_CWBVH8_CORE8_WORLD_STORAGE_BUFFERS,
-        deformationStorageBuffers: 6,
-        sharedWorkspaceStorageBuffers: 4
-      },
+      runtimeAudit: liveAudit,
       memory: {
         workspaceAllocatedBytes,
         swQueueAllocated: wsEv.swQueueAllocated,
@@ -548,19 +507,22 @@ fn main() {
         sharedWorkspaceSerialViews: wsEv.viewsAcquiredThisFrame,
         deformationDirtyBounds: gpuBounds,
         oct16AngleErrorDeg: octAngleDeg,
-        openPbrDielectricF0: evalVals[6],
-        openPbrMetalDiffuse: evalVals[7],
-        directLightsR: [evalVals[12], evalVals[13], evalVals[14]],
-        mediumTransmittance: [evalVals[16], evalVals[17], evalVals[18]],
-        cwbvh8ThreeStateWgsl: [evalVals[20], evalVals[21], evalVals[22]]
+        openPbrDielectricF0: evalVals[4],
+        transparentSlabTransmittanceRB: [evalVals[5], evalVals[6]],
+        tlasExitDistance: evalVals[7],
+        mediumSegmentRAndT: [evalVals[8], evalVals[11]],
+        cwbvh8ThreeStateWgsl: [evalVals[12], evalVals[13], evalVals[14]]
       }
     };
   } finally {
     deformPass?.destroy();
+    deformGeoPass?.destroy();
     workspace?.destroy();
-    world?.destroy();
     for (const buf of extraBuffers) {
       buf.destroy();
+    }
+    for (const tex of extraTextures) {
+      tex.destroy();
     }
   }
 }
