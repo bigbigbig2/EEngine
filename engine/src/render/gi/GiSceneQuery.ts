@@ -722,6 +722,7 @@ interface CoreMetaSnapshot {
   optics: GPUBuffer;
   omm: GPUBuffer;
   readonly arena: GPUBuffer;
+  readonly inPlace: boolean;
   readonly offsets: Uint32Array;
   readonly layoutBytes:number;
 
@@ -798,6 +799,7 @@ export class GiSceneQuery extends GiGpuOwner {
   }
 
   private readonly directories: GPUBuffer;
+  private readonly directoryLogicalBytes: number;
   private readonly cwbvh8Nodes: GPUBuffer;
   private readonly cwbvh8Leaves: GPUBuffer;
   private readonly assets: GPUBuffer;
@@ -1381,27 +1383,39 @@ export class GiSceneQuery extends GiGpuOwner {
       const remainingCoreBindingTris = Math.floor(
         Math.max(0, maximumBinding - coreBaseReserve) / GI_CWBVH8_TRIANGLE_BYTES
       );
-      const remainingBudgetTris = Math.floor(
-        Math.max(0, maximumBytes - usedBeforeHotCache - coreBaseReserve) / (2 * GI_CWBVH8_TRIANGLE_BYTES)
-      );
+      const inPlaceTailTarget =
+        alignedAllocBytes(leafCount * 64) +
+        alignedAllocBytes(instCwbvhBytes) +
+        alignedAllocBytes(source.sourceSnapshot.size) +
+        alignedAllocBytes(source.records.size) +
+        alignedAllocBytes(physMapBytesEst) +
+        16 +
+        4 * 1024 * 1024;
+      const maxDirAndTail = Math.min(maximumBinding, Math.max(baseDirBytes + auxBytes, maximumBytes - usedBeforeHotCache - 256 * 1024));
+      const hotBudgetForInPlace = Math.max(0, maxDirAndTail - (baseDirBytes + auxBytes) - inPlaceTailTarget);
       const hotTriCapacity = canCache
         ? Math.max(
             0,
             Math.min(
               this.index.primitives,
               GI_HOT_TRIANGLE_CACHE_MAX_TRIS,
-              remainingDirBindingTris,
-              remainingCoreBindingTris,
-              remainingBudgetTris
+              Math.floor(hotBudgetForInPlace / GI_CWBVH8_TRIANGLE_BYTES)
             )
           )
         : 0;
       const hotTriBytes = hotTriCapacity * GI_CWBVH8_TRIANGLE_BYTES;
       const hotTriWordOffset = (baseDirBytes + auxBytes) / 4;
       const totalDirectoryBytes = baseDirBytes + auxBytes + hotTriBytes;
+      // Reserve an in-place dynamic Core-8 metadata tail inside `this.directories` so `prepareCoreMeta`
+      // binds `this.directories` directly with ZERO 60+ MiB secondary arena allocation or copyBufferToBuffer!
+      const inPlaceTailReserve = Math.min(
+        inPlaceTailTarget,
+        Math.max(0, maxDirAndTail - totalDirectoryBytes)
+      );
+      const unifiedDirectoryBytes = totalDirectoryBytes + inPlaceTailReserve;
       if (
         Math.max(
-          totalDirectoryBytes,
+          unifiedDirectoryBytes,
           nodeBufferBytes,
           leafBufferBytes + this.feedbackBytes,
           this.index.assetWords.byteLength
@@ -1417,9 +1431,10 @@ export class GiSceneQuery extends GiGpuOwner {
       this.wpoTailOffsetWords = baseDirBytes / 4;
       this.wpoTailWords = auxBytes / 4;
       this.wpoUnavailable = this.hasWindGeometry && auxBytes === 0;
+      this.directoryLogicalBytes = totalDirectoryBytes;
       this.directories = this.allocate(
-        "retained directory heap and VG cluster decode headers",
-        totalDirectoryBytes,
+        "unified Core8 CWBVH directory & in-place meta arena",
+        unifiedDirectoryBytes,
         storage | GPUBufferUsage.COPY_SRC
       );
       this.cwbvh8Nodes = this.allocate("Merged-CWBVH-8 nodes (80 B)", nodeBufferBytes, storage);
@@ -3016,10 +3031,31 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.shadowHasUnbackedAlphaTestedCasters;
   }
 
+  private computeCoreMetaLayout(sources: readonly GPUBuffer[], inPlace: boolean): { offsets: Uint32Array; bytes: number } {
+    const offsets = new Uint32Array(sources.length);
+    if (inPlace) {
+      offsets[6] = 0;
+      let offset = this.directoryLogicalBytes;
+      for (let i = 0; i < sources.length; i++) {
+        if (i === 6) continue;
+        offsets[i] = offset / 4;
+        offset += sources[i]!.size;
+      }
+      return { offsets, bytes: offset };
+    }
+    let offset = 0;
+    for (let i = 0; i < sources.length; i++) {
+      offsets[i] = offset / 4;
+      offset += i === 6 ? this.directoryLogicalBytes : sources[i]!.size;
+    }
+    return { offsets, bytes: offset };
+  }
+
   private coreMetaLayoutMatches(item:CoreMetaSnapshot,sources:readonly GPUBuffer[],bytes:number):boolean {
     if(item.layoutBytes!==bytes||item.offsets.length!==sources.length||
       !item.staticSources.every((source,index)=>source===sources[index+6]))return false;
-    let offset=0;for(let i=0;i<sources.length;i++){if(item.offsets[i]!==offset/4)return false;offset+=sources[i]!.size;}
+    const expected = this.computeCoreMetaLayout(sources, item.inPlace);
+    for(let i=0;i<sources.length;i++){if(item.offsets[i]!==expected.offsets[i])return false;}
     return true;
   }
 
@@ -3042,10 +3078,12 @@ export class GiSceneQuery extends GiGpuOwner {
       this.physToOrdinal
     ];
 
-    let bytes = 0;
-    for (const source of sources) {
-      bytes += source.size;
+    let dynamicTailBytes = 0;
+    for (let i = 0; i < sources.length; i++) {
+      if (i !== 6) dynamicTailBytes += sources[i]!.size;
     }
+    const bytes = this.directoryLogicalBytes + dynamicTailBytes;
+    const canInPlace = bytes <= this.directories.size;
     const current = this.coreMetaCommand;
     const reusable = this.coreMetaSnapshots.find(
       (item) =>
@@ -3066,6 +3104,11 @@ export class GiSceneQuery extends GiGpuOwner {
     const configBytes = this.hasWindGeometry ? 96 : 80;
     if (reusable) {
       return reusable.configs.size >= 2 || this.byteLength + configBytes <= this.maximumBytes;
+    }
+    const inPlaceBusyInCommand =
+      current !== null && this.coreMetaSnapshots.some((item) => item.inPlace && item.lastCommand === current);
+    if (canInPlace && !inPlaceBusyInCommand) {
+      return this.byteLength + 2 * configBytes + (this.missingFeedbackRing === null ? 3 * this.feedbackBytes : 0) <= this.maximumBytes;
     }
     return (
       bytes <= this.device.limits.maxStorageBufferBindingSize &&
@@ -3219,7 +3262,11 @@ export class GiSceneQuery extends GiGpuOwner {
     ];
     const authoredIndex=-1;
 
-    let bytes=0;for(const source of sources)bytes+=source.size;
+    let dynamicTailBytes = 0;
+    for (let i = 0; i < sources.length; i++) {
+      if (i !== 6) dynamicTailBytes += sources[i]!.size;
+    }
+    const bytes = this.directoryLogicalBytes + dynamicTailBytes;
     const sameLayout=(item:CoreMetaSnapshot):boolean=>this.coreMetaLayoutMatches(item,sources,bytes);
     const sameDynamic=(item:CoreMetaSnapshot):boolean=>item.dynamicSources.every((source,index)=>source===sources[index]);
     const sameSources=(item:CoreMetaSnapshot):boolean=>item.optics===optics&&item.omm===omm;
@@ -3235,13 +3282,22 @@ export class GiSceneQuery extends GiGpuOwner {
     const ommSourceChanged=snapshot!==undefined&&snapshot.omm!==omm;
     const dynamicSourcesChanged=snapshot!==undefined&&!sameDynamic(snapshot);
     if(!snapshot){
-      if(bytes>this.device.limits.maxStorageBufferBindingSize||
-         bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+192+(this.missingFeedbackRing===null?3*this.feedbackBytes:0)>this.maximumBytes)return null;
-      const arena=this.allocate("Core8 merged CWBVH meta arena",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
-      const offsets=new Uint32Array(sources.length);let offset=0;for(let i=0;i<sources.length;i++){offsets[i]=offset/4;offset+=sources[i]!.size;}
-      snapshot={optics,omm,arena,offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
-        revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
-      this.coreMetaSnapshots.push(snapshot);
+      const inPlaceBusyInCommand = this.coreMetaSnapshots.some((item) => item.inPlace && item.lastCommand === command);
+      const useInPlace = bytes <= this.directories.size && !inPlaceBusyInCommand;
+      if (useInPlace) {
+        const layout = this.computeCoreMetaLayout(sources, true);
+        snapshot={optics,omm,arena:this.directories,inPlace:true,offsets:layout.offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
+          revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
+        this.coreMetaSnapshots.push(snapshot);
+      } else {
+        if(bytes>this.device.limits.maxStorageBufferBindingSize||
+           bytes>this.device.limits.maxBufferSize||this.byteLength+bytes+192+(this.missingFeedbackRing===null?3*this.feedbackBytes:0)>this.maximumBytes)return null;
+        const arena=this.allocate("Core8 merged CWBVH meta arena",bytes,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+        const layout = this.computeCoreMetaLayout(sources, false);
+        snapshot={optics,omm,arena,inPlace:false,offsets:layout.offsets,layoutBytes:bytes,staticSources:sources.slice(6),authoredIndex,dynamicSources:sources.slice(0,4),configs:new Map(),shadowGroups:new Map(),shadeGroups:new Map(),
+          revision:-1,opticsEpoch:-2,ommEpoch:-2,lastCommand:null};
+        this.coreMetaSnapshots.push(snapshot);
+      }
     }
     if (this.coreMetaCommand === null) {
       this.coreMetaCommand = command;
@@ -3258,7 +3314,8 @@ export class GiSceneQuery extends GiGpuOwner {
             );
             if (item.lastCommand === command && !superseded) continue;
             this.coreMetaSnapshots.splice(index, 1);
-            this.releaseAfterFence([item.arena, ...item.configs.values()], fence);
+            const retired = item.inPlace ? [...item.configs.values()] : [item.arena, ...item.configs.values()];
+            if (retired.length > 0) this.releaseAfterFence(retired, fence);
           }
         },
         aborted: () => {
@@ -3295,6 +3352,10 @@ export class GiSceneQuery extends GiGpuOwner {
         }
       };
       for (const [index, source] of sources.entries()) {
+        // In-place Core8 meta keeps `this.directories` natively at offset 0 (ZERO 65 MiB mirror copy!).
+        if (snapshot.inPlace && index === 6) {
+          continue;
+        }
         if(sparseMeta&&index<4){
           const delta=this.metaDelta!;
           if(index===0&&!delta.topChanged)continue;
@@ -3308,7 +3369,8 @@ export class GiSceneQuery extends GiGpuOwner {
           (opticsDirty && index === 4) ||
           (ommDirty && index === 5);
         if (shouldCopy) {
-          command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, source.size);
+          const copyBytes = index === 6 ? this.directoryLogicalBytes : source.size;
+          command.copyBufferToBuffer(source, 0, snapshot.arena, snapshot.offsets[index]! * 4, copyBytes);
         }
       }
       snapshot.optics=optics;snapshot.omm=omm;if(dynamicSourcesChanged)snapshot.dynamicSources=sources.slice(0,4);

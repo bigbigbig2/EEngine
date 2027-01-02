@@ -268,6 +268,58 @@ fn evaluate_transmission_attenuation(si: SurfaceInteraction, segment_meters: f32
   let sigma = -log(safe_col) / si.transmission_depth;
   return exp(-sigma * max(segment_meters, 0.0));
 }
+
+/**
+ * Reconstruct a full SurfaceInteraction from real VG Meshlet attributes + decoded VT / resident
+ * texture samples (base_color_rgba, tangent-space normal_ts, metallic, roughness, emissive),
+ * so primary VisBuffer shading and CWBVH-8 ray-hit shading evaluate the exact same OpenPBR 1.1 closure.
+ */
+fn reconstruct_surface_interaction_from_vt_sample(
+  world_pos: vec3f,
+  geo_normal_in: vec3f,
+  interp_normal_in: vec3f,
+  tangent_in: vec4f,
+  uv0: vec2f,
+  uv1: vec2f,
+  view_dir: vec3f,
+  vt_base_color_alpha: vec4f,
+  vt_normal_ts: vec3f,
+  vt_metallic: f32,
+  vt_roughness: f32,
+  vt_emissive: vec3f,
+  mat: WorldMaterialRecord,
+  instance_id: u32,
+  tri_id: u32
+) -> SurfaceInteraction {
+  let base_n = normalize(interp_normal_in);
+  let t_ortho = tangent_in.xyz - base_n * dot(tangent_in.xyz, base_n);
+  let t_len = length(t_ortho);
+  let t_vec = select(build_orthonormal_tangent(base_n), t_ortho / t_len, t_len > 1e-5);
+  let b_vec = cross(base_n, t_vec) * select(1.0, -1.0, tangent_in.w < 0.0);
+  let n_ts = normalize(vt_normal_ts);
+  let world_sn = normalize(t_vec * n_ts.x + b_vec * n_ts.y + base_n * n_ts.z);
+
+  var modulated = mat;
+  modulated.base_color_opacity = vec4f(
+    mat.base_color_opacity.rgb * max(vt_base_color_alpha.rgb, vec3f(0.0)),
+    clamp(mat.base_color_opacity.w * vt_base_color_alpha.a, 0.0, 1.0)
+  );
+  modulated.metal_rough_ior_spec.x = clamp(vt_metallic, 0.0, 1.0);
+  modulated.metal_rough_ior_spec.y = clamp(vt_roughness, 0.002, 1.0);
+  modulated.emissive_packed = vec4f(max(vt_emissive, vec3f(0.0)), mat.emissive_packed.w);
+
+  return reconstruct_surface_interaction(
+    world_pos,
+    geo_normal_in,
+    world_sn,
+    uv0,
+    uv1,
+    view_dir,
+    modulated,
+    instance_id,
+    tri_id
+  );
+}
 `;
 
 export const FULL_SURFACE_INTERACTION_WGSL = `${CORE8_WORLD_ABI_WGSL}\n${SURFACE_INTERACTION_WGSL}`;

@@ -1024,6 +1024,8 @@ export class ViewGeometryExecution {
   readonly #buffers: GPUBuffer[] = [];
   readonly #handles: ResourceHandle[] = [];
   readonly #releaseBudgets: Array<() => void> = [];
+  readonly #pooledBuffers = new Set<GPUBuffer>();
+  readonly #poolDomain: string;
   readonly #pack: PipelinePack;
   readonly #view: GPUBuffer;
   readonly #rasterView: GPUBuffer;
@@ -1285,35 +1287,65 @@ export class ViewGeometryExecution {
       TRAVERSAL_PLAN_PAGE_INSTANCES
     );
     try {
+      this.#poolDomain = !raster
+        ? "serial-nonraster"
+        : role === "opaque"
+          ? graphics.shared_traversal.mainDomainForCamera(camera)
+          : `main-transparent:${graphics.shared_traversal.mainDomainForCamera(camera)}`;
+      const sharedPool = graphics.shared_traversal;
+      const poolBuffer = (
+        slot: string,
+        label: string,
+        bytes: number,
+        usage: GPUBufferUsageFlags = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      ): GPUBuffer => {
+        const buf = sharedPool.acquirePooledBuffer(this.#poolDomain, slot, bytes, usage, label);
+        this.#pooledBuffers.add(buf);
+        return buf;
+      };
       this.resident = product.residentClusters;
       const derived = graphics.gpu_scene.syncDerivedInstances(runtime.instanceHandle);
       this.#worldBounds = derived.worldBounds;
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       const buffer = (label: string, bytes: number, usage = storage) => this.allocate(label, bytes, usage);
-      this.refs = buffer(
-        "View compact cluster references and completion",
-        VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
-        storage | GPUBufferUsage.INDIRECT
-      );
+      // All non-raster views (4x UnifiedShadowSystem + PrecipitationOcclusionPass) execute strictly serially
+      // and physically reuse ONE SharedTraversalWorkspace `refs` buffer instead of 5 independent 16-32 MiB copies.
+      this.refs = !raster
+        ? poolBuffer(
+            "refs",
+            "View compact cluster references and completion",
+            VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
+            storage | GPUBufferUsage.INDIRECT
+          )
+        : buffer(
+            "View compact cluster references and completion",
+            VIEW_GEOMETRY_CONTROL_BYTES + this.capacity.refs * VIEW_CLUSTER_REF_BYTES,
+            storage | GPUBufferUsage.INDIRECT
+          );
       this.instances = sharedInstances ?? derived.hotInstances;
       this.#instanceGeneration = worldHotInstanceGeneration(this.instances) || derived.instanceGeneration;
-      this.hwClusters = buffer(
-        "View compacted HW cluster refs",
-        raster ? this.capacity.hwClustersBytes : 16
-      );
-      this.swClusters = buffer(
-        "View compacted SW micro-tri cluster refs",
-        raster && role === "opaque" ? this.capacity.swClustersBytes : 16
-      );
-      this.#hwBinTags = buffer(
-        "View HW cluster bin tags",
-        raster ? this.capacity.binTagsBytes : 16
-      );
-      this.binControl = buffer(
-        "View SW+HW bin control and drawIndirect args",
-        this.capacity.controlBytes,
-        storage | GPUBufferUsage.INDIRECT
-      );
+      this.hwClusters = raster
+        ? poolBuffer("hwClusters", "View compacted HW cluster refs", this.capacity.hwClustersBytes)
+        : poolBuffer("hwClusters-stub", "View compacted HW cluster refs", 16);
+      this.swClusters =
+        raster && role === "opaque"
+          ? poolBuffer("swClusters", "View compacted SW micro-tri cluster refs", this.capacity.swClustersBytes)
+          : poolBuffer("swClusters-stub", "View compacted SW micro-tri cluster refs", 16);
+      this.#hwBinTags = raster
+        ? poolBuffer("hwBinTags", "View HW cluster bin tags", this.capacity.binTagsBytes)
+        : poolBuffer("hwBinTags-stub", "View HW cluster bin tags", 16);
+      this.binControl = !raster
+        ? poolBuffer(
+            "binControl",
+            "View SW+HW bin control and drawIndirect args",
+            this.capacity.controlBytes,
+            storage | GPUBufferUsage.INDIRECT
+          )
+        : buffer(
+            "View SW+HW bin control and drawIndirect args",
+            this.capacity.controlBytes,
+            storage | GPUBufferUsage.INDIRECT
+          );
       // Reuse viewport-sized SW target allocation across immutable world publications (0 spike).
       const reusableSw =
         raster &&
@@ -1337,11 +1369,18 @@ export class ViewGeometryExecution {
         this.#swNeedsResizeClear = true;
       }
       // S1: Allocate Spec-B 16 MiB `#swSurviving` lazily inside `ensureSwTarget()` only when SW micro-tri raster is actually used.
-      this.#dispatchArguments = buffer(
-        "View geometry ordered dispatch arguments",
-        VIEW_GEOMETRY_DISPATCH_BYTES,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT
-      );
+      this.#dispatchArguments = !raster
+        ? poolBuffer(
+            "dispatchArguments",
+            "View geometry ordered dispatch arguments",
+            VIEW_GEOMETRY_DISPATCH_BYTES,
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT
+          )
+        : buffer(
+            "View geometry ordered dispatch arguments",
+            VIEW_GEOMETRY_DISPATCH_BYTES,
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT
+          );
       this.#dispatchGroup = device.createBindGroup({
         layout: this.#pack.dispatchLayout,
         entries: [{ binding: 0, resource: { buffer: this.#dispatchArguments } }]
@@ -1362,11 +1401,18 @@ export class ViewGeometryExecution {
         VIEW_CULL_SETTINGS_BYTES,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
-      this.#cullDispatch = buffer(
-        "View pre-cull indirect dispatch arguments",
-        32,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
-      );
+      this.#cullDispatch = !raster
+        ? poolBuffer(
+            "cullDispatch",
+            "View pre-cull indirect dispatch arguments",
+            32,
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
+          )
+        : buffer(
+            "View pre-cull indirect dispatch arguments",
+            32,
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
+          );
       this.#emptyBitmap = buffer("View empty visibility bitmap", 4, GPUBufferUsage.STORAGE);
       this.#dummyInstanceRevs = buffer("View dummy instance revisions", 16, GPUBufferUsage.STORAGE);
       this.#emptyShadowTiles = this.allocate(
@@ -1402,7 +1448,8 @@ export class ViewGeometryExecution {
           Math.floor(device.limits.maxBufferSize / 12)
         );
         this.#hwIndexTriCapacity = Math.max(1024, maxTriCap);
-        this.#hwIndices = buffer(
+        this.#hwIndices = poolBuffer(
+          "hwIndices",
           "View HW MRT culled triangle indices",
           this.#hwIndexTriCapacity * 12,
           GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX
@@ -1412,29 +1459,37 @@ export class ViewGeometryExecution {
       }
       const initialGroups = graphics.gpu_scene.instanceGroups(runtime.instanceHandle);
       this.#visibleGroupsCapacity = Math.max(1, initialGroups.groupCount);
-      this.#visibleGroups = buffer(
+      this.#visibleGroups = poolBuffer(
+        "visibleGroups",
         "View visible spatial groups",
         4 + this.#visibleGroupsCapacity * 4
       );
       this.#visibleSlotsCapacity = Math.max(1, runtime.instanceCount);
-      this.#visibleSlots = buffer(
+      this.#visibleSlots = poolBuffer(
+        "visibleSlots",
         "View visible physical instance slots",
         4 + this.#visibleSlotsCapacity * 4
       );
       this.#impostorSlotsCapacity = 1;
-      this.#impostorSlots = buffer(
+      this.#impostorSlots = poolBuffer(
+        "impostorSlots",
         "View visible impostor slots",
         4 + this.#impostorSlotsCapacity * 4
       );
       this.#visibleBitmapWords = Math.max(1, Math.ceil(Math.max(scene.highWaterCount, initialGroups.highWater) / 32));
-      this.#visibleBitmap = buffer(
+      this.#visibleBitmap = poolBuffer(
+        "visibleBitmap",
         "View visible physical slot bitmap",
         this.#visibleBitmapWords * 4
       );
       this.configureTraversal();
       const pageCount = Math.max(1, product.pageCount);
-      this.#demandActive = buffer("View bounded page demand accumulation", 32 + pageCount * 32);
-      this.#demandMask = buffer("View page demand membership mask", 16 + Math.ceil((pageCount * 2) / 32) * 4);
+      this.#demandActive = !raster
+        ? poolBuffer("demandActive", "View bounded page demand accumulation", 32 + pageCount * 32)
+        : buffer("View bounded page demand accumulation", 32 + pageCount * 32);
+      this.#demandMask = !raster
+        ? poolBuffer("demandMask", "View page demand membership mask", 16 + Math.ceil((pageCount * 2) / 32) * 4)
+        : buffer("View page demand membership mask", 16 + Math.ceil((pageCount * 2) / 32) * 4);
       this.demand = new GeometryDemandSnapshot(
         device,
         this.#demandActive,
@@ -1768,17 +1823,40 @@ export class ViewGeometryExecution {
       return value;
     });
 
-    this.#seeds = replace(
-      this.#seeds,
-      "View traversal queues, frontier, slot batch map and rejected frontier",
-      64 + (this.#rejectBaseWord + Math.max(4, rejectionWords)) * 4,
-      storage
-    );
+    const seedsBytes = 64 + (this.#rejectBaseWord + Math.max(4, rejectionWords)) * 4;
+    if (!multiBatch || this.raster) {
+      this.#seeds = this.graphics.shared_traversal.acquirePooledBuffer(
+        this.#poolDomain,
+        "seeds",
+        seedsBytes,
+        storage,
+        "View traversal queues, frontier, slot batch map and rejected frontier",
+        command
+      );
+      this.#pooledBuffers.add(this.#seeds);
+    } else {
+      this.#seeds = replace(
+        this.#seeds,
+        "View traversal queues, frontier, slot batch map and rejected frontier",
+        seedsBytes,
+        storage
+      );
+    }
     if (
       frontier.length &&
       (frontierChanged || previousSeeds !== this.#seeds || previousFrontierWord !== this.#frontierWord)
     ) {
-      device.queue.writeBuffer(this.#seeds, 64 + this.#frontierWord * 4, frontier);
+      if (command) {
+        command.writeBuffer(
+          this.#seeds,
+          64 + this.#frontierWord * 4,
+          frontier.buffer,
+          frontier.byteOffset,
+          frontier.byteLength
+        );
+      } else {
+        device.queue.writeBuffer(this.#seeds, 64 + this.#frontierWord * 4, frontier);
+      }
     }
     if (
       multiBatch &&
@@ -2047,52 +2125,60 @@ export class ViewGeometryExecution {
     let visibleBitmapChanged = false;
 
     if (groups.groupCount > this.#visibleGroupsCapacity) {
-      const previous = this.#visibleGroups;
       this.#visibleGroupsCapacity = Math.max(groups.groupCount, this.#visibleGroupsCapacity * 2);
-      this.#visibleGroups = this.allocate(
-        "View visible spatial groups",
+      this.#visibleGroups = this.graphics.shared_traversal.acquirePooledBuffer(
+        this.#poolDomain,
+        "visibleGroups",
         4 + this.#visibleGroupsCapacity * 4,
-        storage
+        storage,
+        "View visible spatial groups",
+        command
       );
-      retireLater(previous);
+      this.#pooledBuffers.add(this.#visibleGroups);
       visibleGroupsChanged = true;
     }
 
     const neededSlots = Math.max(1, this.runtime.instanceCount);
     if (neededSlots > this.#visibleSlotsCapacity) {
-      const previous = this.#visibleSlots;
       this.#visibleSlotsCapacity = Math.max(neededSlots, this.#visibleSlotsCapacity * 2);
-      this.#visibleSlots = this.allocate(
-        "View visible physical instance slots",
+      this.#visibleSlots = this.graphics.shared_traversal.acquirePooledBuffer(
+        this.#poolDomain,
+        "visibleSlots",
         4 + this.#visibleSlotsCapacity * 4,
-        storage
+        storage,
+        "View visible physical instance slots",
+        command
       );
-      retireLater(previous);
+      this.#pooledBuffers.add(this.#visibleSlots);
       visibleSlotsChanged = true;
     }
 
     if (impostorActive && neededSlots > this.#impostorSlotsCapacity) {
-      const previous = this.#impostorSlots;
       this.#impostorSlotsCapacity = Math.max(neededSlots, this.#impostorSlotsCapacity * 2);
-      this.#impostorSlots = this.allocate(
-        "View visible impostor slots",
+      this.#impostorSlots = this.graphics.shared_traversal.acquirePooledBuffer(
+        this.#poolDomain,
+        "impostorSlots",
         4 + this.#impostorSlotsCapacity * 4,
-        storage
+        storage,
+        "View visible impostor slots",
+        command
       );
-      retireLater(previous);
+      this.#pooledBuffers.add(this.#impostorSlots);
       impostorSlotsChanged = true;
     }
 
     const neededBitmapWords = Math.max(1, Math.ceil(Math.max(this.scene.highWaterCount, groups.highWater) / 32));
     if (neededBitmapWords > this.#visibleBitmapWords) {
-      const previous = this.#visibleBitmap;
       this.#visibleBitmapWords = Math.max(neededBitmapWords, this.#visibleBitmapWords * 2);
-      this.#visibleBitmap = this.allocate(
-        "View visible physical slot bitmap",
+      this.#visibleBitmap = this.graphics.shared_traversal.acquirePooledBuffer(
+        this.#poolDomain,
+        "visibleBitmap",
         this.#visibleBitmapWords * 4,
-        storage
+        storage,
+        "View visible physical slot bitmap",
+        command
       );
-      retireLater(previous);
+      this.#pooledBuffers.add(this.#visibleBitmap);
       visibleBitmapChanged = true;
     }
 
@@ -2199,6 +2285,7 @@ export class ViewGeometryExecution {
   }
 
   private releaseBuffer(buffer: GPUBuffer): void {
+    if (this.#pooledBuffers.has(buffer)) return;
     const index = this.#buffers.indexOf(buffer);
     if (index < 0) return;
     buffer.destroy();

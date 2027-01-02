@@ -26,7 +26,7 @@ export interface DeformationDispatchInput {
   readonly skinData: GPUBuffer;
   readonly boneMatrices: GPUBuffer;
   readonly morphDeltas: GPUBuffer;
-  readonly morphWeights: readonly number[]; // up to 8 active weights
+  readonly morphWeights: ArrayLike<number>; // up to 8 active weights
   readonly windDirectionAndStrength: readonly [number, number, number, number];
   readonly timeSeconds: number;
   readonly enableSkinning: boolean;
